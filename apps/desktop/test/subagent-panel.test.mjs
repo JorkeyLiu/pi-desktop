@@ -219,6 +219,19 @@ test("an older page's reading hold settles only once the read completes and the 
   assert.doesNotMatch(tabSource, /batchHoldRef|beforePublish|olderSettlingUntil/);
 });
 
+test("a newer page's spent gesture is bound to the read's own end, per tab identity", () => {
+  // The behavior itself is covered against the pure lifecycle in
+  // subagent-newer-boundary.test.mjs; here only the wiring is pinned: the
+  // pane spends through that lifecycle (never a home-grown in-flight flag
+  // released by a new array), releases on the read promise's own end, and
+  // resets unstamped when the tab identity switches source.
+  assert.match(tabSource, /from "..\/..\/lib\/subagent-newer-boundary";/);
+  assert.match(tabSource, /history\.loadNewer\(\)\.then\(endNewerRead, endNewerRead\)/);
+  assert.match(tabSource, /canArmNewerBoundary\(newerBoundaryRef\.current, readerIntentAt\(\)\)/);
+  assert.match(tabSource, /resetNewerBoundaryIdentity\(newerBoundaryRef\.current, newerIdentity\)/);
+  assert.doesNotMatch(tabSource, /newerInFlight|newerMessagesBefore|newerIntentSpent/);
+});
+
 test("the jump control anchors to the transcript viewport, not the footer", () => {
   // The control shares one containing block with the scrollport and nothing
   // else: its `bottom` is a fixed gap above that viewport, which is the

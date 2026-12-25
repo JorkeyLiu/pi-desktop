@@ -2822,7 +2822,14 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   write `scrollTop` programmatically to the exact bottom with no user input and
   assert that no read is issued, the window and its loaded rows are unchanged,
   and the jump control is still present — a layout clamp or programmatic write
-  neither continues the window nor re-pins it.
+  neither continues the window nor re-pins it. The forward reach's spent
+  gesture releases on that read's own end, not on a newly published array: a
+  failed, joined, discarded, or unpublished forward read releases the gate
+  the same way a landed page does, wheels spent while the answer was held or
+  the appended rows were mounting never carry past either settle, and
+  switching the pane's source drops the old read's lifecycle without spending
+  a gesture stamped in the new source, so the next real reach there still
+  pages.
   Do not filter, excuse, or special-case a gesture, and do not accept a
   run measured in a hidden window: the sampled `document.visibilityState` must
   be `visible`, so the measured pane is the active layout a reader sees.

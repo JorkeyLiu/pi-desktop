@@ -13,6 +13,15 @@ import {
 } from "../../lib/generation-throughput";
 import { subagentChainLatestDelegationId } from "../../lib/subagent-chain";
 import {
+  beginNewerBoundaryRead,
+  canArmNewerBoundary,
+  discardNewerBoundaryRead,
+  endNewerBoundaryRead,
+  initialNewerBoundaryState,
+  resetNewerBoundaryIdentity,
+  settleNewerBoundaryRead,
+} from "../../lib/subagent-newer-boundary";
+import {
   isHistoryRevealPosition,
   isLaterRevealPosition,
   isReaderForwardReach,
@@ -456,6 +465,26 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const newerGrowPending = useRef(false);
   const atNewerBoundary = useRef(false);
   /**
+   * The newer read's spent-gesture lifecycle, bound to this tab identity
+   * (`activeSessionId` + `delegationId`). It is not a second pending flag:
+   * the host's `refreshing` and the window's `pending` stay the pending
+   * truths, and this only records which gesture stamps the current read
+   * has spent. The gate releases when the read's own promise ends and the
+   * mount settles - a failed, joined, discarded, or unpublished read ends
+   * the same way a landed one does. Switching identity drops the old
+   * lifecycle unstamped, so the new source's gestures are never spent by
+   * a read it did not begin.
+   */
+  const newerBoundaryRef = useRef(initialNewerBoundaryState());
+  const newerGenerationRef = useRef(0);
+  const newerIdentity = `${activeSessionId ?? ""}\0${delegationId}`;
+  const newerIdentityRef = useRef(newerIdentity);
+  if (newerIdentityRef.current !== newerIdentity) {
+    newerIdentityRef.current = newerIdentity;
+    newerBoundaryRef.current = resetNewerBoundaryIdentity(newerBoundaryRef.current, newerIdentity);
+    atNewerBoundary.current = false;
+  }
+  /**
    * The loaded rows are the store's contiguous interval; the DOM mounts only
    * the window slice around the reader. A boundary reach grows that slice to
    * the loaded rows' edge first - one bounded step per frame, each holding
@@ -501,10 +530,15 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
    */
   const windowLoadedLengthRef = useRef(windowState.loadedLength);
   windowLoadedLengthRef.current = windowState.loadedLength;
+  /** Latest published values for the newer lifecycle's settle attempts. */
+  const refreshingRef = useRef(history.refreshing);
+  const transcriptUnitsLengthRef = useRef(transcriptUnits.length);
   useLayoutEffect(() => {
     windowPendingRef.current = windowPending;
     atLoadedStartRef.current = windowState.atLoadedStart;
     atLoadedEndRef.current = windowState.atLoadedEnd;
+    refreshingRef.current = history.refreshing;
+    transcriptUnitsLengthRef.current = transcriptUnits.length;
   });
   // The windowState of the latest commit, for gesture callbacks that fire
   // after the travel they armed has already settled in a newer commit.
@@ -576,7 +610,50 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     }
     beginOlderRead();
   };
+  const settleNewerBoundary = () => {
+    newerBoundaryRef.current = settleNewerBoundaryRead(newerBoundaryRef.current, newerIdentityRef.current, {
+      refreshing: refreshingRef.current,
+      windowPending: windowPendingRef.current,
+      sliceNamesLoaded: windowLoadedLengthRef.current >= transcriptUnitsLengthRef.current,
+    }, readerIntentAt());
+  };
+  const settleNewerBoundaryRef = useRef(settleNewerBoundary);
+  settleNewerBoundaryRef.current = settleNewerBoundary;
+  /**
+   * Ask the host for the newer page this pane has already reached for.
+   *
+   * The reach is spent with the read, in both roads into it (the direct
+   * reach below and the completed downward travel's effect): the boundary
+   * effect re-runs on commits touching its deps (the travel settling, the
+   * read landing), so a latch left armed across the landing would answer
+   * the appended end as a fresh reach and page on with no gesture.
+   */
+  const beginNewerRead = () => {
+    atNewerBoundary.current = false;
+    newerGrowPending.current = false;
+    const identity = newerIdentityRef.current;
+    const generation = ++newerGenerationRef.current;
+    newerBoundaryRef.current = beginNewerBoundaryRead(
+      newerBoundaryRef.current, identity, generation, readerIntentAt());
+    // The read's own end releases the gate - success, failure, a joined
+    // read, a discarded answer, and a page that publishes nothing all
+    // settle here. Gestures stamped while the answer was held are spent
+    // at this stamp; the settle attempt below spends mount-time ones.
+    const endNewerRead = () => {
+      newerBoundaryRef.current = endNewerBoundaryRead(
+        newerBoundaryRef.current, identity, generation, readerIntentAt());
+      settleNewerBoundaryRef.current();
+    };
+    try {
+      void history.loadNewer().then(endNewerRead, endNewerRead);
+    } catch {
+      endNewerRead();
+    }
+  };
+  const beginNewerReadRef = useRef(beginNewerRead);
+  beginNewerReadRef.current = beginNewerRead;
   const requestNewer = () => {
+    if (newerBoundaryRef.current.read) return;
     if (history.refreshing || history.status === "loading") return;
     if (!history.hasMoreAfter || history.laterStalled) return;
     // Mirror of the older reach: grow the mounted slice to the loaded end
@@ -591,9 +668,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       return;
     }
     if (windowPendingRef.current) return;
-    atNewerBoundary.current = false;
-    newerGrowPending.current = false;
-    history.loadNewer();
+    beginNewerRead();
   };
   // A completed upward travel to the loaded head is the older-page boundary.
   useLayoutEffect(() => {
@@ -613,11 +688,10 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   useLayoutEffect(() => {
     if (!windowState.atLoadedEnd || windowPending) return;
     if (!atNewerBoundary.current) return;
+    if (newerBoundaryRef.current.read) return;
     if (history.refreshing || history.status === "loading") return;
     if (!history.hasMoreAfter || history.laterStalled) return;
-    atNewerBoundary.current = false;
-    newerGrowPending.current = false;
-    history.loadNewer();
+    beginNewerReadRef.current();
   }, [
     windowState.atLoadedEnd,
     windowPending,
@@ -626,6 +700,14 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     history.refreshing,
     history.status,
   ]);
+  // Release a finished newer read once the existing truths say so: the
+  // host no longer reports a read in flight, the published slice names
+  // the loaded rows, and the mount travel is done. The promise end above
+  // attempts the same settle for endings that publish no commit at all
+  // (an early exit that never toggles `refreshing`).
+  useLayoutEffect(() => {
+    settleNewerBoundaryRef.current();
+  }, [history.refreshing, windowPending, windowState.loadedLength, transcriptUnits.length]);
   // The read's own completion settles its hold, once: a commit names a new
   // loaded array and no read is in flight any more. A page that grew the list
   // settles the same way as one that moved nothing, so neither a timer nor a
@@ -680,6 +762,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     // the batches that page queued: neither may land in the window the read
     // replaces, and the reader must not be scrolled to a stale bottom.
     olderInFlight.current = false;
+    newerBoundaryRef.current = discardNewerBoundaryRead(
+      newerBoundaryRef.current, newerIdentityRef.current, readerIntentAt());
     setOlderLoading(false);
     releaseFollow();
     history.loadLatest();
@@ -740,7 +824,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       atRangeBottom: isLaterRevealPosition(el),
       hasMoreAfter: hasMoreAfterRef.current,
     });
-    if (atBottom && !atNewerBoundary.current) {
+    if (
+      atBottom &&
+      !atNewerBoundary.current &&
+      canArmNewerBoundary(newerBoundaryRef.current, readerIntentAt())
+    ) {
       atNewerBoundary.current = true;
       requestNewer();
     } else if (!atBottom) {

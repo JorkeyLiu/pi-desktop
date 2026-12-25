@@ -170,9 +170,9 @@ export function useSubagentHistory(sessionId: string, tabKey: string) {
       if (!sessionId || !tabKey) return;
       void loadOlderSubagentHistory({ sessionId, tabKey });
     },
-    loadNewer: () => {
-      if (!sessionId || !tabKey) return;
-      void loadNewerSubagentHistory({ sessionId, tabKey });
+    loadNewer: (): Promise<void> => {
+      if (!sessionId || !tabKey) return Promise.resolve();
+      return loadNewerSubagentHistory({ sessionId, tabKey });
     },
     loadLatest: () => {
       if (!sessionId || !tabKey) return;
