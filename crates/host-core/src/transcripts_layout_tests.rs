@@ -1089,7 +1089,12 @@ fn stale_refresh_cannot_refill_invalidated_slot_and_recovery_publishes() {
     // slot: the stale refill above must not block it (which would leave
     // every later read rescanning instead of hot-hitting).
     let rebuilt = Arc::new(scan_current_file(dir.path(), "layout-regression").unwrap());
-    cache_rebuilt_layout(dir.path(), "layout-regression", &rebuilt);
+    cache_rebuilt_layout(
+        dir.path(),
+        "layout-regression",
+        cached_expectation(&key),
+        &rebuilt,
+    );
     let hot = session_layout(dir.path(), "layout-regression").unwrap();
     assert!(
         Arc::ptr_eq(&hot, &rebuilt),
@@ -1461,4 +1466,90 @@ fn canonical_ranks_revalidate_after_rewrite_and_reload() {
     let hot = session_layout(dir.path(), "layout-regression").unwrap();
     assert!(Arc::ptr_eq(&reloaded, &hot));
     assert_eq!(hot.canonical_ranks().as_ptr(), reloaded_ranks.as_ptr());
+}
+
+#[test]
+fn invalidated_cold_reader_cannot_refill_or_block_recovery() {
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let key = layout_key(dir.path(), "layout-regression");
+
+    // A cold reader observes the vacant slot and refreshes from the
+    // current file, but is delayed before it can publish.
+    let cold_claim = cached_expectation(&key);
+    let stale = refresh_layout_shared(dir.path(), "layout-regression", Arc::default()).unwrap();
+    assert_eq!(stale.message_count(), 1);
+
+    // Invalidation lands while the slot is still empty, so there is no
+    // entry to remove: the delayed cold publish must nevertheless not
+    // refill the slot afterwards.
+    invalidate(dir.path(), "layout-regression");
+    publish_layout(&key, cold_claim, &stale);
+    {
+        let state = layout_cache().lock().unwrap();
+        assert!(
+            !state.slots.contains_key(&key),
+            "a cold reader delayed across invalidate must not refill the vacant slot"
+        );
+    }
+
+    // Recovery claims the vacant slot immediately after its own
+    // invalidation and publishes; hot reads then hit its snapshot.
+    let rebuilt = Arc::new(scan_current_file(dir.path(), "layout-regression").unwrap());
+    publish_layout(&key, cached_expectation(&key), &rebuilt);
+    let hot = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(
+        Arc::ptr_eq(&hot, &rebuilt),
+        "recovery's publish must not be blocked by the invalidated cold reader"
+    );
+    assert_eq!(hot.message_count(), 1);
+}
+
+#[test]
+fn unique_append_through_session_layout_publishes_snapshot() {
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    if !base.identity.is_available() {
+        return;
+    }
+    base.message_offsets.reserve(8);
+    let offsets_ptr = base.message_offsets.as_ptr();
+    seed_cached_layout(&layout_key(dir.path(), "layout-regression"), Arc::new(base));
+
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    let reused = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(reused.message_count(), 2);
+    assert_eq!(
+        reused.message_offsets.as_ptr(),
+        offsets_ptr,
+        "a reader-free append must reuse the snapshot allocation"
+    );
+
+    // The appended snapshot must actually be published: the next read
+    // hot-hits it instead of finding a placeholder and rescanning.
+    let hot = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(
+        Arc::ptr_eq(&hot, &reused),
+        "a uniquely owned append must publish its refreshed snapshot"
+    );
 }

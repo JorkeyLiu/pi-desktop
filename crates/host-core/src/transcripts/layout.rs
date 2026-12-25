@@ -583,15 +583,35 @@ struct CachedLayout {
 struct LayoutCacheState {
     slots: HashMap<LayoutKey, CachedLayout>,
     next_token: u64,
+    /// Bumped by every `invalidate`, even when the slot was already
+    /// vacant. A publisher must present the epoch it observed together
+    /// with its slot expectation, so a cold reader delayed across an
+    /// invalidation cannot refill (or block) a slot that `invalidate`
+    /// had nothing to remove. One global counter: O(1) per invalidate,
+    /// no per-key tombstones.
+    invalidate_epoch: u64,
 }
 
-/// What a publisher observed in the slot when its refresh started.
+/// What a publisher observed when its refresh started: the slot state
+/// plus the invalidate epoch, captured atomically under the cache lock.
 /// Tokens are monotonically issued integers, never addresses, so a dropped
-/// snapshot's allocation cannot be impersonated by a later one (no ABA).
+/// snapshot's allocation cannot be impersonated by a later one (no ABA),
+/// and the epoch fences off publishers that started before an
+/// invalidation -- including the vacant-slot case, where there is no
+/// token to compare against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishExpectation {
-    Vacant,
-    Token(u64),
+    Vacant { epoch: u64 },
+    Token { token: u64, epoch: u64 },
+}
+
+impl PublishExpectation {
+    fn epoch(self) -> u64 {
+        match self {
+            PublishExpectation::Vacant { epoch } => epoch,
+            PublishExpectation::Token { epoch, .. } => epoch,
+        }
+    }
 }
 
 static TRANSCRIPT_LAYOUTS: OnceLock<Mutex<LayoutCacheState>> = OnceLock::new();
@@ -601,6 +621,7 @@ fn layout_cache() -> &'static Mutex<LayoutCacheState> {
         Mutex::new(LayoutCacheState {
             slots: HashMap::new(),
             next_token: 1,
+            invalidate_epoch: 0,
         })
     })
 }
@@ -622,25 +643,75 @@ fn layout_cache_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(transcript_path(data_dir, session_id)?.with_extension("jsonl.layout"))
 }
 
+/// Observe the slot state and invalidate epoch for one refresh,
+/// atomically under the cache lock. No lock is held across any I/O.
+fn observe_layout_claim(key: &LayoutKey) -> (Arc<TranscriptLayout>, PublishExpectation) {
+    match layout_cache().lock() {
+        Ok(state) => match state.slots.get(key) {
+            Some(slot) => (
+                slot.layout.clone().unwrap_or_default(),
+                PublishExpectation::Token {
+                    token: slot.token,
+                    epoch: state.invalidate_epoch,
+                },
+            ),
+            None => (
+                Arc::default(),
+                PublishExpectation::Vacant {
+                    epoch: state.invalidate_epoch,
+                },
+            ),
+        },
+        // A poisoned lock publishes nothing either way; claim epoch 0.
+        Err(_) => (Arc::default(), PublishExpectation::Vacant { epoch: 0 }),
+    }
+}
+
+fn current_invalidate_epoch() -> u64 {
+    layout_cache()
+        .lock()
+        .map(|state| state.invalidate_epoch)
+        .unwrap_or(0)
+}
+
 /// Publish a refreshed snapshot into the process cache.
 ///
-/// Publication is compare-and-swap on the slot state the refresh started
-/// from: a vacant slot is filled only by a publisher that observed it
-/// vacant (cold read, or layout recovery after its invalidate), and an
-/// occupied or placeholder slot is replaced only by a publisher holding
-/// that slot's token. A reader delayed between refresh and publish thus
-/// cannot regress a fresher publication, and a pre-invalidate refresh
-/// cannot refill a slot that invalidate vacated -- which also keeps a
-/// stale refill from blocking recovery's own vacant publish. The
+/// Publication is compare-and-swap on the state the refresh started
+/// from: the invalidate epoch must still be current, a vacant slot is
+/// filled only by a publisher that observed it vacant (cold read, or
+/// layout recovery claiming the epoch immediately after its own
+/// invalidate), and an occupied or placeholder slot is replaced only
+/// by a publisher holding that slot's token. A reader delayed between
+/// refresh and publish thus cannot regress a fresher publication, and
+/// a pre-invalidate refresh cannot refill a slot that invalidate
+/// vacated -- including a slot that was already vacant, which the epoch
+/// bump covers without any per-key tombstone -- so a stale refill also
+/// cannot block recovery's own vacant publish. A slot that already
+/// holds this exact snapshot is left untouched (unchanged hot return);
+/// that check is by `Arc` identity against the slot's own entry, never
+/// by comparing raw addresses across the refresh, whose allocation may
+/// have been dropped and reallocated at the same address. The
 /// refresher still returns its own validated snapshot either way; a lost
 /// publish only costs the next read one refresh from the cached base.
 /// No lock is held across any I/O.
 fn publish_layout(key: &LayoutKey, expected: PublishExpectation, layout: &Arc<TranscriptLayout>) {
     if let Ok(mut state) = layout_cache().lock() {
-        let allowed = match state.slots.get(key) {
-            None => expected == PublishExpectation::Vacant,
-            Some(slot) => expected == PublishExpectation::Token(slot.token),
-        };
+        if state
+            .slots
+            .get(key)
+            .and_then(|slot| slot.layout.as_ref())
+            .is_some_and(|entry| Arc::ptr_eq(entry, layout))
+        {
+            return;
+        }
+        let allowed = expected.epoch() == state.invalidate_epoch
+            && match state.slots.get(key) {
+                None => matches!(expected, PublishExpectation::Vacant { .. }),
+                Some(slot) => matches!(
+                    expected,
+                    PublishExpectation::Token { token, .. } if token == slot.token
+                ),
+            };
         if allowed {
             let token = fresh_token(&mut state);
             state.slots.insert(
@@ -656,14 +727,7 @@ fn publish_layout(key: &LayoutKey, expected: PublishExpectation, layout: &Arc<Tr
 
 #[cfg(test)]
 fn cached_expectation(key: &LayoutKey) -> PublishExpectation {
-    match layout_cache()
-        .lock()
-        .ok()
-        .and_then(|state| state.slots.get(key).map(|slot| slot.token))
-    {
-        Some(token) => PublishExpectation::Token(token),
-        None => PublishExpectation::Vacant,
-    }
+    observe_layout_claim(key).1
 }
 
 #[cfg(test)]
@@ -684,23 +748,16 @@ fn seed_cached_layout(key: &LayoutKey, layout: Arc<TranscriptLayout>) {
 /// cache and scanning only the appended tail.
 pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<Arc<TranscriptLayout>> {
     let key = layout_key(data_dir, session_id);
-    let (cached, expected): (Arc<TranscriptLayout>, PublishExpectation) =
-        match layout_cache().lock() {
-            Ok(state) => match state.slots.get(&key) {
-                Some(slot) => (
-                    slot.layout.clone().unwrap_or_default(),
-                    PublishExpectation::Token(slot.token),
-                ),
-                None => (Arc::default(), PublishExpectation::Vacant),
-            },
-            Err(_) => (Arc::default(), PublishExpectation::Vacant),
-        };
-    let cached_ptr = Arc::as_ptr(&cached);
+    let (cached, expected) = observe_layout_claim(&key);
     // No lock is held across the metadata/scan I/O in refresh.
     let layout = refresh_layout_shared(data_dir, session_id, cached)?;
-    if Arc::as_ptr(&layout) != cached_ptr {
-        publish_layout(&key, expected, &layout);
-    }
+    // Always offer the claim: `publish_layout` no-ops when the slot
+    // already holds this snapshot. Comparing raw `Arc` addresses here
+    // would be unsound -- a uniquely owned append drops the old
+    // allocation (`try_unwrap`) and the refreshed `Arc::new` may land
+    // at the same address, which must not skip publishing over the
+    // placeholder the append left behind.
+    publish_layout(&key, expected, &layout);
     Ok(layout)
 }
 
@@ -709,6 +766,7 @@ pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<Arc<Tr
 /// disk cache from being trusted on the next read.
 pub(crate) fn invalidate(data_dir: &Path, session_id: &str) {
     if let Ok(mut state) = layout_cache().lock() {
+        state.invalidate_epoch = state.invalidate_epoch.wrapping_add(1);
         state.slots.remove(&layout_key(data_dir, session_id));
     }
     let mut paths = Vec::new();
@@ -749,8 +807,11 @@ pub(crate) fn with_layout_recovery<T>(
         Ok(value) => Ok(value),
         Err(error) if error.is::<InvalidLayoutBoundary>() => {
             invalidate(data_dir, session_id);
+            let claim = PublishExpectation::Vacant {
+                epoch: current_invalidate_epoch(),
+            };
             let rebuilt = Arc::new(scan_current_file(data_dir, session_id)?);
-            cache_rebuilt_layout(data_dir, session_id, &rebuilt);
+            cache_rebuilt_layout(data_dir, session_id, claim, &rebuilt);
             match operation(&rebuilt) {
                 Err(error) if error.is::<InvalidLayoutBoundary>() => {
                     Err(error.context("transcript layout remained invalid after one full rebuild"))
@@ -762,12 +823,13 @@ pub(crate) fn with_layout_recovery<T>(
     }
 }
 
-fn cache_rebuilt_layout(data_dir: &Path, session_id: &str, layout: &Arc<TranscriptLayout>) {
-    publish_layout(
-        &layout_key(data_dir, session_id),
-        PublishExpectation::Vacant,
-        layout,
-    );
+fn cache_rebuilt_layout(
+    data_dir: &Path,
+    session_id: &str,
+    expected: PublishExpectation,
+    layout: &Arc<TranscriptLayout>,
+) {
+    publish_layout(&layout_key(data_dir, session_id), expected, layout);
     if let Err(error) = store_layout_cache(data_dir, session_id, layout) {
         tracing::warn!(%error, "failed to persist rebuilt transcript layout cache");
     }
