@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+  DEFAULT_BUDGETS,
   PRESETS,
   resolveProductConfig,
   validateProductConfig,
@@ -1559,4 +1560,64 @@ test("runner seam: convergence polls the bounded summary; golden content is one 
   assert.ok(!source.includes("readGoldenSessionDetail"), "the old whole-array golden read is gone (no full-array retention to release)");
   assert.ok(!source.includes("driver.sessionDetail(sessionId)"), "no unbounded session detail read remains in the runner");
   assert.ok(source.includes("sessionEvidenceReader(dataDir, id)"), "golden proof still reads real persisted content (not count-only): paged visit with streamed-evidence witness");
+});
+
+test("runner failure path: early try failure preserves primary error, partial tab-timing evidence, budgets, artifacts and exit 1 (real CLI copy, no Electron)", async () => {
+  // Real-behavior regression for the runFull catch scope bug: the copied
+  // runner throws a sentinel inside try (requireRunnableTree, before any
+  // Electron launch) and the catch must summarize the retained tab-timing
+  // samples (declared at runFull scope), keep the primary error/budgets/
+  // FAIL status, write both result artifacts, and exit 1. On the old code
+  // the catch itself threw ReferenceError (tabTimingSamples scoped to the
+  // try block), masking the sentinel and dropping every artifact.
+  const { spawnSync } = await import("node:child_process");
+  const { cpSync, existsSync: exists, mkdirSync, mkdtempSync: mkd, readFileSync: read, rmSync: rm, writeFileSync: write } = await import("node:fs");
+  const { tmpdir: osTmpdir } = await import("node:os");
+  const root = repositoryRootFromHere();
+  const work = mkd(join(process.env.PI_SCRATCH_DIR || osTmpdir(), "heavy-product-catch-scope-"));
+  try {
+    const copyRoot = join(work, "tree");
+    cpSync(join(root, "scripts/e2e"), join(copyRoot, "scripts/e2e"), { recursive: true });
+    cpSync(join(root, "scripts/e2e-heavy-session-product.mjs"), join(copyRoot, "scripts/e2e-heavy-session-product.mjs"));
+    // host.mjs (in the runner import graph) reaches the shared ndjson dist
+    // one level above scripts/e2e; mirror that single leaf into the copy.
+    mkdirSync(join(copyRoot, "packages/shared/dist"), { recursive: true });
+    cpSync(join(root, "packages/shared/dist/ndjson.js"), join(copyRoot, "packages/shared/dist/ndjson.js"));
+    const harnessPath = join(copyRoot, "scripts/e2e/taskflow-harness.mjs");
+    const harness = read(harnessPath, "utf8");
+    const needle = "export function requireRunnableTree(root = repositoryRoot()) {";
+    assert.equal(harness.split(needle).length - 1, 1, "copy patch anchor must be unique");
+    write(harnessPath, harness.replace(needle, `${needle} throw new Error("sentinel-early-failure-for-catch-test");`));
+    const proc = spawnSync(process.execPath, [join(copyRoot, "scripts/e2e-heavy-session-product.mjs"), "--go", "--mode", "smoke"], {
+      cwd: copyRoot,
+      encoding: "utf8",
+      timeout: 60_000,
+      env: { ...process.env, PI_SCRATCH_DIR: join(work, "scratch") },
+    });
+    const out = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+    assert.equal(proc.error, undefined, out.slice(-2000));
+    assert.equal(proc.status, 1, out.slice(-2000));
+    assert.doesNotMatch(out, /tabTimingSamples is not defined/);
+    assert.doesNotMatch(out, /ReferenceError/);
+    const line = (proc.stdout ?? "").split(/\r?\n/).find((e) => e.startsWith("RESULT "));
+    assert.ok(line, `expected emitted RESULT line\n${out.slice(-2000)}`);
+    const payload = JSON.parse(line.slice("RESULT ".length));
+    assert.equal(payload.status, "FAIL");
+    assert.match(payload.failure ?? "", /sentinel-early-failure-for-catch-test/);
+    assert.deepEqual(payload.budgets, DEFAULT_BUDGETS);
+    assert.deepEqual(payload.performance.clickDiagnosticRecords, []);
+    assert.equal(payload.performance.panelSamples.count, 0);
+    assert.equal(payload.performance.tabSwitchTiming.sampleCount, 0);
+    assert.equal(payload.performance.tabSwitchTiming.retainedDroppedCount, 0);
+    for (const name of ["result.json", "failure-result.json"]) {
+      const savedPath = join(payload.artifactsDir, name);
+      assert.ok(exists(savedPath), `expected ${name} retained on the failure path`);
+      const saved = JSON.parse(read(savedPath, "utf8"));
+      assert.equal(saved.status, "FAIL");
+      assert.match(saved.failure ?? "", /sentinel-early-failure-for-catch-test/);
+      assert.equal(saved.performance.tabSwitchTiming.sampleCount, 0);
+    }
+  } finally {
+    rm(work, { recursive: true, force: true });
+  }
 });

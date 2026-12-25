@@ -494,6 +494,14 @@ async function runFull(config) {
   // until result serialization). Declared at runFull scope so the failure
   // path can retain them too; standard flow opens at most three tabs.
   const standardTabProbes = [];
+  // P0 tab-switch timing retention (bounded; retainTabTiming below keeps
+  // the newest 512 samples). Declared at runFull scope, like the
+  // click/standard-tab retentions above: the outer catch summarizes these
+  // on every failure path. Inside the try block they were out of scope in
+  // catch, so the catch itself threw ReferenceError, masking the primary
+  // failure and dropping all result evidence.
+  const tabTimingSamples = [];
+  let tabTimingDroppedCount = 0;
   let rotatorRef = null;
   const saveFailureArtifacts = async (error) => {
     result.failure = String(error?.stack ?? error).slice(0, 6000);
@@ -798,11 +806,7 @@ async function runFull(config) {
     const closePanelExposure = (atEpochMs) => panelExposureTracker.close(atEpochMs);
     const panelExposureSnapshot = () => panelExposureTracker.snapshot();
     const tabSwitchMs = [];
-    // P0 tab-switch timing: bounded retained timing samples for the
-    // result-level summary (per-probe timing also rides each probe).
-    const tabTimingSamples = [];
     let tabTraceSeq = 0;
-    let tabTimingDroppedCount = 0;
     const retainTabTiming = (timing) => {
       if (!timing) return;
       tabTimingSamples.push(timing);
