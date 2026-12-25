@@ -353,10 +353,8 @@ mod tests {
     use crate::sessions;
     use serde_json::json;
 
-    fn db() -> Database {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.keep().join("pi.sqlite");
-        Database::open(&path).unwrap()
+    fn db() -> crate::db::test_support::TestDb {
+        crate::db::test_support::TestDb::new()
     }
 
     fn session(db: &Database) -> String {

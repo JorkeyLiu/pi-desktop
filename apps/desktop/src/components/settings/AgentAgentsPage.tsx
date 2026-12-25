@@ -16,7 +16,6 @@ import { createSerializedSaver, mergeSettingsPatch } from "../../lib/subagent-se
 import { SubagentWakeSettings } from "./SubagentWakeSettings";
 import { SubagentSelfHandoffSettings } from "./SubagentSelfHandoffSettings";
 import { MainSelfHandoffSettings } from "./MainSelfHandoffSettings";
-import { SubagentContinueOnTextSettings } from "./SubagentContinueOnTextSettings";
 import {
   AgentCapabilityPage,
   AgentProjectPicker,
@@ -46,7 +45,6 @@ import {
 import {
   agentEnabledQuery,
   agentProvenanceAfterToggle,
-  isAgentOverridden,
 } from "./agent-management-model";
 import { agentErrorMessage, agentMessageOf } from "./agent-errors";
 import {
@@ -54,10 +52,10 @@ import {
   hasDanglingParent,
   isAvailableAgent,
   organizationIssues,
-  parentChoicesFor,
   withParentChoice,
   type AgentOrganizationIssue as OrgIssue,
 } from "./agent-organization-model";
+import { AgentOrganizationTree } from "./AgentOrganizationTree";
 import {
   IconArrowUpDown,
   IconBot,
@@ -68,6 +66,8 @@ import {
   IconTrash,
 } from "../icons";
 import { TooltipButton } from "../ui";
+
+const AGENTS_GLOBAL_PATH = "~/.agents/agents";
 
 const EMPTY_CATALOG: AgentCatalog = {
   agents: [],
@@ -119,7 +119,7 @@ export function AgentAgentsPage() {
   const { armed, setArmed } = useArmedDelete();
   const readToken = useRef(0);
 
-  // Global execution policies (wakeup / self-handoff / continue-on-text) are
+  // Global execution policies (wakeup / self-handoff) are
   // app settings, not per-agent definition fields; they keep the former
   // Subagents page section at the top of this unified page.
   const settings = useAppStore((state) => state.settings);
@@ -416,35 +416,6 @@ export function AgentAgentsPage() {
     }
   };
 
-  const resetInheritance = async (agent: AgentDefinition) => {
-    const projectPath = selectedProjectPath;
-    if (!projectPath || !isAgentOverridden(agent)) return;
-    const key = rowKey("global", agent.id);
-    if (busyId === key) return;
-    const original = {
-      enabled: agent.enabled,
-      enabledSource: agent.enabledSource,
-      globalEnabled: agent.globalEnabled,
-    };
-    setBusyId(key);
-    patchRow("global", agent.id, {
-      enabled: agent.globalEnabled ?? true,
-      enabledSource: "inherited",
-    });
-    try {
-      await api.resetAgentEnabled(agent.id, agentEnabledQuery("global", projectPath));
-      await load();
-      showToast(t("settings.capabilityInheritanceRestored", { name: agentLabel(agent) }), {
-        variant: "success",
-      });
-    } catch (error) {
-      patchRow("global", agent.id, original);
-      reportError(error);
-    } finally {
-      setBusyId(null);
-    }
-  };
-
   const moveToProject = async (agent: AgentDefinition, projectPath: string) => {
     const key = rowKey("global", agent.id);
     if (!projectPath || busyId === key) return;
@@ -544,19 +515,12 @@ export function AgentAgentsPage() {
     }
   };
 
-  const phantomChildIds = useMemo(
-    () => Object.keys(effectiveParents).filter((id) => !byId.has(id)),
-    [effectiveParents, byId],
-  );
-
   const renderRow = (agent: AgentDefinition) => {
     const name = agentLabel(agent);
     const level = agent.scope === "project" ? "project" : "global";
     const key = rowKey(level, agent.id);
     const busy = busyId === key;
     const isArmed = armed === key;
-    const overridden =
-      level === "global" && selectedProjectPath !== null && isAgentOverridden(agent);
     // Saved organization drives row greying; unsaved draft edits do not.
     const parentId = organization.parents[agent.id];
     const dangling =
@@ -622,31 +586,22 @@ export function AgentAgentsPage() {
         off={!isAgentEnabled(agent)}
         menuOpen={menuFor === key}
         badges={
-          <>
-            <span className="agent-capability-badge">{t(scopeBadgeKey(agent.scope))}</span>
-            {overridden ? (
-              <span className="agent-capability-badge">
-                {t("settings.capabilityOverriddenForProject")}
-              </span>
-            ) : level === "global" && selectedProjectPath ? (
-              <span className="agent-capability-badge">
-                {t("settings.capabilityInheritedFromGlobal")}
-              </span>
-            ) : null}
-            {parentId ? (
-              <span className="agent-capability-badge">
-                {parentAgent ? agentLabel(parentAgent) : parentId}
-              </span>
-            ) : null}
-          </>
+          <span className="agent-capability-badge is-level">
+            {t(scopeBadgeKey(agent.scope))}
+          </span>
         }
         description={agent.description || t("settings.noCapabilityDescription")}
         meta={
           <>
-            {agent.source?.path ? <code>{agent.source.path}</code> : null}
-            <span data-testid={`agent-row-tools-${agent.id}`}>{`tools: ${toolsText}`}</span>
+            <code data-testid={`agent-row-tools-${agent.id}`}>{`tools: ${toolsText}`}</code>
             {parentId ? (
-              <span>
+              <span
+                className={
+                  dangling
+                    ? "agent-capability-meta-chip is-dangling"
+                    : "agent-capability-meta-chip"
+                }
+              >
                 {t("agent.organizationParentLabel", {
                   defaultValue: "Parent: {{parent}}",
                   parent: parentAgent ? agentLabel(parentAgent) : parentId,
@@ -673,15 +628,6 @@ export function AgentAgentsPage() {
             >
               <IconPencil size={15} />
             </TooltipButton>
-            {overridden ? (
-              <CapabilityButton
-                busy={busy}
-                title={t("settings.capabilityRestoreInheritance")}
-                onClick={() => void resetInheritance(agent)}
-              >
-                {t("settings.capabilityRestoreInheritance")}
-              </CapabilityButton>
-            ) : null}
             <CapabilityRowMenu
               label={t("primaryAgent.rowActions", { name })}
               items={items}
@@ -716,23 +662,22 @@ export function AgentAgentsPage() {
         glyph={<IconBot size={16} />}
         name={agentLabel(agent)}
         badges={
-          <>
-            <span className="agent-capability-badge">{t(scopeBadgeKey(agent.scope))}</span>
-            {parentId ? (
-              <span className="agent-capability-badge">
-                {parentAgent ? agentLabel(parentAgent) : parentId}
-              </span>
-            ) : null}
-          </>
+          <span className="agent-capability-badge">{t(scopeBadgeKey(agent.scope))}</span>
         }
         description={agent.description || t("settings.noCapabilityDescription")}
         meta={
           <>
-            <span data-testid={`agent-row-tools-${agent.id}`}>
+            <code data-testid={`agent-row-tools-${agent.id}`}>
               {`tools: ${agent.tools === "*" ? "*" : agentToolsLabel(agent)}`}
-            </span>
+            </code>
             {parentId ? (
-              <span>
+              <span
+                className={
+                  dangling
+                    ? "agent-capability-meta-chip is-dangling"
+                    : "agent-capability-meta-chip"
+                }
+              >
                 {t("agent.organizationParentLabel", {
                   defaultValue: "Parent: {{parent}}",
                   parent: parentAgent ? agentLabel(parentAgent) : parentId,
@@ -774,8 +719,9 @@ export function AgentAgentsPage() {
 
   const addButton = (
     <CapabilityButton variant="primary" onClick={openCreate}>
-      <span data-testid="agent-add-button">
-        <IconPlus size={14} /> {t("primaryAgent.add")}
+      <span className="agent-capability-btn-label" data-testid="agent-add-button">
+        <IconPlus size={14} />
+        {t("primaryAgent.add")}
       </span>
     </CapabilityButton>
   );
@@ -784,18 +730,24 @@ export function AgentAgentsPage() {
     <AgentCapabilityPage className="agent-agents-page">
       <section
         className="settings-subsection"
-        aria-labelledby="main-self-handoff-heading"
+        aria-labelledby="agent-context-heading"
         data-testid="main-self-handoff-section"
       >
-        <h2 id="main-self-handoff-heading" className="settings-subsection-title">
-          {t("settings.mainSelfHandoffTitle")}
+        <h2 id="agent-context-heading" className="settings-subsection-title">
+          {t("settings.contextManagementTitle")}
         </h2>
         <div className="subagent-execution-rows">
           {settings ? (
-            <MainSelfHandoffSettings
-              settings={settings}
-              saveSettings={saveSettings}
-            />
+            <>
+              <MainSelfHandoffSettings
+                settings={settings}
+                saveSettings={saveSettings}
+              />
+              <SubagentSelfHandoffSettings
+                settings={settings}
+                saveSettings={saveSettings}
+              />
+            </>
           ) : null}
         </div>
       </section>
@@ -812,14 +764,6 @@ export function AgentAgentsPage() {
           {settings ? (
             <>
               <SubagentWakeSettings settings={settings} saveSettings={saveSettings} />
-              <SubagentSelfHandoffSettings
-                settings={settings}
-                saveSettings={saveSettings}
-              />
-              <SubagentContinueOnTextSettings
-                settings={settings}
-                saveSettings={saveSettings}
-              />
             </>
           ) : null}
         </div>
@@ -913,7 +857,11 @@ export function AgentAgentsPage() {
                   {builtin.map(renderBuiltin)}
                 </>
               ) : null}
-              <CapabilityGroupHeader label={t("primaryAgent.scopeGlobal")} count={global.length} />
+              <CapabilityGroupHeader
+                label={t("primaryAgent.scopeGlobal")}
+                path={AGENTS_GLOBAL_PATH}
+                count={global.length}
+              />
               {global.length === 0 && !searching ? (
                 <CapabilityEmpty
                   message={t("primaryAgent.empty")}
@@ -923,25 +871,26 @@ export function AgentAgentsPage() {
               ) : (
                 global.map(renderRow)
               )}
-              {selectedProjectPath ? (
-                <>
-                  <CapabilityGroupHeader
-                    label={t("primaryAgent.scopeProject")}
-                    path={projectName ?? projectDisplayName(selectedProjectPath)}
-                    count={project.length}
-                  />
-                  {project.length === 0 && !searching ? (
-                    <CapabilityEmpty
-                      message={t("primaryAgent.empty")}
-                      icon={<IconBot size={18} />}
-                      action={addButton}
-                    />
-                  ) : (
-                    project.map(renderRow)
-                  )}
-                </>
+              <CapabilityGroupHeader
+                label={t("primaryAgent.scopeProject")}
+                path={
+                  selectedProjectPath ? `${selectedProjectPath}/.agents/agents` : undefined
+                }
+                count={project.length}
+              />
+              {!selectedProjectPath ? (
+                <CapabilityEmpty
+                  message={t("settings.agentsSelectProjectToManage")}
+                  icon={<IconBot size={18} />}
+                />
+              ) : project.length === 0 && !searching ? (
+                <CapabilityEmpty
+                  message={t("primaryAgent.empty")}
+                  icon={<IconBot size={18} />}
+                  action={addButton}
+                />
               ) : (
-                <p className="agent-capability-scope-note">{t("primaryAgent.noProjectNote")}</p>
+                project.map(renderRow)
               )}
             </>
           )}
@@ -962,90 +911,19 @@ export function AgentAgentsPage() {
               "Each agent has at most one direct parent. Agents without a parent are roots and can be started directly, like every enabled agent.",
           })}
         </p>
-        <CapabilityPanel loading={false} loadingLabel={t("settings.loadingCapabilities")}>
-          {agents.map((agent) => {
-            const currentParent = effectiveParents[agent.id] ?? "";
-            const choices = parentChoicesFor(agents, agent.id);
-            const seen = new Set(choices.map((c) => c.id));
-            const optionsToShow = [
-              {
-                id: "",
-                label: t("agent.organizationRoot", { defaultValue: "No parent (root)" }),
-              },
-              ...choices.map((choice) => ({
-                id: choice.id,
-                label: isAgentEnabled(choice)
-                  ? agentLabel(choice)
-                  : `${agentLabel(choice)} (${t("settings.capabilityDisabled", {
-                      defaultValue: "Disabled",
-                      name: agentLabel(choice),
-                    })})`,
-              })),
-              ...(currentParent && !seen.has(currentParent)
-                ? [{ id: currentParent, label: currentParent }]
-                : []),
-            ];
-            return (
-              <div
-                key={agent.id}
-                className="agent-capability-row"
-                data-org-child={agent.id}
-              >
-                <span className="agent-capability-glyph" aria-hidden="true">
-                  <IconBot size={16} />
-                </span>
-                <div className="agent-capability-copy">
-                  <div className="agent-capability-row-title">
-                    <span className="agent-capability-name">{agentLabel(agent)}</span>
-                    <span className="agent-capability-badge">{agent.id}</span>
-                  </div>
-                  <div data-testid={`agent-org-parent-${agent.id}`}>
-                    <SettingsMenuSelect
-                      label={t("agent.organizationParentFor", {
-                        defaultValue: "Direct parent of {{name}}",
-                        name: agentLabel(agent),
-                      })}
-                      value={currentParent}
-                      onChange={(parentId) =>
-                        setOrgDraft((draft) =>
-                          withParentChoice(draft ?? organization.parents, agent.id, parentId),
-                        )
-                      }
-                      options={optionsToShow}
-                    />
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-          {phantomChildIds.map((childId) => (
-            <div
-              key={`phantom:${childId}`}
-              className="agent-capability-row is-dangling"
-              data-testid={`agent-org-phantom-${childId}`}
-            >
-              <span className="agent-capability-glyph" aria-hidden="true">
-                <IconBot size={16} />
-              </span>
-              <div className="agent-capability-copy">
-                <div className="agent-capability-row-title">
-                  <span className="agent-capability-name">{childId}</span>
-                  <span className="agent-capability-badge">
-                    {t("agent.organizationParentMissing", {
-                      defaultValue: "Parent unavailable in this project",
-                    })}
-                  </span>
-                </div>
-                <p className="agent-capability-description">
-                  {t("agent.organizationGone", {
-                    defaultValue: "This agent is not in the catalog. Its parent entry is kept until it returns.",
-                  })}{" "}
-                  <code>{effectiveParents[childId]}</code>
-                </p>
-              </div>
-            </div>
-          ))}
-        </CapabilityPanel>
+        <div className="settings-panel agent-org-tree-panel">
+          <AgentOrganizationTree
+            agents={agents}
+            parents={effectiveParents}
+            disabled={orgSaving}
+            agentLabel={agentLabel}
+            onChangeParent={(childId, parentId) =>
+              setOrgDraft((draft) =>
+                withParentChoice(draft ?? organization.parents, childId, parentId),
+              )
+            }
+          />
+        </div>
         {orgIssues.length > 0 ? (
           <div role="alert" data-testid="agent-org-issues">
             {orgIssues.map((issue, index) => (
@@ -1055,12 +933,14 @@ export function AgentAgentsPage() {
             ))}
           </div>
         ) : null}
-        <div className="agent-capability-toolbar-actions">
+        <div className="agent-org-footer">
           <CapabilityButton
             onClick={() => setOrgDraft(null)}
             disabled={!orgDirty || orgSaving}
           >
-            <span data-testid="agent-org-cancel">{t("common.cancel")}</span>
+            <span className="agent-capability-btn-label" data-testid="agent-org-cancel">
+              {t("common.cancel")}
+            </span>
           </CapabilityButton>
           <CapabilityButton
             variant="primary"
@@ -1068,7 +948,7 @@ export function AgentAgentsPage() {
             busy={orgSaving}
             onClick={() => void saveOrganization()}
           >
-            <span data-testid="agent-org-save">
+            <span className="agent-capability-btn-label" data-testid="agent-org-save">
               {orgSaving
                 ? t("common.saving")
                 : t("agent.organizationSave", { defaultValue: "Save organization" })}

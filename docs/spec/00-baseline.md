@@ -233,4 +233,13 @@ details:
 > stops a turn with an actionable `CONTEXT_TOO_LARGE` error and manual
 > rebuild/undo are the remedy. Item 43 above is superseded accordingly;
 > stored summary, fresh-window, and retained-tail fallback checkpoints still
-> decode, replay, and serve as rebuild baselines.
+> decode, replay, and serve as rebuild baselines. ADR 0357 narrowly amends
+> ADR 0355: the opt-in runtime-owned handoff (§5.1c of
+> `03-runtime/02-agent-runtime.md`) is the one re-admitted main-session
+> summary path — an isolated, tool-free summary request at a configured
+> threshold, replacing ADR 0356's model-called handoff tool (superseded).
+> No other compaction path returns. ADR 0358 separately retires explicit
+> delegate termination: there is no continue-on-text setting and no
+> terminate tool, a delegate's ordinary text with no tool calls and no
+> new input ends its run passively, and only persisted historical
+> termination rows keep rendering.

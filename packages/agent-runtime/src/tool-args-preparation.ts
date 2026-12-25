@@ -22,6 +22,8 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 
 export type PreparingToolCall = {
+  /** Content-block index this call streamed at, in its assistant message. */
+  contentIndex: number;
   toolCallId: string;
   toolName: string;
   /** Bounded short description of a delegation start call, when parseable. */
@@ -107,6 +109,7 @@ export function createToolArgsPreparation(): ToolArgsPreparation {
           // half-written argument. An ordinary tool carries no title.
           const title = taskTitle(toolName, block.arguments);
           updates.push({
+            contentIndex: index,
             toolCallId,
             toolName,
             ...(title ? { taskTitle: title } : {}),
@@ -118,6 +121,7 @@ export function createToolArgsPreparation(): ToolArgsPreparation {
         preparedContent.set(index, { toolCallId, toolName, ready: index === finalIndex });
         updates ??= [];
         updates.push({
+          contentIndex: index,
           toolCallId,
           toolName,
           ...(title ? { taskTitle: title } : {}),

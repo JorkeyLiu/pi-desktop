@@ -19,7 +19,7 @@ import type { Logger } from "../logger";
 import type { PluginRuntime } from "../plugin-runtime";
 import type { RuntimeState } from "./context";
 import { syncPluginDisplayLocale } from "../plugin-display-locale";
-import { RuntimeSupervisor } from "@pi-desktop/host-runtime";
+import { RuntimeSupervisor, type SidecarHostLink } from "@pi-desktop/host-runtime";
 
 type RestartKind = "host" | "sidecar";
 export type RuntimeLifecycleDependencies = {
@@ -43,6 +43,12 @@ export type RuntimeLifecycleDependencies = {
    * a host is (re)started.
    */
   getDisplayLocale: () => string;
+  /**
+   * Wrap a fresh host generation in the capture fence before it becomes the
+   * sidecar's host link. Optional so existing constructions keep the bare
+   * host; production always passes it, so a restart cannot drop the fence.
+   */
+  wrapHostForCapture?: (host: NonNullable<RuntimeState["host"]>) => SidecarHostLink;
 };
 
 export function createRuntimeLifecycle({
@@ -59,6 +65,7 @@ export function createRuntimeLifecycle({
   refreshUserMcp,
   isQuitting,
   getDisplayLocale,
+  wrapHostForCapture,
 }: RuntimeLifecycleDependencies): {
   superviseRestart: (kind: RestartKind) => Promise<void>;
   bootHostStatus: (bootError: unknown) => HostStatusEvent;
@@ -109,7 +116,7 @@ export function createRuntimeLifecycle({
         await startHost();
         const sidecar = runtimeState.sidecar;
         const host = runtimeState.host;
-        if (sidecar && host) sidecar.setHost(host);
+        if (sidecar && host) sidecar.setHost(wrapHostForCapture ? wrapHostForCapture(host) : host);
         // A fresh host process starts in English, so the app language and
         // the language-dependent rows it draws have to be restored here:
         // nothing else re-applies settings after a crash.

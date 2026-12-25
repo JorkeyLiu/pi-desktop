@@ -2244,6 +2244,14 @@
   min-height: var(--agent-capability-control-height);
   padding: 5px 11px;
   font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.agent-capability-btn-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 /* A reload that already has rows dims them instead of tearing them down. */
@@ -2510,19 +2518,33 @@
 
 .agent-capability-meta {
   display: flex;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
-.agent-capability-meta code {
+.agent-capability-meta code,
+.agent-capability-meta-chip {
+  max-width: 100%;
+  overflow: hidden;
   border-radius: var(--radius-3xs);
   background: var(--ds-bg-chip);
   padding: 1px 6px;
   color: var(--ds-text-muted);
-  font-family: var(--font-mono);
   font-size: var(--text-3xs);
   line-height: var(--leading-normal);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-capability-meta code {
+  font-family: var(--font-mono);
+}
+
+.agent-capability-meta-chip.is-dangling {
+  color: var(--ds-warning);
+  background: color-mix(in oklab, var(--ds-warning) 12%, transparent);
 }
 .agent-capability-scope-note {
   margin: 0;
@@ -4344,5 +4366,268 @@
   color: var(--ds-text-muted);
   font-size: var(--text-sm);
   line-height: var(--leading-compact);
+  white-space: nowrap;
+}
+
+/* ---- Agent organization cardless classic file tree ---- */
+
+.agent-org-tree-panel {
+  padding: 8px 10px;
+  overflow: visible;
+}
+
+.agent-org-ft {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-org-root-drop {
+  margin-top: 4px;
+  padding: 6px 10px;
+  border: 1px dashed transparent;
+  border-radius: var(--radius-sm);
+  color: var(--ds-text-faint);
+  font-size: var(--text-xs);
+  text-align: center;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity var(--motion-duration-fast) var(--motion-ease-out),
+    border-color var(--motion-duration-fast) var(--motion-ease-out),
+    background var(--motion-duration-fast) var(--motion-ease-out),
+    color var(--motion-duration-fast) var(--motion-ease-out);
+}
+
+.agent-org-root-drop.is-available {
+  border-color: var(--ds-border-default);
+  color: var(--ds-text-muted);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.agent-org-root-drop.is-drop-target {
+  border-color: var(--ds-accent);
+  background: color-mix(in oklab, var(--ds-accent) 10%, transparent);
+  color: var(--ds-text-primary);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.agent-org-ft-list,
+.agent-org-ft-children {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-org-ft-children {
+  position: relative;
+  margin-left: 11px;
+  padding-left: 14px;
+}
+
+.agent-org-ft-item {
+  position: relative;
+}
+
+/* Classic ├─ / └─ orthogonal tree connectors for nested items. */
+.agent-org-ft-item.is-nested::before,
+.agent-org-ft-item.is-nested::after {
+  content: "";
+  position: absolute;
+  left: -14px;
+  pointer-events: none;
+}
+
+/* Vertical trunk: full height for middle siblings, stops at row mid for last child. */
+.agent-org-ft-item.is-nested::before {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in oklab, var(--ds-text-primary) 16%, transparent);
+}
+
+.agent-org-ft-item.is-nested:last-child::before {
+  bottom: auto;
+  height: 15px;
+}
+
+/* Horizontal branch tick connecting trunk to the child row. */
+.agent-org-ft-item.is-nested::after {
+  top: 14px;
+  width: 12px;
+  height: 1px;
+  background: color-mix(in oklab, var(--ds-text-primary) 16%, transparent);
+}
+
+.agent-org-ft-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--ds-text-primary);
+  cursor: grab;
+  user-select: none;
+  transition:
+    background var(--motion-duration-fast) var(--motion-ease-out),
+    border-color var(--motion-duration-fast) var(--motion-ease-out),
+    opacity var(--motion-duration-fast) var(--motion-ease-out);
+}
+
+.agent-org-ft-row:hover {
+  background: color-mix(in oklab, var(--ds-text-primary) 5%, transparent);
+}
+
+.agent-org-ft-row:active {
+  cursor: grabbing;
+}
+
+.agent-org-ft-row.is-off,
+.agent-org-ft-row.is-dangling {
+  opacity: 0.58;
+}
+
+.agent-org-ft-row.is-cycle {
+  border-color: color-mix(in oklab, var(--ds-error) 55%, transparent);
+}
+
+.agent-org-ft-row.is-dragging {
+  opacity: 0.35;
+}
+
+.agent-org-ft-row.is-drop-target {
+  border-color: var(--ds-accent);
+  background: color-mix(in oklab, var(--ds-accent) 12%, transparent);
+}
+
+.agent-org-ft-row.is-drop-invalid {
+  border-color: color-mix(in oklab, var(--ds-error) 55%, transparent);
+  background: color-mix(in oklab, var(--ds-error) 8%, transparent);
+  cursor: no-drop;
+}
+
+.agent-org-ft-toggle,
+.agent-org-ft-toggle-spacer {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  align-items: center;
+  justify-content: center;
+}
+
+.agent-org-ft-toggle {
+  border-radius: var(--radius-xs);
+  color: var(--ds-text-muted);
+  cursor: pointer;
+}
+
+.agent-org-ft-toggle:hover {
+  background: color-mix(in oklab, var(--ds-text-primary) 10%, transparent);
+  color: var(--ds-text-primary);
+}
+
+.agent-org-ft-glyph {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  color: var(--ds-text-muted);
+}
+
+.agent-org-ft-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--leading-compact);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-org-ft-status {
+  flex: 0 0 auto;
+  border-radius: var(--radius-full);
+  background: var(--ds-bg-chip);
+  padding: 1px 6px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-3xs);
+  line-height: var(--leading-normal);
+  white-space: nowrap;
+}
+
+.agent-org-ft-status.is-warning {
+  background: color-mix(in oklab, var(--ds-warning) 14%, transparent);
+  color: var(--ds-warning);
+}
+
+.agent-org-ft-detach {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  border-radius: var(--radius-xs);
+  color: var(--ds-text-muted);
+  opacity: 0;
+  cursor: pointer;
+  transition:
+    opacity var(--motion-duration-fast) var(--motion-ease-out),
+    background var(--motion-duration-fast) var(--motion-ease-out),
+    color var(--motion-duration-fast) var(--motion-ease-out);
+}
+
+.agent-org-ft-row:hover .agent-org-ft-detach,
+.agent-org-ft-row:focus-within .agent-org-ft-detach {
+  opacity: 1;
+}
+
+.agent-org-ft-detach:hover {
+  background: color-mix(in oklab, var(--ds-text-primary) 10%, transparent);
+  color: var(--ds-text-primary);
+}
+
+@media (hover: none) {
+  .agent-org-ft-detach {
+    opacity: 1;
+  }
+}
+
+.agent-org-phantoms {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in oklab, var(--ds-text-primary) 8%, transparent);
+}
+
+.agent-org-phantom-parent {
+  margin-left: auto;
+  border-radius: var(--radius-3xs);
+  background: var(--ds-bg-chip);
+  padding: 1px 6px;
+  color: var(--ds-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-3xs);
+}
+
+.agent-org-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.agent-org-footer > .btn {
+  min-height: var(--agent-capability-control-height);
+  padding: 5px 12px;
+  font-size: var(--text-sm);
   white-space: nowrap;
 }

@@ -20,7 +20,7 @@
  * their admission or ordering decisions the same.
  */
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { UiMessage } from "@pi-desktop/shared";
+import { trustedProviderToolCallId, type UiMessage } from "@pi-desktop/shared";
 import { isRecord, toJsonObject, toJsonValue, usageToPi } from "./agent-messages.js";
 
 /** The on-demand tool catalog's search tool; its rows carry activation markers. */
@@ -130,6 +130,29 @@ export function syntheticToolCarrier(
 }
 
 /**
+ * The provider-issued id a rebuilt call/result pair must present, when
+ * this row may carry one. Only a subagent tool row bound to itself
+ * (`id === toolCallId`, the execution identity the runtime minted) and
+ * carrying a non-empty trusted top-level `providerToolCallId` qualifies:
+ * root rows keep their own id, a misbound row never borrows another
+ * call's provider identity, and a same-named field inside the tool's own
+ * result/`details` is never read. The value is used verbatim — composite
+ * provider ids are never decoded or reconstructed.
+ */
+export function providerToolCallIdForRow(row: {
+  id?: string;
+  toolCallId?: string;
+  parentToolCallId?: string;
+  agentName?: string;
+  providerToolCallId?: unknown;
+}): string | undefined {
+  const isSubagentRow = row.parentToolCallId !== undefined || row.agentName !== undefined;
+  if (!isSubagentRow) return undefined;
+  if (!row.toolCallId || row.id !== row.toolCallId) return undefined;
+  return trustedProviderToolCallId(row);
+}
+
+/**
  * Append one persisted tool row's call to the assistant that carries it.
  *
  * A row with no call id or name carries nothing, so a caller that admits such
@@ -137,12 +160,17 @@ export function syntheticToolCarrier(
  */
 export function carryToolCall(
   carrier: AssistantMessage,
-  row: Pick<UiMessage, "toolCallId" | "toolName" | "toolArgs">,
+  row: Pick<UiMessage, "toolCallId" | "toolName" | "toolArgs"> & {
+    id?: string;
+    parentToolCallId?: string;
+    agentName?: string;
+    providerToolCallId?: unknown;
+  },
 ): void {
   if (!row.toolCallId || !row.toolName) return;
   carrier.content.push({
     type: "toolCall",
-    id: row.toolCallId,
+    id: providerToolCallIdForRow(row) ?? row.toolCallId,
     name: row.toolName,
     arguments: toJsonObject(row.toolArgs),
   });
@@ -185,6 +213,64 @@ export function toolSearchActivatedNames(
     if (names.length > 0) return names;
   }
   return [];
+}
+
+/**
+ * Present a qualified delegate row's own execution identity under its
+ * provider id inside the result body it rebuilds. The host's file-mutation
+ * results carry a `review` record whose `messageId` names the transcript
+ * row the change attaches to; for a delegate row that row id is the
+ * execution id, so verbatim replay would hand the model an execution-side
+ * id matching no call it can see. The remap is structural and exact: only
+ * a `review.messageId` equal to this row's execution id is rewritten, in
+ * parsed JSON values and in JSON text blocks alike. Every other field,
+ * and every result of an unqualified row, is left byte-for-byte.
+ */
+function remapReviewMessageId(
+  value: unknown,
+  executionId: string,
+  providerToolCallId: string,
+): unknown {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((entry) => {
+      const remapped = remapReviewMessageId(entry, executionId, providerToolCallId);
+      changed ||= remapped !== entry;
+      return remapped;
+    });
+    return changed ? next : value;
+  }
+  if (!isRecord(value)) return value;
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "review" && isRecord(entry) && entry.messageId === executionId) {
+      next[key] = { ...entry, messageId: providerToolCallId };
+      changed = true;
+    } else {
+      const remapped = remapReviewMessageId(entry, executionId, providerToolCallId);
+      changed ||= remapped !== entry;
+      next[key] = remapped;
+    }
+  }
+  return changed ? next : value;
+}
+
+/** `remapReviewMessageId` for a text block carrying a JSON result body. */
+function remapReviewMessageIdInText(
+  text: string,
+  executionId: string,
+  providerToolCallId: string,
+): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!isRecord(parsed) && !Array.isArray(parsed)) return text;
+  const remapped = remapReviewMessageId(parsed, executionId, providerToolCallId);
+  return remapped === parsed ? text : JSON.stringify(remapped, null, 2);
 }
 
 /** Whether a result carries nothing but the placeholder this module wrote. */
@@ -240,7 +326,15 @@ export function toolResultFromUi(
   timestamp: number,
 ): ToolResultMessage {
   const raw: unknown = row.toolResult;
-  const blocks = restoredResultBlocks(raw);
+  const providerToolCallId = providerToolCallIdForRow(row);
+  const blocks = restoredResultBlocks(raw).map((block) =>
+    providerToolCallId && row.toolCallId && block.type === "text"
+      ? {
+          ...block,
+          text: remapReviewMessageIdInText(block.text, row.toolCallId, providerToolCallId),
+        }
+      : block,
+  );
 
   const interrupted = row.toolStatus === "running";
   const rawRecord: Record<string, unknown> | undefined = isRecord(raw)
@@ -259,15 +353,19 @@ export function toolResultFromUi(
         : MISSING_TOOL_RESULT_PLACEHOLDER,
     });
   }
+  const restoredDetails = toJsonObject(rawRecord?.details);
+  const details = (providerToolCallId && row.toolCallId
+    ? remapReviewMessageId(restoredDetails, row.toolCallId, providerToolCallId)
+    : restoredDetails) as Record<string, unknown>;
   return {
     role: "toolResult",
-    toolCallId: row.toolCallId ?? "",
+    toolCallId: providerToolCallId ?? row.toolCallId ?? "",
     toolName: row.toolName ?? "",
     content: blocks,
     ...(toJsonValue(rawRecord?.details) !== undefined || addedToolNames.length > 0
       ? {
           details: {
-            ...toJsonObject(rawRecord?.details),
+            ...details,
             ...(addedToolNames.length > 0 ? { addedToolNames } : {}),
           },
         }

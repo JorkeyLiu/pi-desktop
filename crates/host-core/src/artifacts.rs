@@ -83,10 +83,8 @@ mod tests {
     use super::*;
     use crate::sessions;
 
-    fn test_db() -> Database {
-        let dir = std::env::temp_dir().join(format!("pi-desktop-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Database::open(&dir.join("test.sqlite")).unwrap()
+    fn test_db() -> crate::db::test_support::TestDb {
+        crate::db::test_support::TestDb::new()
     }
 
     #[test]

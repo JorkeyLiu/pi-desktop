@@ -52,19 +52,24 @@ test("mergeSettingsPatch replaces each handoff section atomically and independen
   assert.deepEqual(subOff.subagentSelfHandoff, { kind: "off" });
 });
 
-test("the primary-agent area carries the main row above the subagent execution section", () => {
+test("the context management section groups main and subagent self-handoff above execution management", () => {
   const page = read("../src/components/settings/AgentAgentsPage.tsx");
   assert.match(page, /data-testid="main-self-handoff-section"/);
+  assert.match(page, /settings\.contextManagementTitle/);
   assert.match(page, /<MainSelfHandoffSettings/);
+  assert.match(page, /<SubagentSelfHandoffSettings/);
   assert.ok(
     page.indexOf("main-self-handoff-section") < page.indexOf("agent-execution-section"),
-    "main section renders before the subagent execution section",
+    "context management section renders before the execution management section",
   );
-  // The main section is its own <section>, not a child of the execution one.
-  const mainSection = page.slice(page.indexOf("main-self-handoff-section"));
+  // Both self-handoff rows sit inside the context management section.
+  const contextSection = page.slice(page.indexOf("main-self-handoff-section"));
+  const contextBody = contextSection.slice(0, contextSection.indexOf("</section>"));
+  assert.ok(contextBody.includes("MainSelfHandoffSettings"), "main handoff inside context section");
+  assert.ok(contextBody.includes("SubagentSelfHandoffSettings"), "subagent handoff inside context section");
   assert.ok(
-    !mainSection.slice(0, mainSection.indexOf("</section>")).includes("SubagentSelfHandoffSettings"),
-    "no subagent row inside the main section",
+    contextBody.indexOf("MainSelfHandoffSettings") < contextBody.indexOf("SubagentSelfHandoffSettings"),
+    "main self-handoff renders first inside context management",
   );
   // Global AppSettings only: the per-agent editor never carries it.
   assert.doesNotMatch(read("../src/components/settings/AgentEditorSheet.tsx"), /MainSelfHandoffSettings|mainSelfHandoff/);
@@ -84,7 +89,7 @@ test("settings search indexes the main self-handoff row in both locales' keys", 
   }
 });
 
-test("every main self-handoff key exists in both locale catalogs with the model-authored wording", () => {
+test("every main self-handoff key exists in both locale catalogs with the runtime-owned wording", () => {
   const en = read("../../../packages/i18n/src/locales/en/index.ts");
   const zh = read("../../../packages/i18n/src/locales/zh-CN/index.ts");
   for (const key of [
@@ -101,11 +106,15 @@ test("every main self-handoff key exists in both locale catalogs with the model-
     assert.match(en, new RegExp(`^    ${key}:`, "m"), `en ${key}`);
     assert.match(zh, new RegExp(`^    ${key}:`, "m"), `zh-CN ${key}`);
   }
-  // The copy must describe the settled model-authored protocol, never claim
-  // an automatic rebuild or an exact UI-displayed token measurement.
-  assert.match(en, /asked at a safe turn boundary to write its own handoff/);
-  assert.match(en, /message-flow history plus that latest handoff/);
-  assert.match(en, /No summary is generated for you/);
+  // The copy must describe the settled runtime-owned protocol: at the
+  // configured threshold the runtime sends one isolated summary request,
+  // never claim the model writes its own handoff, that no summary is
+  // generated, or an exact UI-displayed token measurement.
+  assert.match(en, /runtime sends one isolated summary request at a safe turn boundary/);
+  assert.match(en, /message-flow history plus that latest handoff summary/);
+  assert.match(zh, /隔离的摘要请求/);
+  assert.doesNotMatch(en, /write its own handoff|No summary is generated for you/);
+  assert.doesNotMatch(zh, /不会为你生成摘要/);
   assert.match(en, /full configured context window/);
   assert.match(en, /not the exact number the context display shows/);
   assert.match(en, /next launch, like a model switch/);
@@ -252,10 +261,11 @@ window.probe = {
     check(valueInput("subagent")?.value === "150", "subagent shows 150k, saw " + valueInput("subagent")?.value);
     const help = scope("main")?.querySelector("button.ui-help-icon");
     const helpText = help?.getAttribute("aria-label") ?? "";
-    check(helpText.includes(i18n.t("settings.mainSelfHandoffDesc")), "help carries the model-authored description");
+    check(helpText.includes(i18n.t("settings.mainSelfHandoffDesc")), "help carries the runtime-owned description");
     check(helpText.includes("full configured context window"), "help states the full-window percent denominator: " + helpText);
     check(helpText.includes("not the exact number the context display shows"), "help states the runtime estimate is authoritative: " + helpText);
-    check(helpText.includes("No summary is generated for you"), "help states no automatic summary");
+    check(helpText.includes("runtime sends one isolated summary request"), "help states the runtime sends an isolated summary request: " + helpText);
+    check(!helpText.includes("No summary is generated for you"), "help no longer claims no summary is generated");
     return { saves: saves.length, helpText: helpText };
   },
   async toPercent() {
@@ -341,7 +351,8 @@ window.probe = {
     check(triggerLabel("main") === i18n.t("settings.mainSelfHandoffKindContextPercent"), "zh trigger shows the percent label, saw " + triggerLabel("main"));
     check(valueInput("main")?.value === "65", "zh reload keeps 65");
     const help = scope("main")?.querySelector("button.ui-help-icon")?.getAttribute("aria-label") ?? "";
-    check(help.includes(i18n.t("settings.mainSelfHandoffDesc")), "zh help carries the localized model-authored description");
+    check(help.includes(i18n.t("settings.mainSelfHandoffDesc")), "zh help carries the localized runtime-owned description");
+    check(help.includes("隔离的摘要请求"), "zh help states the runtime sends an isolated summary request: " + help);
     return { trigger: triggerLabel("main"), helpPrefix: help.slice(0, 40) };
   },
 };

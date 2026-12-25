@@ -1,6 +1,6 @@
 /**
  * Source contract for where execution policy lives after unification.
- * Wakeup / self-handoff / continue-on-text are global AppSettings, not
+ * Wakeup / self-handoff are global AppSettings, not
  * per-agent definition fields: the unified Agents page keeps the former
  * Subagents page execution section at its top, while the per-agent editor
  * exposes no delegation or turn-cap switches.
@@ -18,15 +18,23 @@ const editor = readFileSync(
   "utf8",
 );
 
-test("the unified Agents page keeps the global execution section on top", () => {
+test("the unified Agents page groups context and execution sections on top", () => {
+  assert.match(page, /data-testid="main-self-handoff-section"/);
+  assert.match(page, /settings\.contextManagementTitle/);
   assert.match(page, /data-testid="agent-execution-section"/);
   assert.match(page, /settings\.subagentExecutionTitle/);
   assert.match(page, /<SubagentWakeSettings settings=\{settings\} saveSettings=\{saveSettings\} \/>/);
   assert.match(page, /<SubagentSelfHandoffSettings/);
-  assert.match(page, /<SubagentContinueOnTextSettings/);
+  assert.doesNotMatch(page, /SubagentContinueOnTextSettings|subagentContinueOnText/);
+  const search = readFileSync(new URL("../src/lib/settings-search.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(search, /subagentContinueOnText/);
   assert.match(page, /mergeSettingsPatch\(current, patch\)/);
   assert.match(page, /createSerializedSaver\(\)/);
-  // Execution section precedes the registry list section.
+  // Context and execution sections precede the registry list section.
+  assert.ok(
+    page.indexOf("main-self-handoff-section") < page.indexOf("agent-execution-section"),
+    "context section should render above execution section",
+  );
   assert.ok(
     page.indexOf("agent-execution-section") < page.indexOf("agent-list-heading"),
     "execution section should render above the registry",
@@ -37,7 +45,7 @@ test("the unified definition UI carries no delegation or turn-cap switches", () 
   for (const source of [page, editor]) {
     assert.doesNotMatch(source, /canDelegate|maxTurns|inheritTools/);
   }
-  assert.doesNotMatch(editor, /SubagentWakeSettings|SubagentSelfHandoffSettings|SubagentContinueOnTextSettings/);
+  assert.doesNotMatch(editor, /SubagentWakeSettings|SubagentSelfHandoffSettings/);
 });
 
 test("agent.* keys exist in both locale catalogs", () => {

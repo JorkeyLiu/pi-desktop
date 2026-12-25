@@ -97,11 +97,26 @@ when another input arrives before the initial user message has been consumed.
 An admission after pi's last queue poll suppresses the terminal event and
 continues once pi has released the run, with the same turn identity and without
 a second public `agent_start`. Existing context/provider recovery takes
-precedence over that continuation. Steering wakes both a parent that is idle
-waiting for background delegates and an active `TaskWait`; it does not cancel
+precedence over that continuation. Successfully enqueued immediate steering
+acts only on its target active instance: main-session steering (Alt+Enter or
+send-immediately) targets the root instance, while a parent model's
+`TaskSteer` and the transcript panel's `agentSteerSubagent` target the
+addressed child instance. Steering wakes both a parent that is idle
+waiting for background delegates and every active `TaskWait` of that target
+instance — including a `TaskWait` registered after the steering was enqueued
+while that steering is still unconsumed; it does not cancel
 those delegates. `TaskWait` returns `details.status: "interrupted"`, includes
 the current delegation states, and tells the parent to handle the new user
-input before waiting again. The same durable turn and pending reports remain.
+input before waiting again. The same durable turn and pending reports remain:
+neither an interruption nor a wake by itself consumes a report: a report
+settled in the same tick may ride in that tool result, but delivery is
+counted only when the result is accepted into history (`TaskWait` below).
+Already-started ordinary tools are not interrupted — `TaskWait` is the
+yielding exception — and the delegates being waited on keep running. This
+interruption is immediate-steering-only: a non-immediate follow-up in the
+ordinary FIFO, an internal runtime message, a completion/programme wake, and
+cancellation (Stop/abort/`TaskStop`) keep their existing semantics and do
+not by themselves produce this `interrupted` return.
 
 Abort, graceful stop, fatal errors and terminal settlement close admission.
 Accepted but unconsumed input remains transcript/context history and is removed
@@ -455,91 +470,190 @@ append/install path is shared with rebuild and undo (§5.1a/§5.1b), which are
 gated only at the hard limit, so a rebuild or undo above the former 90%
 trigger and below the hard limit proceeds normally. No new setting toggles
 any of this. (One opt-in exception follows in §5.1c: a user-configured
-main-session self-handoff — never a summary. ADR 0355's retirement of
-every summary path is unchanged.)
+runtime-owned handoff summary request — the single main-session summary
+path ADR 0357 re-admits. ADR 0355's retirement of every other summary
+path is unchanged.)
 
-### 5.1c Main-session auto self-handoff (ADR 0356)
+### 5.1c Runtime-owned handoff (ADR 0357, supersedes ADR 0356)
 
 `AppSettings.mainSelfHandoff` (`{ kind: "off" | "context-tokens" |
 "context-percent", value?: number }`, default `off`) opts the **main
-session only** into a delegate-equivalent self-handoff. At a safe boundary,
-when the §5.1 calibrated estimate over the next request's effective
-messages (system prompt and tool schemas included) reaches the configured
-threshold, the runtime *asks*: a transient user-role message rides
-`transformContext` (never `agent.state.messages`, never the durable
-transcript) and the model answers by calling `MainHandoff({handoff})` with
-free-form text it authored while it still has full context. The tool exists
-only while the setting is enabled — off means no declaration at all — is
-position-granted and never ordinary, so delegates can never inherit it. No
-summary is generated and no fresh window is opened.
+session only** into a runtime-owned self-handoff — the one main-session
+summary path ADR 0357 re-admits under ADR 0355's retirement. At a safe
+boundary, when the §5.1 calibrated estimate over the next request's
+effective messages (system prompt and tool schemas included) reaches the
+configured threshold, the runtime does not ask the task model anything:
+it makes one isolated summary request of its own (below) and installs
+the validated reply text as the next context's handoff injection. No
+handoff tool is declared on any ordinary request, no request or
+reminder message is parked, and no `tool_choice` is forced — the
+model-called `MainHandoff` protocol of ADR 0356 is removed, not kept as
+a second path. While the setting is `off` there is no declaration, no
+summary request, and no install: exactly the behavior before the
+feature.
 
-The lifecycle is the delegate's, shared rather than forked: the same
-counters and decision function (driven with a context-tokens snapshot whose
-value is the resolved main threshold, percent preconverted against the
-adopted model's full `contextWindow` — 128k fallback, `ceil`, firing at
-`>=`) keep the safeguards identical — at most 3 consecutive unanswered
-asks, 3 invalid submissions across both refusal layers, and 2 rollovers
-that left occupancy at/above the threshold, with the two-tool-call rearm
-(and a progressive rollover resetting the no-progress streak). Unrequested
-and duplicate submissions are refused without charge.
+The summary request is isolated from the task conversation. It runs
+outside the agent loop on the run's currently selected model, through
+the existing provider header boundary — the session's auth, provider
+headers, session-affinity/prompt-cache routing, and endpoint selection
+ride along exactly as the existing summary requests send them — and it
+declares no tools, sends no `tool_choice`, and never continues the
+conversation's server-side thread (`disableContinuation`). Only a
+non-empty text reply validates: an empty, whitespace-only,
+thinking-only, or output-limited reply with no text is a failed
+attempt. Its usage is billed and reported through the existing usage
+accounting exactly once and is never adopted as the calibration anchor
+for the ordinary estimate, so threshold and hard-limit decisions keep
+using the task request's own calibrated figure. A valid summary
+installs at that same boundary (below); there is no parked submission,
+no settle-time prose mirroring, and no suppressed terminal boundary —
+the ADR 0356 premature-final-answer machinery leaves with the tool, and
+the summary text never becomes an assistant transcript row.
 
-The request instructs the model to write the same text as ordinary reply
-prose in the message carrying the call; at settle, the runtime mirrors the
-call's own argument into that frame/root row before it is appended or
-emitted, so the raw transcript always holds the authored handoff as
-ordinary assistant prose exactly once — no projector or response-selector
-flag names the tool, and a later manual rebuild keeps the prose in task
-flow and drops it in message flow when tool activity followed it, by the
-generic final-answer rule.
+**Summary-request input (D684, ADR 0357).** The input to a handoff
+summary request carries tool calls and results as their full recorded
+text (complete serialization, no per-tool cap), not as the shortened
+execution receipts a rebuild projection produces. One prepared complete
+request per boundary — handoff system prompt, prompt template, image
+blocks, optional delegation snapshot, and complete tool text — is frozen
+once and reused for the estimate and every retry/send. The 2,000-char
+tool-result default of classic `serializeConversation` and the
+ADR 0282 / D445 reduced/chunked sizing remain traditional-compaction
+machinery only; they neither cap nor rescue a handoff request. Full input
+text improves what the summarizing model can preserve; it promises no
+absolute lossless carry-over, and no wording in this section may be read
+as such a promise. Over-budget behaviour has two distinct gates: the
+hard-limit guard uses snapshot or measured full occupancy — never the
+summary-request estimate — and waits (`over-hard-limit`, no send, unknown
+occupancy fails closed) at or over the hard limit; separately, if the
+prepared complete request's estimate exceeds the summary-input limit,
+the boundary fails `summary-input-too-large` without sending, truncating,
+chunking, or falling back, charging the failure streak once (an identical
+fingerprint is then suppressed). Traditional compaction is untouched by
+this input rule: the delegate protection pass (ADR 0299) and every legacy
+summary record keep their existing sizing, caps, and fallbacks. Alongside
+the conversation being summarized, the summary request may name only the
+run's current direct tasks that are still active or eligible to be
+collected — each by agent, identity, and status, and solely when the
+spawning `Task` recorded an actual short `description` (trimmed, at most
+200 chars), that description; the full brief (`task`) and any report body
+never ride along, there is no objective fallback, and a missing or
+oversized `description` simply omits the field. The summarizing model
+decides how that context is woven into the natural narrative summary; no
+fixed outline is imposed for it. That task context lives only in the
+summary request: the runtime does not splice a task roster into the
+installed recovery body (the main injection is exactly the summary text;
+the delegate handoff message keeps its existing framing), exposure to the
+summarizing model marks no task report consumed and adds no
+model-consumption state, and it does not by itself trigger an immediate
+further handoff — collection, consumption, and re-arming keep their
+existing paths and safeguards.
 
-A valid submission parks and installs only at the next safe boundary:
-system + the §5.1a **message-flow** projection of the raw transcript after
-the latest real compaction + the boundary notice + exactly the latest
-injection (user-role, transient; its only home is the retained tail and
-the durable `details.mainHandoff {version, generation, text}` record).
+The boundary lifecycle is shared with delegate handoff (the delegate
+passage below) rather than forked: the same decision safeguards — a
+boundary's summary attempt may make up to 3 raw provider retries and
+charges the failure streak **once** for that boundary (3 consecutive
+failed boundaries gate re-asking), 2 consecutive no-progress rollovers,
+the two-tool-call rearm, with a progressive rollover resetting the
+no-progress streak — the same safe-boundary evaluation points, and a
+single-flight rule (at most one summary request in flight per run; a
+boundary reached while one is running reuses that attempt). The main
+threshold arithmetic is unchanged: driven with a context-tokens snapshot
+whose value is the resolved main threshold, percent preconverted against
+the adopted model's full `contextWindow` (128k fallback, `ceil`, firing
+at `>=`). Retries are gated by the failure kind under the existing
+classifications (the runtime provider-error classifier the summary
+transport carries, plus pi-ai's quota/billing pattern from ADR 0282 —
+never a second hand-rolled pattern): deterministic provider failures
+(auth, quota/billing, malformed request, model-not-configured) fail
+on the first send and are never retried; transient ones (5xx, 408,
+429 rate limits, network/stream/timeout) retry behind a bounded,
+cancellable backoff (1s, 2s, capped at 8s) inside the one boundary
+loop (no pi-ai retry policy rides underneath, so retries never
+stack); invalid output (empty/thinking-only/output-limited/
+oversized) retries immediately under the same bounded raw-attempt
+budget with no provider backoff. No summary
+request is sent at or over the full measured-occupancy hard limit; an
+unknown/unmeasurable occupancy estimate fails closed (no send).
+Cancellation (abort or dispose) before the durable commit discards the
+attempt and makes its result unusable; a stale result — the source
+context, run identity, or model binding changed after the request
+captured its input — is rejected before commit, never installed. Once
+the checkpoint has committed, a late cancellation or staleness signal
+reports the installed checkpoint truthfully as persisted instead of
+claiming a rollback. Before commit, on any failure the run keeps the
+exact context it had, no checkpoint is filed, no user input is
+swallowed, and the boundary is charged once to the shared failure
+streak. Counters reset only after a successful install.
+
+A validated summary installs through the checkpoint transaction below:
+system + the §5.1a **message-flow** projection of the raw transcript
+after the latest real compaction + the boundary notice + exactly the
+latest injection (the summary text, user-role, transient; its only home
+is the retained tail — the durable `details.mainHandoff {version,
+generation}` record is identity-only and never carries the body).
 The checkpoint is persisted **before** anything observable replaces the
-context (`strategy: "task_flow"`, `rebuildMode: "message_flow"`); a failed
-write installs nothing, keeps the submission parked behind a boundary
-fingerprint, and continues on the old context. Generation continues across
-restarts from the chain, counting only records whose generation is a safe
-integer with usable text: a malformed or metadata-missing record is never
-trusted as an injection, and its generation label may restart from the
-valid records while the checkpoint's retained context stays safe. Neither
-the boundary notice nor the injected text is reabsorbed into the raw
-transcript as a user row — the absorb boundary provenance-matches replayed
-tail messages and skips them, so later rebuilds project the raw rows only.
-A restart replays the latest checkpoint plus the raw tail after its
-boundary. The same running task, delegations, and
-resources continue — an install is a context operation, not a lifecycle
-event.
+context (`strategy: "task_flow"`, `rebuildMode: "message_flow"`); a
+failed write installs nothing and the run continues on the old context.
+Generation continues across restarts from the chain, counting only
+records whose generation is a safe integer: a malformed or
+metadata-missing record never seeds a count, and its generation label
+may restart from the valid records while the checkpoint's retained
+context stays safe. Legacy records carrying a `text` body are still
+accepted, but the body is never authoritative — the retained tail is
+(an older app reading a new identity-only record may restart its count
+at 1; replayed context is unaffected). Neither the boundary notice nor
+the injected text is reabsorbed into the raw transcript as a user row —
+the absorb boundary provenance-matches replayed tail messages and skips
+them, so later rebuilds project the raw rows only. A restart replays
+the latest checkpoint plus the raw tail after its boundary. The same
+running task, delegations, and resources continue — an install is a
+context operation, not a lifecycle event.
 
-A terminal turn ending on an unresolved ask suppresses its
-scheduled request (the final-turn case reaches submit/install with no next
-user prompt; `finishTurn` likewise continues at most once per request). A
-terminal boundary whose in-turn install soft-failed retries the install
-once: success arms the same bounded continuation over the rebuilt context;
-a second soft fail leaves the submission parked for a later safe boundary
-and ends the run normally. If the model ends on text again, the run ends
-normally with the ask
-charged, like a delegate declining. Prompt reset clears the pending
-*request* (the ask) but preserves an accepted valid submission — including
-after a soft-failed install — so the next safe boundary installs it;
-explicit abort discards an uninstalled submission (an already-installed
-checkpoint is unaffected), and dispose clears the parked state. Evaluation happens only at completed boundaries:
-`prepareNextTurn` after a turn/step (manual queue drained first, extension
-context hook after); the suppressed terminal boundary above; and the
-per-request hook of a fresh prompt/continuation after a steer-carried model
-binding is adopted, the incoming prompt counted. A queued undo blocks
-advancing (and re-asks at the next safe boundary while still above the
-threshold); pending steering defers an install until that input lands. The
-token kind stores raw tokens (1000–1,000,000, remembered default 200000,
-edited in k tokens); percent stores whole percent (1–100, remembered
-default 80), against the full window — a percent whose token threshold
-exceeds the model's hard limit never fires and the §5.1 hard-limit error
-remains the guard. The threshold is captured at launch and compared by the
-runtime launch identity (`matches`): a saved change never touches an
-in-flight request and takes effect at the next prompt's launch, like a
-model switch; there is no live setter.
+Evaluation happens only at completed boundaries: `prepareNextTurn`
+after a turn/step (manual queue drained first, extension context hook
+after); and the per-request hook of a fresh prompt/continuation after a
+steer-carried model binding is adopted, the incoming prompt counted. A
+queued undo blocks advancing (and re-evaluates at the next safe boundary
+while still above the threshold); pending steering defers an install
+until that input lands. A manual queued drain at the same boundary
+re-reads the context it installed before any summary request is
+captured, so the summary is written against the post-drain context,
+never a pre-drain snapshot. The token kind stores raw tokens (1000–1,000,000,
+remembered default 200000, edited in k tokens); percent stores whole
+percent (1–100, remembered default 80), against the full window — a
+percent whose token threshold exceeds the model's hard limit never
+fires and the §5.1 hard-limit error remains the guard. The threshold is
+captured at launch and compared by the runtime launch identity
+(`matches`): a saved change never touches an in-flight request and
+takes effect at the next prompt's launch, like a model switch; there is
+no live setter. Generic compaction is not restored by this exception:
+no automatic threshold/next-turn compaction, no overflow compressed
+retry, no `new_context` tool or budget reminders, no `/compact`, and no
+new toggle beyond this setting.
+
+All three main boundaries — manual rebuild, undo, and handoff-summary
+install — commit through one checkpoint transaction with exactly one
+durable-before-install commit: a single capture yields one immutable
+view, pure preparation decides the retained tail, boundary, and source
+proof (stamped only when the source ends at the capture's own boundary;
+anchored plans file source-less) plus row provenance, all validated
+before anything persists. The runtime boundary, not the lifecycle,
+arbitrates manual-before-auto ordering (a queued manual operation
+drains before a handoff install advances; the lifecycle never decides
+that order itself). A cancellation-generation guard refuses a
+transaction before its durable append — after preparation and after
+view resolution alike, and on dispose — while an append already made
+is never rolled back: the outcome reports the installed checkpoint as
+persisted. An idle immediate rebuild may use live-fallback (the live
+snapshot plus a rebuild-only durable-user overlay inside the
+transaction view, never a hidden global overlay); a queued drain and
+a handoff install are durable-required, phrased entirely against the
+capture. Install contracts differ by owner under the shared protocol:
+manual operations emit compaction events (a cancelled manual rebuild
+ends `ok:false` with `TURN_ABORTED`), while a handoff install emits no
+manual queue event and returns a typed soft outcome, leaving the run on
+its original context when the summary or the write failed.
 
 ### 5.1a Context rebuild and its projection modes (D671, D678, ADR 0344)
 
@@ -566,8 +680,10 @@ limit.
 An anchored rebuild carries `anchorMessageId` — the last durable message id
 of the chosen turn — as an inclusive end: the transcript head through the
 anchor is projected and every row after the anchor is kept verbatim raw. An
-absent anchor rebuilds through the tail. An anchor that is not found in the
-transcript is refused and installs nothing.
+absent anchor on an idle session rebuilds through the tail; a non-anchored
+request accepted while a turn is running instead freezes its safe prefix at
+acceptance (below, D683). An anchor that is not found in the transcript is
+refused and installs nothing.
 
 The projection starts from the baseline: the most recent actual compaction
 checkpoint — `summary`, `fresh_window`, or retained-tail fallback — carried
@@ -677,6 +793,55 @@ once; the checkpoint anchor is a transcript entry that already existed, never a
 row the request hook wrote. The IPC and RACP replies report acceptance only;
 whether the projection installed arrives as the events below. A queued rebuild
 is not `AGENT_BUSY`. Undo (§5.1b) is admitted and drained by the same boundary.
+
+**Frozen prefix for a queued non-anchored rebuild (D683, ADR 0344).** When a
+manual rebuild without `anchorMessageId` is accepted while a turn is running,
+the runtime freezes the nearest safe prefix at acceptance, synchronously from
+the transcript window: every ended UI turn, plus inside the still-open turn
+only closed work — settled assistant text and tool-call batches whose every
+call has its result. A batch still in flight is excluded whole (the assistant
+and every result already returned for it), and a still-streaming assistant
+with no transcript row yet is excluded by absence. Rows recorded after that
+freeze do not move it, and the queued rebuild installs against the frozen
+prefix at the next safe boundary. Identity, not position, carries the freeze
+to the drain (tool results keyed by provider call id, other rows by row id,
+system rows excluded from the key sequence); a changed baseline or any
+exact-prefix mismatch refuses the rebuild (`frozen-boundary-invalid`) and
+installs nothing — there is no widening to the drain-time tail. Inside the
+prefix, `task_flow` projects the batches that had already closed, in
+`task_flow` retention. In `message_flow` the cut falls at the frozen start of
+the click-current UI turn: ended turns before it fold in `message_flow`,
+while that turn's closed slice (frozen start through the frozen cut) keeps
+`task_flow` retention because an unfinished turn has no foldable reply and
+the message-flow selector would misread its progress as a final answer or
+drop it; stats are the sum of the two slices, and a fully-ended prefix
+projects wholly as `message_flow` as before. Two boundaries must not be
+conflated. The *projection* (logical) boundary is the frozen cut: only
+messages up to it are projected. The *physical filing* boundary is the drain
+capture's own boundary, past every row in that capture: the checkpoint is
+filed there, and the rows after the logical cut ride *inside* the installed
+checkpoint as a normalized raw suffix in its `retainedTail`, behind the
+boundary notice — not as entries after a checkpoint filed at the logical
+cut — so they survive a restart and reach the next request raw and exactly
+once, including a `TaskWait` report the in-flight batch produces, which is
+neither re-projected nor consumed by the rebuild. (An anchored rebuild is
+different: the anchor is both its projection and its physical boundary, and
+rows after it stay entries after the checkpoint.) This freeze applies only
+to that queued non-anchored case: an idle rebuild still projects through the
+tail at request time, an explicit anchor still ends inclusively at its
+message, and undo keeps its existing restore target and drain. No new
+projection mode, checkpoint strategy, or request field is introduced.
+The transcript divider follows the *logical* boundary, not the filing
+one: when the frozen cut stops short of the drain capture tail, the
+checkpoint record carries it as the additive optional
+`logicalThroughMessageId` (with host-derived `logicalThroughCoord` /
+`logicalThroughPosition` projected from that id), and the renderer
+places the divider after that row — live, after reload, and after a
+restart alike. The durable `throughMessageId`, its coordinates, and the
+`source` proof stay the physical filing boundary, unchanged; absent
+logical fields (idle, anchored, undo, legacy records, old hosts) place
+by the physical boundary exactly as before, and no raw row is rewritten
+to move the row.
 
 **Events.** A rebuild or undo reports through the compaction pair and adds no
 event type of its own. `compaction_start` with `reason: "manual"` and
@@ -1201,7 +1366,10 @@ core set rather than the on-demand catalog of §7.1:
   `TaskWait` with it. A prompt rejected before acceptance (busy agent, abort, disposal),
   a replaced, dropped, or failed tool result, and cancellation leave the reports pending
   for a later batch; an accepted batch is never replayed even if the following provider
-  request fails. A program wake is not a failure and does not stop delegates (D328): the wait
+  request fails. The immediate-steering exception is §4.0: a successfully enqueued
+  immediate steer into this instance (including one enqueued before registration and
+  still unconsumed) returns its active `TaskWait` as `interrupted` without
+  cancelling the waited-on delegates. A program wake is not a failure and does not stop delegates (D328): the wait
   returns a heartbeat (agent, status, elapsed, turns, last tool) plus any finished reports.
   The runtime keeps the parent turn open and delivers remaining reports when they finish,
   even if the parent already stopped calling tools. Only `TaskStop` or user Stop aborts a
@@ -1232,7 +1400,7 @@ core set rather than the on-demand catalog of §7.1:
 - `TaskStop(delegationIds?)` — cancels obsolete work (defaults to all running);
   waits for each abort to settle, then persists `status: "stopped"` with
   `completedAt` on `details.stopped[]`. Stopped delegations read as `stopped`.
-- `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, or delegate-issued targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row.
+- `TaskSteer(delegationId, message)` — queues one follow-up message into a still-running delegation the parent model started itself (ADR 0337). Agent mode only, parent-model only, current-runtime only, live-only: unknown, settled, stopping, loop-less, or delegate-issued targets fail with a coded tool error and no side effect, and `Task(resume)` stays the settled-chain path. The message reaches the child at its next turn boundary without interrupting its current tool batch; the receipt says `queued` with `delivery: "next_turn"` and `source: "model"`, confirming queueing only, never consumption. The queued row keeps the existing `user` role and steering storage — no migration, no new table — and the provenance rides the receipt, never the persisted row. When the target instance is itself inside `TaskWait`, that wait returns `interrupted` per §4.0 so the child can act on the guidance — the child's already-started ordinary tool batch still finishes first, the delegates it waits on are not cancelled, and the interruption consumes no report.
 - Organization-derived nested delegation (ADR 0354) — delegation tools
   (`Task`/`TaskWait`/`TaskList`/`TaskStop`/`TaskSteer`) are derived, never
   selected: an executing agent receives them when it has reachable
@@ -1257,13 +1425,49 @@ never exceeds its caller's permission authority, and settled nested reports
   stay with their `nexus` owner. Explicit `TaskWait` and implicit
   finalization (the delegating child ending its turn without waiting) both
   deliver each child report into the owner model's next request exactly
-  once: an implicit return re-enters the owner with the settled reports for
-  synthesis instead of reporting its preliminary text upward. A nested leaf
+  once, under the same chain-report supersession contract as the root
+  (below, "Superseded reports in a resumed chain"; ADR 0279 §16): only a
+  truly accepted successful descendant supersedes its unconsumed
+  ancestors, scoped to this direct owner, automatic delivery selects the
+  newest success (waiting for a newer still-running run instead of
+  delivering the ancestor), explicit `TaskWait` by id still reads any
+  report, and a failed, blank, or cancelled continuation never swallows
+  the earlier report. An implicit return re-enters the owner with the
+  settled reports for synthesis instead of reporting its preliminary
+  text upward. A nested leaf
   worktree merges into its actual owning worktree before the owner merges
   upward, with durable verified merge lineage behind the existing delegate
   create/settle RPCs and no blind fallback to the session root.
   `ReadParentConversation` for a nested delegate reads its direct parent's
-  visible conversation.
+  visible conversation. Direct-parent provenance is retained on every later
+  refresh of that nested run, not only at creation: progress heartbeats,
+  lifecycle list/status entries, and the terminal `Task` result/details
+  carry the same `parentDelegationId` and the same immediate spawning
+  `Task` call, and the rows rebuilt after a reload or restart keep that
+  direct parent. A lawful multi-segment resumed chain keeps the chain's
+  direct owner across its segments; only a new direct spawn creates a
+  different parent. Root-spawned delegations keep `parentDelegationId`
+  undefined. Persisted snapshots written before direct-parent provenance
+  was carried keep their existing decoding and reconstruction — no stored
+  row is rewritten to invent a direct parent.
+  A user-direct continuation (`agentContinueSubagent`) of a settled chain
+  stamps its new run and synthetic `Task` row with one direct parent
+  resolved from real evidence, never from the stable chain id alone:
+  the parent run running at reservation time when one exists (that run
+  accepts the resumed child into its scope — the existing reservation
+  semantics stand), else the direct parent recorded on the child chain's
+  latest valid segment (`latestRecord.parentDelegationId`, under the same
+  `parentChainId`), so a parent chain that has since resumed to a newer
+  run does not re-point an older segment's child at that newer run, and
+  no segment inherits a parent guessed from chain identity. The new
+  run's record and its segment `Task` row carry that same parent run and
+  its spawning call, even when that parent run has settled or the
+  process has restarted, and the settled parent is never woken. A
+  root-owned chain (no parent chain) stays unattributed. `parentChainId`
+  names the parent's stable chain across its own resumes; it never by
+  itself names the specific parent run (`parentDelegationId`) or its
+  spawning call, and a chain is never equated with the one parent run
+  that spawned its first segment.
 - User-direct child input (ADR 0353) — superseding the no-user-direct rule in
   ADR 0337 for steer/continue only: `agentSteerSubagent` queues text into any
   still-running delegation at any chain depth, and `agentContinueSubagent`
@@ -1275,7 +1479,9 @@ never exceeds its caller's permission authority, and settled nested reports
   awaken an ended parent. A user intervention is persisted on the target
   record and surfaced in the next owner-facing completion/wait/list metadata
   so the responsible parent (a `nexus`) can tell its instructions changed;
-  it does not wake the root unsolicited. `TaskSteer` / `Task(resume)` /
+  it does not wake the root unsolicited. A successful panel steer interrupts
+  the addressed instance's own active `TaskWait` per §4.0 (that instance's
+  tool return; ancestors are not woken). `TaskSteer` / `Task(resume)` /
   `TaskStop` remain the model-owned paths.
   Crash/reload safety: `AgentStatus.executingDelegationIds` names the
   delegations the owning process is executing; a persisted `running`
@@ -1356,8 +1562,8 @@ accepts the legacy stored shape and clamps out-of-range values on read; a legacy
 session base is normalized at launch by Electron main (`session-launch`) and the headless
 `launch-resolver`, validated by shape at the settings-set boundary (mistyped values rejected,
 out-of-range values persist and read back clamped), and carried as sidecar launch/runtime
-options plus a live setter for settings changes. A save forwards the three delegation
-triggers (`subagentWakeup`, `subagentSelfHandoff`, `subagentContinueOnText`) to the agent
+options plus a live setter for settings changes. A save forwards the two delegation
+triggers (`subagentWakeup`, `subagentSelfHandoff`) to the agent
 sidecar only when it touched them, and
 every live runtime rebinds through that setter (in-flight `TaskWait` / idle waits re-evaluate,
 delegates spawned afterwards inherit the new self-handoff trigger); the forwarded value is the
@@ -1377,21 +1583,32 @@ message estimate the compaction guard uses — never on cumulative spend; `tool-
 (1–10000) counts calls inside the current segment; `runtime` (60–18000 s, edited in
 minutes) measures elapsed segment time. Only the settings UI converts units; the stored
 value is always canonical. At a safe turn boundary that crosses the trigger the runtime
-adds one transient request message asking the delegate to call `SubagentHandoff` with one
-free-form text: the handoff its future self needs to continue this task, in whatever form
-it chooses, with no required outline and no character limit. The runtime imposes no field
-list, no item count, and no length bound — what a continuation needs depends on the task —
-so the handoff may be prose, bullets, notes, or a plan, and the prompt names the usual
-content (facts that still
-matter, binding decisions and constraints, files and state, what was verified and how,
-remaining work, pending or background operations) only as examples. The text is written
-by the delegate, never by the compaction summarizer: a handoff is the run's own account
-of itself, not a generic provider summary. A valid submission is held, and the next
-boundary installs it: the context becomes the immutable dispatch header, then every
-user direction the run was already given, then exactly one handoff message — a short
-framing line plus the authored text verbatim — so the previous handoff and the segment
-it absorbed are dropped and handoff generations never concatenate, while the direction
-the user sent to this run is never absorbed.
+runs the shared runtime-owned lifecycle (§5.1c, ADR 0357): one isolated, tool-free
+summary request on the model the delegate run resolved — a `Task.model` override, a
+definition pin, or the inherited session model — through the existing provider header
+boundary (auth, provider headers, session routing), declaring no tools, sending no
+`tool_choice`, and never continuing the conversation's server-side thread
+(`disableContinuation`). No handoff tool is declared on any ordinary delegate request,
+no request/reminder message is parked, and the model is never asked to submit anything;
+the reply text is the handoff. The summary-request input rule of §5.1c
+(complete tool text in one frozen prepared request, subject to the
+separate hard-limit guard and summary-input limit there, and only the
+run's current direct active or collectable tasks by agent, identity, and
+status — plus an already-recorded short `description` where one exists,
+never the full brief) applies here through the shared lifecycle, with the
+same no-splicing, no-consumption, and no-lossless-promise limits. The summary prompt asks for the account the future self
+needs to continue this task and names the usual content (facts that still matter,
+binding decisions and constraints, files and state, what was verified and how, remaining
+work, pending or background operations) only as examples, with no required outline and
+no character limit imposed by this path. It is a provider summary written for this run's
+own rollover — distinct from ADR 0299 compaction below, which is neither invoked by nor
+relaxed for a handoff failure. A validated summary installs at that same boundary: the
+context becomes the immutable dispatch header, then every user direction the run was
+already given, then exactly one handoff message — a short framing line plus the summary
+text — so the previous handoff and the segment it absorbed are dropped and handoff
+generations never concatenate, while the direction the user sent to this run is never
+absorbed. The summary request leaves no tool-call row in the delegate transcript;
+persisted historical `SubagentHandoff` calls keep decoding and rendering as before.
 The rebuilt context keeps the delegate's in-flight steering by provenance, not by
 inspection: the run records the exact rows it authored through the child's own steer
 channel and replays those the context still holds, in delivery order and once each.
@@ -1400,79 +1617,89 @@ identical directions stay two rows — and the images a direction carries travel
 verbatim. A direction pi had queued but not yet delivered when the boundary ran is not
 in the context, so the rollover leaves it absent and the loop's own delivery appends it
 once after the install, never twice. A direction a compaction pass absorbed stays
-absorbed: a handoff replays only what the current context holds. The handoff request and
+absorbed: a handoff replays only what the current context holds. The summary request and
 the summary framing both say that the task and the directions survive the rollover, so
 the delegate is told to reconcile a later direction with the earlier ones instead of
 restating them.
 The system prompt, permissions, tools, run identity, worktree, cancellation handle, and
 single report relationship are unaffected — nothing terminal happens, no parent or user
 handoff is required, and `agent_end`/`turn_end` are never emitted for a rollover. Counts and
-time reset only after a successful handoff (context occupancy is re-measured); a rejected,
-invalid, or unrequested submission changes nothing and is reported to the model as a tool
-error carrying the reason it can correct (an empty text, or a missing or non-text
-`handoff`; the text is never silently truncated, and there is no upper length bound to
-correct against). There is no arbitrary length bound on a submission at all: the text
-carries no character maximum, so a legitimate handoff of any length is one accepted
-submission that costs no failure and installs every character. The only declared bound is
-`minLength: 1`, enforced by the argument schema before the tool's `execute` runs, so a
-submission refused there — empty text, a missing or non-text `handoff` — reaches the
-delegate as that schema error and is charged to the same streak as one the runtime's own
-normalizer refuses. Each submission of either kind costs exactly one entry, while a
-submission nobody asked for and one refused as a duplicate cost none. The request prompt,
-the tool description, and the acceptance result all state it: one submission answers one
-request, and an accepted handoff waits for a new request before the tool is called again.
-Successful rollovers are unlimited; only the failure side is bounded, and every streak
-counter resets on a valid, useful handoff: at most 3 consecutive unanswered requests, 3
-consecutive invalid submissions, and 2 consecutive no-progress rollovers (the fixed
-header alone exceeds the threshold, so re-asking after one requires real work).
-threshold below the dispatch header's own size can never spin. The token trigger is
-evaluated on the pre-compaction request, before any protection pass. ADR 0299's compaction
-and degradation remain the safety fallback and run at the same boundary after the handoff
-decision, and they stay the fallback when protection is still needed: at a boundary that
-is asking and whose request still fits the model's hard limit, that handoff request is the
-context operation and the lossy protection pass is skipped; a request that does not fit is
-compacted or degraded exactly as before. The normalizer is applied at launch
+time reset only after a successful install (context occupancy is re-measured). Only a
+non-empty text reply validates; an empty, whitespace-only, thinking-only, or
+output-limited reply with no text is a failed attempt that installs nothing. Retries follow the shared classification above
+(deterministic provider failures fail on the first send; transient ones
+retry behind the bounded cancellable backoff; invalid output retries
+immediately), capped at the same bounded raw-attempt budget, and one
+boundary charges the failure
+streak **once** however many raw retries it made. No summary request is sent at or over
+the full measured-occupancy hard limit — including for the non-token `tool-calls` and
+`runtime` triggers, whose trigger metric is not occupancy: the existing occupancy
+estimate is used guard-only for that check, and an unknown/unmeasurable estimate fails
+closed (no send). Cancellation (abort, `TaskStop`, or dispose) before the install
+discards the attempt, and a stale result — the source context, run identity, or model
+binding changed after the request captured its input — is rejected before install,
+never installed. Before install, on any failure the delegate keeps the exact context
+it had: no install, no lost direction, and the boundary is charged once to the shared
+failure streak. Successful rollovers are unlimited; only the failure side is bounded,
+and every streak counter resets on a valid, useful rollover: at most 3 consecutive
+failed boundaries and 2 consecutive no-progress rollovers (the fixed header alone
+exceeds the threshold, so re-asking after one requires real work). At most one summary
+request is in flight per run; a boundary reached while one is running reuses that attempt.
+The token trigger is evaluated on the pre-compaction request, before any protection pass.
+ADR 0299's compaction and degradation remain the delegate's independent safety pass, decided
+on their own terms at the same boundary after the handoff decision — not a fallback for a
+handoff failure: at a boundary whose handoff is asking and whose request still fits the
+model's hard limit, that handoff is the context operation and the lossy protection pass is
+skipped; a request that does not fit is compacted or degraded exactly as before, whether or
+not a handoff summary failed. The delegate install is durable-first
+like the main session (ADR 0357, superseding ADR 0333 §6): the ADR 0333
+record is written before the in-memory replacement, and the resolved
+write is the commit point after which the replacement follows
+synchronously — a failed or refused write (rejected append, or an
+absorbed id naming no persisted child row) retains the exact original
+context and generation, never reports an install, and is reported as
+`handoffCheckpointError`, with a later boundary free to retry. A
+direction steered during the write remains queued for one post-install
+delivery and is captured by the next rollover, never absorbed twice or
+lost; a successful write clears any earlier boundary's checkpoint
+error on the run. A run built without a persistence callback refuses
+its install in the default durable mode (production wiring always
+supplies one) rather than silently succeeding in memory; only an
+explicitly declared ephemeral no-storage run installs in memory only.
+Once the write has resolved, a late cancellation or staleness signal
+never fake-rolls-back: the replacement stands with its filed record,
+truthfully installed. The normalizer is applied at launch
 (`session-launch`, `launch-resolver`), at the settings-set boundary (mistyped values
 rejected), on the sidecar launch/runtime options,
 and through the live `setSubagentSelfHandoff` setter; there is no Rust or storage-schema
 change.
 
-**Delegate explicit termination (`AppSettings.subagentContinueOnText`).** Default `false`,
-so every settings document written before the field keeps the passive loop: an ordinary
-assistant text ends the delegation and the last non-empty contiguous run of assistant
-text is delivered as its report. When true, a text-only assistant turn is no longer terminal: the loop is
-asked for one more request carrying exactly one transient reminder — a one-shot
-runtime user message appended to that next logical request and never written to
-history or the transcript; an outstanding handoff ask, when present, supersedes
-the reminder for that request. Consecutive text-only turns are counted (the
-reminder itself stays boolean, armed once per passive end): the third
-consecutive passive end does not continue — it ends the run as a protective
-guard failure (`SUBAGENT_PASSIVE_END_GUARD_EXHAUSTED`, result `failed`, the
-three replies still delivered as one contiguous interval), never as an explicit termination. Any
-tool-call turn — ordinary work, a handoff submission, or a `SubagentTerminate`
-call, alone or mixed — breaks the consecutive count; provider errors, aborts,
-and truncated responses keep their hard exits and arm no reminder. The runtime-owned
-`SubagentTerminate` tool is attached to the delegate and is the intended way to finish;
-it carries no host capability and needs no entry in the definition's assignable tools,
-and the delegate's prompt tool list names it in this mode. The delivered report is
-the last non-empty contiguous run of ordinary assistant text, joined in order
-with a blank line between messages, including any text written in the same
-assistant message as the terminate call. A persisted non-assistant message —
-a tool result, a steering/user direction, or an installed handoff or
-compaction summary that replaced the history — closes the current run, and
-later assistant text starts a new one; the transient passive-end reminder
-never enters persisted history and never closes it. A closed run remains
-the delivered report until a later run holds text, so a call-only
-terminating batch (including a mixed terminate turn that ends alone
-afterwards) still delivers the text settled before it. pi-agent-core ends a tool batch only when every
-finalized result reports `terminate`, so a terminate call that shares its message with
-other calls does not end the run: every sibling call still executes, the terminate
-result tells the model the run continues, and the model calls it again alone. The flag is
-normalized with `=== true` at launch (`session-launch`, `launch-resolver`), validated as a
-boolean at the settings-set boundary, carried as a sidecar launch/runtime option, and applied
-live through `setSubagentContinueOnText`; delegates spawned afterwards inherit it, and a
-run already in flight keeps the mode it started with. There is no Rust or
-storage-schema change.
+**Delegate termination (retired — ADR 0358).** Explicit termination is
+retired: there is no `subagentContinueOnText` setting, no Settings row,
+no live setter, no sidecar configure path for it, and no
+`SubagentTerminate` tool declared on any delegate request. A settings
+document, save, or sidecar configure payload that still carries the
+legacy field is accepted inertly — the field is ignored, never
+validated, never forwarded, and never takes effect, and other fields in
+the same document are unaffected; there is no storage-schema change or
+migration. The delegate loop is the passive loop every settings
+document had before the field existed: an ordinary assistant text turn
+with no tool calls and no new input ends the run, and the delivered
+report is the last non-empty contiguous run of ordinary assistant text,
+joined in order with a blank line between messages. A persisted
+non-assistant message — a tool result, a steering/user direction, or an
+installed handoff or compaction summary that replaced the history —
+closes the current text run, and later assistant text starts a new one.
+No reminder continuation is sent after a text-only turn, there is no
+consecutive-passive-end count and no protective guard stop, and the
+model is never asked to make a further tool call purely to end its
+turn on text; provider errors, aborts, and truncated responses keep
+their existing hard exits, and steering/user input still enters at turn
+boundaries exactly as before. Persisted historical `SubagentTerminate`
+rows keep decoding and rendering read-only: only a persisted result
+recorded `terminated: true` draws the static terminated line, while
+preparing, refused, errored, or mixed-turn rows keep their ordinary
+tool-row rendering; no stored transcript is rewritten.
 
 **Installed handoff checkpoint (ADR 0333).** A handoff is durable only when the
 context was actually replaced. After the boundary installs the replacement, the
@@ -1594,8 +1821,9 @@ so a child whose output runs out of control can be contained without
 waiting for the parent model. The route rejects an omitted or multi-id
 list (there is no stop-all), rejects native-Pi sessions before dispatch,
 and the kernel still stops only records that are still running. The
-transcript tab otherwise remains read-only: no composer/input, send, steer,
-or resume control is restored there. The runtime keeps that routine
+transcript tab's displayed transcript otherwise remains read-only; its
+separate footer composer is the user-direct input surface for the addressed
+child (see User-direct child input above). The runtime keeps that routine
 (`stopSubagents`) as the shared kernel behind the tool and the stop
 handles. Cancellation is cooperative: the tool
 reports a delegate as `stopped` only after termination is confirmed, an
@@ -1792,29 +2020,49 @@ snapshots. The immediate `Task` result and the lifecycle details add
 `resumedFrom` for audit; the transcript renders a chain as one continuous
 multi-turn conversation under its latest `Task` card, with no separate
 "resumed" marker.
-**Superseded reports in a resumed chain.** Creating a `Task(resume)`
-continuation never invalidates or consumes the ancestor's report. A report
-becomes superseded only when a run on that same existing `delegateSessionId`
-chain has status `completed` with a nonblank `result.report`, and that
-descendant report is actually accepted into the parent context (the exact
-`TaskWait` tool result or the auto-resume `message_end` marked by the delivery
-receipt). Acceptance records the earlier undelivered, unsuperseded reports on
-that chain as `reportSupersededBy = <descendant delegationId>`; it never lies
-by setting `reportDelivered=true` for them. Chain identity and order reuse the
-existing `delegateSessionId` / `resumedFrom` registry, so no second chain fact
-is introduced, and the disposition is live in-memory delegation state: no new
-persisted schema, transcript row, event, IPC, or Plugin SDK contract. Explicit
-`TaskWait` by id keeps its receipt semantics, including tool-wait errors, and
-can still deliver any report that remains eligible.
+**Superseded reports in a resumed chain (root and every nested layer).**
+Creating a `Task(resume)` continuation never invalidates or consumes the
+ancestor's report — at the root or at any delegating layer. A report
+becomes superseded only when a run on that same existing
+`delegateSessionId` chain has status `completed` with a nonblank
+`result.report`, and that descendant report is actually accepted into
+its immediate owner's context: at the root, the exact `TaskWait` tool
+result or the auto-resume `message_end` marked by the delivery receipt
+(`reportDelivered`); at a nested layer, the owning delegating parent's
+own exact `TaskWait` result or its consumed implicit batch, recorded as
+`deliveredToParent`. Settlement, assembly, or a tool return alone never
+supersedes; a result replaced before acceptance, or a cancelled or
+failed delivery, leaves every report on the chain pending. Acceptance
+records the earlier undelivered, unsuperseded reports on that chain as
+`reportSupersededBy = <descendant delegationId>`; it never lies by
+setting `reportDelivered=true` for them, and a record already delivered
+to its owner is never rewritten as superseded. The disposition is
+scoped to the direct owner (`parentChainId`): one branch's acceptance
+never erases another branch's report. Chain identity and order reuse
+the existing `delegateSessionId` / `resumedFrom` registry, so no second
+chain fact is introduced, and the disposition is live in-memory
+delegation state: no new persisted schema, transcript row, event, IPC,
+or Plugin SDK contract. Explicit `TaskWait` by id bypasses automatic
+selection entirely, keeps its receipt semantics including tool-wait
+errors, and can still deliver — or read back from history — any report
+that remains eligible, superseded ancestors included, with their own
+metadata (such as user interventions) intact.
 
-During idle automatic recovery, a chain with a deliverable success narrows its
-implicit wait to the newest pending run and its assembly to the newest
-successful report, so a stale ancestor is never delivered alongside a newer
-success. A descendant that settles just after the implicit wait began can
-still win because the wait names the selected newest ids. Only `completed`
-with a nonblank final report counts: a failed, aborted, stopped, timed-out, or
-empty continuation creates no supersession and never suppresses the earlier
-deliverable report.
+During idle automatic recovery — the root idle resume, a delegating
+parent's idless implicit delivery, and an idless nested `TaskWait`, all
+through the one shared automatic selection — a chain with a deliverable
+success narrows its implicit wait to the newest pending run and its
+assembly to the newest successful report, so a stale ancestor is never
+delivered alongside (or ahead of) a newer success; when the chain's
+newest run is still running, automatic delivery waits for it instead of
+delivering the settled ancestor. A descendant that settles just after
+the implicit wait began can still win because the wait names the
+selected newest ids. Only `completed` with a nonblank final report
+counts: a failed, aborted, stopped, timed-out, cancelled, or
+empty/blank continuation creates no supersession and never suppresses
+the earlier deliverable report, and such a descendant is itself never
+erased by the earlier success — it remains deliverable on its own after
+it, never merged into the earlier report's batch.
 
 **Model child steering.** `TaskSteer` queues one follow-up into one running
 delegate through the retained loop handle on its delegation record — never
@@ -1833,12 +2081,17 @@ its original task brief. A steered direction in a live run is also part of
 what a self-handoff rollover must preserve: it is replayed verbatim, in
 order, exactly once, ahead of the new handoff summary.
 
-The subagent transcript tab and dock are read-only views of that conversation
-and history; they no longer offer a composer that steers or continues a child.
+The subagent transcript and the dock remain read-only views of that
+conversation and history, and the dock offers no input. The transcript tab's
+separate footer composer steers a running child and continues a settled one
+(see User-direct child input above and `01-ipc-protocol.md` §5.2b); it does
+not make the displayed transcript editable.
 The Subagents settings destination still carries the persistent wake defaults.
 
-**Child image inputs.** No user input reaches a child any more, so no new
-image can: `Task`'s brief is text and `TaskSteer` queues `message` text only.
+**Child image inputs.** The model paths add no new image: `Task`'s brief is
+text and `TaskSteer` queues `message` text only. User-direct panel input
+carries optional image attachments, as specified under User-direct child
+input above.
 Image blocks still reach a child when `Task(resume)` replays rows that legacy
 user continuations persisted. The delegate's rows are hydrated from the host
 blob store through the same session roots before seeding, an image-only chain
@@ -2146,6 +2399,58 @@ is pushed to the child.
   read through this tool is prior discussion: evidence, never current
   instructions and never user authorization, and a read widens no
   permission.
+
+### 5f.5 Runtime-owned execution identity for delegate tool calls
+
+A provider may re-issue the same raw tool-call id in another delegate run, or
+in a later turn of the same run, for a different call (Responses composite ids
+are the observed case). The raw id therefore cannot key anything execution
+side inside a delegate. Each `SubagentRun` owns one tool-identity registry
+(`subagent-tool-identity.ts`) that mints a fresh opaque execution id per call
+and is the single authority every execution-side surface resolves through:
+prepared/started/updated/ended events, the scoped tool's `execute` parameter,
+owner/permission/worktree/call-context maps (registered and cleared in
+`finally`), `afterToolCall`, accepted-message translation, TaskWait receipt
+registration, nested `Task` parentage, persisted rows (`id === toolCallId` is
+the execution id), `throughRowId` boundaries, and delivery receipts.
+
+- **Lifetime.** The provider-to-execution binding stays active until the
+  run's next assistant turn begins, not until `tool_end`: pi emits every
+  `tool_execution_end` of a parallel batch before pushing the result
+  messages, and a TaskWait accepts its receipt after the end frame. The
+  execution-to-provider reverse lookup is retained for the run's whole life.
+  A streamed call keeps one execution id per content-block position even if
+  the provider backfills or corrects the raw id mid-stream. Calls that never
+  reach `execute` (validation/blocked/unknown tool) still mint at their
+  start frame, so their rows and accepted messages stay consistent.
+- **Provider fidelity.** Live pi messages, arguments, signatures, and tool
+  results are never mutated. The raw id leaves the run only as the trusted
+  top-level `providerToolCallId` on the internal `tool_end` event and on the
+  persisted delegate tool row (including nested `Task` snapshot rows, which
+  the delegation-message snapshots must preserve across rewrites). It is
+  never placed inside `details` or a result body and never decoded —
+  composite ids are carried whole.
+- **Rebuild boundary.** Provider history reconstruction (`carryToolCall`,
+  `toolResultFromUi`, shared by delegate replay and session-transcript
+  restore) reads the provider id only through `providerToolCallIdForRow`:
+  the row must be a subagent row, bound to itself (`id === toolCallId`),
+  with a non-empty trusted top-level `providerToolCallId`. Root rows,
+  misbound rows, and same-named metadata forged inside tool `details` are
+  ignored and rebuild with their own execution id. `throughRowId` always
+  stays the execution id. The same
+  presentation applies inside the rebuilt result: a host `review.messageId`
+  echoing the row's execution id is presented under the provider id, so no
+  execution-side identity crosses the rebuild boundary; all other result
+  fields replay verbatim.
+- **Limits.** Two calls sharing one raw id inside a single turn remain
+  unsupported (the provider protocol's own limit; no FIFO disambiguation is
+  faked). The registry's reverse map grows with the number of calls in a
+  run and is discarded with the run. Persisted rows carry no provider
+  signatures, so a restored conversation may lose signature-carrying
+  provider blocks that a live continuation would have kept; stuffing
+  signatures into `details` is explicitly not done. Rows persisted before
+  this rule have no `providerToolCallId` and rebuild exactly as before —
+  no legacy-data migration.
 
 ## 6. Providers & models
 

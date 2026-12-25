@@ -93,8 +93,8 @@ export const AGENT_VIEW_KEYS = [
   "extensions.subagents.model",
   // The execution-policy section at the top of the unified page renders
   // these rows outside the editor sheet, so they stay searchable anchors:
-  // the wake and self-handoff thresholds (owning kind/unit labels), and the
-  // continue-on-text toggle.
+  // the wake and self-handoff thresholds (owning kind/unit labels).
+  "settings.contextManagementTitle",
   "settings.subagentExecutionTitle",
   "settings.subagentWakeTitle",
   "settings.subagentWakeKindDesc",
@@ -118,8 +118,6 @@ export const AGENT_VIEW_KEYS = [
   "settings.mainSelfHandoffKindOff",
   "settings.mainSelfHandoffUnitKTokens",
   "settings.mainSelfHandoffUnitPercent",
-  "settings.subagentContinueOnTextTitle",
-  "settings.subagentContinueOnTextDesc",
 ] as const;
 
 

@@ -8,14 +8,11 @@ import {
   MAX_SUBAGENT_HANDOFF_FAILURES,
   MAX_SUBAGENT_HANDOFF_NO_PROGRESS,
   MAX_SUBAGENT_HANDOFF_UNANSWERED,
-  SUBAGENT_HANDOFF_TOOL_NAME,
   buildSubagentHandoffContext,
   createSubagentHandoffState,
-  createSubagentHandoffTool,
   decideSubagentHandoff,
   handoffSteeringMessages,
   normalizeHandoffPayload,
-  renderSubagentHandoffRequest,
   renderSubagentHandoffSummary,
   type SubagentHandoffPayload,
 } from "./subagent-handoff.js";
@@ -203,66 +200,6 @@ describe("decideSubagentHandoff", () => {
   });
 });
 
-describe("renderSubagentHandoffRequest", () => {
-  it("names the crossing, the tool, and the continuity of the run", () => {
-    const text = renderSubagentHandoffRequest({
-      settings: settings("context-tokens", 20_000),
-      snapshot: { contextTokens: 21_234, segmentElapsedMs: 0, toolCalls: 3, turns: 2 },
-    });
-    expect(text).toContain(SUBAGENT_HANDOFF_TOOL_NAME);
-    expect(text).toContain("21234 of 20000 tokens");
-    expect(text).toContain("The run continues with the same task");
-    expect(text).toContain("Do not start new work before submitting it");
-  });
-
-  it("reports each trigger in its own unit", () => {
-    expect(
-      renderSubagentHandoffRequest({
-        settings: settings("tool-calls", 5),
-        snapshot: { segmentElapsedMs: 0, toolCalls: 5, turns: 1 },
-      }),
-    ).toContain("5 of 5 calls");
-    expect(
-      renderSubagentHandoffRequest({
-        settings: settings("runtime", 1_800),
-        snapshot: { segmentElapsedMs: 1_800_000, toolCalls: 0, turns: 1 },
-      }),
-    ).toContain("30 of 30 minutes");
-  });
-
-  it("asks for a free-form handoff, not a field checklist", () => {
-    const text = renderSubagentHandoffRequest({
-      settings: settings("tool-calls", 10),
-      snapshot: { segmentElapsedMs: 0, toolCalls: 10, turns: 4 },
-    });
-    // Any organization and any length are accepted: no numeric bound is stated.
-    expect(text).toContain("Any length in any structure");
-    expect(text).not.toMatch(/\d+ characters/);
-    expect(text).toContain("any structure");
-    expect(text).toContain("There is no required outline");
-    // Continuation facts are examples, not mandatory fields.
-    expect(text).toContain("Facts that still matter");
-    expect(text).toContain("decisions and constraints");
-    expect(text).toContain("what you verified and how");
-    expect(text).toContain("what is left to do");
-    expect(text).toContain("still pending or running");
-    expect(text).toContain("include only what this task actually needs");
-    // The prompt must not claim that everything outside the handoff is lost:
-    // the original task and the user's directions survive every rollover.
-    expect(text).toContain(
-      "The original task and every direction the user sent to this run are kept verbatim",
-    );
-    // The delegate checks its own handoff before submitting.
-    expect(text).toContain("check your own handoff");
-    expect(text).toContain("could you resume this task from it alone");
-    // No field names, no template, no required sections.
-    for (const field of ["nextStep", "sideEffects", "completed:", "checks:", "remaining:"]) {
-      expect(text).not.toContain(field);
-    }
-    expect(text).not.toContain("structured");
-  });
-});
-
 describe("normalizeHandoffPayload", () => {
   it("accepts arbitrary prose with its own formatting intact", () => {
     const result = normalizeHandoffPayload({ handoff: `  ${AUTHORED}  ` });
@@ -371,57 +308,6 @@ describe("buildSubagentHandoffContext", () => {
     expect(context).toHaveLength(2);
     expect(context[0]).toBe(header[0]);
     expect(context[1]).toMatchObject({ role: "user", content: "summary", timestamp: NOW });
-  });
-});
-
-describe("createSubagentHandoffTool", () => {
-  it("reports a rejected submission as a tool error without throwing", async () => {
-    const onSubmit = vi.fn(() => ({ ok: false as const, error: "not now" }));
-    const tool = createSubagentHandoffTool({ onSubmit });
-    const result = await tool.execute("call-1", { handoff: "go" });
-    expect(onSubmit).toHaveBeenCalledWith({ handoff: "go" }, "call-1");
-    expect(result.isError).toBe(true);
-    expect(result.content[0]).toMatchObject({ type: "text", text: "not now" });
-    expect(result.details).toEqual({ accepted: false });
-  });
-
-  it("accepts a valid submission and tells the model the run continues", async () => {
-    const tool = createSubagentHandoffTool({ onSubmit: () => ({ ok: true as const }) });
-    const result = await tool.execute("call-1", { handoff: AUTHORED });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0]).toMatchObject({
-      type: "text",
-      text: expect.stringContaining("Continue the task"),
-    });
-    // Acceptance is the only thing the result records: the text itself stays in
-    // the call's arguments, and no lifecycle state is written into it.
-    expect(result.details).toEqual({ accepted: true });
-    expect(tool.name).toBe(SUBAGENT_HANDOFF_TOOL_NAME);
-    expect(tool.description).toContain("Call it only when the runtime asks for one");
-    expect(tool.description).toContain("write everything you would need to finish");
-  });
-
-  it("declares one required, free-form string parameter with no length cap", () => {
-    const tool = createSubagentHandoffTool({ onSubmit: () => ({ ok: true as const }) });
-    const parameters = tool.parameters as {
-      type: string;
-      required?: string[];
-      properties: Record<
-        string,
-        { type: string; description?: string; maxLength?: number; minLength?: number }
-      >;
-    };
-    expect(Object.keys(parameters.properties)).toEqual(["handoff"]);
-    expect(parameters.required).toEqual(["handoff"]);
-    expect(parameters.properties.handoff).toMatchObject({
-      type: "string",
-      minLength: 1,
-    });
-    // No arbitrary upper bound reaches the model-facing schema, and no
-    // description claims one.
-    expect(parameters.properties.handoff.maxLength).toBeUndefined();
-    expect(parameters.properties.handoff.description ?? "").not.toMatch(/\d+ characters/);
-    expect(tool.description).not.toMatch(/\d+ characters/);
   });
 });
 

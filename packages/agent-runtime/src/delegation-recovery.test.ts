@@ -10,6 +10,7 @@ import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import {
   MAX_RECOVERED_DELEGATIONS,
+  buildRecoveredDelegations,
   mergeDelegationViews,
   type RecoveredDelegation,
 } from "./delegation-recovery.js";
@@ -277,6 +278,118 @@ function toolResultMessage(
 beforeEach(() => {
   subagentRuns.calls.length = 0;
   subagentRuns.result = undefined;
+});
+
+describe("buildRecoveredDelegations diverged id and display name", () => {
+  // The recovered report gate reads the same persisted identity as the
+  // rebuilt chains: the Task row's recorded display name (the stamp child
+  // rows carry), not a slug folded from the definition id in the arguments.
+  const taskRowFor = (
+    callId: string,
+    delegationId: string,
+    identity: { id: string; displayName: string; recordedAgentId?: boolean },
+  ): UiMessage => ({
+    id: `row-${callId}`,
+    role: "tool",
+    content: "",
+    createdAt: iso(START),
+    toolCallId: callId,
+    toolName: "Task",
+    toolArgs: { agent: identity.id, task: "inspect-A-F18" },
+    toolResult: {
+      content: [{ type: "text", text: "" }],
+      details: {
+        delegationId,
+        agent: identity.displayName,
+        ...(identity.recordedAgentId ? { agentId: identity.id } : {}),
+        status: "completed",
+        startedAt: START,
+        turns: 2,
+        toolCalls: 3,
+        modelId: "local-model",
+      },
+    },
+    toolStatus: "success",
+  });
+  const assistantRow = (
+    id: string,
+    callId: string,
+    content: string,
+    agentName: string,
+    at: number,
+  ): UiMessage => ({
+    id,
+    role: "assistant",
+    content,
+    status: "complete",
+    createdAt: iso(at),
+    parentToolCallId: callId,
+    agentName,
+  });
+
+  it("recovers the delegate-message report when id and display name differ", () => {
+    const identities = [
+      // Settled row shape: display recorded, agentId dropped, id in args.
+      { id: "inspector", displayName: "Inspector", recordedAgentId: false },
+      // Immediate row shape: both identities recorded.
+      { id: "inspector", displayName: "Inspector", recordedAgentId: true },
+      // Display names need not differ only by case.
+      { id: "inspector-general", displayName: "Inspector General", recordedAgentId: false },
+    ];
+    for (const identity of identities) {
+      const transcript = [
+        taskRowFor("call-1", "del-1", identity),
+        assistantRow("child-1", "call-1", "inspect-A-F18 report", identity.displayName, START + 500),
+      ];
+      const [entry] = buildRecoveredDelegations(transcript);
+      const [chain] = rebuildChainsFromTranscript(transcript);
+
+      expect(entry).toMatchObject({
+        delegationId: "del-1",
+        agentName: identity.displayName,
+        report: "inspect-A-F18 report",
+        reportSource: "delegate-message",
+      });
+      // History and recovery read one persisted identity, not two guesses.
+      expect(chain.agentName).toBe(entry.agentName);
+      expect(chain.agentId).toBe(identity.id);
+    }
+  });
+
+  it("keeps a sibling chain's final row out of this delegation's report", () => {
+    const identity = { id: "inspector", displayName: "Inspector" };
+    const transcript = [
+      taskRowFor("call-1", "del-1", identity),
+      taskRowFor("call-2", "del-2", identity),
+      assistantRow("own", "call-1", "report-A", "Inspector", START + 500),
+      // Later and same display name, but owned by the sibling call.
+      assistantRow("sibling", "call-2", "inspect-B sibling report", "Inspector", START + 900),
+    ];
+    const byId = new Map(buildRecoveredDelegations(transcript).map((entry) => [entry.delegationId, entry]));
+
+    expect(byId.get("del-1")).toMatchObject({ report: "report-A", reportSource: "delegate-message" });
+    expect(byId.get("del-2")).toMatchObject({
+      report: "inspect-B sibling report",
+      reportSource: "delegate-message",
+    });
+  });
+
+  it("refuses a final row stamped by another agent or with the bare slug", () => {
+    const identity = { id: "inspector", displayName: "Inspector" };
+    const foreign = [
+      taskRowFor("call-1", "del-1", identity),
+      assistantRow("foreign", "call-1", "not this delegate", "Reviewer", START + 500),
+    ];
+    const [foreignEntry] = buildRecoveredDelegations(foreign);
+    expect(foreignEntry).toMatchObject({ agentName: "Inspector", report: "", reportSource: "none" });
+
+    const slugStamped = [
+      taskRowFor("call-1", "del-1", identity),
+      assistantRow("slug", "call-1", "guessed identity", "inspector", START + 500),
+    ];
+    const [slugEntry] = buildRecoveredDelegations(slugStamped);
+    expect(slugEntry).toMatchObject({ agentName: "Inspector", report: "", reportSource: "none" });
+  });
 });
 
 describe("historical TaskList after a restart", () => {

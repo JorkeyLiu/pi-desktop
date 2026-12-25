@@ -22,6 +22,19 @@ type QuarantinedAppend = MessageAppend & {
 
 type OutboxLogger = (level: "warn" | "error", message: string, data?: unknown) => void;
 
+/**
+ * One append this outbox could not make durable, by key. Recorded at the
+ * outcome point (enqueue refused, or the drain dropped/quarantined the row),
+ * kept until an append under the same key is acknowledged written, and
+ * independent of the bounded dead-letter retention: evicting a dead letter
+ * never makes its missing row readable again.
+ */
+export type FailedAppend = {
+  sessionId: string;
+  key: string;
+  reason: string;
+};
+
 type OutboxOptions = {
   /** Current time in ms; a test seam for the retry backoff. */
   now?: () => number;
@@ -88,6 +101,8 @@ export class PersistenceOutbox {
   private readonly maxDeadLetters: number;
   private entries: MessageAppend[] = [];
   private deadLetters: QuarantinedAppend[] = [];
+  /** Per-key write failures awaiting a durable supersede under the same key. */
+  private failedAppends: FailedAppend[] = [];
   private flushing: Promise<FlushEnd> | null = null;
   private persistChain = Promise.resolve();
   private fence: SessionFence | null = null;
@@ -127,7 +142,10 @@ export class PersistenceOutbox {
     await this.loaded;
     // Shutdown already closed this outbox: accepting the append would queue a
     // row nothing will drain and report a write that never happened.
-    if (this.disposed) throw new Error("session persistence outbox is disposed");
+    if (this.disposed) {
+      this.noteAppendFailed(entry, new Error("session persistence outbox is disposed"));
+      throw new Error("session persistence outbox is disposed");
+    }
     const existing = this.entries.findIndex((item) => item.key === entry.key);
     if (existing >= 0) this.entries[existing] = entry;
     else {
@@ -139,6 +157,7 @@ export class PersistenceOutbox {
           size: this.entries.length,
           max: MAX_ENTRIES,
         });
+        this.noteAppendFailed(entry, new Error("session persistence outbox is full"));
         throw new Error("session persistence outbox is full");
       }
       this.entries.push(entry);
@@ -194,7 +213,7 @@ export class PersistenceOutbox {
     if (this.disposed) return { remaining: keys.size, paused: true, failed: 0 };
     // One fence at a time: a second read waits for the first snapshot rather
     // than competing with it for the same single write pass.
-    const run = this.fenceQueue.then(() => this.fenceSession(keys, getHost));
+    const run = this.fenceQueue.then(() => this.fenceSession(sessionId, keys, getHost));
     this.fenceQueue = run.catch(() => undefined);
     return run;
   }
@@ -214,6 +233,7 @@ export class PersistenceOutbox {
   }
 
   private async fenceSession(
+    sessionId: string,
     keys: ReadonlySet<string>,
     getHost: () => HostProcess | null,
   ): Promise<OutboxFence> {
@@ -227,10 +247,12 @@ export class PersistenceOutbox {
       this.fence = null;
     }
     const remaining = this.entries.filter((entry) => keys.has(entry.key)).length;
-    // A snapshot entry the host refused into the dead letters is a genuine
+    // A snapshot entry the host refused (quarantined or dropped) is a genuine
     // persistence failure; reporting it keeps a zero remaining count from
     // looking like a successful write.
-    const failed = this.deadLetters.filter((entry) => keys.has(entry.key)).length;
+    const failed = this.failedAppends.filter(
+      (entry) => entry.sessionId === sessionId && keys.has(entry.key),
+    ).length;
     // The tail this fence did not wait for continues on its own, exactly like
     // the drain every enqueue already schedules.
     void this.flush(getHost);
@@ -246,11 +268,13 @@ export class PersistenceOutbox {
     await this.loaded;
     const next = this.entries.filter((entry) => entry.sessionId !== sessionId);
     const nextDeadLetters = this.deadLetters.filter((entry) => entry.sessionId !== sessionId);
+    const nextFailures = this.failedAppends.filter((entry) => entry.sessionId !== sessionId);
     const entriesChanged = next.length !== this.entries.length;
     const deadLettersChanged = nextDeadLetters.length !== this.deadLetters.length;
-    if (!entriesChanged && !deadLettersChanged) return;
+    if (!entriesChanged && !deadLettersChanged && nextFailures.length === this.failedAppends.length) return;
     this.entries = next;
     this.deadLetters = nextDeadLetters;
+    this.failedAppends = nextFailures;
     if (entriesChanged) await this.persist();
     if (deadLettersChanged) await this.persistDeadLetters();
   }
@@ -277,6 +301,40 @@ export class PersistenceOutbox {
 
   size(): number {
     return this.entries.length;
+  }
+
+  /**
+   * The session's appends that never became durable and have not yet been
+   * superseded by a successful write under the same key. A capture fence
+   * refuses to read while this is non-empty: every entry here is a row the
+   * durable source is missing, and none of them depends on how many dead
+   * letters are still retained.
+   */
+  failuresForSession(sessionId: string): FailedAppend[] {
+    return this.failedAppends
+      .filter((entry) => entry.sessionId === sessionId)
+      .map((entry) => ({ ...entry }));
+  }
+
+  /** Record that this append did not become durable (idempotent per key). */
+  private noteAppendFailed(entry: MessageAppend, error: unknown): void {
+    const existing = this.failedAppends.find(
+      (item) => item.sessionId === entry.sessionId && item.key === entry.key,
+    );
+    const failure: FailedAppend = {
+      sessionId: entry.sessionId,
+      key: entry.key,
+      reason: String(error),
+    };
+    if (existing) Object.assign(existing, failure);
+    else this.failedAppends.push(failure);
+  }
+
+  /** A write was acknowledged durable: any earlier failure of its key is superseded. */
+  private noteAppendWritten(entry: MessageAppend): void {
+    this.failedAppends = this.failedAppends.filter(
+      (item) => !(item.sessionId === entry.sessionId && item.key === entry.key),
+    );
   }
 
   private async flushLoop(getHost: () => HostProcess | null): Promise<FlushEnd> {
@@ -307,21 +365,25 @@ export class PersistenceOutbox {
       ) {
         return "paused";
       }
+      let durable = false;
       try {
         await currentHost.call(current.usage ? "session.recordUsage" : "session.appendMessage", {
           sessionId: current.sessionId,
           ...(current.usage ? { usage: current.usage } : { message: current.message }),
           turnId: current.turnId,
         });
+        durable = true;
       } catch (error) {
         // A duplicate message id means the host already has the row; drop it
         // and keep draining (D318/#560).
         if (isDuplicateMessageIdError(error)) {
+          durable = true;
           this.logger("warn", "session persistence flush skipped duplicate message id", {
             key: current.key,
             data: String(error),
           });
         } else if (isPoisonMessageError(error)) {
+          this.noteAppendFailed(current, error);
           // The host will reject this row forever (provenance / permission
           // on this message). Drop only this entry and keep draining so one
           // poisoned head cannot starve later transcript rows (D597).
@@ -330,6 +392,7 @@ export class PersistenceOutbox {
             data: String(error),
           });
         } else if (isForeignKeyError(error)) {
+          this.noteAppendFailed(current, error);
           // The parent row (session or turn) was lost — typically after a
           // sidecar crash that restarted before the outbox could drain.
           // The host will never accept a child row whose parent is gone,
@@ -378,6 +441,10 @@ export class PersistenceOutbox {
           continue;
         }
       }
+      // Success, or a duplicate the host already held: the row is durable
+      // and supersedes any earlier failure of its key. Poison/FK drops noted
+      // in the catch above deliberately skip this.
+      if (durable) this.noteAppendWritten(current);
       // A newer snapshot may have replaced this key while the host wrote it.
       // Only remove the exact entry acknowledged by that write.
       if (this.entries[0] === current) this.entries.shift();
@@ -413,6 +480,7 @@ export class PersistenceOutbox {
 
   /** Move a head the host keeps refusing into the dead-letter file. */
   private async quarantine(entry: MessageAppend, attempts: number, error: unknown): Promise<void> {
+    this.noteAppendFailed(entry, error);
     this.deadLetters.push({
       ...entry,
       quarantinedAt: new Date(this.now()).toISOString(),

@@ -212,25 +212,15 @@ describe("composeSubagentSystemPrompt", () => {
     expect(prompt).not.toContain("You may change files");
   });
 
-  it("names the terminate tool in continue-on-text mode", () => {
-    const prompt = composeSubagentSystemPrompt({
-      definition: definition(),
-      toolNames: ["Read"],
-      continueOnText: true,
-    });
-
-    expect(prompt).toContain("Read, SubagentTerminate");
-    expect(prompt).toContain("does not end on an ordinary reply");
-    expect(prompt).toContain("last contiguous run of your ordinary assistant text");
-  });
-
-  it("keeps the terminate tool out of the passive prompt", () => {
+  it("names no termination tool in the prompt", () => {
     const prompt = composeSubagentSystemPrompt({
       definition: definition(),
       toolNames: ["Read"],
     });
 
+    expect(prompt).toContain("Read");
     expect(prompt).not.toContain("SubagentTerminate");
+    expect(prompt).not.toContain("does not end on an ordinary reply");
   });
 
   it("states the exact optional parent-read guidance only when the tool is attached", () => {
@@ -1656,6 +1646,123 @@ describe("SubagentRun progress and steer", () => {
     expect(run.progress().contextTokens).toBe(snapshot.contextTokens);
   });
 
+  it("hasPendingSteer tracks the real pi queue: steer pending, followUp not, delivery clears", async () => {
+    const { run } = createRun();
+    expect(run.hasPendingSteer()).toBe(false);
+    expect(run.runControl.hasPendingSteer()).toBe(false);
+    // A follow-up queued straight into pi is never pending immediate steer.
+    const followUp = { role: "user", content: "later", timestamp: 9 } as never;
+    run.agent.followUp(followUp);
+    expect(run.agent.hasQueuedMessages()).toBe(true);
+    expect(run.agent.peekQueuedMessages()).toEqual([followUp]);
+    expect(run.hasPendingSteer()).toBe(false);
+    run.agent.clearFollowUpQueue();
+    // A real steer is pending in the mixed peek view, and only until the
+    // loop delivers the exact message object.
+    // "all" so the mixed peek exposes every queued steer; the default
+    // one-at-a-time head semantics are pi's own and unchanged.
+    run.agent.steeringMode = "all";
+    const wakeSpy = vi.fn();
+    run.runControl.registerWakeWaiter(wakeSpy);
+    run.steer("Dig deeper into auth.");
+    // F3: the wake is owned by the successful enqueue itself, so it
+    // fires inside steer() — before any outer echo/append work.
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+    expect(run.hasPendingSteer()).toBe(true);
+    expect(run.runControl.hasPendingSteer()).toBe(true);
+    // The one pending identity truth is the run's steer lifecycle: a
+    // no-rowId steer is registered there too (no second mirror set).
+    const peeked = run.agent.peekQueuedMessages()[0] as never;
+    expect((run as any).steerLifecycle.has(peeked)).toBe(true);
+    const first = run.agent.peekQueuedMessages()[0] as never;
+    run.steer("And check tests.");
+    expect(run.hasPendingSteer()).toBe(true);
+    run.handleEvent({ type: "message_end", message: first });
+    // The delivered head leaves the pending set; the second steer is
+    // still queued in pi (the loop's own drain is what removes it).
+    expect(run.hasPendingSteer()).toBe(true);
+  });
+
+  it("drained-but-not-delivered steers stay pending; same-text steers confirm by identity", async () => {
+    const { run } = createRun();
+    run.agent.steeringMode = "all";
+    run.steer("Same direction.");
+    run.steer("Same direction.");
+    const [first, second] = run.agent.peekQueuedMessages() as never[];
+    expect(first).not.toBe(second);
+    // pi drains its queue into the next turn before message_end fires:
+    // drained is not delivered, so both steers are still pending.
+    run.agent.clearSteeringQueue();
+    expect(run.agent.peekQueuedMessages()).toEqual([]);
+    expect(run.hasPendingSteer()).toBe(true);
+    expect(run.runControl.hasPendingSteer()).toBe(true);
+    // Delivery confirms exactly the delivered object; the identical-text
+    // second steer remains pending.
+    run.agent.state.messages.push(first);
+    run.handleEvent({ type: "message_end", message: first });
+    expect(run.hasPendingSteer()).toBe(true);
+    run.agent.state.messages.push(second);
+    run.handleEvent({ type: "message_end", message: second });
+    expect(run.hasPendingSteer()).toBe(false);
+    expect(run.runControl.hasPendingSteer()).toBe(false);
+  });
+
+  it("a failed pi enqueue leaves no ghost pending steer and never wakes", async () => {
+    const { run } = createRun();
+    const wakeSpy = vi.fn();
+    run.runControl.registerWakeWaiter(wakeSpy);
+    run.agent.steer = vi.fn(() => { throw new Error("queue unavailable"); });
+    expect(() => run.steer("Direction.")).toThrow("queue unavailable");
+    expect(run.hasPendingSteer()).toBe(false);
+    expect(run.runControl.hasPendingSteer()).toBe(false);
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  it("settling discards unconfirmed steers; a late delivery confirms nothing", async () => {
+    const { run } = createRun({ signal: AbortSignal.abort() });
+    run.steer("Never delivered.");
+    expect(run.hasPendingSteer()).toBe(true);
+    const [queued] = run.agent.peekQueuedMessages() as never[];
+    await run.run();
+    expect(run.isSettled()).toBe(true);
+    expect(run.hasPendingSteer()).toBe(false);
+    expect((run as any).steerLifecycle.size).toBe(0);
+    run.agent.state.messages.push(queued);
+    run.handleEvent({ type: "message_end", message: queued });
+    expect(run.hasPendingSteer()).toBe(false);
+  });
+
+  it("ledger failure AFTER enqueue keeps the child steer tracked and woken", async () => {
+    const { run } = createRun();
+    const wakeSpy = vi.fn();
+    run.runControl.registerWakeWaiter(wakeSpy);
+    run.agent.steer = vi.fn();
+    (run as any).steeringLedger = {
+      push: () => { throw new Error("ledger failed"); },
+    };
+    expect(() => run.steer("Tracked direction.")).toThrow("ledger failed");
+    // pi accepted exactly one copy; pending registration and the wake
+    // belong to that enqueue, not to the ledger write after it.
+    expect(run.agent.steer).toHaveBeenCalledTimes(1);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+    expect(run.hasPendingSteer()).toBe(true);
+    expect(run.runControl.hasPendingSteer()).toBe(true);
+  });
+
+  it("a throwing onAcceptedMessage cannot strand a delivered child steer pending", async () => {
+    const { run } = createRun({
+      onAcceptedMessage: () => { throw new Error("accept callback failed"); },
+    });
+    run.steer("Delivered direction.");
+    const [queued] = run.agent.peekQueuedMessages() as never[];
+    run.agent.state.messages.push(queued);
+    expect(() => run.handleEvent({ type: "message_end", message: queued })).toThrow("accept callback failed");
+    // Confirmation is by identity at the boundary, before any external
+    // callback: the steer is consumed even though the callback failed.
+    expect(run.hasPendingSteer()).toBe(false);
+    expect(run.runControl.hasPendingSteer()).toBe(false);
+  });
+
   it("forwards one user turn into the live loop and refuses a settled run", async () => {
     const { run } = createRun();
     run.agent.steer = vi.fn();
@@ -2065,5 +2172,247 @@ describe("SubagentRun organization-derived delegation (ADR 0354)", () => {
     expect(pendingChildReports).toHaveBeenCalledTimes(1);
     expect(result.status).toBe("completed");
     expect(result.report).toContain("Done with no children.");
+  });
+});
+describe("SubagentRun nested child-report consumption timing (phase 4)", () => {
+  /** Real run loop with only the pi agent surface stubbed at its boundary. */
+  function childReportRun(opts: {
+    signal?: AbortSignal;
+    onChildPrompt: (run: Record<string, any>, message: unknown) => Promise<void> | void;
+    fallbackModels?: SubagentRunOptions["fallbackModels"];
+  }) {
+    const pendingChildReports = vi
+      .fn()
+      .mockResolvedValueOnce({ text: "CHILD REPORT: leaf found x", childIds: ["child-1"] })
+      .mockResolvedValue(undefined);
+    const onChildReportsConsumed = vi.fn();
+    const onChildReportsAbandoned = vi.fn();
+    const { run } = createRun({
+      definition: definition(),
+      pendingChildReports,
+      onChildReportsConsumed,
+      onChildReportsAbandoned,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.fallbackModels ? { fallbackModels: opts.fallbackModels } : {}),
+    });
+    const messages: unknown[] = [];
+    let promptCalls = 0;
+    const prompt = vi.fn(async (message?: unknown) => {
+      promptCalls += 1;
+      if (promptCalls === 1) {
+        run.handleEvent({
+          type: "message_end",
+          message: assistantMessage({ content: [{ type: "text", text: "Preliminary plan." }] }),
+        });
+        return;
+      }
+      await opts.onChildPrompt(run, message);
+    });
+    run.agent = {
+      state: { messages },
+      prompt,
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+    };
+    return { run, prompt, messages, pendingChildReports, onChildReportsConsumed, onChildReportsAbandoned };
+  }
+
+  function recordInHistory(run: Record<string, any>, message: unknown) {
+    run.agent.state.messages.push(message);
+  }
+
+  it("prompt rejects before the batch enters history: abandoned, never consumed", async () => {
+    const { run, prompt, messages, onChildReportsConsumed, onChildReportsAbandoned } =
+      childReportRun({
+        onChildPrompt: async () => {
+          throw new Error("prompt exploded before history");
+        },
+      });
+    const result = await run.run();
+    expect(prompt).toHaveBeenCalledTimes(2);
+    // Nothing was recorded: the report genuinely never reached this run.
+    expect(messages.some((entry) => JSON.stringify(entry).includes("CHILD REPORT"))).toBe(false);
+    expect(onChildReportsConsumed).not.toHaveBeenCalled();
+    expect(onChildReportsAbandoned).toHaveBeenCalledWith(["child-1"]);
+    expect(result.status).toBe("failed");
+  });
+
+  it("provider error settled via handleEvent after batch entered history: consumed, run failed", async () => {
+    const { run, messages, onChildReportsConsumed, onChildReportsAbandoned } =
+      childReportRun({
+        onChildPrompt: (childRun, message) => {
+          recordInHistory(childRun, message);
+          // Terminal provider error through the real event path only: a 400
+          // classifies PROVIDER_ERROR (non-retriable), so handleEvent sets
+          // streamError itself — no direct field writes. The prompt then
+          // resolves normally (provider error is a settled message, not a
+          // thrown prompt), which is exactly the boundary this pins.
+          const failure = {
+            ...assistantMessage({ content: [], stopReason: "error" }),
+            errorMessage: '400: {"error":{"type":"invalid_request_error","message":"provider exploded"}}',
+          };
+          childRun.agent.state.messages.push(failure);
+          childRun.handleEvent({ type: "message_start", message: failure });
+          childRun.handleEvent({ type: "message_end", message: failure });
+        },
+      });
+    const result = await run.run();
+    // The batch is in history, so it is consumed even though the turn failed:
+    // never re-deliver a report the model already saw.
+    expect(messages.some((entry) => JSON.stringify(entry).includes("CHILD REPORT"))).toBe(true);
+    expect(run.streamError).toMatchObject({ code: "PROVIDER_ERROR" });
+    expect(onChildReportsConsumed).toHaveBeenCalledTimes(1);
+    expect(onChildReportsConsumed).toHaveBeenCalledWith(["child-1"]);
+    expect(onChildReportsAbandoned).not.toHaveBeenCalled();
+    expect(result.status).toBe("failed");
+  });
+
+  it("abort during consumption releases the batch without faking a read", async () => {
+    const controller = new AbortController();
+    const { run, onChildReportsConsumed, onChildReportsAbandoned } = childReportRun({
+      signal: controller.signal,
+      onChildPrompt: (childRun, message) => {
+        recordInHistory(childRun, message);
+        childRun.handleEvent({
+          type: "message_end",
+          message: assistantMessage({ content: [{ type: "text", text: "Integrating." }] }),
+        });
+        controller.abort();
+      },
+    });
+    const result = await run.run();
+    expect(onChildReportsConsumed).not.toHaveBeenCalled();
+    expect(onChildReportsAbandoned).toHaveBeenCalledWith(["child-1"]);
+    expect(result.status).toBe("aborted");
+  });
+
+  it("a throw after the batch entered history releases it too (existing protocol retained)", async () => {
+    const { run, messages, onChildReportsConsumed, onChildReportsAbandoned } =
+      childReportRun({
+        onChildPrompt: async (childRun, message) => {
+          recordInHistory(childRun, message);
+          throw new Error("prompt exploded after history");
+        },
+      });
+    const result = await run.run();
+    expect(messages.some((entry) => JSON.stringify(entry).includes("CHILD REPORT"))).toBe(true);
+    expect(onChildReportsConsumed).not.toHaveBeenCalled();
+    expect(onChildReportsAbandoned).toHaveBeenCalledWith(["child-1"]);
+    expect(result.status).toBe("failed");
+  });
+});
+
+describe("SubagentRun idle-boundary characterization (stage 3)", () => {
+  function stubAgent(run: any, opts: { queued?: boolean; onPrompt?: () => void } = {}) {
+    const prompt = vi.fn(async () => {
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text: "done" }] }),
+      });
+      opts.onPrompt?.();
+    });
+    const continueRun = vi.fn(async () => {
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text: "continued" }] }),
+      });
+    });
+    run.agent = {
+      prompt,
+      continue: continueRun,
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+      ...(opts.queued === undefined ? {} : { hasQueuedMessages: () => opts.queued }),
+    };
+    return { prompt, continueRun };
+  }
+
+  it("queued input wins over delegation resolution and callback is not called", async () => {
+    const pendingChildReports = vi.fn(async () => undefined);
+    const { run } = createRun({ pendingChildReports });
+    let queuedReads = 0;
+    const { continueRun } = stubAgent(run, { queued: true });
+    run.agent.hasQueuedMessages = () => { queuedReads += 1; return queuedReads === 1; };
+    const result = await run.run();
+    expect(continueRun).toHaveBeenCalledTimes(1);
+    // callback read only after queued drains: second pass, returns undefined -> complete
+    expect(pendingChildReports).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("completed");
+  });
+
+  it("no queued input and no delegation callback completes without continue", async () => {
+    const { run } = createRun();
+    const { continueRun } = stubAgent(run, { queued: false });
+    const result = await run.run();
+    expect(continueRun).not.toHaveBeenCalled();
+    expect(result.status).toBe("completed");
+  });
+
+  it("undefined delegation resolution completes naturally (callback called once)", async () => {
+    const pendingChildReports = vi.fn(async () => undefined);
+    const { run } = createRun({ pendingChildReports });
+    const { continueRun } = stubAgent(run, { queued: false });
+    const result = await run.run();
+    expect(pendingChildReports).toHaveBeenCalledTimes(1);
+    expect(continueRun).not.toHaveBeenCalled();
+    expect(result.status).toBe("completed");
+  });
+
+  it("model fallback is attempted before queued input is read, exactly once", async () => {
+    const fallback = { ...provider, id: "backup", modelId: "backup-model" };
+    const pendingChildReports = vi.fn(async () => undefined);
+    const { run } = createRun({
+      fallbackModels: [{ key: "backup/backup-model", provider: fallback }],
+      pendingChildReports,
+    });
+    const order: string[] = [];
+    const failure = {
+      ...assistantMessage({ content: [], stopReason: "error" }),
+      errorMessage: "prompt is too long",
+    };
+    let firstPrompt = true;
+    const prompt = vi.fn(async () => {
+      if (firstPrompt) {
+        firstPrompt = false;
+        run.agent.state.messages = [failure];
+        run.handleEvent({ type: "message_start", message: failure });
+        run.handleEvent({ type: "message_end", message: failure });
+        // message_end may classify; ensure streamError present for fallback gate
+        run.streamError = { code: "CONTEXT_TOO_LARGE", message: "prompt is too long" };
+      } else {
+        run.handleEvent({
+          type: "message_end",
+          message: assistantMessage({ content: [{ type: "text", text: "fallback done" }] }),
+        });
+      }
+    });
+    const continueRun = vi.fn(async () => {
+      order.push("continue");
+      run.handleEvent({
+        type: "message_end",
+        message: assistantMessage({ content: [{ type: "text", text: "queued done" }] }),
+      });
+    });
+    const useNext = vi.spyOn(run, "useNextModel");
+    run.agent = {
+      state: { messages: [] as any[], model: { id: "local-model" } },
+      prompt,
+      continue: continueRun,
+      waitForIdle: vi.fn(async () => undefined),
+      abort: vi.fn(),
+      hasQueuedMessages: () => { order.push("queued-read"); return order.filter((x) => x === "queued-read").length === 1; },
+    };
+    useNext.mockImplementation(() => {
+      order.push("useNextModel");
+      run.streamError = undefined;
+      return true;
+    });
+    const result = await run.run();
+    expect(useNext).toHaveBeenCalledTimes(1);
+    // Fallback runs (and its continuation) strictly before any queued read.
+    expect(order.indexOf("useNextModel")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("useNextModel")).toBeLessThan(order.indexOf("queued-read"));
+    expect(order.indexOf("continue")).toBeLessThan(order.indexOf("queued-read"));
+    expect(result.status).toBe("completed");
   });
 });

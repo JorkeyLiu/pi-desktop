@@ -2058,7 +2058,7 @@ to cap300).
   no causal claim). Card exact inconclusive; frame max 2.4 s / 2.65 s
   unexplained. Skewed profile preserved at
   `tmp/pi-heavy-product-e2e-BhKuUW`.
-- ADR 0357 (bounded MAIN display reads) is accepted and implemented in
+- ADR 0359 (bounded MAIN display reads) is accepted and implemented in
   the candidate (`projectChildFacts` / `childRunFacts`, display-only
   fencing) — see `heavy-session-remediation.md` consolidated facts;
   shipping acceptance is still open. Prior failures stand; not ready

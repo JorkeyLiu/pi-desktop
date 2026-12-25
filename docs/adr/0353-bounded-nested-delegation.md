@@ -115,6 +115,16 @@ ceiling, worktree ownership) and no parallel spawn path.
   see its instructions changed — without unsolicited root wake-up.
   This supersedes ADR 0337's "no user-direct child control" only for
   steer/continue/stop text-and-stop control; model-owned paths are unchanged.
+- **Clarification (immediate-steer `TaskWait` interruption).** A successful
+  user-direct steer (`agentSteerSubagent`) is immediate steering into the
+  addressed instance only: that instance's active `TaskWait` executions
+  return `interrupted` per `02-agent-runtime.md` §4.0 (including a wait
+  registered after enqueue while the steering is still unconsumed),
+  without cancelling the delegates it waits on and without consuming any
+  report. This is the addressed instance's own tool return, not an
+  unsolicited wake of the root or another ancestor; non-immediate
+  follow-ups, internal messages, completion/programme wakes, and
+  cancellation keep the semantics above.
 
 ## Consequences
 
@@ -138,10 +148,15 @@ ceiling, worktree ownership) and no parallel spawn path.
   instead of spinning forever, while a genuine live continuation in the
   same process stays listed. Absent field (legacy/native status) keeps
   snapshot behavior.
-- Accepted simplification: nested `TaskWait` delivery is marked when the tool
+- ~~Accepted simplification: nested `TaskWait` delivery is marked when the tool
   returns into the nexus loop (the root path keeps its message-acceptance
   receipt semantics); queued-retry/resume still route through the same
-  undelivered-report assembly.
+  undelivered-report assembly.~~ Superseded: nested delivery uses the
+  same acceptance-receipt and chain-report supersession semantics as the
+  root path (ADR 0279 §16) — assembly or a tool return alone never
+  consumes a report, a replaced or cancelled result leaves it pending,
+  and only a truly accepted successful descendant supersedes its
+  unconsumed ancestors, scoped to the direct owner.
 - Addendum (admission read): the current-session permission ceiling is read
   at every spawn/continuation through the narrow `session.getPermissionMode`
   host RPC (one persisted index column) instead of the full `session.get`

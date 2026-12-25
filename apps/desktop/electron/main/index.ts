@@ -62,6 +62,7 @@ import { registerApplicationActivation } from "./bootstrap/app-activation";
 import { createHostRuntime } from "./runtime/host";
 import { createSidecarRuntime, type AnnounceAndEmitOptions } from "./runtime/sidecar";
 import { createEventPersistence } from "./runtime/event-persistence";
+import { createSessionEnqueueTracker, wrapHostForCapture } from "./runtime/capture-fence";
 import { createPlanRuntime } from "./runtime/plans";
 import { createRuntimeLifecycle } from "./runtime/lifecycle";
 import {
@@ -682,6 +683,7 @@ const {
   finishTurn,
 } = planRuntime;
 
+const sessionEnqueueTracker = createSessionEnqueueTracker();
 const eventPersistence = createEventPersistence({
   runtimeState,
   steeringReplies,
@@ -690,6 +692,7 @@ const eventPersistence = createEventPersistence({
   activeToolCallKey,
   inflightCheckpointer,
   persistenceOutbox,
+  sessionEnqueueTracker,
   addActiveTurnUsage,
   logger,
   finishTurn,
@@ -704,6 +707,7 @@ const sidecarRuntime = createSidecarRuntime({
   logger,
   sendToRenderer,
   persistAgentEvent,
+  captureFence: { tracker: sessionEnqueueTracker, persistenceOutbox },
   activeTurns,
   inflightCheckpointer,
   finishTurn,
@@ -766,6 +770,13 @@ runtimeLifecycle = createRuntimeLifecycle({
   refreshUserMcp,
   isQuitting: () => mainState.quitting,
   getDisplayLocale: () => applicationAppearanceState.updaterLocale,
+  wrapHostForCapture: (host) =>
+    wrapHostForCapture(host, {
+      tracker: sessionEnqueueTracker,
+      persistenceOutbox,
+      getHost,
+      drainSessionEvents: sidecarRuntime.drainSessionEvents,
+    }),
 });
 const { bootHostStatus, bootBackends } = runtimeLifecycle;
 

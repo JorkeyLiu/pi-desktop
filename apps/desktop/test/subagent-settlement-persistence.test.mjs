@@ -171,3 +171,58 @@ test("independent usage aggregates survive an unavailable Host and outbox restar
     assert.ok(written.every(row => row.turnId === "turn"));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+for (const stamped of [true, false]) {
+  test(`tool_end provider id ${stamped ? "carried top-level through outbox recovery" : "absent when unstamped or smuggled in the result"}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-provider-tool-id-"));
+    const silent = () => undefined;
+    try {
+      const persistenceOutbox = new PersistenceOutbox(dir, silent);
+      const queued = [];
+      const enqueue = persistenceOutbox.enqueue.bind(persistenceOutbox);
+      persistenceOutbox.enqueue = (...args) => {
+        const pending = enqueue(...args);
+        queued.push(pending);
+        return pending;
+      };
+      const { persistAgentEvent } = createEventPersistence({
+        runtimeState: { host: null },
+        activeTurns: new Map([["session", "turn-1"]]),
+        activeToolCalls: new Map(),
+        activeToolCallKey: (sessionId, toolCallId) => `${sessionId}:${toolCallId}`,
+        persistenceOutbox,
+        logger: { app: silent },
+      });
+      const lineage = { parentToolCallId: "task-1", agentName: "reader", nestedParentToolCallId: "code-1" };
+      persistAgentEvent({ sessionId: "session", turnId: "turn-1", ts: 1_000, ...lineage,
+        event: { type: "tool_start", toolCallId: "read-1", toolName: "Read", args: { path: "a.ts" } } });
+      const result = stamped
+        ? "contents"
+        : { providerToolCallId: "tool-minted", details: { providerToolCallId: "tool-minted-2" } };
+      const persisted = persistAgentEvent({ sessionId: "session", turnId: "turn-1", ts: 1_100, ...lineage,
+        event: { type: "tool_end", toolCallId: "read-1", result, ...(stamped ? { providerToolCallId: "call_provider_1" } : {}) } });
+      await Promise.all(queued);
+      // The live row and the Rust append request after outbox recovery agree.
+      const recovered = new PersistenceOutbox(dir, silent);
+      const writes = [];
+      await recovered.flush(() => ({ isAvailable: () => true, call: async (_method, params) => { writes.push(params); return {}; } }));
+      assert.equal(writes.length, 1);
+      const message = writes[0].message;
+      assert.equal(message.toolCallId, "read-1", "execution identity is unchanged");
+      assert.equal(message.id, "read-1");
+      assert.equal(message.parentToolCallId, "task-1");
+      assert.deepEqual(message, JSON.parse(JSON.stringify(persisted)), "outbox JSON boundary preserves the row verbatim (undefined keys dropped)");
+      if (stamped) {
+        assert.equal(message.providerToolCallId, "call_provider_1");
+        assert.equal(persisted.providerToolCallId, "call_provider_1");
+        assert.ok(!String(message.content).includes("call_provider_1"), "id stays out of the tool body");
+        assert.ok(!JSON.stringify(message.toolResult).includes("call_provider_1"), "id stays out of the tool return");
+      } else {
+        assert.ok(!("providerToolCallId" in message), "no trusted stamp, no top-level field");
+        assert.equal(message.toolResult.providerToolCallId, "tool-minted", "tool body preserved but never trusted");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

@@ -461,14 +461,24 @@ compaction never resurrects raw rows from before that boundary.
 The optional `anchorMessageId` is an inclusive end: when present (the last
 durable message id of the chosen assistant turn), the transcript head through
 the anchor is projected and every row after it is kept verbatim raw; when
-absent, the rebuild projects through the tail. An anchor that is not found in
-the transcript is refused and installs nothing.
+absent on an idle session, the rebuild projects through the tail (a
+non-anchored request accepted while busy freezes its prefix instead — see
+below). An anchor that is not found in the transcript is refused and installs
+nothing.
 
 An active turn is not a refusal here. The request is accepted
 (`accepted: true`) and the rebuild is queued to the next safe turn boundary,
 after the running assistant turn and its tool results settle and before the
 next provider request, so no context is swapped under a live stream. An idle
 session rebuilds at once.
+A non-anchored request accepted while a turn is running additionally freezes
+its safe prefix at acceptance (runtime §5.1a, **D683**): the queued rebuild
+installs against that frozen prefix — the projection boundary — at the next
+safe boundary, while rows recorded after acceptance ride raw inside the
+installed checkpoint's `retainedTail` suffix (the checkpoint is physically
+filed at the drain capture's boundary; runtime §5.1a). An idle request and an
+explicitly anchored request are unchanged, and undo (§5.4b) keeps its existing
+drain.
 
 The call is not a status poll: it resolves once the request is admitted, not
 when the checkpoint exists, because a streaming session admits a rebuild long
@@ -1009,7 +1019,14 @@ transcript row sits after, `throughCoord` (host-stamped effective canonical
 coordinate of that anchor row — the same normalized coordinate the host serves
 on the row itself, so a legacy-prefix rebuild places after the last legacy row
 rather than inside the stamped suffix — absent on legacy records/old-host
-returns, in which case anchor placement applies), `generation` (how many checkpoints this session has
+returns, in which case anchor placement applies), and, only on a busy
+rebuild whose frozen projection cut stops short of the physical filing
+row, `logicalThroughMessageId` with `logicalThroughCoord` /
+`logicalThroughPosition` (the host-derived coordinates of that logical
+row; the divider sits after it, while `throughMessageId` and its
+coordinates keep naming the durable filing boundary), `throughPosition`
+(the structured tuple of the filing row, projected by id at read;
+absent when that row is unknown), `generation` (how many checkpoints this session has
 installed), `summaryTokens` (the summary's estimated context cost), `summarized`
 (`false` when the window rolled over without asking the model for a summary),
 `fallback` (`"retained_tail"` when summary generation failed and the checkpoint
@@ -1240,6 +1257,7 @@ type UiMessage = {
  responseOutputTokens?: number; // estimated partial output when stop has no final usage
  toolName?: string;
  toolCallId?: string;
+ providerToolCallId?: string; // provider-issued id, preserved verbatim as transcript meta; never a query/identity/permission key
  toolArgs?: unknown;
  toolResult?: unknown;
  toolUsage?: ToolTokenUsage; // estimated tool call/result footprint

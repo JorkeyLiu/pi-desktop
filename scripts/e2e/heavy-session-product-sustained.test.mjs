@@ -383,19 +383,19 @@ test("adapter contract: enveloped agentGetStatus unwraps to flat status the fail
   // {status: AgentStatus} (sidecar.ts) and the preload bridge data is
   // that object. The driver seam must hand observers the flat status;
   // feeding the raw envelope to assessWaitTurn must never be required.
-  const { unwrapAgentStatus } = await import("./taskflow-harness.mjs");
+  const { unwrapAgentStatusOrNull } = await import("./taskflow-harness.mjs");
   const enveloped = (status) => ({ status });
-  const running = unwrapAgentStatus(enveloped({ sessionId: "s1", isRunning: true, currentTurnId: "t3", executingDelegationIds: ["d1"] }));
+  const running = unwrapAgentStatusOrNull(enveloped({ sessionId: "s1", isRunning: true, currentTurnId: "t3", executingDelegationIds: ["d1"] }));
   assert.equal(running.isRunning, true);
   assert.equal(running.currentTurnId, "t3");
   // Idle + new error row through the adapter output: terminal-error.
-  const idle = unwrapAgentStatus(enveloped({ sessionId: "s1", isRunning: false, currentTurnId: "t3", executingDelegationIds: [] }));
+  const idle = unwrapAgentStatusOrNull(enveloped({ sessionId: "s1", isRunning: false, currentTurnId: "t3", executingDelegationIds: [] }));
   const row = findNewAssistantErrorRow([errRow("m3")], { baselineIds: new Set(), baselineCount: 0 });
   assert.equal(assessWaitTurn({ rootFinal: false, status: idle, newErrorRow: row, sawRunning: running.isRunning === true }).kind, "terminal-error");
   // The pre-fix bug, pinned: the raw envelope reads as never-running.
   assert.equal(enveloped({ isRunning: true })?.isRunning, undefined);
-  assert.equal(unwrapAgentStatus(null), null);
-  assert.equal(unwrapAgentStatus({}), null);
+  assert.equal(unwrapAgentStatusOrNull(null), null);
+  assert.equal(unwrapAgentStatusOrNull({}), null);
   // Fast admission error: turn started and ended between polls, so
   // isRunning was never observed; a changed currentTurnId vs the
   // pre-prompt baseline proves the turn started.

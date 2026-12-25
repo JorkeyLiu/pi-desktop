@@ -709,3 +709,113 @@ test("a scoped answer without run metadata still draws the prompt with its child
     await vite.close();
   }
 });
+
+// --- Production tab steer headers (nested Task target) ---
+// The main transcript mounts SubagentTitleProvider over the whole
+// conversation; the delegate tab must mount the same provider over its own
+// scoped history (whose context carries the root and nested Task records),
+// or a TaskSteer row inside the panel falls back to its guidance prose
+// instead of naming its target. These renders go through the real
+// SubagentTranscriptTab with no provider supplied by the test.
+
+const STEER_GUIDANCE = "Please also cover the stale-key boundary case.";
+
+function nestedTaskRecord() {
+  return message("call-nested-row", "tool", "", {
+    toolName: "Task",
+    toolCallId: "call-nested",
+    toolStatus: "success",
+    parentToolCallId: "call-1",
+    agentName: "explorer",
+    toolArgs: { agent: "inspector", description: "Inspect cache deeply", task: "Inspect the cache deeply" },
+    toolResult: {
+      details: {
+        delegationId: "d-nested",
+        agent: "inspector",
+        status: "completed",
+        startedAt: Date.parse("2026-10-13T00:01:00.000Z"),
+        modelId: "test-model",
+        thinkingLevel: "high",
+        toolCalls: 1,
+        turns: 1,
+        contextTokens: 900,
+      },
+    },
+  });
+}
+
+function steerTabRow({ id, callId, delegationId, failed = false }) {
+  const details = failed
+    ? { delegationId, messageId: `msg-${callId}`, status: "queued", error: "delegation ended", errorCode: "E_GONE" }
+    : { delegationId, messageId: `msg-${callId}`, status: "queued", delivery: "next_turn", source: "model" };
+  return message(id, "tool", "", {
+    toolName: "TaskSteer",
+    toolCallId: callId,
+    toolStatus: failed ? "error" : "success",
+    parentToolCallId: "call-1",
+    agentName: "explorer",
+    toolArgs: { delegationId, message: STEER_GUIDANCE },
+    toolResult: { content: [{ type: "text", text: JSON.stringify(details) }], details },
+  });
+}
+
+function steerTabHeader(html) {
+  const headers = [...html.matchAll(/<button class="tool-row-header"[\s\S]*?<\/button>/g)].map((m) => m[0]);
+  const head = headers.find((h) => h.includes("Task steer"));
+  assert.ok(head, "the delegate tab renders a Task steer header");
+  return head;
+}
+
+function seedSteerTab(store, steer) {
+  seed(store, {
+    mainMessages: [],
+    entries: [
+      delegateEntry({
+        messages: [childAnswer("a-10", "call-1", "The cache misses were a stale key."), steer],
+        context: [taskRecord(), nestedTaskRecord()],
+      }),
+    ],
+  });
+}
+
+test("nested steer headers: a delivered steer in the delegate tab names its nested target", async () => {
+  const { vite, render, useAppStore } = await setup();
+  try {
+    seedSteerTab(useAppStore, steerTabRow({ id: "steer-1", callId: "call-steer-1", delegationId: "d-nested" }));
+    const head = steerTabHeader(render());
+    assert.match(head, /<span class="tool-row-summary[^"]*"[^>]*>inspector<\/span>/, "the head names the target's recorded agent");
+    assert.match(head, /<span class="tool-row-agent is-delivered"[^>]*>Inspect cache deeply<\/span>/, "the head tiles the nested target task");
+    assert.match(head, /Sent/, "a delivered steer states Sent");
+    assert.ok(!head.includes(STEER_GUIDANCE), "the guidance prose is not the head summary");
+    assert.ok(!head.includes("d-nested"), "the routing id never reaches the head");
+  } finally {
+    await vite.close();
+  }
+});
+
+test("nested steer headers: a failed steer keeps its target tile and Failed state", async () => {
+  const { vite, render, useAppStore } = await setup();
+  try {
+    seedSteerTab(useAppStore, steerTabRow({ id: "steer-fail", callId: "call-steer-fail", delegationId: "d-nested", failed: true }));
+    const head = steerTabHeader(render());
+    assert.match(head, /<span class="tool-row-agent is-delivered"[^>]*>Inspect cache deeply<\/span>/, "the failed head still tiles the target");
+    assert.match(head, /Failed/, "the failed steer reads Failed, never masked as sent");
+    assert.ok(!head.includes(STEER_GUIDANCE), "the guidance prose is not the head summary");
+    assert.ok(!head.includes("d-nested"), "the routing id never reaches the head");
+  } finally {
+    await vite.close();
+  }
+});
+
+test("nested steer headers: an unknown target keeps the guidance fallback, never the id", async () => {
+  const { vite, render, useAppStore } = await setup();
+  try {
+    seedSteerTab(useAppStore, steerTabRow({ id: "steer-stray", callId: "call-steer-stray", delegationId: "d-missing" }));
+    const head = steerTabHeader(render());
+    assert.doesNotMatch(head, /tool-row-lifecycle/, "no title tile without a resolved target");
+    assert.ok(head.includes(STEER_GUIDANCE), "the guidance stays the fallback summary");
+    assert.ok(!head.includes("d-missing"), "the routing id never reaches the head");
+  } finally {
+    await vite.close();
+  }
+});

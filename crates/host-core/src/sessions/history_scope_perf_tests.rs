@@ -45,10 +45,8 @@ const TASK_CALL: &str = "perf-call-1";
 const TASK_DELEGATION: &str = "perf-delegation-1";
 const TASK_MSG: &str = "perf-task-1-msg";
 
-fn perf_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-scope-perf-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn perf_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn ts(index: usize) -> String {
@@ -138,7 +136,7 @@ fn tool_child_record(index: usize, physical: usize) -> MessageRecord {
 
 /// Seed the synthetic transcript directly (no per-row fsync / index churn).
 /// Returns the database, the session id and the transcript file length.
-fn seeded_perf_session() -> (Database, String, u64) {
+fn seeded_perf_session() -> (crate::db::test_support::TestDb, String, u64) {
     let db = perf_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     let child_body = "c".repeat(CHILD_TEXT);

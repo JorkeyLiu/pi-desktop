@@ -130,6 +130,22 @@ pub struct CompactionRecord {
     /// whose anchor row is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_position: Option<CanonicalPosition>,
+    /// The logical (projection) boundary of a busy rebuild whose physical
+    /// filing row (`through_message_id`) is the later drain capture tail:
+    /// the frozen cut the projection actually ended at, and the row the
+    /// divider belongs after. Carried only when distinct from the filing
+    /// row; absent means the physical boundary is the placement anchor.
+    /// Coordinates below are host-derived from this id at append/read,
+    /// never trusted from the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_through_message_id: Option<String>,
+    /// Host-stamped effective canonical coordinate of the logical row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_through_coord: Option<i64>,
+    /// Structured position of the logical row, projected at read from
+    /// `logical_through_message_id`; absent when that row is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_through_position: Option<CanonicalPosition>,
     pub tokens_before: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
@@ -1971,6 +1987,9 @@ mod tests {
             through_message_id: "m2".into(),
             through_coord: None,
             through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
             tokens_before: 42_000,
             usage: Some(json!({ "input": 100, "output": 20 })),
             retained_tail: Some(json!([{ "role": "user", "content": "again", "timestamp": 1 }])),

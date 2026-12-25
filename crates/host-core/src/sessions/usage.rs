@@ -253,22 +253,18 @@ mod tests {
 
     #[test]
     fn usage_ledger_survives_restart_and_rejects_wrong_turn_owner() {
-        let dir = std::env::temp_dir().join(format!("pi-usage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("test.sqlite");
-        let db = Database::open(&path).unwrap();
+        let mut db = crate::db::test_support::TestDb::new();
         let session = super::super::create_session(&db, None, None, None, None, None).unwrap();
         let turn = super::super::begin_turn(&db, &session.id, None, None).unwrap();
         let child = operation("child", true);
         assert!(!record_usage(&db, "other-session", &turn, &child).unwrap());
         assert!(record_usage(&db, &session.id, &turn, &child).unwrap());
-        drop(db);
-        let db = Database::open(&path).unwrap();
-        assert!(record_usage(&db, &session.id, &turn, &child).unwrap());
+        let db = db.reopen();
+        assert!(record_usage(db, &session.id, &turn, &child).unwrap());
         let parent = merge_usage(Some(&child), &operation("parent", true));
-        super::super::end_turn(&db, &turn, "completed", None, Some(&parent), false).unwrap();
-        super::super::end_turn(&db, &turn, "completed", None, Some(&parent), false).unwrap();
-        assert!(record_usage(&db, &session.id, &turn, &child).unwrap());
+        super::super::end_turn(db, &turn, "completed", None, Some(&parent), false).unwrap();
+        super::super::end_turn(db, &turn, "completed", None, Some(&parent), false).unwrap();
+        assert!(record_usage(db, &session.id, &turn, &child).unwrap());
         let stored: String = db
             .conn()
             .query_row(
@@ -281,7 +277,5 @@ mod tests {
         assert_eq!(stored["totalTokens"], 30);
         assert_eq!(stored["cost"]["total"], 0.3);
         assert_eq!(stored["operations"].as_array().unwrap().len(), 2);
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

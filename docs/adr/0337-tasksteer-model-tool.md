@@ -128,3 +128,14 @@ was removed:
   resume/continue of a settled one, and no composer/input in the
   transcript tab. Those remain model-owned through `TaskSteer`,
   `Task(resume)`, and `TaskStop`, and parent abort still cascades.
+
+Clarification — target-instance `TaskWait` interruption: a successful
+`TaskSteer` enqueue is immediate steering into the addressed child
+instance. If that instance is currently inside `TaskWait`, its wait
+returns `interrupted` (`03-runtime/02-agent-runtime.md` §4.0) so the
+child can act on the guidance; the child's already-started ordinary
+tool batch still finishes (the decision above is unchanged), the
+delegates the child waits on are not cancelled, and the interruption
+consumes no child report. The same target-instance rule applies to a
+panel `agentSteerSubagent` enqueue (ADR 0353); ancestors are not woken
+unsolicited.

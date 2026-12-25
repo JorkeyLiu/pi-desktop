@@ -63,6 +63,14 @@ const { createSessionCoordination } = await import("../apps/desktop/electron/mai
 const { PersistenceOutbox } = await import("../apps/desktop/electron/main/persistence-outbox.ts");
 const { createEventPersistence } = await import("../apps/desktop/electron/main/runtime/event-persistence.ts");
 const { InflightCheckpointer } = await import("../packages/host-runtime/src/inflight-checkpoint.ts");
+// Renderer transcript libs (real source through the same ts hooks): F17
+// replays the captured live envelopes through the production live-merge and
+// projection functions instead of trusting the Host overlay alone.
+const { projectMessageEnd: f17ProjectMessageEnd, tagProjectedMessageAnnouncement: f17Tag,
+  upsertLiveSessionMessage: f17Upsert, beginLiveToolExecution: f17Begin,
+  completeLiveToolMessage: f17Complete, mergeLiveSessionMessages: f17Merge } =
+  await import("../apps/desktop/src/lib/session-transcript.ts");
+const { getTranscriptProjection: f17Projection } = await import("../apps/desktop/src/lib/transcript-projection.ts");
 
 const root = mkdtempSync(join(tmpdir(), "pi-nested-fullstack-"));
 const dataDir = join(root, "data");
@@ -357,7 +365,7 @@ try {
       return { providerId: "fixture", modelId: "parent", projectPath, ...(workspaceRoot ? { workspaceRoot } : {}),
         sidecarParams: { sessionId: id, ...(sessionPermissionScope ? { sessionPermissionScope } : {}), ...(workspaceRoot ? { workspaceRoot } : {}), provider: providerFor("parent"), projectPath, thinkingLevel: "off",
           commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
-          subagentProviders: { "fixture/nexus": providerFor("nexus"), "fixture/worker": providerFor("worker"), "fixture/lead": providerFor("lead"),
+          subagentProviders: { "fixture/nexus": providerFor("nexus"), "fixture/worker": providerFor("worker"), "fixture/inspector": providerFor("inspector"), "fixture/lead": providerFor("lead"),
             "fixture/l1": providerFor("l1"), "fixture/l2": providerFor("l2"), "fixture/l3": providerFor("l3"), "fixture/l4": providerFor("l4") },
           ...runtimeAgentFields(catalog) } };
     },
@@ -431,6 +439,440 @@ try {
       synthSeen && !preliminaryReported && synthDeliveryIds.size === 1, `synthSeen=${synthSeen} preliminaryReported=${preliminaryReported} synthDeliveryIds=${[...synthDeliveryIds].join(",")}`);
     check("F1", "leaf Write crossed real host boundary to project filesystem",
       existsSync(join(projectPath, "leaf-f1.txt")), `exists=${existsSync(join(projectPath, "leaf-f1.txt"))}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  // ---------- F17: nested Task row keeps its direct owner (live vs persisted) ----------
+  // Regression: root -> Nexus -> Inspector. The settlement/refresh
+  // `message_end(tool)` for the nested Task row (and its persisted copy)
+  // must retain the direct owner (Nexus's Task call). On the unfixed build
+  // the refresh row arrives parentless, the live merge replaces the
+  // attributed running row with it, and the Inspector Task leaks to the
+  // top level next to the root Task. Assertions stay separate for live
+  // replay, persisted Host rows, the durable/live merge, and a real Host
+  // restart -- never the Host overlay alone.
+  if (only("F17")) {
+    const inspectorDef = { id: "inspector", name: "Inspector", description: "Inspects as the nested leaf", tools: ["Write", "Read"],
+      prompt: "Inspect and report.", scope: "global", model: { providerId: "fixture", modelId: "inspector" } };
+    launchCatalog = fixtureAgentCatalog([nexusDef, inspectorDef], { nexus: "default", inspector: "nexus" });
+    let parentStage17 = 0; let nexusStage17 = 0;
+    script = (record) => {
+      if (record.model === "inspector") return { text: "INSPECTOR-REPORT-F17" };
+      if (record.model === "nexus") {
+        if (nexusStage17 === 0) { nexusStage17 = 1; return { calls: [{ id: "f17-ntask", name: "Task", args: { agent: "inspector", task: "inspect F17" } }] }; }
+        if (nexusStage17 === 1 && toolResults(record, "Task")) { nexusStage17 = 2; return { calls: [{ id: "f17-nwait", name: "TaskWait", args: {} }] }; }
+        return { text: "synthesis NEXUS-SYNTH-F17" };
+      }
+      if (parentStage17 === 0) { parentStage17 = 1; return { calls: [{ id: "f17-ptask", name: "Task", args: { agent: "nexus", task: "coordinate F17" } }] }; }
+      if (parentStage17 === 1 && toolResults(record, "Task")) { parentStage17 = 2; return { calls: [{ id: "f17-pwait", name: "TaskWait", args: {} }] }; }
+      return { text: "final F17" };
+    };
+    const sessionId17 = (await host.call("session.create", { title: "F17 nested owner", mode: "agent", projectPath })).session.id;
+    await host.call("session.configure", { id: sessionId17, mode: "agent", permissionMode: "auto" });
+    await invoke(IPC.invoke.agentPrompt, [{ sessionId: sessionId17, content: "Coordinate F17 nested inspection." }]);
+    await until(() => !activeTurns.has(sessionId17), "F17 turn did not settle", 45_000);
+    await eventWork;
+    await flushEventPersistence();
+    await persistenceOutbox.flush(() => host);
+    await eventWork;
+
+    // Execution-identity chain (main unchanged; model wire ids stay
+    // original): derive both Task execution ids from their tool_start
+    // envelopes by params+lineage, never from model-visible ids. Every
+    // Task start in this session is enumerated, so a nested start that
+    // lands top-level or under another parent fails here instead of
+    // hiding behind a correct-parent filter.
+    const f17Starts17 = events.filter((e) => e.sessionId === sessionId17 && e.event?.type === "tool_start" && e.event?.toolName === "Task");
+    const f17RootStarts17 = f17Starts17.filter((e) => e.event.args?.agent === "nexus" && e.event.args?.task === "coordinate F17");
+    const rootExec17 = f17RootStarts17.length === 1 ? f17RootStarts17[0].event.toolCallId : null;
+    const f17NestedStarts17 = f17Starts17.filter((e) => e.event.args?.agent === "inspector" && e.event.args?.task === "inspect F17");
+    const nestedExec17 = f17NestedStarts17.length === 1 ? f17NestedStarts17[0].event.toolCallId : null;
+    const f17ChainOk17 = Boolean(rootExec17 && nestedExec17) && rootExec17 !== nestedExec17
+      && f17Starts17.length === 2 && f17RootStarts17.length === 1
+      && f17RootStarts17[0].parentToolCallId == null && !f17RootStarts17[0].agentName
+      && f17NestedStarts17.length === 1 && f17NestedStarts17[0].parentToolCallId === rootExec17
+      && f17NestedStarts17[0].agentName === "Nexus";
+
+    // Live state: replay this session's real envelopes through the
+    // production renderer merge/projection entry points (events-slice order).
+    const liveRows17 = (() => {
+      let rows = []; const starts = new Map();
+      for (const envelope of events.filter((e) => e.sessionId === sessionId17)) {
+        const event = envelope.event; if (!event?.type) continue;
+        if (event.type === "message_start") {
+          rows = f17Upsert(rows, f17Tag(event.message, envelope));
+        } else if (event.type === "message_end") {
+          rows = f17ProjectMessageEnd(rows, { ...event, message: f17Tag(event.message, envelope) });
+        } else if (event.type === "tool_start") {
+          starts.set(event.toolCallId, { createdAt: new Date(envelope.ts).toISOString(), toolName: event.toolName, args: event.args,
+            ...(envelope.parentToolCallId ? { parentToolCallId: envelope.parentToolCallId } : {}),
+            ...(envelope.agentName ? { agentName: envelope.agentName } : {}) });
+          rows = f17Begin(rows, { id: event.toolCallId, role: "tool", content: "", createdAt: new Date(envelope.ts).toISOString(),
+            toolCallId: event.toolCallId, toolName: event.toolName, toolArgs: event.args, toolStatus: "running", status: "streaming",
+            ...(envelope.parentToolCallId ? { parentToolCallId: envelope.parentToolCallId } : {}),
+            ...(envelope.agentName ? { agentName: envelope.agentName } : {}) });
+        } else if (event.type === "tool_end") {
+          const started = starts.get(event.toolCallId); starts.delete(event.toolCallId);
+          rows = f17Complete(rows, { id: event.toolCallId, role: "tool",
+            content: typeof event.result === "string" ? event.result : JSON.stringify(event.result, null, 2),
+            createdAt: started?.createdAt ?? new Date(envelope.ts).toISOString(), toolCallId: event.toolCallId,
+            ...(started?.toolName ? { toolName: started.toolName } : {}), ...(started ? { toolArgs: started.args } : {}),
+            ...(started?.parentToolCallId ? { parentToolCallId: started.parentToolCallId } : {}),
+            ...(started?.agentName ? { agentName: started.agentName } : {}),
+            toolCompletedAt: new Date(envelope.ts).toISOString(), toolStatus: event.isError ? "error" : "success",
+            toolResult: event.result, status: "complete", isError: event.isError });
+        }
+      }
+      return rows;
+    })();
+
+    const f17CallIdOf = (m) => m.toolCallId ?? m.id;
+    const f17Topology = (rows) => {
+      // Row-level enumeration first: EVERY Task tool row, whatever its
+      // parent — a nested row leaked top-level or to another owner
+      // inflates taskRows/topTasks here instead of being filtered away.
+      const taskRows = (rows ?? []).filter((m) => m.role === "tool" && m.toolName === "Task");
+      const topTasks = []; const nested = []; let rootDelegateChildren = [];
+      for (const entry of f17Projection(rows).entries) {
+        if (entry.kind !== "assistant-turn") continue;
+        for (const part of entry.parts) {
+          if (part.kind !== "activity") continue;
+          for (const item of part.items) {
+            if (item.kind !== "tool" || item.message.toolName !== "Task") continue;
+            const call = f17CallIdOf(item.message);
+            if (!item.message.parentToolCallId) topTasks.push(call);
+            if (call === rootExec17) {
+              rootDelegateChildren = (item.delegate?.items ?? []).map((c) => c.message);
+              for (const child of rootDelegateChildren) {
+                if (f17CallIdOf(child) === nestedExec17) nested.push(child);
+              }
+            }
+          }
+        }
+      }
+      const nestedRows = taskRows.filter((m) => f17CallIdOf(m) !== rootExec17);
+      return { taskRows, topTasks, nested, nestedRows, rootDelegateChildren };
+    };
+    const f17TopologyOk = (topo) => {
+      const n = topo.nestedRows[0];
+      return f17ChainOk17 && topo.taskRows.length === 2
+        && topo.topTasks.length === 1 && topo.topTasks[0] === rootExec17
+        && topo.nestedRows.length === 1 && topo.nested.length === 1
+        && f17CallIdOf(topo.nested[0]) === nestedExec17 && f17CallIdOf(n) === nestedExec17
+        && n.parentToolCallId === rootExec17 && n.toolArgs?.agent === "inspector" && n.toolArgs?.task === "inspect F17"
+        && Boolean(n?.createdAt) && Boolean(n?.toolCompletedAt) && Date.parse(n.toolCompletedAt) >= Date.parse(n.createdAt);
+    };
+    const f17Detail = (topo) => `top=${topo.topTasks.join(",")} nested=${topo.nestedRows.map((m) => `${m.id}:parent=${m.parentToolCallId ?? "-"}:${m.toolArgs?.task ?? "-"}:${m.createdAt ?? "-"}->${m.toolCompletedAt ?? "-"} delegChildren=${topo.rootDelegateChildren.map(f17CallIdOf).join(",")}`).join(",")}`;
+
+    const refresh17 = events.filter((e) => e.sessionId === sessionId17 && e.event?.type === "message_end"
+      && e.event.message?.role === "tool" && e.event.message?.toolName === "Task");
+    const refreshNested17 = refresh17.filter((e) => e.event.message.toolArgs?.task === "inspect F17" || f17CallIdOf(e.event.message) === nestedExec17);
+    const refreshRoot17 = refresh17.filter((e) => e.event.message.toolArgs?.task === "coordinate F17");
+    const refreshOwner17 = refreshNested17.length > 0
+      && refreshNested17.every((e) => f17CallIdOf(e.event.message) === nestedExec17
+        && (e.event.message.parentToolCallId ?? e.parentToolCallId) === rootExec17
+        && e.event.message.toolArgs?.agent === "inspector");
+    const refreshRootOk17 = refreshRoot17.length > 0
+      && refreshRoot17.every((e) => f17CallIdOf(e.event.message) === rootExec17 && !e.event.message.parentToolCallId && !e.parentToolCallId);
+    const refreshPartition17 = refresh17.length === refreshNested17.length + refreshRoot17.length;
+    const liveTopo17 = f17Topology(liveRows17);
+    check("F17", "live: nested settlement refresh retains direct owner; only the root Task is top-level and the single nested row carries start/end",
+      refreshOwner17 && refreshRootOk17 && refreshPartition17 && f17TopologyOk(liveTopo17),
+      `refresh=${refresh17.length} nested=${refreshNested17.length}:${refreshNested17.map((e) => e.event.message.parentToolCallId ?? e.parentToolCallId ?? "-").join(",")} root=${refreshRoot17.length} rootExec=${rootExec17} nestedExec=${nestedExec17} ${f17Detail(liveTopo17)}`);
+
+    const persisted17 = ((await host.call("session.get", { id: sessionId17 }))?.session?.messages ?? []);
+    const persistedNested17 = persisted17.filter((m) => m.role === "tool" && m.toolName === "Task" && f17CallIdOf(m) === nestedExec17);
+    const persistedTopo17 = f17Topology(persisted17);
+    // `session.get` is the Host API view (post-overlay merge), kept distinct
+    // from the raw transcript file asserted just below. The delegation
+    // summary's own startedAt/completedAt are a second clock pair, distinct
+    // from the tool row's createdAt/toolCompletedAt (they can differ by
+    // milliseconds); both pairs must be present and ordered.
+    const details17 = persistedNested17[0]?.toolResult?.details ?? {};
+    check("F17", "persisted (session.get): exactly one nested Task row with direct owner, tool start/end, and delegation startedAt/completedAt; projection shows only the root Task on top",
+      persistedNested17.length === 1 && persistedNested17[0].parentToolCallId === rootExec17
+        && persistedNested17[0].toolArgs?.agent === "inspector" && persistedNested17[0].toolArgs?.task === "inspect F17"
+        && Boolean(persistedNested17[0].createdAt) && Boolean(persistedNested17[0].toolCompletedAt)
+        && Date.parse(persistedNested17[0].toolCompletedAt) >= Date.parse(persistedNested17[0].createdAt)
+        && Number.isFinite(details17.startedAt) && Number.isFinite(details17.completedAt)
+        && details17.completedAt >= details17.startedAt
+        && f17TopologyOk(persistedTopo17),
+      `rows=${persistedNested17.map((m) => `${m.id}:parent=${m.parentToolCallId ?? "-"}:${m.createdAt ?? "-"}->${m.toolCompletedAt ?? "-"} details=${details17.startedAt ?? "-"}->${details17.completedAt ?? "-"}`).join(",")} ${f17Detail(persistedTopo17)}`);
+    // Raw storage: the transcript file line itself must carry the direct
+    // owner in meta (not merely in the merged session.get view).
+    const rawLines17 = readFileSync(join(dataDir, "sessions", `${sessionId17}.jsonl`), "utf8").split("\n").filter(Boolean)
+      .map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const rawTask17 = rawLines17.filter((m) => (m.toolName ?? m.message?.toolName) === "Task");
+    const rawNested17 = rawTask17.filter((m) => m.id === nestedExec17 || (m.toolArgs?.task ?? m.message?.toolArgs?.track) === "inspect F17");
+    check("F17", "raw transcript file: stored nested Task line meta carries the direct owner (pre-overlay)",
+      f17ChainOk17 && rawNested17.length >= 1
+        && rawNested17.every((m) => m.id === nestedExec17 && m.meta?.parentToolCallId === rootExec17)
+        && rawTask17.every((m) => m.id === rootExec17 || m.id === nestedExec17),
+      `rawTask=${rawTask17.map((m) => m.id).join(",")} rawMeta=${JSON.stringify(rawNested17.map((m) => m.meta ?? null))}`);
+
+    const mergedTopo17 = f17Topology(f17Merge(persisted17, liveRows17));
+    // Real Host restart: persisted rows reloaded from SQLite must project identically.
+    await stopSidecar();
+    await host.dispose();
+    host = createHostProcess();
+    runtimeState.host = host;
+    await host.handshake();
+    await startSidecar();
+    const persistedAfterRestart17 = ((await host.call("session.get", { id: sessionId17 }))?.session?.messages ?? []);
+    const restartTopo17 = f17Topology(persistedAfterRestart17);
+    check("F17", "merged live+durable and post-restart reload both keep only the root Task on top with the single timed nested row",
+      f17TopologyOk(mergedTopo17) && f17TopologyOk(restartTopo17),
+      `merged ${f17Detail(mergedTopo17)} | restarted ${f17Detail(restartTopo17)}`);
+    // Recovery round through the formal path: a fresh prompt on the
+    // restarted Host/sidecar rebuilds the root model request from
+    // persisted history. The nested Task call/result and the leaf's
+    // private report belong to Nexus's context, never the root's; the
+    // legitimate superior report (Nexus synthesis via the root TaskWait
+    // result) must survive.
+    const requestsBeforeRound2_17 = requests.length;
+    await invoke(IPC.invoke.agentPrompt, [{ sessionId: sessionId17, content: "Round2 after restart: confirm state." }]);
+    await until(() => !activeTurns.has(sessionId17), "F17 recovery turn did not settle", 45_000);
+    await eventWork;
+    const round2Reqs17 = requests.slice(requestsBeforeRound2_17).filter((r) => r.model === "parent");
+    const round2HasNested17 = round2Reqs17.some((r) => (r.messages ?? []).some((m) =>
+      (m.tool_calls ?? []).some((c) => c.id === "f17-ntask" || c.id === nestedExec17)
+      || (m.role === "tool" && (m.tool_call_id === "f17-ntask" || m.tool_call_id === nestedExec17))));
+    const round2HasLeafText17 = round2Reqs17.some((r) => r.raw.includes("INSPECTOR-REPORT-F17"));
+    const round2HasSynth17 = round2Reqs17.some((r) => r.raw.includes("NEXUS-SYNTH-F17"));
+    check("F17", "post-restart recovery: root model request excludes nested Task call/result and leaf private text, retains Nexus synthesis",
+      round2Reqs17.length >= 1 && !round2HasNested17 && !round2HasLeafText17 && round2HasSynth17,
+      `round2ParentReqs=${round2Reqs17.length} nested=${round2HasNested17} leafText=${round2HasLeafText17} synth=${round2HasSynth17}`);
+    requests.length = 0; events.length = 0;
+  }
+
+  // Root dispatches two nexus instances in parallel (distinct root Task ids,
+  // cf. F15). Each nexus issues its nested Task with the SAME model-visible
+  // id, and each inspector issues its ordinary Host Write with the SAME
+  // model-visible id (different paths/contents). Cross-run reuse is legal;
+  // reuse inside one agent is never introduced. Per branch the harness
+  // verifies: root/nested task params, nested direct parent, delegation ids,
+  // the branch's own successful Write (proxied result, live event, persisted
+  // row), the Task started receipt (delegationId) vs the TaskWait inspector
+  // report under their original ids — and that no nested id/inspector text
+  // reaches any root request while both syntheses survive restart. RED on
+  // the pre-fix dist (see the scenario doc evidence note).
+  if (only("F18")) {
+    const inspectorDef18 = { id: "inspector", name: "Inspector", description: "Inspects as the nested leaf", tools: ["Write", "Read"],
+      prompt: "Inspect and report.", scope: "global", model: { providerId: "fixture", modelId: "inspector" } };
+    launchCatalog = fixtureAgentCatalog([nexusDef, inspectorDef18], { nexus: "default", inspector: "nexus" });
+    proxiedCalls.length = 0; requests.length = 0; events.length = 0;
+    const gate18 = gate();
+    const nexusStage18 = { A: 0, B: 0 };
+    let parentStage18 = 0;
+    const branchOf18 = (text) => (String(text ?? "").includes("-A-") ? "A" : String(text ?? "").includes("-B-") ? "B" : "?");
+    script = async (record) => {
+      if (record.model === "inspector") {
+        const branch = branchOf18(record.raw.includes("inspect-A-F18") ? "inspect-A-F18" : record.raw.includes("inspect-B-F18") ? "inspect-B-F18" : "");
+        if (!toolResults(record, "Write")) {
+          await gate18.promise;
+          return { calls: [{ id: "f18-write", name: "Write", args: { path: `f18-${branch.toLowerCase()}.txt`, content: `from-${branch}-F18\n` } }] };
+        }
+        return { text: `INSPECTOR-${branch}-F18 done` };
+      }
+      if (record.model === "nexus") {
+        const branch = branchOf18(record.raw.includes("coordinate-A-F18") ? "coordinate-A-F18" : "coordinate-B-F18");
+        const stage = nexusStage18[branch];
+        if (stage === 0) { nexusStage18[branch] = 1; return { calls: [{ id: "f18-ntask", name: "Task", args: { agent: "inspector", task: `inspect-${branch}-F18` } }] }; }
+        if (stage === 1 && toolResults(record, "Task")) { nexusStage18[branch] = 2; return { calls: [{ id: "f18-nwait", name: "TaskWait", args: {} }] }; }
+        if (stage === 2 && toolResults(record, "TaskWait")) return { text: `SYNTH-${branch}-F18` };
+        return { text: `PRELIM-${branch}-F18` };
+      }
+      if (parentStage18 === 0) { parentStage18 = 1; return { calls: [
+        { id: "f18-ptask-a", name: "Task", args: { agent: "nexus", task: "coordinate-A-F18" } },
+        { id: "f18-ptask-b", name: "Task", args: { agent: "nexus", task: "coordinate-B-F18" } }] }; }
+      if (parentStage18 === 1 && toolResults(record, "Task")) { parentStage18 = 2; return { calls: [{ id: "f18-pwait", name: "TaskWait", args: {} }] }; }
+      return { text: "final F18" };
+    };
+    const sessionId18 = (await host.call("session.create", { title: "F18 cross-run same ids", mode: "agent", projectPath })).session.id;
+    await host.call("session.configure", { id: sessionId18, mode: "agent", permissionMode: "auto" });
+    const prompt18 = invoke(IPC.invoke.agentPrompt, [{ sessionId: sessionId18, content: "Run both F18 branches in parallel." }]).catch(() => {});
+    const bothInspectors18 = await (async () => {
+      const deadline = Date.now() + 45_000;
+      while (Date.now() < deadline) {
+        if (requests.filter((r) => r.model === "inspector").length >= 2) return true;
+        await delay(120);
+      }
+      return false;
+    })();
+    gate18.release();
+    await prompt18;
+    await until(() => !activeTurns.has(sessionId18), "F18 turn did not settle", 45_000).catch(() => {});
+    await eventWork;
+    await flushEventPersistence();
+    await persistenceOutbox.flush(() => host);
+    await eventWork;
+
+    const f18CallId = (m) => m.toolCallId ?? m.id;
+    const f18DelegationId = (m) => m.toolResult?.details?.delegationId ?? m.details?.delegationId;
+    const f18TaskText = (m) => m.toolArgs?.task ?? "";
+    // One branch predicate reused for live-persisted and post-restart rows:
+    // root task param, nested task param + direct parent (root internal id),
+    // distinct delegation ids, and the branch's own successful Write row
+    // (parent = nested internal id, exact path/content, no error, tag/path
+    // success payload — never mere non-emptiness).
+    const f18Err = (x) => x?.errorCode ?? x?.error_code ?? x?.result?.errorCode ?? x?.result?.error_code ?? x?.toolResult?.errorCode;
+    const f18WriteSuccess = (value, branch) => {
+      const t = typeof value === "string" ? value : JSON.stringify(value ?? "");
+      return /"tag"\s*:\s*"[0-9A-Fa-f]{4}"/.test(t) && t.includes(`f18-${branch.toLowerCase()}.txt`) && !t.includes("\"error\"");
+    };
+    const f18Branches = (rows) => {
+      const tasks = (rows ?? []).filter((m) => m.role === "tool" && m.toolName === "Task");
+      const roots = tasks.filter((m) => !m.parentToolCallId);
+      const nested = tasks.filter((m) => m.parentToolCallId);
+      const by = {};
+      for (const b of ["A", "B"]) {
+        const root = roots.find((m) => f18TaskText(m) === `coordinate-${b}-F18`);
+        const nestedRow = nested.find((m) => root && m.parentToolCallId === f18CallId(root) && f18TaskText(m) === `inspect-${b}-F18`);
+        const writes = (rows ?? []).filter((m) => m.role === "tool" && m.toolName === "Write"
+          && nestedRow && m.parentToolCallId === f18CallId(nestedRow)
+          && String(m.toolArgs?.path ?? "").endsWith(`f18-${b.toLowerCase()}.txt`)
+          && m.toolArgs?.content === `from-${b}-F18\n` && m.isError !== true && m.toolStatus !== "error"
+          && !f18Err(m) && f18WriteSuccess(m.toolResult ?? m.content, b));
+        by[b] = { root, nestedRow, writes };
+      }
+      return { tasks, roots, nested, by, rootInternal: roots.map(f18CallId), nestedInternal: nested.map(f18CallId),
+        rootDelegations: roots.map(f18DelegationId), nestedDelegations: nested.map(f18DelegationId) };
+    };
+    const f18BranchesOk = (topo) => topo.roots.length === 2 && topo.nested.length === 2
+      && new Set(topo.rootInternal).size === 2 && new Set(topo.nestedInternal).size === 2
+      && topo.rootDelegations.every(Boolean) && new Set(topo.rootDelegations).size === 2
+      && topo.nestedDelegations.every(Boolean) && new Set(topo.nestedDelegations).size === 2
+      && topo.rootDelegations.every((d) => !topo.nestedDelegations.includes(d))
+      && ["A", "B"].every((b) => topo.by[b].root && topo.by[b].nestedRow && topo.by[b].writes.length === 1);
+    const f18Detail = (topo) => ["A", "B"].map((b) => { const x = topo.by[b];
+      return `${b}:root=${f18CallId(x.root ?? {})}:${f18TaskText(x.root ?? {})}:${f18DelegationId(x.root ?? {}) ?? "-"} nested=${f18CallId(x.nestedRow ?? {})}:parent=${x.nestedRow?.parentToolCallId ?? "-"}:${f18TaskText(x.nestedRow ?? {})}:${f18DelegationId(x.nestedRow ?? {}) ?? "-"} writes=${x.writes.map((w) => `${f18CallId(w)}:parent=${w.parentToolCallId}`).join(",")}`; }).join(" | ");
+    // Root Task rows keep their original execution id (f18-ptask-a/b) and
+    // never carry providerToolCallId; only subagent rows (nested Task, Write)
+    // mint a new execution id and retain the provider id top-level. Rows
+    // inspected here are settled/completion snapshots, so this also proves
+    // the initial fields survive settlement. All six execution ids distinct.
+    const f18ProviderOk = (topo) => ["A", "B"].every((b) => {
+      const x = topo.by[b]; const w = x.writes?.[0];
+      return Boolean(w) && f18CallId(x.root) === `f18-ptask-${b.toLowerCase()}`
+        && x.root?.providerToolCallId === undefined
+        && x.nestedRow?.providerToolCallId === "f18-ntask" && w.providerToolCallId === "f18-write"
+        && f18CallId(x.nestedRow) !== x.nestedRow.providerToolCallId
+        && f18CallId(w) !== w.providerToolCallId;
+    }) && new Set(["A", "B"].flatMap((b) => [f18CallId(topo.by[b].root ?? {}), f18CallId(topo.by[b].nestedRow ?? {}), f18CallId(topo.by[b].writes?.[0] ?? {})])).size === 6;
+
+    // Tool effect + proxied arguments (real Host boundary): success is the
+    // Host result itself (ok, no errorCode, tag/path payload), not a call.
+    const writes18 = proxiedCalls.filter((c) => c.method === "tools.execute" && c.params?.toolName === "Write");
+    const writeOk18 = (branch) => writes18.filter((c) => String(c.params?.args?.path ?? "").endsWith(`f18-${branch.toLowerCase()}.txt`)
+      && c.params?.args?.content === `from-${branch}-F18\n`)
+      .some((c) => c.result?.ok === true && !f18Err(c.result) && f18WriteSuccess(c.result?.content ?? c.result, branch));
+    const file18 = (branch) => {
+      const p = join(projectPath, `f18-${branch.toLowerCase()}.txt`);
+      return existsSync(p) ? readFileSync(p, "utf8") : null;
+    };
+    check("F18", "both inspector Writes proxied-ok (no errorCode) and land with exact per-branch contents",
+      bothInspectors18 && writes18.length === 2 && writeOk18("A") && writeOk18("B")
+        && file18("A") === "from-A-F18\n" && file18("B") === "from-B-F18\n",
+      `bothGated=${bothInspectors18} proxiedWrites=${writes18.map((c) => `${c.params?.args?.path}:ok=${c.result?.ok}:err=${f18Err(c.result) ?? "-"}:${JSON.stringify(c.params?.args?.content)}`).join(",")} files=${JSON.stringify([file18("A"), file18("B")])}`);
+
+    const persisted18 = ((await host.call("session.get", { id: sessionId18 }))?.session?.messages ?? []);
+    const topo18 = f18Branches(persisted18);
+    const liveNestedEnds18 = new Set(events.filter((e) => e.sessionId === sessionId18 && e.event?.type === "tool_end"
+      && topo18.nestedInternal.includes(e.event.toolCallId)).map((e) => e.event.toolCallId));
+    const liveWriteOk18 = ["A", "B"].every((b) => { const n = topo18.by[b].nestedRow;
+      return n && events.some((e) => e.sessionId === sessionId18 && e.event?.type === "tool_end"
+        && e.parentToolCallId === f18CallId(n) && e.event.isError !== true && f18WriteSuccess(e.event.result, b)); });
+    check("F18", "live+persisted per branch: root/nested task params, nested direct parent=root internal id, distinct delegation ids, own successful Write row (parent=nested internal id)",
+      f18BranchesOk(topo18) && liveNestedEnds18.size === 2 && liveWriteOk18,
+      `liveNestedEnds=${[...liveNestedEnds18].join(",")} liveWriteOk=${liveWriteOk18} ${f18Detail(topo18)}`);
+
+    // Real Host restart: rows reload from SQLite; same per-branch predicate
+    // plus identical internal ids/delegation ids to pre-restart.
+    await stopSidecar();
+    await host.dispose();
+    host = createHostProcess();
+    runtimeState.host = host;
+    await host.handshake();
+    await startSidecar();
+    const persistedAfter18 = ((await host.call("session.get", { id: sessionId18 }))?.session?.messages ?? []);
+    const topoAfter18 = f18Branches(persistedAfter18);
+    check("F18", "post-restart persisted per branch: same task params/parents/delegation ids/Write rows, internal+delegation ids identical to pre-restart, root execution ids preserved with no providerToolCallId, subagent provider ids retained verbatim with new distinct execution ids (six all distinct) in settled snapshots",
+      f18BranchesOk(topoAfter18) && f18ProviderOk(topoAfter18)
+        && ["A", "B"].every((b) => f18CallId(topoAfter18.by[b].root) === f18CallId(topo18.by[b].root)
+        && f18CallId(topoAfter18.by[b].nestedRow) === f18CallId(topo18.by[b].nestedRow)
+        && f18CallId(topoAfter18.by[b].writes[0]) === f18CallId(topo18.by[b].writes[0])
+        && f18DelegationId(topoAfter18.by[b].root) === f18DelegationId(topo18.by[b].root)
+        && f18DelegationId(topoAfter18.by[b].nestedRow) === f18DelegationId(topo18.by[b].nestedRow)),
+      f18Detail(topoAfter18));
+
+    // Separate the two nexus receipts: the Task result is the started
+    // receipt carrying that branch's delegationId; only the TaskWait
+    // result carries the inspector report. Verify each under the ORIGINAL
+    // model-visible id, per branch (never the cross-branch text).
+    const f18MsgText = (m) => (typeof m?.content === "string" ? m.content : JSON.stringify(m?.content ?? ""));
+    const f18CallArgs = (c) => { try { return JSON.parse(c.function?.arguments ?? c.arguments ?? "{}"); } catch { return {}; } };
+    const f18HasCall = (r, id, name, argsOk) => (r.messages ?? []).some((m) => (m.tool_calls ?? []).some((c) => c.id === id
+      && (c.function?.name ?? c.name) === name && argsOk(f18CallArgs(c))));
+    const f18ResultText = (r, id) => (r.messages ?? []).filter((m) => m.role === "tool" && m.tool_call_id === id).map(f18MsgText).join("\n");
+    const nexusTaskOk18 = (branch) => { const d = f18DelegationId(topo18.by[branch].nestedRow ?? {});
+      return Boolean(d) && requests.some((r) => r.model === "nexus" && r.raw.includes(`coordinate-${branch}-F18`)
+        && f18HasCall(r, "f18-ntask", "Task", (a) => a.task === `inspect-${branch}-F18`)
+        && f18ResultText(r, "f18-ntask").includes(`Delegation ${d} started:`)
+        && !f18ResultText(r, "f18-ntask").includes("INSPECTOR-")); };
+    const nexusWaitOk18 = (branch) => requests.some((r) => r.model === "nexus" && r.raw.includes(`coordinate-${branch}-F18`)
+      && f18HasCall(r, "f18-nwait", "TaskWait", () => true)
+      && f18ResultText(r, "f18-nwait").includes(`INSPECTOR-${branch}-F18`)
+      && !f18ResultText(r, "f18-nwait").includes(`INSPECTOR-${branch === "A" ? "B" : "A"}-F18`));
+    const inspectorOk18 = (branch) => requests.some((r) => r.model === "inspector" && r.raw.includes(`inspect-${branch}-F18`)
+      && f18HasCall(r, "f18-write", "Write", (a) => String(a.path ?? "").endsWith(`f18-${branch.toLowerCase()}.txt`) && a.content === `from-${branch}-F18\n`)
+      && f18WriteSuccess(f18ResultText(r, "f18-write"), branch)
+      && !f18ResultText(r, "f18-write").includes(`from-${branch === "A" ? "B" : "A"}-F18`));
+    check("F18", "next requests per branch: Task started receipt (branch delegationId) under f18-ntask, TaskWait report under f18-nwait, inspector Write success under f18-write",
+      nexusTaskOk18("A") && nexusTaskOk18("B") && nexusWaitOk18("A") && nexusWaitOk18("B") && inspectorOk18("A") && inspectorOk18("B"),
+      `nexusTaskA=${nexusTaskOk18("A")} nexusTaskB=${nexusTaskOk18("B")} nexusWaitA=${nexusWaitOk18("A")} nexusWaitB=${nexusWaitOk18("B")} inspectorA=${inspectorOk18("A")} inspectorB=${inspectorOk18("B")}`);
+
+    // Recovery round on the restarted Host/sidecar: root history stays clean.
+    const parentReqsBefore18 = requests.filter((r) => r.model === "parent").length;
+    script = () => ({ text: "final F18 round2" });
+    await invoke(IPC.invoke.agentPrompt, [{ sessionId: sessionId18, content: "Round2 after restart: confirm state." }]);
+    await until(() => !activeTurns.has(sessionId18), "F18 recovery turn did not settle", 45_000).catch(() => {});
+    await eventWork;
+    const parentReqs18 = requests.filter((r) => r.model === "parent");
+    const nestedExec18 = ["A", "B"].flatMap((b) => [f18CallId(topoAfter18.by[b].nestedRow ?? {}), f18CallId(topoAfter18.by[b].writes?.[0] ?? {})]).filter(Boolean);
+    const rootLeak18 = parentReqs18.some((r) => (r.messages ?? []).some((m) => (m.tool_calls ?? []).some((c) => c.id === "f18-ntask" || nestedExec18.includes(c.id))
+      || (m.role === "tool" && (m.tool_call_id === "f18-ntask" || nestedExec18.includes(m.tool_call_id))))
+      || r.raw.includes("INSPECTOR-A-F18") || r.raw.includes("INSPECTOR-B-F18")
+      || r.raw.includes("inspect-A-F18") || r.raw.includes("inspect-B-F18")
+      || nestedExec18.some((id) => r.raw.includes(id)));
+    check("F18", "root model requests (phase 1 + post-restart round 2) contain no nested Task provider/execution id/call/result and no inspector text, retain both nexus syntheses",
+      parentReqs18.length > parentReqsBefore18 && !rootLeak18
+        && parentReqs18.some((r) => r.raw.includes("SYNTH-A-F18")) && parentReqs18.some((r) => r.raw.includes("SYNTH-B-F18")),
+      `parentReqs=${parentReqsBefore18}->${parentReqs18.length} rootLeak=${rootLeak18} synthA=${parentReqs18.some((r) => r.raw.includes("SYNTH-A-F18"))} synthB=${parentReqs18.some((r) => r.raw.includes("SYNTH-B-F18"))}`);
+    // Real direct resume of the settled branch-A inspector: its first
+    // request replays that branch's own Write under the ORIGINAL
+    // provider id f18-write (never an execution-id substitute), with
+    // branch-A args/result and no branch-B call/result/args.
+    const resumeA18 = topoAfter18.by.A;
+    const resumeReqsBefore18 = requests.filter((r) => r.model === "inspector").length;
+    script = (record) => (record.model === "inspector" ? { text: "INSPECTOR-A-F18 resumed" } : { text: "final F18 resume" });
+    const resumeAccepted18 = await invoke(IPC.invoke.agentContinueSubagent, [{ sessionId: sessionId18,
+      delegationId: f18DelegationId(resumeA18.nestedRow), content: "continue branch A F18", messageId: "f18-resume-a" }])
+      .then((r) => r?.accepted === true).catch(() => false);
+    await until(() => requests.filter((r) => r.model === "inspector").length > resumeReqsBefore18, "F18 inspector resume request did not arrive", 45_000).catch(() => {});
+    await until(() => !activeTurns.has(sessionId18), "F18 resume turn did not settle", 45_000).catch(() => {});
+    await eventWork;
+    const resumeFirst18 = requests.filter((r) => r.model === "inspector").at(resumeReqsBefore18);
+    const resumeExec18 = [f18CallId(resumeA18.nestedRow ?? {}), f18CallId(resumeA18.writes?.[0] ?? {}),
+      f18CallId(topoAfter18.by.B.nestedRow ?? {}), f18CallId(topoAfter18.by.B.writes?.[0] ?? {})].filter(Boolean);
+    const resumeWireExecLeak18 = Boolean(resumeFirst18) && (resumeFirst18.messages ?? []).some((m) => (m.tool_calls ?? []).some((c) => resumeExec18.includes(c.id)) || (m.role === "tool" && resumeExec18.includes(m.tool_call_id)));
+    const resumeOk18 = Boolean(resumeFirst18) && resumeAccepted18 && !resumeWireExecLeak18
+      && (resumeFirst18.messages ?? []).some((m) => (m.tool_calls ?? []).some((c) => c.id === "f18-write"
+        && (c.function?.name ?? c.name) === "Write" && f18CallArgs(c).path === "f18-a.txt" && f18CallArgs(c).content === "from-A-F18\n"))
+      && f18WriteSuccess(f18ResultText(resumeFirst18, "f18-write"), "A")
+      && !resumeFirst18.raw.includes("f18-b.txt") && !resumeFirst18.raw.includes("from-B-F18")
+      && !resumeExec18.some((id) => resumeFirst18.raw.includes(id));
+    check("F18", "direct resume of settled branch-A inspector: first request replays own Write call+result under original f18-write with branch-A args, no branch-B/execution-id substitute",
+      resumeOk18, `accepted=${resumeAccepted18} first=${resumeFirst18?.index} hasWrite=${Boolean(resumeFirst18) && f18HasCall(resumeFirst18, "f18-write", "Write", (a) => a.path === "f18-a.txt")} execLeak=${resumeFirst18 ? resumeExec18.some((id) => resumeFirst18.raw.includes(id)) : "n/a"}`);
     requests.length = 0; events.length = 0;
   }
 

@@ -232,7 +232,17 @@ filed before the remap existed carries a raw-stamp `throughCoord`; on read
 the host reprojects a `Some` filed coordinate from its `throughMessageId`
 anchor when the line overlaps (missing anchor and `None` serve as filed),
 on full, bounded, and scoped reads alike. Pure stamped and pure legacy
-lines derive the identity and keep their existing semantics.
+lines derive the identity and keep their existing semantics. A busy
+rebuild's logical boundary rides the same record as the additive
+optional `logicalThroughMessageId` / `logicalThroughCoord` /
+`logicalThroughPosition`: the host derives both coordinates from the
+logical id alone (absent when the id or its row is unknown, never
+caller-trusted), the logical scalar reprojects from its id on every
+read — full, bounded, scoped, and compaction-source snapshot alike —
+without the overlap gating the preserved physical coordinate keeps,
+rewrites restamp it against the new records exactly like the physical
+pair, and a fork remaps a surviving logical id while dropping both of
+its coordinates (or drops the id with the record).
 A generation's rows may also carry an optional positive integer
 `contextAnchor` (ADR 0352): the stamp of the input that generation
 actually consumed — for a child generation, the stamp of the parent
@@ -357,7 +367,12 @@ Rules:
   from the `throughMessageId` anchor on read when the line overlaps (see
   above). It is placement metadata only — absence (legacy records) means
   anchor placement; `throughMessageId`/`firstKeptMessageId`, digest/proof and
-  replay semantics are unchanged. A single i64 may tie-collide with an
+  replay semantics are unchanged. For a source-bearing busy record the
+  bounded-window divider *selection* likewise follows the logical row
+  (the page that should show the divider is judged against the frozen
+  cut), while coverage and source resolution stay on the physical
+  boundary; a source-less record carrying a logical id keeps the
+  existing physical selection (no runtime produces one). A single i64 may tie-collide with an
   equal stamped coordinate; ties break by transcript position.
   `firstKeptMessageId` and `retainedTail` reproduce the summary + applicable
   context after restart. `retainedTail` holds at most the latest user message
@@ -1116,6 +1131,12 @@ type Block =
   `turns` holds the summable rollup — no `json_each` at query time. Optional
   response stream duration and estimated tool token footprints are preserved
   with the message metadata so the context inspector survives reload.
+- A tool row may carry the provider-issued call id the runtime supplied as
+  `meta.providerToolCallId`. The host preserves it verbatim across writes
+  and reads; it never enters the canonical blocks or visible content, is
+  never a query, identity, or permission key, and stays absent on rows
+  written before it existed. No column or migration: like the attribution
+  fields below, it is line metadata.
 - Ordering: `seq` is allocated O(1) inside the index transaction via
   `UPDATE sessions SET last_seq = last_seq + 1 … RETURNING last_seq`; the
   file's line order is the same ordering. `UNIQUE(session_id, seq)` doubles
@@ -1549,7 +1570,7 @@ is the source of truth, the index is derived and self-healing.
 | assistant/tool message end | append message line; remove the in-flight checkpoint when its id matches | validate optional `turnId` belongs to this session; if stale/missing, keep the message with a null turn link and emit a warning; otherwise insert the index row and touch session |
 | stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized |
 | streaming reply checkpoint (`session.saveInflightMessage`, D299) | atomically replace `<id>.inflight.json`; no-op for an empty message or an id already indexed | — |
-| context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule. The host stamps `throughCoord` on the filed record and returns it (`{ok:true, compaction}`) | — (checkpoint is not searchable transcript content) |
+| context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule. The host stamps `throughCoord` on the filed record and returns it (`{ok:true, compaction}`); when the record carries a distinct `logicalThroughMessageId` (a busy rebuild's frozen cut), the host likewise stamps and reprojects `logicalThroughCoord` / `logicalThroughPosition` from that id — never from caller-supplied values — while `throughMessageId`, `throughCoord`/`throughPosition`, and `source` keep their physical filing meaning | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
 | turn terminal via `session.endTurn` | `completed`/`error`: remove the in-flight checkpoint only when its id is already indexed; otherwise leave it for the outbox or boot (D327). `recoverInflight`: append the leftover as `complete` when the turn is `completed`, otherwise as `aborted`, when its final row never landed | update `turns`; for completed/error insert one notification and prune to 200 in the same tx; aborted inserts none; a promoted checkpoint gets an index row under the turn |
 | plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |

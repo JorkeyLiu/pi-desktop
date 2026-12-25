@@ -41,6 +41,7 @@ import {
   MAX_RESUMABLE_LISTED_FILES,
   isDelegationHandoffCheckpoint,
   isDelegationHandoffDirective,
+  isValidAgentId,
   splitInlineContent,
   type DelegationHandoffCheckpoint,
   type DelegationHandoffDirective,
@@ -80,6 +81,61 @@ export function persistedAgentName(value: string): string {
     .pop()!
     .replace(/\.md$/i, "");
   return basename.trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+/** Agent identity one persisted `Task` row recorded, read back verbatim. */
+export type PersistedTaskIdentity = {
+  /**
+   * Display name the row recorded (`details.agent`): the exact stamp
+   * delegate rows carry as `agentName`, so selection and report gates
+   * compare against it directly.
+   */
+  agentName: string;
+  /**
+   * Stable definition id the row recorded (`details.agentId`, or the
+   * canonical-id `agent` argument on an accepted spawn — an accepted spawn
+   * addresses a definition by id only, so an id-form value is the recorded
+   * id while raw non-id legacy input is not). Absent when the row recorded
+   * no id at all.
+   */
+  agentId?: string;
+};
+
+/**
+ * The one persisted-identity resolution shared by chain rebuild and
+ * delegation recovery, so history replay and recovered reports gate on the
+ * same recorded facts. Two identities, each read as recorded — never one
+ * derived from the other: slugifying the id into a display name breaks every
+ * comparison whenever id and display name diverge beyond case. The slug fold
+ * ({@link persistedAgentName}) remains only the legacy fallback for rows that
+ * recorded no display name at all. `undefined` when the row recorded no
+ * usable identity, so callers keep skipping nameless rows.
+ */
+export function persistedTaskIdentity(
+  args: Record<string, unknown> | undefined,
+  details: Record<string, unknown> | undefined,
+): PersistedTaskIdentity | undefined {
+  const recordedAgentId =
+    typeof details?.agentId === "string" && details.agentId.trim()
+      ? details.agentId.trim()
+      : typeof args?.agent === "string" && isValidAgentId(args.agent.trim())
+        ? args.agent.trim()
+        : undefined;
+  const recordedName =
+    typeof details?.agent === "string" && details.agent.trim()
+      ? details.agent.trim()
+      : undefined;
+  const agentName =
+    recordedName ??
+    persistedAgentName(
+      typeof args?.agent === "string"
+        ? args.agent
+        : typeof details?.agent === "string"
+          ? details.agent
+          : "",
+    );
+  if (!agentName) return undefined;
+  return { agentName, ...(recordedAgentId ? { agentId: recordedAgentId } : {}) };
 }
 /** One chain of `Task` calls that share a delegate session. */
 export type DelegationChain = {
@@ -918,17 +974,12 @@ export function rebuildChainsFromTranscript(
     // was rejected (unknown agent, empty brief) and its "result" is the tool
     // error. Such a row is not a chain and must not become one.
     if (!delegationId) continue;
-    // `agentName` is compared against the definition id and against the
-    // transcript rows' `agentName`, so the persisted identity is read as-is
-    // (see {@link persistedAgentName}).
-    const agentName = persistedAgentName(
-      typeof args?.agent === "string"
-        ? args.agent
-        : typeof details?.agent === "string"
-          ? details.agent
-          : "",
-    );
-    if (!agentName) continue;
+    // One recorded identity for the whole rebuild (see
+    // {@link persistedTaskIdentity}): the display name rows are stamped
+    // with, plus the stable id when the row recorded one.
+    const identity = persistedTaskIdentity(args, details);
+    if (!identity) continue;
+    const { agentName, agentId: recordedAgentId } = identity;
     const resume = typeof args?.resume === "string" ? args.resume.trim() : "";
     const task = typeof args?.task === "string" ? args.task.trim() : "";
     const modelId =
@@ -954,9 +1005,7 @@ export function rebuildChainsFromTranscript(
       toolCallId: row.toolCallId,
       delegationId,
       agentName,
-      ...(typeof details?.agentId === "string" && details.agentId.trim()
-        ? { agentId: details.agentId.trim() }
-        : {}),
+      ...(recordedAgentId ? { agentId: recordedAgentId } : {}),
       ...(resume ? { resume } : {}),
       objective: taskObjectiveFromArgs(args),
       ...(task ? { task } : {}),
@@ -980,7 +1029,14 @@ export function rebuildChainsFromTranscript(
       callIndexByToolCallId.set(row.toolCallId, calls.length);
       calls.push(call);
     } else {
-      calls[seenAt] = call;
+      // The settled copy supersedes the immediate one, but the settled
+      // summary omits `agentId`: keep the id the earlier copy of this same
+      // call recorded rather than losing the chain's authoritative identity.
+      const previous = calls[seenAt];
+      calls[seenAt] = {
+        ...call,
+        ...(previous.agentId && !call.agentId ? { agentId: previous.agentId } : {}),
+      };
     }
   }
 
@@ -1008,7 +1064,19 @@ export function rebuildChainsFromTranscript(
     const walk = (call: RebuiltTaskCall) => {
       ordered.push(call);
       for (const child of children.get(call.delegationId) ?? []) {
-        if (child.agentName !== root.agentName) continue;
+        // A resume joins the chain only when it records the same agent: the
+        // stable definition id when both copies carry one, otherwise the
+        // display name both recorded. A copy of either identity that
+        // contradicts the root's own recorded value excludes the child, so a
+        // foreign link in the resume chain never inherits this chain's rows.
+        const sameAgentById =
+          root.agentId && child.agentId ? root.agentId === child.agentId : undefined;
+        const sameAgentByName =
+          root.agentName && child.agentName
+            ? root.agentName === child.agentName
+            : undefined;
+        if (sameAgentById === false || sameAgentByName === false) continue;
+        if (sameAgentById !== true && sameAgentByName !== true) continue;
         walk(child);
       }
     };
@@ -1026,7 +1094,11 @@ export function rebuildChainsFromTranscript(
       toolCallIds,
       delegationIds: ordered.map((call) => call.delegationId),
       agentName: root.agentName,
-      ...(root.agentId ? { agentId: root.agentId } : {}),
+      ...(() => {
+        const agentId =
+          root.agentId ?? ordered.find((call) => call.agentId)?.agentId;
+        return agentId ? { agentId } : {};
+      })(),
       readFiles: reads.files,
       readLineCount: reads.lineCount,
       originalTask: root.task,
@@ -1036,8 +1108,12 @@ export function rebuildChainsFromTranscript(
       latestStatus: latest?.status,
       lastActivityAt: latest?.createdAt ?? root.createdAt,
       ...(checkpoints.length > 0 ? { handoffCheckpoints: checkpoints } : {}),
-      ...(root.parentDelegationId ? { parentDelegationId: root.parentDelegationId } : {}),
-      ...(root.parentChainId ? { parentChainId: root.parentChainId } : {}),
+      // The chain's parent run is the one that issued its latest call,
+      // recorded on that call's own row — a chain resumed by a later
+      // parent run must not keep the root call's parent generation. The
+      // parent chain id is the stable link either way.
+      ...(latest?.parentDelegationId ? { parentDelegationId: latest.parentDelegationId } : {}),
+      ...(latest?.parentChainId ? { parentChainId: latest.parentChainId } : {}),
       ...(latest?.permissionScope ? { permissionScope: latest.permissionScope } : {}),
       ...(() => {
         const key = [...ordered].reverse().find((call) => call.worktreeKey)?.worktreeKey;

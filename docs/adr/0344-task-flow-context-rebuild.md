@@ -3,7 +3,8 @@
 - Status: Accepted (amended 2026-11-30 by D672: undo rebuild and a
   compaction-bounded baseline; amended 2026-12-01 by D675: one effective
   boundary metric and an image-free prefix; amended 2026-12-06 by D678: a
-  second message-flow projection mode)
+  second message-flow projection mode; amended 2026-12-24 by D683: a queued
+  non-anchored rebuild freezes its safe prefix at acceptance)
 - Date: 2026-11-30
 - Related: ADR 0030 · ADR 0049 · ADR 0061 · ADR 0064 · ADR 0282 · ADR 0302 ·
   ADR 0106 (the builtin catalog it extends) · ADR 0121 · ADR 0184 · ADR 0223 ·
@@ -230,6 +231,35 @@ are unchanged.
 Failure, queueing, transport, and undo semantics are untouched: a refused,
 oversized, or unpersisted projection of either mode installs nothing, and a
 queued request is admitted and drained at the same safe boundary.
+
+### Amendment: a queued non-anchored rebuild freezes its safe prefix at acceptance (D683, 2026-12-24)
+
+This amendment narrows Decision 5's queueing rule for one case only: a manual
+rebuild without `anchorMessageId` that is accepted while a turn is running.
+At acceptance the runtime freezes the nearest safe prefix — the last closed
+point before the batch then in flight — and the queued rebuild installs
+against that frozen prefix at the next safe boundary. Rows recorded between
+acceptance and install do not move the boundary.
+
+Inside the frozen prefix, `task_flow` projects the batches that had already
+closed. In `message_flow` the prefix is cut at the frozen start of the
+click-current UI turn: ended turns before it fold as message flow, while
+that turn's closed slice (frozen start through the frozen cut) keeps
+`task_flow` retention, because an unfinished turn has no foldable reply.
+The frozen cut is the *projection* boundary only. The checkpoint is
+physically filed at the drain capture's own boundary, and rows after the
+frozen cut — the batch in flight at acceptance once it settles, including
+a `TaskWait` report it produces, which the rebuild neither re-projects nor
+consumes — ride inside the checkpoint as a normalized raw suffix in its
+`retainedTail` behind the boundary notice, not as entries after a
+checkpoint filed at the logical cut.
+
+Everything else is unchanged: an idle rebuild still projects through the
+tail at request time, an explicit anchor still ends inclusively at its
+message, undo keeps its restore target and drain, and no new projection mode,
+checkpoint strategy, or request field is introduced. The reply still reports
+admission only, and the installed checkpoint still arrives as the
+`compaction_start` / `compaction_end` pair naming the projection that ran.
 
 ## Context
 

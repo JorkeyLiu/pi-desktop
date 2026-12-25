@@ -3,10 +3,11 @@ import type { UiMessage } from "@pi-desktop/shared";
 import { toolResultPayload } from "../../../lib/tool-presentation";
 
 /**
- * The delegate-visible tool a subagent ends its own run through.
- * The runtime owns the name (`SUBAGENT_TERMINATE_TOOL_NAME`); the renderer only
- * reads the persisted result, so the string is duplicated here rather than
- * crossing the process boundary for it.
+ * Historical rows only: explicit termination is no longer offered, but a
+ * persisted `SubagentTerminate` result stays readable here. The runtime owned
+ * the name (`SUBAGENT_TERMINATE_TOOL_NAME`); the renderer only reads the
+ * persisted result, so the string is duplicated here rather than crossing the
+ * process boundary for it.
  */
 const TERMINATE_TOOL_NAME = "SubagentTerminate";
 

@@ -92,3 +92,40 @@ describe("compact summary request images", () => {
     expect(images[0]?.data).toBe(Buffer.from("fake-png-bytes").toString("base64"));
   });
 });
+
+describe("classic compact serialization unchanged", () => {
+  it("still caps tool results at 2000 chars in the captured request", async () => {
+    let captured: Context | undefined;
+    const models = {
+      completeSimple: async (_model: Model<Api>, context: Context) => {
+        captured = context;
+        return assistantReply();
+      },
+    } as unknown as Models;
+    const preparation: CompactionPreparation = {
+      messagesToSummarize: [
+        { role: "user", content: "read it", timestamp: 1 },
+        {
+          role: "toolResult",
+          toolCallId: "t1",
+          toolName: "Read",
+          content: [{ type: "text", text: `HEAD${"x".repeat(6_000)}CLASSIC-TAIL-MARKER` }],
+          isError: false,
+          timestamp: 2,
+        },
+      ] as unknown as CompactionPreparation["messagesToSummarize"],
+      turnPrefixMessages: [],
+      retainedTail: [],
+      isSplitTurn: false,
+      tokensBefore: 100,
+      fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+      settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 },
+    };
+    const result = await compact(preparation, models, model, undefined, undefined, undefined, undefined, undefined);
+    expect(result.ok).toBe(true);
+    const prompt = JSON.stringify(captured!.messages);
+    expect(prompt).toContain("HEAD");
+    expect(prompt).toContain("more characters truncated");
+    expect(prompt).not.toContain("CLASSIC-TAIL-MARKER");
+  });
+});

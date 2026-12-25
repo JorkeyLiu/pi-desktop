@@ -351,6 +351,94 @@ Two rules still apply regardless of layout:
 - Keep unrelated work out of the change (R2).
 - Never discard work you did not produce (see `AGENTS.md` § 5).
 
+### 5.1 Development worktree lifecycle (operator choice, opt-in tooling)
+
+Using a separate development worktree remains the operator's choice; no
+layout is required. When one is created for a task:
+
+- Record the task owner (person, agent, or session), its purpose, branch,
+  and path in the task handoff at creation, and update the handoff when
+  ownership or purpose changes. The handoff records responsibility, not
+  inventory.
+- The git worktree registry (`git worktree list`) is the only source of
+  truth for which paths are worktrees and which branch each holds. Do not
+  keep a parallel registry, database, or ledger duplicating paths,
+  branches, or tree state.
+- At task exit the responsible agent checks the tree (see
+  `worktree:status` below) and either finishes it through the tooling or
+  reports it as retained, naming the exact reason it stays (for example
+  dirty or uncommitted work, commits not yet in the integration branch,
+  active processes, ignored user data, a lock, or a blocker owned by
+  another task) and the next owner. A retained tree is never silently
+  abandoned.
+- Never delete an unrelated or active tree. There is no automatic TTL or
+  expiry, no branch deletion, no registry pruning, and no force removal.
+  Each worktree keeps its own `node_modules` link tree; reuse only the
+  pnpm content-addressed store, never a shared writable `node_modules`
+  (see `AGENTS.md`).
+
+Opt-in tooling: `scripts/dev-worktree.mjs` (run from inside any worktree
+of the repository). Both destructive commands are dry-run by default and
+mutate only with an explicit `--apply`; any refusal exits non-zero and
+changes nothing, and eligibility is re-validated immediately before a
+mutation.
+
+```bash
+pnpm worktree:status
+pnpm worktree:clean -- <path> [--apply]
+pnpm worktree:finish -- <path> [--apply]
+```
+
+Regression coverage for this tooling: `pnpm test:resource-lifecycle`.
+
+- `status` is read-only: for every registered worktree it reports branch
+  and HEAD, bare/locked/prunable/missing flags, dirty counts
+  (tracked/un-tracked), ignored entries (flagging anything beyond build
+  output), Cargo `target/` and `node_modules` sizes, and, for
+  non-primary trees, every reason `finish` would refuse.
+- `clean` removes only `<path>/target` (Cargo build output) — not
+  `node_modules` and not the worktree. It requires a registered,
+  non-primary sibling tree that is clean (no tracked or untracked
+  changes, no `index.lock`), idle, and with HEAD contained in
+  `jorkey/integration`, plus a `target` that is a real git-ignored,
+  untracked directory with no symlink component, no Cargo `target-dir`
+  redirect in `.cargo/config.toml`, and no process with files open
+  under it. A missing `target` is a no-op success.
+- `finish` removes the tree with `git worktree remove` only — never
+  `--force`, never deletes the branch, never prunes the registry. Beyond
+  the shared requirements (clean, idle, HEAD contained in
+  `jorkey/integration`) it requires no ignored paths beyond the root
+  `target/` tree and `node_modules` trees, no process with its working
+  directory inside the tree, and no process with any file open under
+  the tree — including a process whose cwd is outside the tree, and
+  including this CLI's own ancestors (only the CLI and its `lsof` child
+  are excluded).
+
+`finish` intentionally refuses on ignored paths beyond that allowlist,
+including normal build outputs such as `packages/*/dist/`,
+`apps/desktop/out/`, and `*.tsbuildinfo`. That refusal is expected, not
+a bug: inspect the named paths, and manually handle only outputs you
+can confirm this task generated before retrying. Do not blanket-delete
+ignored files, and do not widen the allowlist just to make `finish`
+pass; anything you cannot confirm as generated is user data — retain
+the tree and report it. `clean` is unaffected by those paths because
+it removes only `target/`.
+
+Limits and refusals, by construction: the target must be a registered,
+non-primary sibling of the primary worktree (same parent directory), not
+nested in another worktree, with no symlink component, outside
+`.pi-desktop` product-managed trees and outside the git common dir.
+Detached, bare, locked, prunable, or missing trees are refused, as are
+the current checkout, dangerous aliases (`~`, `/`, empty, `.`), ambiguous
+paths, and any invocation with a git redirect environment variable set
+(`GIT_DIR`, `GIT_WORK_TREE`, and peers). All process checks fail closed:
+if the cwd, open-handle, or in-use scans are unavailable or fail
+(`lsof` missing, unsupported platform such as win32, timeout), `clean`
+and `finish` refuse rather than guess; `status` still reports the
+inventory and names that reason. Neither `clean` nor `finish` runs on
+a tree whose HEAD is not contained in `jorkey/integration` — integrate
+the commits first, or retain the tree explicitly.
+
 ---
 
 ## 6. Definition of Done

@@ -24,7 +24,8 @@ async function bounded(promise, label) {
     clearTimeout(timer);
   }
 }
-const state = { editCalls: new Map(), parentErrors: [], taskResults: new Map(), taskIds: new Map(), errors: [] };
+const state = { editCalls: new Map(), parentErrors: [], taskResults: new Map(), taskIds: new Map(), errors: [],
+  taskStarts: [], editStarts: [], editEnds: [], eventSeq: 0 };
 const reply = (res, model, calls, text = "Finished") => {
   res.writeHead(200, { "content-type": "text/event-stream" });
   const chunk = (delta, finish_reason) => res.write(`data: ${JSON.stringify({
@@ -106,9 +107,31 @@ const runtime = new DesktopAgentRuntime({
     }
     return {};
   } },
-  onEvent: ({ event, parentToolCallId }) => {
+  onEvent: (envelope) => {
+    const { event, parentToolCallId } = envelope;
+    // Record every Task/edit start and edit end with its envelope
+    // lineage BEFORE the parent branch, so an edit that leaks to the
+    // top level (no parent) is enumerated instead of ignored.
+    // Execution identity (not the model-visible edit id) is the chain:
+    // branch Task start (params) -> that execution's edit starts ->
+    // the third A edit execution's terminating tool_end.
+    if (event.type === "tool_start" && event.toolName === "Task") {
+      state.taskStarts.push({ seq: ++state.eventSeq, toolCallId: event.toolCallId, args: event.args,
+        parentToolCallId: parentToolCallId ?? null, agentName: envelope.agentName ?? null });
+    }
+    if (event.type === "tool_start" && event.toolName === toolName) {
+      state.editStarts.push({ seq: ++state.eventSeq, toolCallId: event.toolCallId,
+        parentToolCallId: parentToolCallId ?? null, agentName: envelope.agentName ?? null });
+    }
+    if (event.type === "tool_end" && state.editStarts.some((s) => s.toolCallId === event.toolCallId)) {
+      state.editEnds.push({ seq: ++state.eventSeq, toolCallId: event.toolCallId,
+        parentToolCallId: parentToolCallId ?? null, agentName: envelope.agentName ?? null,
+        terminate: event.result?.terminate === true });
+    }
     if (parentToolCallId) {
-      if (event.type === "tool_end" && event.toolCallId === "edit_A_3" && event.result?.terminate) {
+      const taskAStart = state.taskStarts.find((s) => s.args?.task === "Task A" && !s.parentToolCallId);
+      const aThirdExec = taskAStart ? state.editStarts.filter((s) => s.parentToolCallId === taskAStart.toolCallId)[2]?.toolCallId : null;
+      if (event.type === "tool_end" && aThirdExec && event.toolCallId === aThirdExec && event.result?.terminate) {
         state.aTerminated = true;
         aStopped.resolve();
       }
@@ -132,6 +155,43 @@ try {
     parentErrors: state.parentErrors.map((error) => error.code) }));
   assert.equal(state.editCalls.get("A"), 3, "delegate A reaches its own third failure");
   assert.equal(state.aTerminated, true);
+  // Execution-identity chain: branch Task starts by params (main is
+  // unchanged, so both are top-level with distinct executions); EVERY
+  // edit start/end must partition under A or B's execution — none
+  // top-level or under another parent — and exactly A's third edit
+  // execution terminates, after its own start, in per-branch order.
+  const taskExecOf = (task) => state.taskStarts.filter((s) => s.args?.agent === "writer" && s.args?.task === task);
+  const aTaskStarts = taskExecOf("Task A");
+  assert.equal(aTaskStarts.length, 1, "exactly one Task A start");
+  assert.equal(aTaskStarts[0].parentToolCallId, null, "Task A start is top-level (main)");
+  const aExec = aTaskStarts[0].toolCallId;
+  const bTaskStarts = labels.includes("B") ? taskExecOf("Task B") : [];
+  if (labels.includes("B")) {
+    assert.equal(bTaskStarts.length, 1, "exactly one Task B start");
+    assert.equal(bTaskStarts[0].parentToolCallId, null, "Task B start is top-level (main)");
+    assert.notEqual(aExec, bTaskStarts[0].toolCallId, "A and B executions are distinct");
+  }
+  const bExec = bTaskStarts[0]?.toolCallId ?? null;
+  const aEditStarts = state.editStarts.filter((s) => s.parentToolCallId === aExec);
+  const bEditStarts = bExec ? state.editStarts.filter((s) => s.parentToolCallId === bExec) : [];
+  assert.equal(state.editStarts.length, aEditStarts.length + bEditStarts.length,
+    "every edit start is attributed to A or B execution (none top-level/other)");
+  assert.equal(state.editEnds.length, state.editStarts.length, "every edit start has exactly its recorded end");
+  assert.equal(state.editEnds.every((e) => e.toolCallId && state.editStarts.some((s) => s.toolCallId === e.toolCallId)),
+    true, "every edit end matches a recorded edit start execution");
+  assert.equal(aEditStarts.length, 3, "delegate A has exactly three edit executions");
+  const aEditEnds = state.editEnds.filter((e) => e.parentToolCallId === aExec).sort((x, y) => x.seq - y.seq);
+  assert.deepEqual(aEditEnds.map((e) => e.toolCallId), aEditStarts.map((s) => s.toolCallId),
+    "A edit ends follow A edit starts in order");
+  const aThirdStart = aEditStarts[2]; const aThirdEnd = aEditEnds[2];
+  assert.equal(aThirdEnd.terminate, true, "A's third edit execution is the terminating one");
+  assert.ok(aThirdEnd.seq > aThirdStart.seq, "A's terminating end follows its own start");
+  assert.equal(state.editEnds.filter((e) => e.terminate && !(e.parentToolCallId === aExec && e.toolCallId === aThirdStart.toolCallId)).length, 0,
+    "no other edit execution terminates");
+  if (labels.includes("B")) {
+    assert.equal(bEditStarts.length, 2, "delegate B has exactly two edit executions");
+    assert.equal(state.editEnds.filter((e) => e.parentToolCallId === bExec && e.terminate).length, 0, "B never terminates");
+  }
   assert.equal(state.taskResults.get("task_A")?.status, "failed", "delegate A reports its exhausted budget as a failure");
   assert.equal(state.taskResults.get("task_A")?.error?.code, "MUTATION_RETRY_BUDGET_EXHAUSTED");
   if (labels.includes("B")) {

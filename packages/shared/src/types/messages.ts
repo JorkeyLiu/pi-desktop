@@ -321,6 +321,16 @@ export type UiMessage = {
   toolName?: string;
   toolCallId?: string;
   /**
+   * Provider-issued id of this tool call, when the trusted Runtime reported
+   * one on the internal `tool_end` event. Verbatim and top-level only: a
+   * persistence identity aid for rows whose execution `toolCallId` collides
+   * across subagent boundaries — never an execution identity (that stays
+   * `toolCallId` / the row `id` / the parent chain), never read from the tool
+   * result, `details`, or text, and never model-visible body content. Absent
+   * when the provider issued no id or the row predates the field.
+   */
+  providerToolCallId?: string;
+  /**
    * `preparing` covers the stretch from the moment the model has named the
    * call until it actually executes: nothing has run, so the row carries no
    * arguments or result yet and is never persisted in that state.

@@ -15,10 +15,12 @@
 //   6. a duplicate branch click while the fork is in flight yields one child.
 //
 // Optional: PI_SESSION_ACTIONS_EVIDENCE_DIR=<dir> writes a screenshot.
+// Optional: PI_SESSION_ACTIONS_KEEP_TMP=1 keeps the harness-owned temporary
+// root on every exit path; the retained path is printed.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,19 +28,41 @@ import { Host, resolveHostBinary } from "./e2e/host.mjs";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
 import { e2eEnv } from "./e2e/visibility.mjs";
 import { waitFor } from "./e2e/wait.mjs";
+import {
+  HarnessLifecycle,
+  keepFlagEnabled,
+  noteCleanupOutcome,
+  stopChildProcess,
+} from "./e2e/harness-lifecycle.mjs";
 
 const PAGE_SIZE = 100; // the tail page `selectSession` reads
 const LONG_ROWS = 150;
 const rowText = (index) => `row-${String(index).padStart(3, "0")}`;
 
 const root = mkdtempSync(join(tmpdir(), "pi-session-actions-e2e-"));
+const lifecycle = new HarnessLifecycle({
+  ownedDir: root,
+  keep: keepFlagEnabled(process.env.PI_SESSION_ACTIONS_KEEP_TMP),
+  label: "session-actions-latency",
+});
+lifecycle.installSignalHandlers();
+// Declared outside both try blocks: the outer catch reads it to tell a
+// setup failure from a body failure, and block-scoped declarations in
+// the try would be invisible (and in TDZ) there.
+let bodyStarted = false;
+try {
 const dataDir = join(root, "data");
 const project = join(root, "project");
 mkdirSync(project);
 const evidence = process.env.PI_SESSION_ACTIONS_EVIDENCE_DIR;
 if (evidence) mkdirSync(evidence, { recursive: true });
 
+// Gate + track synchronously before start: no await between them, so a
+// signal cleanup cannot begin in between and miss this host. A failed
+// local stop below stays registered and is retried by lifecycle cleanup.
+lifecycle.assertCanLaunch("seed host");
 const host = new Host(resolveHostBinary(), dataDir);
+const trackedHost = lifecycle.trackHost(host, "host");
 await host.start();
 await host.call("workspace.set", { path: project });
 
@@ -65,7 +89,7 @@ const seedSession = async (title, rows) => {
 const deleteTarget = await seedSession("Delete me", 3);
 const fallbackTarget = await seedSession("Fallback", 3);
 const longSource = await seedSession("Long source", LONG_ROWS);
-await host.stop();
+await trackedHost.stop();
 
 const { appDir, electronBinary } = resolveElectronBinary();
 const port = Number(process.env.PI_SESSION_ACTIONS_CDP_PORT || 9411);
@@ -76,6 +100,10 @@ const env = e2eEnv({
   ELECTRON_RENDERER_URL: "",
 });
 delete env.ELECTRON_RUN_AS_NODE;
+// Authoritative gate immediately before the synchronous spawn: a signal
+// that landed during the seed phase above must not let Electron launch
+// under an in-flight cleanup that already snapshotted its steps.
+lifecycle.assertCanLaunch("desktop");
 const child = spawn(
   electronBinary,
   [`--remote-debugging-port=${port}`, `--user-data-dir=${join(root, "profile")}`, "."],
@@ -86,7 +114,14 @@ const child = spawn(
     detached: process.platform !== "win32",
   },
 );
-const childClose = new Promise((done) => child.once("close", done));
+let ws;
+lifecycle.addStep(async () => {
+  try {
+    ws?.close();
+  } finally {
+    await stopChildProcess(child, { termTimeoutMs: 5_000 });
+  }
+}, "desktop");
 let output = "";
 child.stdout.on("data", (chunk) => {
   output += chunk;
@@ -95,9 +130,9 @@ child.stderr.on("data", (chunk) => {
   output += chunk;
 });
 
-let ws;
 let primaryError;
 try {
+  bodyStarted = true;
   let target;
   await waitFor(
     async () => {
@@ -476,17 +511,26 @@ try {
   primaryError = error;
   throw error;
 } finally {
-  try {
-    ws?.close();
-  } catch {}
-  if (child.exitCode === null) {
-    child.kill();
-    await Promise.race([childClose, new Promise((done) => setTimeout(done, 5000))]);
-  }
-  if (!primaryError) {
-    await host.stop().catch(() => undefined);
-    rmSync(root, { recursive: true, force: true });
-  } else {
+  if (primaryError) {
     console.error("electron output tail:", output.slice(-2000));
   }
+  noteCleanupOutcome(await lifecycle.cleanup("finally"), {
+    label: "session-actions-latency",
+  });
+}
+} catch (error) {
+  // Only setup errors (before the body try) are handled here. Body
+  // errors were already caught, labeled by the body catch above, and
+  // cleaned up in its finally (cleanup is idempotent) — relabeling them
+  // "setup failed" here would misreport the phase and duplicate the log.
+  if (!bodyStarted) {
+    noteCleanupOutcome(await lifecycle.cleanup("setup-failure"), {
+      label: "session-actions-latency",
+    });
+    console.error(
+      `session-actions-latency setup failed: ${error?.stack ?? String(error)} (owned temporary directory: ${root})`,
+    );
+  }
+  if (!process.exitCode) process.exitCode = 1;
+  throw error;
 }

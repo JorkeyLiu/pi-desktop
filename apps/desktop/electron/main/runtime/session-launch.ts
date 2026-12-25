@@ -848,12 +848,6 @@ export function createSessionLaunchRuntime({
           (settings as { mainSelfHandoff?: MainSelfHandoffSettings })
             .mainSelfHandoff,
         ),
-        // Continue-on-text: delegated loops keep running after an ordinary
-        // text turn until they call the terminate tool. Absent means false,
-        // which is the passive behavior older settings documents had.
-        subagentContinueOnText:
-          (settings as { subagentContinueOnText?: unknown })
-            .subagentContinueOnText === true,
         ...(jevApiKey ? { jevApiKey } : {}),
         commandShell,
         scratchDir: join(dataDir, "scratch", sessionId),

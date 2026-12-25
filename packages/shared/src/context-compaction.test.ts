@@ -247,6 +247,35 @@ describe("contextCompactionMark throughCoord", () => {
   it("omits throughCoord on legacy records", () => {
     expect(contextCompactionMark(record())).not.toHaveProperty("throughCoord");
   });
+  it("copies throughPosition from record to mark", () => {
+    expect(
+      contextCompactionMark(record({ throughPosition: { anchor: 3, local: 1 } }))
+        .throughPosition,
+    ).toEqual({ anchor: 3, local: 1 });
+  });
+  it("omits throughPosition on legacy records", () => {
+    expect(contextCompactionMark(record())).not.toHaveProperty("throughPosition");
+  });
+  it("copies the logical anchor coordinates from record to mark", () => {
+    const mark = contextCompactionMark(
+      record({
+        throughCoord: 42,
+        throughPosition: { anchor: 9, local: 2 },
+        logicalThroughMessageId: "m4",
+        logicalThroughCoord: 17,
+        logicalThroughPosition: { anchor: 4, local: 1 },
+      }),
+    );
+    expect(mark.logicalThroughMessageId).toBe("m4");
+    expect(mark.logicalThroughCoord).toBe(17);
+    expect(mark.logicalThroughPosition).toEqual({ anchor: 4, local: 1 });
+  });
+  it("omits logical anchor fields on records filed without a distinct logical cut", () => {
+    const mark = contextCompactionMark(record());
+    expect(mark).not.toHaveProperty("logicalThroughMessageId");
+    expect(mark).not.toHaveProperty("logicalThroughCoord");
+    expect(mark).not.toHaveProperty("logicalThroughPosition");
+  });
 });
 
 describe("contextCompactionMark", () => {

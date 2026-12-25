@@ -293,6 +293,20 @@ export type ContextCompactionRecord = {
   throughCoord?: number;
   /** Structured position of the through row, projected at read from `throughMessageId`; absent when the anchor row is unknown. */
   throughPosition?: CanonicalPosition;
+  /**
+   * The logical (projection) boundary of a busy rebuild whose physical
+   * filing row (`throughMessageId`) is the later drain capture tail: the
+   * frozen cut the projection actually ended at, and therefore the row
+   * the divider belongs after. Present only when that cut is distinct
+   * from the filing row; absent means the physical boundary above is the
+   * placement anchor, exactly as legacy records behave. The logical
+   * coordinates are host-derived from this id (never caller-stamped).
+   */
+  logicalThroughMessageId?: string;
+  /** Host-stamped effective canonical coordinate of the logical through row; absent when unknown. */
+  logicalThroughCoord?: number;
+  /** Structured position of the logical through row, projected at read from `logicalThroughMessageId`; absent when unknown. */
+  logicalThroughPosition?: CanonicalPosition;
   tokensBefore: number;
   usage?: unknown;
   retainedTail?: unknown[];
@@ -442,12 +456,27 @@ export type ContextUsageEstimate = {
  */
 export type ContextCompactionMark = ContextCompactionStatus & {
   id: string;
-  /** Last message the checkpoint covers; the row renders right after it. */
+  /**
+   * Physical filing boundary: the last durable row the checkpoint's
+   * retained tail and source proof are filed through. The divider
+   * renders right after it unless a distinct logical boundary below is
+   * present, in which case placement follows the logical fields.
+   */
   throughMessageId: string;
   /** Host-stamped coordinate of throughMessageId; absent = anchor rule. */
   throughCoord?: number;
   /** Structured position of the through row; absent = scalar/anchor rule. */
   throughPosition?: CanonicalPosition;
+  /**
+   * Logical (projection) boundary of a busy rebuild, distinct from the
+   * physical filing row in `throughMessageId`; the divider places after
+   * this row. Absent = place by the physical boundary above.
+   */
+  logicalThroughMessageId?: string;
+  /** Host-stamped coordinate of logicalThroughMessageId; absent = scalar/anchor rule for the logical anchor. */
+  logicalThroughCoord?: number;
+  /** Structured position of the logical through row; absent = scalar/anchor rule for the logical anchor. */
+  logicalThroughPosition?: CanonicalPosition;
   /** False when the window rolled over without asking for a summary. */
   summarized: boolean;
   /** Checkpoint family; absent on records written before it was stamped. */

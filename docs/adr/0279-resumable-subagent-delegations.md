@@ -30,6 +30,12 @@
   original wording is preserved and annotated in place, and §15 states the
   current contract. A `Task` call denied before it ever spawned a delegate
   instance creates no chain and is not continuable.
+- Amendment (nested report supersession): §16's chain-report
+  supersession contract applies identically at every delegating layer —
+  the root session and each delegating parent (a `nexus`) — scoped to the
+  direct owner of the chain. The §16 text below is extended in place to
+  state that shared contract; no chain identity, registry, or persisted
+  format changes.
 
 ## Context
 
@@ -395,30 +401,54 @@ and read-budget exclusions in §5, §7, and §8.
 ### 16. Accepted descendant reports supersede earlier undelivered chain reports
 
 This section states the current delivery contract for `Task(resume)` chains;
-§15's continuation rules are unchanged.
+§15's continuation rules are unchanged. The same contract applies
+identically at every delegating layer — the root session and each
+delegating parent (a `nexus`) that owns direct children on the chain —
+scoped to that direct owner: an acceptance dispositions only reports the
+accepting owner was entitled to receive, never another branch's reports.
 
 - **Creation is not acceptance.** Starting a continuation never invalidates,
   consumes, or hides the ancestor's report. Supersession is a delivery
   disposition, not a change to the run's historical outcome.
 - **Acceptance is the only boundary.** Only a report newly marked accepted by
   the delivery receipt — the exact `TaskWait` tool result or an auto-resume
-  `message_end` — can supersede anything; settlement alone cannot. Earlier
-  undelivered, unsuperseded records on the same chain then record
+  `message_end` (at the root, the `reportDelivered` receipt; at a nested
+  layer, the owning parent's own `message_end` / consumed implicit batch,
+  recorded as `deliveredToParent`) — can supersede anything; settlement,
+  assembly, or a tool return alone cannot, and a result pi replaces before
+  acceptance, or a cancelled or failed delivery, leaves every report on
+  the chain pending exactly as it was. Earlier undelivered, unsuperseded
+  records on the same chain then record
   `reportSupersededBy = <accepted delegationId>`, while `reportDelivered`
-  remains truthfully `false`. Chain identity and order reuse the existing
-  `delegateSessionId` / `resumedFrom` registry; no parallel chain fact is
-  added. The disposition is live in-memory state only: no database migration,
-  schema version, transcript row, event type, IPC, or Plugin SDK change.
+  (root) / the ancestor's own delivered flag remains truthfully `false` /
+  unset. A record already delivered to its owner is never rewritten as
+  superseded by a later acceptance. Chain identity and order reuse the
+  existing `delegateSessionId` / `resumedFrom` registry (with the direct
+  `parentChainId` scoping the disposition to one owner); no parallel
+  chain fact is added. The disposition is live in-memory state only: no
+  database migration, schema version, transcript row, event type, IPC, or
+  Plugin SDK change.
 - **Success only.** The accepted run must be `completed` with a nonblank
-  `result.report`. A `failed`, `aborted`, `stopped`, `timed_out`, or empty
-  continuation supersedes nothing and never suppresses an earlier deliverable
-  report; when no successor success exists the old report remains available.
+  `result.report`. A `failed`, `aborted`, `stopped`, `timed_out`, cancelled,
+  or empty/blank continuation supersedes nothing and never suppresses an
+  earlier deliverable report; when no successor success exists the old
+  report remains available — and a failed or blank descendant is itself
+  never erased by an earlier success: it stays deliverable on its own
+  after the earlier report, never merged into the earlier report's batch.
 - **Automatic recovery selects the newest success.** A chain with a
-  deliverable success narrows its implicit idle wait to the newest pending run
-  and auto-assembly to the newest successful report, so a late descendant
-  settling after the wait began still wins and an ancestor is never delivered
-  together with its successful descendant. Explicit `TaskWait` by id, its
-  acceptance semantics, and its tool-wait errors are unchanged.
+  deliverable success narrows its implicit idle wait to the newest pending
+  run and auto-assembly to the newest successful report, so a late
+  descendant settling after the wait began still wins and an ancestor is
+  never delivered together with its successful descendant; when the
+  newest run of the chain is still running, automatic delivery waits for
+  it instead of delivering the settled ancestor. This selection is the
+  one shared automatic selection used by the root idle resume, a
+  delegating parent's idless implicit delivery, and an idless nested
+  `TaskWait`. Explicit `TaskWait` by id bypasses the automatic selection
+  entirely: it keeps its receipt semantics and tool-wait errors, and a
+  superseded ancestor remains readable by its exact id (with its own
+  metadata, such as user interventions, intact) — supersession
+  dispositions automatic delivery only, never history.
 ## Consequences
 
 - `Task`'s parameter schema widens by one optional field. Every existing call is

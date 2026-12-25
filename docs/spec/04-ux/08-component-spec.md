@@ -2577,7 +2577,12 @@ message its checkpoint covers.
 A delegate's accepted self-handoff, drawn inside the delegation's own
 transcript tab in 8.4a's visual language — a centred muted label between the
 rows it separates — because it is the same fact: the earlier working history was
-replaced.
+replaced. These rows govern persisted handoff calls: historical
+`SubagentHandoff` submissions (ADR 0357 keeps them decoding and rendering)
+and any accepted persisted submission. A runtime-owned rollover (ADR 0357)
+installs its summary without a tool call, so it adds no row here; its
+visible evidence is the durable checkpoint record on the parent `Task` row
+(spec §5.1c delegate passage / ADR 0333).
 
 - Only a persisted acceptance is a checkpoint. The runtime records
   `details.accepted: true` on the result of a submission it installed; a call
@@ -2620,6 +2625,17 @@ replaced.
   every character the delegate submitted.
 - Wire field names, raw arguments, and result JSON are never printed; the row
   reads the call's `handoff` argument and the result's `accepted` flag only.
+- Historical termination rows (retired — ADR 0358): a persisted
+  `SubagentTerminate` result recorded `terminated: true` draws as one
+  static centred muted line in this section's checkpoint-divider
+  language (`role="status"` with its localized label) — no disclosure,
+  no raw arguments, and no ordinary tool-row lifecycle. Any other
+  `SubagentTerminate` row (still preparing or running, refused,
+  errored, or a call that shared its turn and recorded
+  `terminated: false`) keeps the ordinary tool row with its own status;
+  termination is never inferred from the call alone. The tool is no
+  longer declared on any delegate request; these rows are read-only
+  history and no stored transcript is rewritten.
 - The ordinary tool row above and below it is unaffected, including its
   running spinner, failure state, and disclosed details. A refused or otherwise
   failed submission is the one row whose disclosure is only its failure:
@@ -3803,6 +3819,28 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   completed delegate is green and stops spinning. Terminal Task state takes
   precedence over older lifecycle snapshots that still say `running`; the same
   outcome survives transcript reload.
+- A nested `Task` card keeps its direct parent's placement through every
+  refresh: progress updates, the terminal `Task` snapshot, session switch,
+  transcript reload and restart rebuild all place it under the immediate
+  spawning `Task` (in that parent's scoped transcript and the dock
+  hierarchy), and the main transcript never promotes it to a top-level
+  card. A root-spawned direct child keeps its existing top-level placement
+  unchanged. A historical row that carries no direct-parent provenance
+  keeps its existing reconstructed placement; no stored transcript is
+  rewritten to supply one.
+  A user-continued segment's card sits under the same direct parent its
+  segment record carries — the parent run running at reservation time,
+  else the parent recorded on the chain's latest valid segment — and the
+  displayed parent and the segment `Task` row never disagree.
+- The stated runtime is the current delegation run's own clock, at every
+  depth: it ticks from that run's `startedAt` while the run is live — the
+  coordinator (`Nexus`) card, transcript-tab header and panel/dock row
+  included — and freezes at that run's `completedAt - startedAt` when the
+  run settles, so later wall-clock time, a reload, or still-active
+  descendants never keep a settled run's clock ticking. A resumed segment
+  is a new run with its own `startedAt` and therefore its own clock; the
+  chain totals line above still aggregates its segments' figures, and a
+  root-level card keeps this same own-run clock exactly as before.
 - A card whose delegate is still running keeps the durable turn live, so the
   process header stays open and keeps ticking even when the parent has already
   moved on to a later segment of the same turn, and the card stays reachable. That
@@ -4257,10 +4295,22 @@ reasoning-level control.
   action, and the parent model's `TaskStop` remains the model-owned path.
 - Multi-level delegation renders as a hierarchy in this same dock — there is
   no separate overview. Rows indent by depth (root coordinator 0, its leaf
-  coordinators 1, their leaves 2). The collapsed summary counts **active**
+  coordinators 1, their leaves 2).
+  Row order is one continuous tree derived once from each row's own parent
+  chain — never a second tree built for display: a parent is immediately
+  followed by its whole subtree, and roots and siblings keep their relative
+  launch order, so a coordinator's children launched after unrelated direct
+  delegations still expand directly under the coordinator instead of below
+  them. A row whose parent is not retained (missing, or a settled ancestor
+  with no active descendant) stands as its own root, and a parent cycle
+  still terminates with every row rendered exactly once, swallowing
+  nothing. Ordering changes only the sequence: the summary count, the
+  branch figures, and each row's open/stop target come from that same
+  chain and are unaffected. The collapsed summary counts **active**
   rows only, so a retained settled ancestor never inflates the count. An
   ancestor row states its settled outcome (or the waiting-on-subagents label
-  when unsettled) with its duration frozen at settlement, plus an
+  when unsettled) with its duration frozen at settlement for that
+  ancestor's own run (`completedAt - startedAt`), plus an
   "N running below" figure while descendants run; a branch toggle collapses
   that ancestor's subtree without removing the ancestor row itself. The stop
   sibling renders only on active rows. Clicking any row — ancestor or leaf —
@@ -4317,7 +4367,12 @@ reasoning-level control.
 - Scenario (nested dock → tab → direct input): with a settled Nexus and a
   running leaf, the dock summary reads one running; expanding shows the
   Nexus ancestor row (Completed, "1 running below") indented above the leaf;
-  collapsing the branch leaves only the ancestor. Clicking the leaf opens
+  collapsing the branch leaves only the ancestor.
+  When direct delegations were launched between a coordinator and its
+  children, the expanded order is still one continuous tree — coordinator,
+  its children, then the remaining roots in launch order — and folding the
+  branch hides exactly that subtree while the coordinator keeps its
+  running-below count. Clicking the leaf opens
   its tab; typing and pressing Enter steers the running leaf and clears the
   draft. From the settled leaf's tab the same input continues its chain.
   Editing the draft while a send is in flight keeps the newer text. A

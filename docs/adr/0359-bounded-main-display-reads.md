@@ -1,4 +1,4 @@
-# ADR 0357: Bounded MAIN display reads carry per-call child facts, not cold child rows
+# ADR 0359: Bounded MAIN display reads carry per-call child facts, not cold child rows
 
 - Status: Accepted — implemented in the current candidate; not shipped.
   The compatible contract was caller-approved and the implementation is

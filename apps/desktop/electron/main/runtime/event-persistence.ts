@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageAnnounceOrder, tagMessageToolLineage, toolCallLineage, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageAnnounceOrder, tagMessageToolLineage, toolCallLineage, trustedProviderToolCallId, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
 import { announcementAllocator } from "./announcement-order";
 import type { FinishTurn } from "./plans";
 import type { RuntimeState } from "./context";
 import type { InflightCheckpointer } from "@pi-desktop/host-runtime";
 import type { Logger } from "../logger";
 import type { PersistenceOutbox } from "../persistence-outbox";
+import { createSessionEnqueueTracker, type SessionEnqueueTracker } from "./capture-fence";
 
 export type EventPersistenceDependencies = {
   runtimeState: RuntimeState;
@@ -15,6 +16,12 @@ export type EventPersistenceDependencies = {
   activeToolCallKey: (sessionId: string, toolCallId: string) => string;
   inflightCheckpointer: InflightCheckpointer;
   persistenceOutbox: PersistenceOutbox;
+  /**
+   * Noted-enqueue ledger for the capture fence. Optional so existing
+   * constructions keep working; production always passes the shared tracker
+   * the fence reads.
+   */
+  sessionEnqueueTracker?: SessionEnqueueTracker;
   addActiveTurnUsage: (sessionId: string, usage: any) => void;
   logger: Logger;
   finishTurn: FinishTurn;
@@ -35,6 +42,7 @@ export function createEventPersistence({
   activeToolCallKey,
   inflightCheckpointer,
   persistenceOutbox,
+  sessionEnqueueTracker,
   addActiveTurnUsage,
   logger,
   finishTurn,
@@ -44,6 +52,8 @@ export function createEventPersistence({
   subagentTagged: (message: UiMessage, envelope: AgentEventEnvelope) => UiMessage;
   persistAgentEvent: (envelope: AgentEventEnvelope) => UiMessage | undefined;
   flush: () => Promise<void>;
+  /** The noted-enqueue ledger the capture fence reads. */
+  sessionEnqueueTracker: SessionEnqueueTracker;
 } {
   const inflightSnapshots = new Map<string, UiMessage>();
   const pendingWrites = new Set<Promise<void>>();
@@ -53,6 +63,15 @@ export function createEventPersistence({
       () => pendingWrites.delete(write),
       () => pendingWrites.delete(write),
     );
+  }
+  // The capture fence's ledger. Noted here, at the one place enqueues start,
+  // so the fence sees a write from the moment this process calls enqueue —
+  // before `await loaded` pushes it into the outbox queue.
+  const enqueueTracker = sessionEnqueueTracker ?? createSessionEnqueueTracker();
+  function enqueue(entry: Parameters<PersistenceOutbox["enqueue"]>[0]): Promise<void> {
+    const write = persistenceOutbox.enqueue(entry, () => runtimeState.host);
+    enqueueTracker.note(entry.sessionId, write);
+    return write;
   }
   async function flush(): Promise<void> {
     while (pendingWrites.size > 0) {
@@ -72,10 +91,10 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     if (ownsUsageTurn(envelope, turnId)) addActiveTurnUsage(envelope.sessionId, usage);
     const usageTurnId = envelope.turnId ?? turnId;
     if (usageTurnId && (usage.operationId || usage.operations?.length)) {
-      void persistenceOutbox.enqueue({
+      void enqueue({
         key: `usage:${envelope.sessionId}:${usageTurnId}:${createHash("sha256").update(JSON.stringify(usage)).digest("hex")}`,
         sessionId: envelope.sessionId, turnId: usageTurnId, usage,
-      }, () => runtimeState.host).catch((error: unknown) => {
+      }).catch((error: unknown) => {
         logger.app("persistence", "warn", "usage enqueue failed", { sessionId: envelope.sessionId, data: String(error) });
       });
     }
@@ -236,12 +255,12 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     // attributed by `parentToolCallId`/`agentName`. Persisted for the delegate
     // transcript and chain replay; the parent's model rebuild skips tagged
     // rows, so it never enters the parent context.
-    void persistenceOutbox.enqueue({
+    void enqueue({
       key: `message:${envelope.sessionId}:${event.message.id}`,
       sessionId: envelope.sessionId,
       message: subagentTagged(event.message, envelope),
       turnId: envelope.turnId ?? turnId,
-    }, () => runtimeState.host).catch((error) => {
+    }).catch((error) => {
       logger.app("persistence", "warn", "child steering transcript enqueue failed", {
         sessionId: envelope.sessionId, data: String(error),
       });
@@ -266,10 +285,10 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
       const stamped = message === event.message
         ? tagMessageAnnounceOrder(message, envelope)
         : announcementAllocator.stampMessage(envelope.sessionId, message);
-      void persistenceOutbox.enqueue({
+      void enqueue({
         key: `message:${envelope.sessionId}:${message.id}`,
         sessionId: envelope.sessionId, message: stamped, turnId: envelope.turnId ?? turnId,
-      }, () => runtimeState.host).catch((error) => {
+      }).catch((error) => {
         logger.app("persistence", "warn", "steering transcript enqueue failed", {
           sessionId: envelope.sessionId, data: String(error),
         });
@@ -305,15 +324,13 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     if (failed && empty && !event.message.error && !reservedForSteering) return;
     // An explicit envelope turn owns this row — a detached child's
     // execution turn must never fold into whatever parent turn is active.
-    void persistenceOutbox
-      .enqueue(
+    void enqueue(
         {
           key: `message:${envelope.sessionId}:${event.message.id}`,
           sessionId: envelope.sessionId,
           message: subagentTagged(event.message, envelope),
           turnId: envelope.turnId ?? turnId,
         },
-        () => runtimeState.host,
       )
       .catch((e) =>
         logger.app("persistence", "warn", "assistant message persistence enqueue failed", {
@@ -325,15 +342,13 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
   // Runtime settlement refreshes the original Task row through the existing
   // full-message event; persist it as well as updating the live renderer.
   if (event.type === "message_end" && event.message.role === "tool") {
-    void persistenceOutbox
-      .enqueue(
+    void enqueue(
         {
           key: `message:${envelope.sessionId}:${event.message.id}`,
           sessionId: envelope.sessionId,
           message: subagentTagged(event.message, envelope),
           turnId: envelope.turnId ?? turnId,
         },
-        () => runtimeState.host,
       )
       .catch((error) =>
         logger.app("persistence", "warn", "tool snapshot persistence enqueue failed", {
@@ -346,6 +361,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     const key = activeToolCallKey(envelope.sessionId, event.toolCallId);
     const started = activeToolCalls.get(key);
     activeToolCalls.delete(key);
+    const providerToolCallId = trustedProviderToolCallId(event);
     const message = tagMessageAnnounceOrder(
       {
         id: event.toolCallId,
@@ -356,6 +372,9 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
             : JSON.stringify(event.result),
         createdAt: started?.createdAt ?? new Date(envelope.ts).toISOString(),
         toolCallId: event.toolCallId,
+        // Top-level only, from the trusted Runtime's event — never from
+        // the tool-provided result. Absent unless the Runtime stamped it.
+        ...(providerToolCallId ? { providerToolCallId } : {}),
         toolName: started?.toolName,
         toolArgs: started?.args,
         toolStatus: event.isError ? "error" : "success",
@@ -375,8 +394,7 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
         contextAnchor: envelope.contextAnchor ?? started?.contextAnchor,
       },
     );
-    void persistenceOutbox
-      .enqueue(
+    void enqueue(
         {
           key: `message:${envelope.sessionId}:${event.toolCallId}`,
           sessionId: envelope.sessionId,
@@ -385,7 +403,6 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
           // another prompt has already opened a newer turn for this session.
           turnId: started?.turnId ?? envelope.turnId ?? turnId,
         },
-        () => runtimeState.host,
       )
       .catch((e) =>
         logger.app("persistence", "warn", "tool message persistence enqueue failed", {
@@ -397,5 +414,5 @@ function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined 
     return message;
   }
 }
-  return { subagentTagged, persistAgentEvent, flush };
+  return { subagentTagged, persistAgentEvent, flush, sessionEnqueueTracker: enqueueTracker };
 }

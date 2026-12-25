@@ -2617,18 +2617,18 @@ ship.
 
 ---
 
-## Latest append: ADR 0357 in candidate; fork and capture blockers closed (2026-12-24)
+## Latest append: ADR 0359 in candidate; fork and capture blockers closed (2026-12-24)
 
 Append-only. This supersedes the "open architecture decision (proposed,
 NOT implemented, NOT approved)" status above as a current-status label
 only; the skew-contrast evidence and every earlier failure stand
 unchanged. Nothing here marks the task ready to ship.
 
-### ADR 0357: accepted, implemented in candidate, not shipped
+### ADR 0359: accepted, implemented in candidate, not shipped
 
 The caller approved the compatible contract (option A shape) and the
 implementation is underway in the candidate tree:
-[ADR 0357](../adr/0357-bounded-main-display-reads.md) is now **Accepted —
+[ADR 0359](../adr/0359-bounded-main-display-reads.md) is now **Accepted —
 implemented in candidate, not shipped**. The implemented surface is the
 `projectChildFacts` opt-in on the bounded latest MAIN display read
 (`projectChildFactsForRead`), `childRunFacts` carried on the retained
@@ -2636,7 +2636,7 @@ structural `Task` rows (`ChildRunFacts`), the response-level
 `mainDisplayProjection: "childRunFacts"` echo, and display-only fencing
 (projected rows rejected before persistence; mutation/model/fork paths
 re-read canonical history). Integration and performance acceptance are
-pending; ADR 0357's remaining open issues (inline-count granularity,
+pending; ADR 0359's remaining open issues (inline-count granularity,
 `nestedTaskCallIds` cardinality, coherence window, announce-ordered
 exclusion, `contentLimit` interplay) are not closed by this status, and
 `latestUsage.operations[]` still carries no byte bound.
@@ -2679,7 +2679,7 @@ Operations/capacity validation is **pending, not passing**: the final
 operation/capacity results are not recorded here and must not be inferred
 from the receipts above. A follow-up addendum will record them once the
 concurrent validation against the frozen production candidate completes.
-Integration/performance acceptance for ADR 0357 is likewise pending.
+Integration/performance acceptance for ADR 0359 is likewise pending.
 Earlier outstanding items above (transcript E2E stale overflow baseline
 per ADR 0355, exact task-card latency inconclusive, real-bridge stop
 intercept indeterminate, persistence latency unmeasured, source-copy

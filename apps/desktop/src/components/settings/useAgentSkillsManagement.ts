@@ -84,11 +84,14 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
    const fetchSkills = useCallback(async (): Promise<SkillCollection> => {
      const [builtins, global, project] = await Promise.all([
        api.listBuiltinSkills(),
-       api.listUserSkills(globalSkillsQuery(scope.mode, scope.projectPath)),
+       api.listUserSkills(
+         globalSkillsQuery(
+           scope.projectPath ? "project" : "global",
+           scope.projectPath,
+         ),
+       ),
        (() => {
-         const query = projectSkillsQuery(
-           scope.mode === "project" ? scope.projectPath : null,
-         );
+         const query = projectSkillsQuery(scope.projectPath);
          return query
            ? api.listUserSkills(query)
            : Promise.resolve({ skills: [] as ManagedUserSkill[] });
@@ -157,7 +160,10 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     const key = rowKey(level, skill.id);
     if (busyId === key) return;
     const captured = guard.current.capture();
-    const query = toggleQueryForRow(captured.scope, level);
+    const query = toggleQueryForRow(
+      { mode: captured.scope.projectPath ? "project" : "global", projectPath: captured.scope.projectPath },
+      level,
+    );
     const next = !skill.enabled;
     setBusyId(key);
     patchRow(level, skill.id, provenanceAfterToggle(skill, next));
@@ -257,7 +263,10 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     const captured = guard.current.capture();
     setBusyId(key);
     try {
-      const query = toggleQueryForRow(captured.scope, level);
+      const query = toggleQueryForRow(
+      { mode: captured.scope.projectPath ? "project" : "global", projectPath: captured.scope.projectPath },
+      level,
+    );
       const result = await api.readUserSkill(skill.id, query);
       if (!guard.current.isCurrent(captured)) return;
       setEditor({

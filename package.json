@@ -127,7 +127,11 @@
     "test:e2e:overlay-selection": "node scripts/test-overlay-selection.mjs",
     "test:e2e:live-voice-interaction": "node scripts/test-live-voice-interaction.mjs",
     "test:e2e:nested-delegation": "node scripts/e2e-nested-delegation.mjs",
-    "test:e2e:nested-delegation:fullstack": "node scripts/e2e-nested-delegation-fullstack.mjs"
+    "test:e2e:nested-delegation:fullstack": "node scripts/e2e-nested-delegation-fullstack.mjs",
+    "worktree:status": "node scripts/dev-worktree.mjs status",
+    "worktree:clean": "node scripts/dev-worktree.mjs clean",
+    "worktree:finish": "node scripts/dev-worktree.mjs finish",
+    "test:resource-lifecycle": "node --test scripts/dev-worktree.test.mjs scripts/e2e/harness-lifecycle.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.13",

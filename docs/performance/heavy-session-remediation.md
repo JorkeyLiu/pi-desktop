@@ -1017,11 +1017,11 @@ reading. Prior failures stand; not ready to ship.
 
 ---
 
-## Addendum: P3 MAIN display contract recorded as proposed ADR 0357
+## Addendum: P3 MAIN display contract recorded as proposed ADR 0359
 
 Documentation only; no behaviour change, no run evidence altered. The
 open (A)/(B) fork above is now recorded as
-[ADR 0357](../adr/0357-bounded-main-display-reads.md) with status
+[ADR 0359](../adr/0359-bounded-main-display-reads.md) with status
 **Proposed** (not accepted, not implemented): an opt-in latest bounded
 MAIN display read would omit cold child rows and carry per-Task-call
 facts (identity, child/inline counts, run-facts presence, agent name,
@@ -1040,13 +1040,13 @@ pending an implementation decision on that record.
 
 ---
 
-## Addendum: ADR 0357 implemented in candidate; fork and capture blockers closed (2026-12-24)
+## Addendum: ADR 0359 implemented in candidate; fork and capture blockers closed (2026-12-24)
 
 Append-only status correction. The earlier "decision pending" and
-"proposed ADR 0357" labels above are superseded as current status only;
+"proposed ADR 0359" labels above are superseded as current status only;
 their evidence and failures stand unchanged.
 
-- **ADR 0357 is accepted and implemented in the candidate, not shipped.**
+- **ADR 0359 is accepted and implemented in the candidate, not shipped.**
   The caller approved the compatible contract and implementation is
   underway in the tree: the `projectChildFacts` opt-in omits eligible cold
   child rows from the bounded latest MAIN display read and carries

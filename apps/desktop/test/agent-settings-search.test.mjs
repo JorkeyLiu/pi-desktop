@@ -44,10 +44,15 @@ test("Agents stay one search destination indexed by the unified keys", () => {
     SETTINGS_NAV.map((item) => item.id).join(","),
     /primaryAgents|subagents/,
   );
-  const hits = searchSettings("Primary agents", t);
+  const hits = searchSettings("Context management", t);
   assert.deepEqual(hits, [
-    { tab: "agents", tabLabelKey: "settings.nav.agents", rowKey: "primaryAgent.title" },
+    { tab: "agents", tabLabelKey: "settings.nav.agents", rowKey: "settings.contextManagementTitle" },
   ]);
+  const agentHits = searchSettings("Agents", t);
+  assert.ok(
+    agentHits.some((hit) => hit.tab === "agents" && hit.rowKey === "primaryAgent.title"),
+    "Agents search hits primaryAgent.title",
+  );
 });
 
 test("closed editor fields are neither indexed nor offered by search", () => {

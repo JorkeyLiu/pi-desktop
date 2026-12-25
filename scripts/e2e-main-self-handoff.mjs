@@ -1,47 +1,50 @@
 #!/usr/bin/env node
-// E2E-MAIN-SELF-HANDOFF-model-authored: the real built Desktop (hidden window
+// E2E-MAIN-SELF-HANDOFF-runtime-owned: the real built Desktop (hidden window
 // via the harness `e2eEnv()`), preload IPC, Host SQLite and agent sidecar,
 // with one loopback scripted OpenAI-compatible model as the only model
 // boundary. No real provider, paid account, user desktop instance, user
 // profile, or network endpoint is touched. Every provider request the
 // runtime sends is recorded and asserted on — the wire is the evidence.
 //
-// Settled protocol under test (core-owned runtime; this script owns only the
-// harness): a threshold crossing is estimated by the runtime for the *next*
-// request (not by the figure the context display shows; percent divides by
-// the model's FULL configured window). At a safe turn boundary the runtime
-// transiently asks the main model to author its own handoff; the model
-// submits it by calling the final-turn-end `MainHandoff` tool with
-// `{ handoff: string }`. The next provider context is the generic
-// message-flow projection plus the latest handoff injection — no
-// MainHandoff-specific projector, no automatic summary. The submitted text
-// is ordinary assistant prose: a later generic task-flow rebuild retains it,
-// a generic message-flow rebuild excludes it (absent a user cutoff).
+// Protocol under test (runtime-owned; this script owns only the harness):
+// thresholds/settings/install shapes are unchanged from the retired
+// model-called protocol, but the model is never asked to author a
+// handoff. At a safe turn boundary past the threshold the runtime itself
+// makes ONE isolated summary request on the run's current model through
+// the existing compaction header seam (`completeSimple` +
+// `withCompactionRequestHeaders`: provider/session headers ride along,
+// continuation disabled). The summary request is identified on the wire
+// by: no tools declared, no forced `tool_choice`, and the
+// summary-specific system prompt (`context handoff assistant` —
+// see `isSummaryRequest` in `scripts/e2e/context-lifecycle/fixture.mjs`).
+// Its freeform text reply installs through the existing checkpoint
+// family (`strategy: "task_flow"`, `rebuildMode: "message_flow"`,
+// identity-only `details.mainHandoff`) and rides the next ordinary
+// request as exactly one framed user-role injection. Ordinary requests
+// never offer a handoff tool and never carry a parked ask/reminder.
 //
 // Phases:
-//   A. Settings user path: Settings → Agent → Main-session self-handoff row
-//      (primary area, above the subagent execution section): default Off,
-//      pick Context size, set 1k tokens, saved section read back over IPC.
-//   B. Trigger + submit + continuation: a turn over the seeded history
-//      replies, the boundary ask presents `MainHandoff`, the scripted model
-//      calls it with HANDOFF_ONE, and the next request carries the
-//      message-flow notice + HANDOFF_ONE with no raw tool receipts.
-//   C. Repeated handoff: a second oversized prompt re-fires the boundary;
-//      the model submits HANDOFF_TWO and the following request carries TWO
-//      as the latest injection (ONE never rides in the same injection).
-//   D. Manual generic rebuilds: task_flow retains the handoff prose;
-//      message_flow excludes it.
+//   A. Settings user path: Settings → Agent → Main-session self-handoff row:
+//      default Off, pick Context size, set 1k tokens, saved section read
+//      back over IPC. (Section copy text is owned with the UI/docs change
+//      and deliberately not pinned here.)
+//   B. Threshold + isolated summary + continuation: an oversized seeded
+//      history crosses 1k; the summary request carries no tools and the
+//      summary system prompt; the next ordinary request carries the
+//      message-flow notice + exactly one framed injection with the
+//      summary text, no raw tool receipts, no handoff tool/ask anywhere.
+//   C. Reentry / latest-only: a second oversized prompt fires a second
+//      isolated summary; the following request carries generation 2's
+//      text as its sole framed injection (never both summaries).
+//   D. Manual generic rebuilds end to end: task_flow then message_flow
+//      requests reach the model with their notices and this turn's
+//      prompt, and BOTH exclude the framed handoff injection — the
+//      summary lives only in the handoff checkpoint's retained tail,
+//      never in a raw row a rebuild projects (see phase D rationale).
 //   E. Restart/resume: quit + relaunch on the same data/profile; the
 //      installed message_flow projection still reaches the model.
-//   F. Running delegate delivery (practical): with the setting back Off, the
-//      main model delegates via Task; the delegate's report is delivered as
-//      a tool result and the main model answers from it.
-//
-// The `MainHandoff` tool name/argument and the `mainSelfHandoff` setting are
-// the core contract this harness consumes; if the core ask-event shape
-// differs (e.g. an injected user turn instead of a transient tool), the
-// script's `adapt` point is the `respond` callback below — record the
-// adaptation in the delivery report, do not weaken the wire assertions.
+//   F. Off + delegate: with the setting Off, no summary request fires;
+//      the main model delegates via Task and answers from the report.
 //
 // Environment: a built Desktop (`apps/desktop/out`), the Electron binary from
 // `scripts/e2e/boot.mjs`, the host-core binary, fresh temp HOME/data/profile/
@@ -56,6 +59,10 @@ import { repositoryRoot } from "./e2e/boot.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 import { createNestedDelegationModel } from "./e2e/nested-delegation-model.mjs";
 import {
+  assertNoModelHandoffExposure,
+  isSummaryRequest,
+} from "./e2e/context-lifecycle/fixture.mjs";
+import {
   awaitCheckpoint,
   captureProvenance,
   createDesktopDriver,
@@ -68,7 +75,9 @@ import {
   toolRow,
 } from "./e2e/taskflow-harness.mjs";
 
-const SCENARIO = "E2E-MAIN-SELF-HANDOFF-model-authored";
+const SCENARIO = "E2E-MAIN-SELF-HANDOFF-runtime-owned";
+const HANDOFF_TOOL = "MainHandoff";
+const ASK_TEXT = "[Context handoff required]";
 const SETTINGS_GET = "window.piDesktop.channels.invoke.settingsGet";
 const root = repositoryRoot();
 const keep = process.env.PI_MAINHANDOFF_KEEP === "1";
@@ -77,9 +86,9 @@ const runResult = { scenario: SCENARIO, phases: {} };
 
 const EARLY_USER = "EARLY-USER: start the main handoff fixture and read notes.txt.";
 const SECOND_USER = "SECOND-USER: continue the main handoff fixture task.";
-const HANDOFF_ONE = "HANDOFF-ONE-MARKER: first model-authored handoff; notes.txt was read and the rebuild fixture is midway.";
-const HANDOFF_TWO = "HANDOFF-TWO-MARKER: second model-authored handoff; supersedes the first.";
-const PRE_REPLY = "PRE-HANDOFF-REPLY: initial big-history reply before the boundary ask.";
+const HANDOFF_ONE = "HANDOFF-ONE-MARKER: first runtime-owned summary; notes.txt was read and the rebuild fixture is midway.";
+const HANDOFF_TWO = "HANDOFF-TWO-MARKER: second runtime-owned summary; supersedes the first.";
+const PRE_REPLY = "PRE-HANDOFF-REPLY: initial big-history reply before the boundary summary.";
 const CONTINUED_ONE = "CONTINUED-AFTER-HANDOFF-ONE: replying on the rebuilt context.";
 const BIG2_MARKER = "BIG2-PROMPT: second oversized turn for the repeated-handoff boundary.";
 const DELEGATE_REPORT = "DELEGATE-REPORT-MARKER: notes.txt says the fixture note.";
@@ -120,39 +129,32 @@ function lastUserText(record) {
   return "";
 }
 
-let handoffCalls = 0;
+let summaryCalls = 0;
 let taskCalls = 0;
 let big2ReadCalls = 0;
 
 /**
- * The transient boundary-ask signal. `MainHandoff` is declared on every
- * request while the setting is enabled, so tool presence alone is NOT an
- * ask: only the `[Context handoff required]` user text marks the request
- * the runtime parked for a submission.
- */
-const ASK_TEXT = "[Context handoff required]";
-
-/**
- * The scripted model. Decision order is deliberate: submit only on a
- * request carrying the transient ask text, never on prompt text alone.
+ * The scripted model. Decision order is deliberate: the isolated summary
+ * request is answered FIRST and identified by `isSummaryRequest` (no
+ * tools + summary system prompt), never by prompt/ask text. The summary
+ * generation is counted from the wire, so a second boundary firing is
+ * observable as a second summary request. Ordinary requests answer as
+ * before and must never carry the retired protocol (asserted in the
+ * phases, not here).
  */
 function respond(record) {
   const raw = record.raw;
   const lastUser = lastUserText(record);
-  if (raw.includes(ASK_TEXT)) {
-    if (raw.includes(PRE_REPLY) && !raw.includes(HANDOFF_ONE)) {
-      handoffCalls += 1;
-      return { calls: [{ id: `mh-call-${handoffCalls}`, name: "MainHandoff", args: { handoff: HANDOFF_ONE } }] };
-    }
-    if (raw.includes(BIG2_MARKER) && !raw.includes(HANDOFF_TWO)) {
-      handoffCalls += 1;
-      return { calls: [{ id: `mh-call-${handoffCalls}`, name: "MainHandoff", args: { handoff: HANDOFF_TWO } }] };
-    }
+  if (isSummaryRequest(record)) {
+    summaryCalls += 1;
+    // The first summary authors HANDOFF_ONE; any later boundary authors
+    // HANDOFF_TWO. The BIG2 ordinary context already carries ONE in its
+    // serialized history when the second summary fires.
+    return { text: summaryCalls === 1 ? HANDOFF_ONE : HANDOFF_TWO };
   }
-  // Phase C real work: the second boundary re-ask is rearmed only after
-  // real tool calls land following the first install (the shared
-  // no-progress safeguard). Read notes.txt twice on the BIG2 turn before
-  // the model may submit the second handoff.
+  // Phase C real work: after the first install, the BIG2 turn does real
+  // tool calls (the shared no-progress safeguard rearms the boundary only
+  // after progress). Read notes.txt twice on the BIG2 turn.
   if (lastUser.includes(BIG2_MARKER) && !raw.includes(HANDOFF_TWO)) {
     big2ReadCalls += 1;
     return { calls: [{ id: `mh-big2-read-${big2ReadCalls}`, name: "Read", args: { path: "notes.txt" } }] };
@@ -438,11 +440,9 @@ async function main() {
     await openMainSettings(driver);
     const initialLabel = await mainTriggerLabel(driver);
     assert.equal(initialLabel, "Off", `main row defaults to Off (saw ${initialLabel})`);
-    const description = await driver.evaluate(
-      `document.querySelector('[data-testid="main-self-handoff-section"] button.ui-help-icon')?.getAttribute("aria-label") ?? ""`,
-    );
-    assert.ok(description.includes("write its own handoff"), "section copy states the model-authored protocol");
-    assert.ok(description.includes("No summary is generated for you"), "section copy states no automatic summary");
+    // Section help copy is owned with the UI/docs change and is not
+    // pinned here; the row's presence, default, order, and saved values
+    // are the wire/UI contract this script proves.
     // The subagent section sits below and is a separate section.
     const order = await driver.evaluate(`(() => {
       const main = document.querySelector('[data-testid="main-self-handoff-section"]');
@@ -471,70 +471,110 @@ async function main() {
     await closeMainSettings(driver, sessionId, "settings closed and composer back");
     await openSession(driver, sessionId, "handoff session after settings");
 
-    // ---------------- B. trigger + submit + continuation
+    // ---------------- B. threshold + isolated summary + continuation
     const beforeB = model.state.requests.length;
     await prompt(driver, sessionId, "Continue the main handoff fixture task.", "phase B first turn");
-    // The boundary ask: a request offering MainHandoff after PRE_REPLY.
-    const ask = await waitForRequest(
-      (r) => (r.toolNames ?? []).includes("MainHandoff") && requestText(r.body).includes(PRE_REPLY),
-      "phase B: transient boundary ask offered MainHandoff",
+    // The isolated summary request: no tools, summary system prompt, on
+    // the current model — and it is the ONLY summary request of the turn.
+    const summary = await waitForRequest(
+      (r) => isSummaryRequest(r),
+      "phase B: isolated summary request reached the model",
       beforeB,
     );
-    // The post-install request is the first carrying the FRAMED injection.
-    // (The pre-install request already carries the text as assistant prose
-    // plus the call's own arguments; matching the raw marker would stop
-    // there and never observe the installation.)
+    assert.deepEqual(summary.toolNames ?? [], [], "phase B: the summary request declares no tools");
+    assert.equal(summary.model, "taskflow-fixture", "phase B: the summary rides the run's current model");
+    // The first ordinary request after the summary carries the FRAMED
+    // injection. (The summary request itself may contain HANDOFF_ONE's
+    // conversation context; matching the raw marker would stop there and
+    // never observe the installation.)
     const continued = await waitForRequest(
-      (r) => requestText(r.body).includes("[main-session handoff"),
-      "phase B: post-handoff request carries the framed injection",
+      (r) => r.index > summary.index && !isSummaryRequest(r) && requestText(r.body).includes("[main-session handoff"),
+      "phase B: post-summary ordinary request carries the framed injection",
       beforeB,
     );
     const continuedText = requestText(continued.body);
     const framedInjections = (continued.body.messages ?? []).filter((m) => JSON.stringify(m).includes("[main-session handoff"));
     assert.equal(framedInjections.length, 1, "phase B: exactly one framed handoff injection rides the continuation");
     assert.equal(framedInjections[0].role, "user", "phase B: the injection rides the user role, transiently");
-    assert.ok(JSON.stringify(framedInjections[0]).includes(HANDOFF_ONE), "phase B: the framed injection carries the submitted text");
+    assert.ok(JSON.stringify(framedInjections[0]).includes(HANDOFF_ONE), "phase B: the framed injection carries the isolated summary text");
     const userCarriers = (continued.body.messages ?? []).filter((m) => m.role === "user" && JSON.stringify(m).includes(HANDOFF_ONE));
-    assert.equal(userCarriers.length, 1, "phase B: no second user message carries the handoff text (injection is not duplicated into raw history)");
+    assert.equal(userCarriers.length, 1, "phase B: no second user message carries the summary text (injection is not duplicated into raw history)");
     assert.ok(continuedText.includes(MESSAGE_NOTICE), "phase B: continuation uses the generic message-flow projection");
     assert.equal(count(continuedText, NOTICE_OPEN), 1, "phase B: exactly one boundary notice");
     assert.ok(!continuedText.includes(ORDINARY_RESULT), "phase B: raw tool result body is dropped by message flow");
+    // The whole turn, wire-level: exactly one summary request, and no
+    // ordinary request offered the retired tool/ask/forced choice.
+    const phaseBRequests = model.state.requests.slice(beforeB);
+    assert.equal(phaseBRequests.filter(isSummaryRequest).length, 1, "phase B: exactly one isolated summary request fired");
+    assertNoModelHandoffExposure(phaseBRequests, "phase B");
     runResult.phases.triggerSubmitContinue = {
-      askIndex: ask.index,
+      summaryIndex: summary.index,
       continuedIndex: continued.index,
-      handoffCalls,
+      summaryCalls,
       messages: (continued.body.messages ?? []).length,
     };
 
-    // ---------------- C. repeated handoff: latest injection only
+    // ---------------- C. reentry: second summary, latest injection only
     const beforeC = model.state.requests.length;
     await prompt(driver, sessionId, `${BIG2_MARKER}\n${"SECOND-BIG-BODY: ".repeat(600)}`, "phase C second turn");
+    const secondSummary = await waitForRequest(
+      (r) => isSummaryRequest(r),
+      "phase C: second isolated summary request fired on reentry",
+      beforeC,
+    );
     const second = await waitForRequest(
-      (r) => requestText(r.body).includes("[main-session handoff 2]"),
-      "phase C: request after the second handoff carries the generation-2 framed injection",
+      (r) => r.index > secondSummary.index && !isSummaryRequest(r) && requestText(r.body).includes("[main-session handoff 2]"),
+      "phase C: request after the second summary carries the generation-2 framed injection",
       beforeC,
     );
     const secondText = requestText(second.body);
     assert.ok(secondText.includes(MESSAGE_NOTICE), "phase C: still the generic message-flow projection");
     const framed = (second.body.messages ?? []).filter((m) => JSON.stringify(m).includes("[main-session handoff"));
     assert.equal(framed.length, 1, "phase C: exactly one framed injection rides the second continuation");
-    assert.ok(JSON.stringify(framed[0]).includes(HANDOFF_TWO), "phase C: the framed injection is the latest handoff");
-    assert.ok(!JSON.stringify(framed[0]).includes(HANDOFF_ONE), "phase C: the latest-only injection never restates the superseded handoff");
+    assert.ok(JSON.stringify(framed[0]).includes(HANDOFF_TWO), "phase C: the framed injection is the latest summary");
+    assert.ok(!JSON.stringify(framed[0]).includes(HANDOFF_ONE), "phase C: the latest-only injection never restates the superseded summary");
     const carryingOne = (second.body.messages ?? []).filter((m) => JSON.stringify(m).includes(HANDOFF_ONE));
     const carryingBoth = (second.body.messages ?? []).filter((m) => {
       const text = JSON.stringify(m);
       return text.includes(HANDOFF_ONE) && text.includes(HANDOFF_TWO);
     });
-    assert.equal(carryingBoth.length, 0, "phase C: no single injected message carries both handoffs (latest only)");
+    assert.equal(carryingBoth.length, 0, "phase C: no single injected message carries both summaries (latest only)");
+    const phaseCRequests = model.state.requests.slice(beforeC);
+    assert.equal(phaseCRequests.filter(isSummaryRequest).length, 1, "phase C: exactly one summary fired in the reentry turn");
+    assertNoModelHandoffExposure(phaseCRequests, "phase C");
     runResult.phases.repeatedHandoff = {
+      secondSummaryIndex: secondSummary.index,
       index: second.index,
       handoffOneMessages: carryingOne.length,
       handoffOneInFramedInjection: JSON.stringify(framed[0]).includes(HANDOFF_ONE),
       handoffTwoCount: count(secondText, HANDOFF_TWO),
-      handoffCalls,
+      summaryCalls,
     };
 
-    // ---------------- D. manual generic rebuilds retain / exclude prose
+    // ---------------- D. manual generic rebuilds replace the projection
+    // Retained/excluded semantics, adapted to the runtime-owned shape
+    // (grounded in `context-checkpoint-preparation.ts`):
+    // - `prepareMainHandoff` files the summary ONLY as the final user
+    //   message of the handoff checkpoint's retained tail (after the
+    //   message-flow projection and its boundary notice); `details`
+    //   carry identity only (`{version, generation}`), and the text is
+    //   never a raw transcript row.
+    // - That checkpoint is `strategy: "task_flow"` with
+    //   `rebuildMode: "message_flow"`, so in the shared lifecycle it is
+    //   a rebuild node, NOT the baseline (baseline = latest real
+    //   compaction, `summary`/`fresh_window` only; none exists here).
+    // - `prepareRebuild` (either manual mode) projects the raw window
+    //   after the baseline plus the baseline's own view, then its
+    //   notice — it never re-appends a prior checkpoint's retained
+    //   tail. The framed injection therefore belongs to the handoff
+    //   checkpoint alone: BOTH manual rebuilds exclude it.
+    // The retired protocol differed (task flow retained the
+    // model-authored prose generically, message flow excluded it)
+    // because that prose WAS raw transcript text. What is preserved
+    // here is the underlying rule: a manual rebuild replaces the
+    // projection in force, built from raw rows after the baseline —
+    // and the summary, not being one, does not survive either mode.
+    const summariesBeforeD = summaryCalls;
     await driver.openContextInspector();
     const eventsBeforeTask = (await driver.compactionEvents()).length;
     const switchedTask = await driver.selectContextRebuildMode("task_flow");
@@ -544,7 +584,10 @@ async function main() {
     const beforeTaskReq = model.state.requests.length;
     await prompt(driver, sessionId, "After the manual task rebuild.", "phase D task-flow turn");
     const taskReq = await waitForRequest((r) => requestText(r.body).includes(TASK_NOTICE), "phase D: task-flow request reached the model", beforeTaskReq);
-    assert.ok(requestText(taskReq.body).includes(HANDOFF_TWO), "phase D: generic task rebuild retains the handoff prose");
+    assert.ok(!requestText(taskReq.body).includes(HANDOFF_TWO), "phase D: manual task_flow rebuild excludes the handoff injection (it lives only in the handoff checkpoint's retained tail, never in a raw row)");
+    assert.ok(!requestText(taskReq.body).includes("[main-session handoff"), "phase D: no framed handoff injection rides the task-flow rebuild");
+    assert.ok(requestText(taskReq.body).includes("After the manual task rebuild."), "phase D: the task-flow request carries this turn's prompt verbatim");
+    assertNoModelHandoffExposure(model.state.requests.slice(beforeTaskReq), "phase D task-flow");
 
     await driver.openContextInspector();
     await driver.selectContextRebuildMode("message_flow");
@@ -554,8 +597,12 @@ async function main() {
     const beforeMessageReq = model.state.requests.length;
     await prompt(driver, sessionId, "After the manual message rebuild.", "phase D message-flow turn");
     const messageReq = await waitForRequest((r) => requestText(r.body).includes(MESSAGE_NOTICE), "phase D: message-flow request reached the model", beforeMessageReq);
-    assert.ok(!requestText(messageReq.body).includes(HANDOFF_TWO), "phase D: generic message rebuild excludes the handoff prose");
-    runResult.phases.manualRebuilds = { taskIndex: taskReq.index, messageIndex: messageReq.index };
+    assert.ok(!requestText(messageReq.body).includes(HANDOFF_TWO), "phase D: manual message_flow rebuild excludes the handoff injection (same retained-tail-only home as task_flow)");
+    assert.ok(!requestText(messageReq.body).includes("[main-session handoff"), "phase D: no framed handoff injection rides the message-flow rebuild");
+    assert.ok(requestText(messageReq.body).includes("After the manual message rebuild."), "phase D: the message-flow request carries this turn's prompt verbatim");
+    assertNoModelHandoffExposure(model.state.requests.slice(beforeMessageReq), "phase D message-flow");
+    assert.equal(summaryCalls, summariesBeforeD, "phase D: manual rebuilds fire no isolated summary");
+    runResult.phases.manualRebuilds = { taskIndex: taskReq.index, messageIndex: messageReq.index, handoffTwoExcludedByTaskFlow: !requestText(taskReq.body).includes(HANDOFF_TWO), handoffTwoExcludedByMessageFlow: !requestText(messageReq.body).includes(HANDOFF_TWO) };
     exceptions.push(...driver.exceptions);
   } finally {
     await driver.stop();
@@ -587,22 +634,27 @@ async function main() {
     await prompt(driver, delegateSeeded.sessionId, DELEGATE_PROMPT, "phase F delegate turn");
     // The delegate's own first request carries the brief; the first later
     // request carrying the report back is the main model receiving the
-    // delivery as a tool result. MainHandoff must not be on offer: the
-    // setting is off for this phase.
+    // delivery as a tool result. With the setting Off: no isolated
+    // summary fires anywhere in this phase and no ordinary request
+    // offers the retired handoff tool.
     const delegateReq = await waitForRequest(
       (r) => lastUserText(r).includes(DELEGATE_BRIEF),
       "phase F: delegate request carrying the brief reached the model",
       beforeDelegate,
     );
     const delivered = await waitForRequest(
-      (r) => r.index > delegateReq.index && requestText(r.body).includes(DELEGATE_REPORT) && !(r.toolNames ?? []).includes("MainHandoff"),
+      (r) => r.index > delegateReq.index && requestText(r.body).includes(DELEGATE_REPORT) && !isSummaryRequest(r),
       "phase F: delegate report delivered to the main model",
       beforeDelegate,
     );
+    const phaseFRequests = model.state.requests.slice(beforeDelegate);
+    assert.equal(phaseFRequests.filter(isSummaryRequest).length, 0, "phase F: setting Off fires no isolated summary request");
+    assertNoModelHandoffExposure(phaseFRequests, "phase F");
     runResult.phases.delegateDelivery = {
       settingOff: (await savedMainSetting(driver))?.kind ?? null,
       delegateIndex: delegateReq.index,
       deliveredIndex: delivered.index,
+      summaryRequests: 0,
       taskCalls,
     };
     exceptions.push(...driver.exceptions);
@@ -612,7 +664,7 @@ async function main() {
 
   assert.deepEqual(exceptions, [], "the renderer raised no exception during the run");
   assert.deepEqual(model.state.errors.map(String), [], "the scripted model saw no unanswerable request");
-  runResult.phases.requests = { total: model.state.requests.length, handoffCalls, taskCalls };
+  runResult.phases.requests = { total: model.state.requests.length, summaries: model.state.requests.filter(isSummaryRequest).length, summaryCalls, taskCalls };
 }
 
 main()
@@ -628,12 +680,12 @@ main()
     console.error(`RESULT ${JSON.stringify({ scenario: SCENARIO, status: "FAIL", reason: failure, phases: runResult.phases })}`);
     // Always dump the recorded wire on failure: which requests reached the
     // model, which tools each offered, and the tail markers — the difference
-    // between "ask never scheduled" and "ask scheduled but not offered" is
-    // visible here without a rerun.
+    // between "summary never scheduled" and "summary scheduled but
+    // misidentified" is visible here without a rerun.
     for (const record of model.state.requests) {
       const texts = requestText(record.body);
       console.error(`DEBUG request ${record.index} url=${record.url ?? ""} model=${record.model} tools=${(record.toolNames ?? []).join(",")}`);
-      console.error(`DEBUG   msgs=${(record.body.messages ?? []).length} roles=${(record.body.messages ?? []).map((m) => m.role).join(",")}`);
+      console.error(`DEBUG   summary=${isSummaryRequest(record)} system=${JSON.stringify((record.systemText ?? "").slice(0, 120))}`);
       for (const marker of [PRE_REPLY, HANDOFF_ONE, HANDOFF_TWO, BIG2_MARKER, "[Context handoff required]", "MainHandoff"]) {
         if (texts.includes(marker)) console.error(`DEBUG   has ${JSON.stringify(marker)} x${count(texts, marker)}`);
       }

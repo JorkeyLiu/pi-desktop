@@ -22,7 +22,11 @@ const {
 } = await import("../src/lib/agent-display.ts");
 const { BUILTIN_DEFAULT_AGENT } = await import("@pi-desktop/shared");
 
-const t = (key) => (key === "primaryAgent.builtinName" ? "Default" : key);
+const t = (key) => {
+  if (key === "primaryAgent.builtinName") return "Default";
+  if (key === "primaryAgent.builtinGeneralName") return "General";
+  return key;
+};
 
 const agent = (over = {}) => ({
   id: "nexus",
@@ -38,6 +42,10 @@ test("builtin labels are localized without renaming user definitions", () => {
   assert.equal(
     agentDisplayName({ id: "default", name: "Default", scope: "builtin" }, t),
     "Default",
+  );
+  assert.equal(
+    agentDisplayName({ id: "general", name: "General", scope: "builtin" }, t),
+    "General",
   );
   assert.equal(agentDisplayName(agent(), t), "Nexus");
   assert.equal(

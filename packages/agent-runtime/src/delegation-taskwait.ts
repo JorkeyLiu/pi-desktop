@@ -15,10 +15,15 @@ import {
 } from "./delegation-recovery.js";
 import { isRecord } from "./agent-messages.js";
 import { isUnconsumedReport } from "./delegation-ownership.js";
+import {
+  selectAutoSelection,
+  type SupersessionChain,
+} from "./delegation-report-supersession.js";
 import type { DelegationRecord } from "./runtime.js";
 import { finalizeWaitResult } from "./subagent-control.js";
 import { snapshotWaitRecord } from "./subagent-progress.js";
 import type { WakeWaitOutcome } from "./subagent-wakeup.js";
+import type { RunControl } from "./run-control.js";
 
 /** Runtime state the scoped `TaskWait` orchestration reads and mutates. */
 export type TaskWaitHost = {
@@ -31,14 +36,33 @@ export type TaskWaitHost = {
   programCoordinator: () => ReturnType<typeof createDelegationCoordinator>;
   beginDelegationWait: (targets: DelegationRecord[]) => void;
   endDelegationWait: () => void;
-  getSteeringWaitAbort: () => AbortController | undefined;
-  setSteeringWaitAbort: (abort: AbortController | undefined) => void;
-  pendingSteeringSize: () => number;
+  /**
+   * The caller run's own steering control (see `run-control.ts`):
+   * the live run's own instance for a delegating caller, the active
+   * prompt's instance for the main run. Absent only when the caller
+   * has no live run (a recovered record): pending-steer reads then
+   * correctly report nothing pending, because a recovered run owns
+   * no live lifecycle — there is no cross-run fallback predicate.
+   */
+  runControlFor?: (caller: DelegationRecord | undefined) => RunControl | undefined;
+  /**
+   * Whether a steering interrupt may be reported for this caller: the
+   * root guard (not cancelled/disposed/errored) for the main run, the
+   * caller run's own liveness for a delegating child. Cancellation
+   * through the wait signal itself is guarded separately by the caller.
+   */
+  interruptGuard?: (caller: DelegationRecord | undefined) => boolean;
   registerWakeWaiter: (listener: () => void) => () => void;
+  /** Chain view for automatic idless selection: the session's chain
+   * registry lookup. Chain order always comes from the registry, never
+   * from a lookup re-derived from the live records. */
+  lookupChain: (delegationId: string) => SupersessionChain | undefined;
   runCancelled: () => boolean;
   disposed: () => boolean;
   turnHadError: () => boolean;
-  expectWaitResult: (toolCallId: string, receipt: DeliveryBatch) => void;
+  /** Register a wait-result receipt in the caller's own owner log (the
+   * root log when there is no delegating caller). */
+  expectWaitResult: (toolCallId: string, receipt: DeliveryBatch, caller?: DelegationRecord) => void;
 };
 
 export async function executeTaskWait(
@@ -64,9 +88,12 @@ const scopedIds = ids.filter((id) => {
   return record ? host.isDirectChildOf(record, callerRecord) : true;
 });
 const effectiveIds = callerRecord && !ids.length
-  ? host.directChildrenOf(callerRecord)
-      .filter((child) => isUnconsumedReport(child))
-      .map((child) => child.delegationId)
+  ? selectAutoSelection(
+      host
+        .directChildrenOf(callerRecord)
+        .filter((child) => child.status === "running" || isUnconsumedReport(child)),
+      host.lookupChain,
+    ).map((child) => child.delegationId)
   : scopedIds;
 const query = effectiveIds.length
   ? { ids: effectiveIds, mode, minCompleted }
@@ -173,22 +200,53 @@ const tracksWait = targets.length > 0;
 // Wait activity is parent-turn UI state; a delegating subagent's
 // wait must not clobber it (ADR 0353).
 if (tracksWait && !callerRecord) host.beginDelegationWait(targets);
-const waitAbort = new AbortController();
-if (!callerRecord) host.setSteeringWaitAbort(waitAbort);
+// This run's own control wakes every parallel wait of the run: an
+// accepted immediate steer into the caller run aborts each wait's
+// local controller. The before-check (`hasPendingSteer`) covers input
+// queued before this wait started, so no wake can be missed; the
+// registered waiter covers input accepted while waiting. Both read
+// the same pending predicate over the run's existing pi queue facts.
+const control = host.runControlFor?.(callerRecord);
+const hasPendingSteer = () => control?.hasPendingSteer() ?? false;
 let wakeOutcome: WakeWaitOutcome = { timedOut: false, deadlineKind: null, wakeDelegationIds: [] };
+let unregisterSteerWake: (() => void) | undefined;
+// Captured synchronously inside the wake callback: pi drains its
+// steering queue at the next turn boundary, which can run while this
+// wait is still releasing/assembling, so the post-await predicate
+// re-read alone would miss a steer that legitimately interrupted.
+let steerWokeWait = false;
 try {
-  if (tracksWait && !host.pendingSteeringSize() && hasRunning) {
+  if (tracksWait && !hasPendingSteer() && hasRunning) {
+    const waitAbort = new AbortController();
+    unregisterSteerWake = control?.registerWakeWaiter(() => {
+      steerWokeWait ||= hasPendingSteer();
+      waitAbort.abort();
+    });
     wakeOutcome = await host.programCoordinator().waitForProgramTargets(query, {
       registerWakeWaiter: (listener) => host.registerWakeWaiter(listener),
       signal: signal ? AbortSignal.any([signal, waitAbort.signal]) : waitAbort.signal,
     });
   }
 } finally {
-  if (host.getSteeringWaitAbort() === waitAbort) host.setSteeringWaitAbort(undefined);
+  unregisterSteerWake?.();
   if (tracksWait && !callerRecord) host.endDelegationWait();
 }
-const interrupted = !callerRecord && tracksWait && host.pendingSteeringSize() > 0 && !signal?.aborted &&
-  !host.runCancelled() && !host.disposed() && !host.turnHadError();
+// Cancellation guards outrank the steer report: a wait released by the
+// caller's own abort signal, a cancelled/disposed/errored main turn, or
+// a stopped/settled delegating caller is never misreported interrupted.
+// A report that settled in the same tick is still assembled below and
+// delivered through the receipt — the wake never empty-consumes it.
+const steerInterruptible = host.interruptGuard
+  ? host.interruptGuard(callerRecord)
+  : !callerRecord && !host.runCancelled() && !host.disposed() && !host.turnHadError();
+// The wake-time capture covers a steer pi already drained into the
+// next turn while this wait was releasing (peek now reads empty);
+// the live predicate covers a steer still queued at assembly time.
+const interrupted =
+  tracksWait &&
+  (steerWokeWait || hasPendingSteer()) &&
+  !signal?.aborted &&
+  steerInterruptible;
 const plan = host.programCoordinator().planProgramWait(query);
 const effectiveKind = wakeOutcome.deadlineKind ?? plan.deadlineKind;
 const effectiveSeconds =
@@ -225,7 +283,7 @@ if (
   finalized.receipt.records.length > 0 &&
   finalized.receipt.includedDelegationIds.size > 0
 ) {
-  host.expectWaitResult(toolCallId, finalized.receipt);
+  host.expectWaitResult(toolCallId, finalized.receipt, callerRecord);
 }
 return { content: finalized.content, details: finalized.details };
 }

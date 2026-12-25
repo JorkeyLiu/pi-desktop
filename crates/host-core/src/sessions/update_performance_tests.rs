@@ -37,10 +37,8 @@ fn without_canonical_coord(messages: &[UiMessage]) -> serde_json::Value {
     value
 }
 
-fn fixture_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-perf-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn fixture_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
@@ -71,6 +69,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         active_revision: None,
         tool_name: None,
         tool_call_id: None,
+        provider_tool_call_id: None,
         tool_status: None,
         tool_args: None,
         tool_result: None,
@@ -230,8 +229,8 @@ fn configure_and_move_answer_from_the_index_without_parsing_the_transcript() {
         serde_json::to_value(&detail.summary).unwrap()
     );
 
-    let target = std::env::temp_dir().join(format!("pi-perf-move-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&target).unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = target_dir.path();
     transcripts::read_stats::reset();
     let MoveSessionProjectResult::Moved(moved) =
         move_session_project(&db, &session.id, &target.to_string_lossy()).unwrap()

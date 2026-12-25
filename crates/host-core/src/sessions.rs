@@ -374,6 +374,12 @@ pub struct UiMessage {
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Verbatim provider-issued tool call id for a tool row, when the
+    /// runtime supplies one. Internal transcript metadata only: the host
+    /// preserves it on write/read and never keys queries, identity, or
+    /// permissions on it, and never folds it into visible content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -698,6 +704,9 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
     if let Some(parent) = &message.nested_parent_tool_call_id {
         meta_obj.insert("nestedParentToolCallId".into(), json!(parent));
     }
+    if let Some(provider_call_id) = &message.provider_tool_call_id {
+        meta_obj.insert("providerToolCallId".into(), json!(provider_call_id));
+    }
     if let Some(agent) = &message.agent_name {
         meta_obj.insert("agentName".into(), json!(agent));
     }
@@ -894,6 +903,10 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
         .get("nestedParentToolCallId")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let provider_tool_call_id = meta
+        .get("providerToolCallId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let agent_name = meta
         .get("agentName")
         .and_then(|v| v.as_str())
@@ -1024,6 +1037,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             active_revision,
             tool_name: record.tool_name,
             tool_call_id,
+            provider_tool_call_id,
             tool_status,
             tool_args,
             tool_result,
@@ -1079,6 +1093,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             active_revision,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -1445,6 +1460,7 @@ pub(crate) fn redact_child_payloads(messages: &mut [UiMessage]) {
         message.thinking_redacted = None;
         message.tool_args = None;
         message.tool_result = None;
+        message.provider_tool_call_id = None;
         message.child_payload_summary = Some(summary);
     }
 }
@@ -1679,6 +1695,15 @@ fn clone_compaction_for_fork(
     // is the fallback) rather than carry a stale value verbatim.
     compaction.through_coord = None;
     compaction.through_position = None;
+    // Same for the logical anchor: remap the id onto the fork's rows (an
+    // unmapped logical row keeps the record by its physical anchor, with
+    // no logical anchor) and drop its stale coordinates.
+    compaction.logical_through_message_id = compaction
+        .logical_through_message_id
+        .as_ref()
+        .and_then(|id| message_ids.get(id).cloned());
+    compaction.logical_through_coord = None;
+    compaction.logical_through_position = None;
     compaction.id = Uuid::new_v4().to_string();
     if let Some(tail) = compaction.retained_tail.as_mut() {
         remap_value_strings(tail, tool_call_ids);
@@ -2446,12 +2471,26 @@ fn first_position_map(raw_physical: &[MessageRecord]) -> HashMap<String, (Canoni
 /// the legacy prefix. Only a `Some` coord with a found anchor moves;
 /// a missing anchor or a `None` coord serves exactly as filed. Filed
 /// bytes are never rewritten by a read.
-fn reproject_through_coord(coords: &HashMap<String, i64>, compaction: &mut CompactionRecord) {
-    if compaction.through_coord.is_some() {
+fn reproject_through_coord(
+    coords: &HashMap<String, i64>,
+    compaction: &mut CompactionRecord,
+    overlaps: bool,
+) {
+    // Physical scalar: only an overlapping line moves a filed coord (the
+    // established contract); a missing anchor or None serves as filed.
+    if overlaps && compaction.through_coord.is_some() {
         if let Some(coord) = coords.get(&compaction.through_message_id) {
             compaction.through_coord = Some(*coord);
         }
     }
+    // Logical scalar: always derived from the logical id in the coord
+    // map (known row -> its coord; unknown row or absent id -> None), so
+    // no filed stale/None value ever reaches a read. There is no legacy
+    // logical stamp currency to preserve.
+    compaction.logical_through_coord = compaction
+        .logical_through_message_id
+        .as_deref()
+        .and_then(|logical_id| coords.get(logical_id).copied());
 }
 fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
     if compactions.is_empty() {
@@ -2483,9 +2522,13 @@ fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [Comp
         if let Some(position) = position_map.get(&compaction.through_message_id) {
             compaction.through_position = Some(*position);
         }
-        if overlaps {
-            reproject_through_coord(&coord_map, compaction);
-        }
+        // The logical position projects the same way from its own id; an
+        // unknown row or absent id serves no position (never stale filed).
+        compaction.logical_through_position = compaction
+            .logical_through_message_id
+            .as_deref()
+            .and_then(|logical_id| position_map.get(logical_id).copied());
+        reproject_through_coord(&coord_map, compaction, overlaps);
     }
 }
 fn fill_canonical_positions(
@@ -4108,16 +4151,12 @@ pub fn append_compaction(
     // under (plus the throughCoord stamp below).
     // Stamp authority: host computes through row effective coord from layout
     // (first physical occurrence, matching live dedupe slot) at append.
-    let stamp = |record: &CompactionRecord| -> Option<(i64, CanonicalPosition)> {
+    let stamp = |anchor_id: &str| -> Option<(i64, CanonicalPosition)> {
         let layout = transcripts::layout::session_layout(db.data_dir(), session_id).ok()?;
-        let pos = transcripts::find_first_message_position(
-            db.data_dir(),
-            session_id,
-            &layout,
-            &record.through_message_id,
-        )
-        .ok()
-        .flatten()?;
+        let pos =
+            transcripts::find_first_message_position(db.data_dir(), session_id, &layout, anchor_id)
+                .ok()
+                .flatten()?;
         Some((layout.effective_coord(pos), layout.canonical_position(pos)))
     };
     if compaction.source.is_some() {
@@ -4135,9 +4174,18 @@ pub fn append_compaction(
     }
     let mut stamped = compaction.clone();
     // Never trust a caller-supplied coord; recompute (single i64, ties possible).
-    let (coord, position) = stamp(compaction).unzip();
+    let (coord, position) = stamp(&compaction.through_message_id).unzip();
     stamped.through_coord = coord;
     stamped.through_position = position;
+    // The logical anchor stamps the same way from its own id; absent id
+    // (or an unknown row) serves no logical coordinate.
+    let (logical_coord, logical_position) = compaction
+        .logical_through_message_id
+        .as_deref()
+        .and_then(stamp)
+        .unzip();
+    stamped.logical_through_coord = logical_coord;
+    stamped.logical_through_position = logical_position;
     transcripts::append_compaction(db.data_dir(), session_id, &session_created, &stamped)
 }
 
@@ -4253,15 +4301,30 @@ fn restamp_for_rewrite(
         .iter()
         .map(|c| {
             let mut c = c.clone();
-            let at = records.iter().position(|r| r.id == c.through_message_id);
-            c.through_coord = at.map(|idx| coords[idx]);
-            c.through_position = at.map(|idx| {
-                transcripts::canonical_position_of(
-                    records[idx].announce_order.filter(|v| *v > 0),
-                    records[idx].context_anchor.filter(|v| *v > 0),
-                    coords[idx],
-                )
-            });
+            // One anchor stamp for both boundaries: first occurrence in
+            // the new physical order, missing anchor -> None.
+            let stamp_anchor = |anchor_id: &str| {
+                records.iter().position(|r| r.id == anchor_id).map(|idx| {
+                    (
+                        coords[idx],
+                        transcripts::canonical_position_of(
+                            records[idx].announce_order.filter(|v| *v > 0),
+                            records[idx].context_anchor.filter(|v| *v > 0),
+                            coords[idx],
+                        ),
+                    )
+                })
+            };
+            let (through_coord, through_position) = stamp_anchor(&c.through_message_id).unzip();
+            c.through_coord = through_coord;
+            c.through_position = through_position;
+            let (logical_coord, logical_position) = c
+                .logical_through_message_id
+                .as_deref()
+                .and_then(stamp_anchor)
+                .unzip();
+            c.logical_through_coord = logical_coord;
+            c.logical_through_position = logical_position;
             c
         })
         .collect()
@@ -4343,6 +4406,8 @@ fn projected_window_compactions(
         record.source.is_some()
             || record.through_coord.is_some()
             || record.through_position.is_some()
+            || record.logical_through_coord.is_some()
+            || record.logical_through_position.is_some()
     }) {
         return Ok(compactions.to_vec());
     }
@@ -4391,6 +4456,19 @@ fn bounded_window_compactions(
             )? {
                 record.through_position = Some(layout.canonical_position(pos));
             }
+            // Always derived from the logical id: known row -> its
+            // position+coord; unknown row or absent id -> both None.
+            let logical_pos = match record.logical_through_message_id.as_deref() {
+                Some(logical_id) => transcripts::find_first_message_position(
+                    db.data_dir(),
+                    session_id,
+                    layout,
+                    logical_id,
+                )?,
+                None => None,
+            };
+            record.logical_through_position = logical_pos.map(|pos| layout.canonical_position(pos));
+            record.logical_through_coord = logical_pos.map(|pos| layout.effective_coord(pos));
         }
         return Ok(served);
     }
@@ -4422,6 +4500,17 @@ fn bounded_window_compactions(
         .map(|(index, _)| index)
         .collect();
     let boundary = |id: &str| records.iter().position(|record| record.id == id);
+    // Placement boundary: a record carrying a distinct logical anchor sits
+    // after that row, not after its later physical filing row; the source
+    // proof itself stays keyed to the physical boundary above. An unknown
+    // logical row falls back to the physical boundary's known position.
+    let placement_boundary = |record: &CompactionRecord| {
+        record
+            .logical_through_message_id
+            .as_deref()
+            .and_then(boundary)
+            .or_else(|| boundary(&record.through_message_id))
+    };
     let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
         // The page's own rows are missing from the live projection, so no
         // boundary can be placed against them. Show only what the chain still
@@ -4440,7 +4529,7 @@ fn bounded_window_compactions(
     // the page. A stale newest record is already gone from `resolved`, which is
     // what exposes the valid record it superseded.
     let active = resolved.iter().rposition(|record| {
-        record.source.is_some() && boundary(&record.through_message_id).is_some_and(|at| at < first)
+        record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
     });
     // A record whose boundary falls inside the page sits below the row it names.
     let inside: Vec<usize> = resolved
@@ -4448,7 +4537,7 @@ fn bounded_window_compactions(
         .enumerate()
         .filter(|(_, record)| {
             record.source.is_some()
-                && boundary(&record.through_message_id).is_some_and(|at| at >= first && at <= last)
+                && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
         })
         .map(|(index, _)| index)
         .collect();
@@ -7208,10 +7297,8 @@ mod tests {
     use super::*;
     use crate::workspace::simple_canonicalize;
 
-    pub(super) fn test_db() -> Database {
-        let dir = std::env::temp_dir().join(format!("pi-desktop-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Database::open(&dir.join("test.sqlite")).unwrap()
+    pub(super) fn test_db() -> crate::db::test_support::TestDb {
+        crate::db::test_support::TestDb::new()
     }
 
     fn user_msg(id: &str, content: &str, ts: &str) -> UiMessage {
@@ -7242,6 +7329,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -7364,6 +7452,9 @@ mod tests {
             through_message_id: through.into(),
             through_coord: None,
             through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
             tokens_before: 120_000,
             usage: None,
             retained_tail: Some(json!([{
@@ -7681,6 +7772,12 @@ mod tests {
     fn fork_cloned_legacy_compaction_drops_through_coord() {
         let mut record = checkpoint("u1", "u2");
         record.through_coord = Some(7);
+        record.logical_through_message_id = Some("u1".into());
+        record.logical_through_coord = Some(5);
+        record.logical_through_position = Some(transcripts::CanonicalPosition {
+            anchor: 5,
+            local: 0,
+        });
         let message_ids: std::collections::HashMap<String, String> = [
             ("u1".to_string(), "fork-u1".to_string()),
             ("u2".to_string(), "fork-u2".to_string()),
@@ -7692,6 +7789,12 @@ mod tests {
                 .unwrap();
         assert_eq!(cloned.through_message_id, "fork-u2");
         assert_eq!(cloned.through_coord, None);
+        assert_eq!(
+            cloned.logical_through_message_id.as_deref(),
+            Some("fork-u1")
+        );
+        assert_eq!(cloned.logical_through_coord, None);
+        assert_eq!(cloned.logical_through_position, None);
     }
 
     #[test]
@@ -7706,6 +7809,12 @@ mod tests {
             .unwrap();
         let mut stale = checkpoint("call_421522", "call_421522");
         stale.through_coord = Some(999);
+        stale.logical_through_message_id = Some("call_421522".into());
+        stale.logical_through_coord = Some(999);
+        stale.logical_through_position = Some(transcripts::CanonicalPosition {
+            anchor: 77,
+            local: 77,
+        });
         transcripts::append_compaction(db.data_dir(), &second.id, &second.created_at, &stale)
             .unwrap();
         db.conn()
@@ -7716,6 +7825,12 @@ mod tests {
         let coord = restored.compaction.as_ref().and_then(|c| c.through_coord);
         assert_ne!(coord, Some(999));
         assert_eq!(coord, None);
+        // The orphan rewrite remaps message ids, so neither anchor resolves
+        // in the new line: restamp drops both coordinates to None (anchor
+        // fallback), never carrying the stale filed values verbatim.
+        let restored_record = restored.compaction.as_ref().unwrap();
+        assert_eq!(restored_record.logical_through_coord, None);
+        assert_eq!(restored_record.logical_through_position, None);
     }
 
     #[test]
@@ -9341,6 +9456,7 @@ mod tests {
             active_revision: None,
             tool_name: Some("Write".into()),
             tool_call_id: Some("c1".into()),
+            provider_tool_call_id: Some("provider-c1".into()),
             tool_status: Some("success".into()),
             tool_args: Some(json!({ "path": "a.txt" })),
             tool_result: Some(json!({ "ok": true })),
@@ -9372,6 +9488,7 @@ mod tests {
         assert_eq!(m2.role, "tool");
         assert_eq!(m2.tool_name.as_deref(), Some("Write"));
         assert_eq!(m2.tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(m2.provider_tool_call_id.as_deref(), Some("provider-c1"));
         assert_eq!(m2.tool_status.as_deref(), Some("success"));
         assert_eq!(m2.tool_args, Some(json!({ "path": "a.txt" })));
         assert_eq!(m2.tool_result, Some(json!({ "ok": true })));
@@ -9432,6 +9549,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(last_seq, 2);
+    }
+
+    /// A runtime-supplied provider tool call id is internal transcript
+    /// metadata: it round-trips through the file line's `meta` (never the
+    /// visible content or the canonical blocks), survives a reopen, and
+    /// stays absent on rows written without it.
+    #[test]
+    fn provider_tool_call_id_roundtrips_through_transcript_meta() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let mut tool = user_msg("provider-tool", "result text", "2025-05-01T00:00:02Z");
+        tool.role = "tool".into();
+        tool.tool_name = Some("Write".into());
+        tool.tool_call_id = Some("local-call".into());
+        tool.provider_tool_call_id = Some("provider-call-1".into());
+        tool.tool_args = Some(json!({ "path": "a.txt" }));
+        tool.tool_result = Some(json!({ "ok": true }));
+
+        let (record, text) = ui_to_record(&tool);
+        assert_eq!(text, None);
+        assert_eq!(
+            record.meta.as_ref().unwrap()["providerToolCallId"],
+            json!("provider-call-1")
+        );
+        let blocks = serde_json::to_string(&record.blocks).unwrap();
+        assert!(!blocks.contains("provider-call-1"));
+        assert!(!blocks.contains("providerToolCallId"));
+
+        append_message(&db, &session.id, &tool, None).unwrap();
+        let read = |db: &Database| {
+            let detail = get_session(db, &session.id).unwrap().unwrap();
+            detail.messages[0].clone()
+        };
+        let live = read(&db);
+        assert_eq!(
+            live.provider_tool_call_id.as_deref(),
+            Some("provider-call-1")
+        );
+        assert_eq!(live.tool_call_id.as_deref(), Some("local-call"));
+        assert_eq!(live.content, "result text");
+
+        // Reopening the same data dir reads the persisted JSONL line back.
+        // `reopen` closes the connection in place so the owning TestDb
+        // keeps the directory alive for the rest of the test.
+        let mut db = db;
+        let reopened = db.reopen();
+        let restored = read(reopened);
+        assert_eq!(
+            restored.provider_tool_call_id.as_deref(),
+            Some("provider-call-1")
+        );
+        assert_eq!(restored.content, "result text");
+
+        // Legacy rows written without the field read back as absent, and
+        // the served wire shape omits the key entirely.
+        let legacy: UiMessage = serde_json::from_value(json!({
+            "id": "legacy-tool",
+            "role": "tool",
+            "content": "old",
+            "createdAt": "2025-05-01T00:00:02Z",
+            "toolName": "Write",
+            "toolCallId": "local-call",
+        }))
+        .unwrap();
+        assert_eq!(legacy.provider_tool_call_id, None);
+        let (legacy_record, _) = ui_to_record(&legacy);
+        assert!(legacy_record
+            .meta
+            .as_ref()
+            .is_none_or(|meta| meta.get("providerToolCallId").is_none()));
+        let restored_legacy = record_to_ui(legacy_record);
+        assert_eq!(restored_legacy.provider_tool_call_id, None);
+        let served = serde_json::to_value(&restored_legacy).unwrap();
+        assert!(served.get("providerToolCallId").is_none());
     }
 
     #[test]
@@ -10200,6 +10391,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -10459,6 +10651,7 @@ mod tests {
             active_revision: None,
             tool_name: None,
             tool_call_id: None,
+            provider_tool_call_id: None,
             tool_status: None,
             tool_args: None,
             tool_result: None,
@@ -11281,10 +11474,10 @@ mod tests {
     #[test]
     fn move_session_project_reassigns_only_the_project_and_rejects_running_turns() {
         let db = test_db();
-        let source = std::env::temp_dir().join(format!("pi-move-source-{}", Uuid::new_v4()));
-        let target = std::env::temp_dir().join(format!("pi-move-target-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&target).unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path();
+        let target = target_dir.path();
         let session = create_session(
             &db,
             Some("Move me".into()),

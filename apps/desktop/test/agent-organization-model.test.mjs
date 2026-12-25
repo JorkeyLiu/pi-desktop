@@ -14,8 +14,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
 const {
   agentsById,
+  buildOrganizationTree,
+  canDropAgentOn,
   canReachInView,
   hasDanglingParent,
+  isAncestorInOrganization,
   isAvailableAgent,
   organizationIssues,
   parentChoicesFor,
@@ -92,4 +95,45 @@ test("a project-disabled parent greys the child row without changing the map", (
   const byId = agentsById([agent("child"), agent("parent", { enabled: false })]);
   assert.equal(hasDanglingParent(org, byId, "child"), true);
   assert.deepEqual(org.parents, { child: "parent" });
+});
+
+test("canDropAgentOn allows valid reparenting and root moves while blocking self and cycles", () => {
+  const parents = { mid: "root", leaf: "mid" };
+  assert.equal(isAncestorInOrganization(parents, "root", "leaf"), true);
+  assert.equal(isAncestorInOrganization(parents, "leaf", "root"), false);
+  assert.equal(canDropAgentOn(parents, "leaf", "root"), true);
+  assert.equal(canDropAgentOn(parents, "leaf", ""), true);
+  assert.equal(canDropAgentOn(parents, "root", ""), false);
+  assert.equal(canDropAgentOn(parents, "mid", "mid"), false);
+  assert.equal(canDropAgentOn(parents, "root", "leaf"), false);
+  assert.equal(canDropAgentOn(parents, "mid", "leaf"), false);
+  // Cycle-safe even on invalid input.
+  assert.equal(isAncestorInOrganization({ a: "b", b: "a" }, "c", "a"), false);
+});
+
+test("buildOrganizationTree nests children, marks dangling links, handles phantoms and cycles", () => {
+  const catalog = [
+    agent("root"),
+    agent("mid", { enabled: false }),
+    agent("leaf"),
+    agent("orphan"),
+  ];
+  const { roots, phantomChildIds } = buildOrganizationTree(catalog, {
+    mid: "root",
+    leaf: "mid",
+    orphan: "missing",
+    ghost: "root",
+  });
+  assert.deepEqual(roots.map((n) => n.agent.id), ["root", "orphan"]);
+  assert.equal(roots[1].dangling, true);
+  assert.deepEqual(roots[0].children.map((n) => n.agent.id), ["mid"]);
+  assert.equal(roots[0].children[0].children[0].agent.id, "leaf");
+  assert.equal(roots[0].children[0].children[0].dangling, true);
+  assert.deepEqual(phantomChildIds, ["ghost"]);
+
+  // Draft cycles stay finite and visible with inCycle flagged.
+  const cycled = buildOrganizationTree([agent("a"), agent("b")], { a: "b", b: "a" });
+  const ids = cycled.roots.flatMap((n) => [n.agent.id, ...n.children.map((c) => c.agent.id)]);
+  assert.deepEqual(ids.sort(), ["a", "b"]);
+  assert.ok(cycled.roots.every((n) => n.inCycle));
 });

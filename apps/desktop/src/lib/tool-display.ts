@@ -136,8 +136,9 @@ export function isSubagentHandoffTool(toolName?: string): boolean {
 }
 
 /**
- * The explicit-termination built-in, matched on the exact bare name for the
- * same reason as the self-handoff built-in.
+ * The former explicit-termination built-in, matched on the exact bare name
+ * for the same reason as the self-handoff built-in. Kept so persisted history
+ * rows keep their localized identity.
  */
 export function isSubagentTerminateTool(toolName?: string): boolean {
   return bareToolName(toolName) === "subagentterminate";
@@ -368,9 +369,9 @@ export function getToolIdentityKey(toolName?: string): ToolIdentityKey | null {
   if (isSubagentHandoffTool(toolName)) {
     return "chat.toolIdentitySubagentHandoff";
   }
-  // The explicit-termination built-in likewise has no action of its own and
-  // is matched exactly, so its still-running or shared-turn rows name it in
-  // the session language instead of the formatted protocol identifier.
+  // The former explicit-termination built-in likewise has no action of its
+  // own and is matched exactly, so its persisted history rows name it in the
+  // session language instead of the formatted protocol identifier.
   if (isSubagentTerminateTool(toolName)) {
     return "chat.toolIdentitySubagentTerminate";
   }

@@ -13,6 +13,7 @@
  */
 
 import type { AgentTool, AgentMessage } from "@earendil-works/pi-agent-core";
+import type { SubagentToolIdentity } from "./subagent-tool-identity.js";
 
 /**
  * Delegate tool scope for one run: same permission/mutation Owner as `Task`.
@@ -44,12 +45,21 @@ export function scopeDelegateTools(
      * from the current session value. Absent means the session default.
      */
     permissionScope?: string;
+    /**
+     * The owning run's tool identity authority. When present, the raw
+     * provider id arriving here is translated to the call's execution id:
+     * every map below and the underlying tool receive the execution id,
+     * never the raw id. Absent keeps the legacy pass-through for direct
+     * callers that carry no identity.
+     */
+    toolIdentity?: SubagentToolIdentity;
   },
 ): AgentTool[] {
   const scope = owners?.permissionScope;
   return tools.map((tool) => ({
     ...tool,
-    execute: async (toolCallId, args, signal, onUpdate) => {
+    execute: async (rawToolCallId, args, signal, onUpdate) => {
+      const toolCallId = owners?.toolIdentity?.executionIdFor(rawToolCallId) ?? rawToolCallId;
       owners?.mutationOwners.set(toolCallId, mutationOwner);
       if (scope !== undefined) {
         owners?.permissionScopes.set(toolCallId, scope);

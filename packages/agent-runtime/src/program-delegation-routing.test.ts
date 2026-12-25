@@ -121,7 +121,7 @@ const explorer: AgentDefinition = {
 };
 
 function createRuntime(overrides: { subagentWakeup?: unknown } = {}) {
-  return new DesktopAgentRuntime({
+  const runtime = new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
     turnId: "parent-turn",
@@ -134,6 +134,10 @@ function createRuntime(overrides: { subagentWakeup?: unknown } = {}) {
       : {}),
     onEvent: vi.fn(),
   });
+  // Fixture arrange: legal active-run state (minted main RunControl)
+  // for the direct idle-resume drive below.
+  (runtime as any).mintMainRunControl();
+  return runtime;
 }
 
 function taskTool(runtime: DesktopAgentRuntime): AgentTool {

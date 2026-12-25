@@ -16,6 +16,8 @@ import { openRoutedAttachment } from "./attachment-open-routing";
 import { ToolRow } from "./ToolRow";
 import { SubagentHandoffCheckpointRow, handoffCheckpoint } from "./SubagentHandoffCheckpoint";
 import { getToolAction, isDelegationStartTool } from "../../../lib/tool-display";
+import type { SubagentOutcome, SubagentTiming } from "../../../lib/subagent-topology";
+import { toolResultPayload } from "../../../lib/tool-presentation";
 import { SubagentTerminateRow, isSubagentTerminated } from "./SubagentTerminateRow";
 import { Markdown } from "../../../components/Markdown";
 
@@ -111,15 +113,39 @@ const SubagentPromptRow = memo(function SubagentPromptRow({
   );
 });
 
+/**
+ * Cache key for a nested Task card's lifecycle slice: its delegation's
+ * resolved status and timing bounds. Undefined for rows a nested card does
+ * not read, so ordinary rows keep their existing identity reuse.
+ */
+function delegationLifecycleKey(
+  unit: SubagentTranscriptUnit,
+  statuses?: ReadonlyMap<string, SubagentOutcome>,
+  timings?: ReadonlyMap<string, SubagentTiming>,
+): string | undefined {
+  if (!statuses && !timings) return undefined;
+  if (unit.kind !== "tool") return undefined;
+  const payload = toolResultPayload(unit.message);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const id = (payload as { delegationId?: unknown }).delegationId;
+  if (typeof id !== "string" || !id) return undefined;
+  const timing = timings?.get(id);
+  return `${id}|${statuses?.get(id) ?? ""}|${timing?.startedAt ?? ""}|${timing?.completedAt ?? ""}`;
+}
+
 /** One row the delegate produced: a tool call, reasoning, or its own output. */
 const SubagentUnitRow = memo(function SubagentUnitRow({
   unit,
   ordinal,
   running,
+  delegationStatuses,
+  delegationTimings,
 }: {
   unit: SubagentRowUnit;
   ordinal: number | undefined;
   running: boolean;
+  delegationStatuses?: ReadonlyMap<string, SubagentOutcome>;
+  delegationTimings?: ReadonlyMap<string, SubagentTiming>;
 }) {
   const message = unit.message;
   if (unit.kind === "tool") {
@@ -136,7 +162,14 @@ const SubagentUnitRow = memo(function SubagentUnitRow({
     // that child's card (opening its transcript), not a generic tool row —
     // the same classification the main transcript applies in ActivityItems.
     if (isDelegationStartTool(message.toolName) && getToolAction(message.toolName) === "delegate") {
-      return <ToolRow variant="task" message={message} />;
+      return (
+        <ToolRow
+          variant="task"
+          message={message}
+          {...(delegationStatuses ? { delegationStatuses } : {})}
+          {...(delegationTimings ? { delegationTimings } : {})}
+        />
+      );
     }
     return handoffCheckpoint(message) ? (
       <SubagentHandoffCheckpointRow message={message} times={ordinal} />
@@ -185,6 +218,13 @@ const SubagentUnitRow = memo(function SubagentUnitRow({
 });
 
 export type SubagentTranscriptRowsProps = {
+  /**
+   * Delegation lifecycle statuses/timings for nested `Task` cards, keyed by
+   * delegation id — the same maps the main transcript passes from its turn.
+   * Without them a nested card can only read its own Task snapshot.
+   */
+  delegationStatuses?: ReadonlyMap<string, SubagentOutcome>;
+  delegationTimings?: ReadonlyMap<string, SubagentTiming>;
   /** The units inside the mounted run, in transcript order. */
   units: readonly SubagentTranscriptUnit[];
   /** Handoff checkpoint numbers, by source message id. */
@@ -206,8 +246,8 @@ export type SubagentTranscriptRowsProps = {
  * across prepends, appends, inserts, and deletes. What changes is only
  * element creation: each row resolves through this instance's element cache,
  * which hands back the identical element object for a row whose unit,
- * handoff ordinal, and running flag are unchanged and creates a fresh
- * element only for a changed row. A streamed tail delta therefore creates
+ * handoff ordinal, running flag, and (for a nested Task card) lifecycle
+ * slice are unchanged and creates a fresh element only for a changed row. A streamed tail delta therefore creates
  * one element, not one per mounted row.
  */
 export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
@@ -215,6 +255,8 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
   handoffOrdinals,
   running,
   registerRow,
+  delegationStatuses,
+  delegationTimings,
 }: SubagentTranscriptRowsProps) {
   const elementCacheRef = useRef<ReturnType<typeof createSubagentRowElementCache> | null>(null);
   elementCacheRef.current ??= createSubagentRowElementCache();
@@ -238,10 +280,13 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
               unit={unit}
               ordinal={handoffOrdinals.get(unit.messageId)}
               running={running}
+              delegationStatuses={delegationStatuses}
+              delegationTimings={delegationTimings}
             />
           )}
         </MeasuredRow>
       ),
+      delegationLifecycleKey(unit, delegationStatuses, delegationTimings),
     ),
   );
   elementCache.commit();

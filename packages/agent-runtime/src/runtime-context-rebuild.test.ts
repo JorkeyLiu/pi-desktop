@@ -399,6 +399,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(await runtime.rebuildContext()).toBe(true);
 
     const checkpoint = appendedCheckpoints(host)[0]!;
+    // An idle rebuild files at its projection boundary: no distinct
+    // logical anchor is stamped.
+    expect(checkpoint).not.toHaveProperty("logicalThroughMessageId");
     const messages = (runtime as any).liveSessionContext()
       .messages as AgentMessage[];
     expect(noticeIndexes(messages)).toHaveLength(1);
@@ -1415,7 +1418,10 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const host = {
       call: vi.fn(compactionSourceResponder({ messages: durableRows })),
     };
-    const runtime = createRuntime({ host, history: [] });
+    // The live transcript mirrors the durable line, as it does for a loaded
+    // session: a busy click freezes against this window, so the durable-only
+    // rows must be the history the runtime was loaded with.
+    const runtime = createRuntime({ host, history: durableRows });
     const agent = (runtime as any).agent;
     agent.state.isStreaming = true;
     expect(await runtime.rebuildContext()).toBe(true);
@@ -2198,6 +2204,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const agent = (runtime as any).agent;
       const steerText = "Also answer with the other model.";
       (runtime as any).acceptingSteering = true;
+      // The kept-open continuation is a live prompt run: mint its
+      // run control + fresh steer lifecycle as promptTurn would.
+      (runtime as any).mintMainRunControl();
       agent.state.isStreaming = true;
       runtime.steer(
         { text: steerText },
@@ -2229,6 +2238,12 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const systemEntry = transcriptEntries(runtime).find(
         (entry) => entry.message.role === "system",
       );
+      // Main persists the admitted turn under the transcript's own entry
+      // ids, so the durable rows below carry those ids — a busy click froze
+      // its boundary against them at request time.
+      const assistantEntries = transcriptEntries(runtime).filter(
+        (entry) => entry.message.role === "assistant",
+      );
       // The rows Main persists for the admitted turn before the queued rebuild
       // runs: the boundary system row, the turn's tool pair, the continuation
       // reply that ended it, and the steer row it anchors on.
@@ -2254,7 +2269,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
           status: "complete",
         },
         {
-          id: "assistant-turn-1",
+          id: assistantEntries[0]!.id,
           role: "assistant",
           content: "reading the task",
           createdAt: "2026-07-28T00:00:11Z",
@@ -2271,7 +2286,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
           status: "complete",
         },
         {
-          id: "assistant-reply-2",
+          id: assistantEntries[1]!.id,
           role: "assistant",
           content: "reply-2",
           createdAt: "2026-07-28T00:00:12Z",
@@ -2310,15 +2325,17 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       expect(JSON.stringify(continuation)).toContain("[historical tool record]");
       // The steered text is carried by this one request, exactly once.
       expect(JSON.stringify(continuation).split(steerText)).toHaveLength(2);
-      expect((runtime as any).pendingSteering.size).toBe(0);
+      expect((runtime as any).activeSteerLifecycle.size).toBe(0);
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
-      // Raw truth is unchanged at the boundary: the checkpoint anchors on an
-      // entry that already existed (here the retained steer row itself), and
-      // the projection read exactly that raw set, so the request hook never
-      // wrote a synthetic user row the checkpoint could anchor past. The
-      // continuation's own reply is appended afterwards and is not part of the
-      // checkpoint.
+      // Raw truth is unchanged at the logical boundary: the busy click froze
+      // its projection cutoff at the last completed entry then in the
+      // transcript — the turn's reply — before the retained steer entered
+      // the transcript, so the projection read exactly that frozen raw
+      // set. Physically the checkpoint files at the drain capture's
+      // boundary (the steer row, the last durable row it closed on) with
+      // the steer folded raw into its retained tail behind the notice;
+      // the continuation's own reply stays raw behind the checkpoint.
       const compactionCall = host.call.mock.calls.find(
         ([method]) => method === "session.appendCompaction",
       );
@@ -2328,13 +2345,14 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       const taskFlowStats = (
         checkpoint?.details as { taskFlow?: { sourceMessages?: number } } | undefined
       )?.taskFlow;
-      expect(checkpoint?.throughMessageId).toBe(entriesBeforeRequest.at(-1));
+      expect(checkpoint?.throughMessageId).toBe("steer-1");
+      expect(checkpoint?.logicalThroughMessageId).toBe(assistantEntries[1]!.id);
       expect(taskFlowStats?.sourceMessages).toBe(entriesBeforeRequest.length);
       // The projection was normalized with the binding the request is sent to,
       // not the model the steer switched away from.
       expect(checkpoint?.providerId).toBe("other");
       expect(checkpoint?.modelId).toBe("other-model");
-      expect((runtime as any).pendingSteering.size).toBe(0);
+      expect((runtime as any).activeSteerLifecycle.size).toBe(0);
       expect((runtime as any).pendingSteerBinding).toBeUndefined();
 
       // The rebuild is deterministic: one checkpoint, no summary model call.
@@ -2361,6 +2379,8 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(checkpoints).toHaveLength(1);
     const checkpoint = checkpoints[0]!;
     expect(checkpoint.throughMessageId).toBe("anchor-t2");
+    // An explicit anchor is its own logical boundary: no separate stamp.
+    expect(checkpoint).not.toHaveProperty("logicalThroughMessageId");
     expect(contextUsageOf(checkpoint).afterTokens).toBeGreaterThan(0);
     expect(contextUsageOf(checkpoint).beforeTokens).toBeGreaterThan(0);
 
@@ -2428,6 +2448,145 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(tailJson).toContain("thanks, summarize");
     const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
     expect(messages.slice(noticeIndexes(messages)[0]! + 1)).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("files a busy queued anchored rebuild the real host accepts (source names its own boundary)", async () => {
+    // The fixture host now enforces the real host's source checks: a
+    // source-bearing checkpoint is refused unless the source names the
+    // checkpoint's own boundary, its prefix digest, and the base in force.
+    // A queued anchored rebuild (anchor before the capture's last row) must
+    // therefore file either source-less at the anchor or not at all — never
+    // with the capture's tail source stamped on an anchor boundary.
+    const durableCompactions: ContextCompactionRecord[] = [];
+    const responder = compactionSourceResponder({
+      messages: anchoredHistory(),
+      compactions: durableCompactions,
+    });
+    const host = { call: vi.fn(responder) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent, history: anchoredHistory() });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+
+    expect(await runtime.rebuildContext(undefined, "anchor-t2")).toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const checkpoints = appendedCheckpoints(host);
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]!.throughMessageId).toBe("anchor-t2");
+    // The host accepted the write (it is in the durable chain), and no
+    // source on the record names a boundary other than its own.
+    expect(durableCompactions).toHaveLength(1);
+    const source = checkpoints[0]!.source;
+    if (source) {
+      expect(source.throughMessageId).toBe(checkpoints[0]!.throughMessageId);
+    }
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
+    await runtime.dispose();
+  });
+
+  it("commits no checkpoint when capture is in flight through dispose", async () => {
+    let releaseCapture!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    let captureEntered = false;
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.getCompactionSource") {
+          captureEntered = true;
+          await gate;
+        }
+        return compactionSourceResponder({ messages: history, compactions: [] })(
+          method,
+          params,
+        );
+      }),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+
+    const drained = (runtime as any).prepareNextTurn(nextTurn);
+    // Wait until the transaction is parked inside the capture read.
+    for (let spins = 0; spins < 200 && !captureEntered; spins += 1) {
+      await Promise.resolve();
+    }
+    expect(captureEntered).toBe(true);
+    await runtime.dispose();
+    releaseCapture();
+    await drained.catch(() => undefined);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end" && event.reason === "manual",
+    );
+    // Exactly one terminal failure for the manual operation, and no success.
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: false, strategy: "task_flow" });
+  });
+
+  it("commits no checkpoint when capture is in flight through abort", async () => {
+    let releaseCapture!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCapture = resolve;
+    });
+    let captureEntered = false;
+    const responder = compactionSourceResponder({ messages: history, compactions: [] });
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.getCompactionSource") {
+          captureEntered = true;
+          await gate;
+        }
+        return responder(method, params);
+      }),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    expect(await runtime.rebuildContext()).toBe(true);
+    agent.state.isStreaming = false;
+
+    const drained = (runtime as any).prepareNextTurn(nextTurn);
+    for (let spins = 0; spins < 200 && !captureEntered; spins += 1) {
+      await Promise.resolve();
+    }
+    expect(captureEntered).toBe(true);
+    await runtime.abort();
+    releaseCapture();
+    await drained.catch(() => undefined);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("keeps concurrent idle rebuilds independent (no shared async overlay)", async () => {
+    // Two idle rebuilds race their durable pre-reads. Each transaction must
+    // read the line its own capture took, never a runtime-held overlay the
+    // other request overwrote across an await.
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history, compactions: [] })) };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+
+    const results = await Promise.all([
+      runtime.rebuildContext(),
+      runtime.rebuildContext(),
+    ]);
+
+    expect(results.filter(Boolean).length).toBeGreaterThanOrEqual(1);
+    const ends = eventsOf(onEvent).filter(
+      (event) => event.type === "compaction_end" && event.reason === "manual",
+    );
+    expect(ends.every((event) => event.ok === true || event.error?.code === "TURN_ABORTED")).toBe(true);
     await runtime.dispose();
   });
 

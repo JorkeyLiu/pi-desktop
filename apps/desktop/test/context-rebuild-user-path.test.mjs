@@ -440,7 +440,7 @@ async function seed(locale) {
   check(undoBtn().disabled, "undo must start disabled");
   check(undoBtn().getAttribute("title") === i18n.t("chat.contextUndoUnavailable"), "disabled undo must explain why");
   check(undoBtn().getAttribute("aria-label") === i18n.t("chat.contextUndoUnavailable"), "disabled undo aria must explain why");
-  check(statusLine().textContent === i18n.t("chat.contextUndoUnavailable"), "idle help text must say nothing is undoable");
+  check(!statusLine(), "idle status line is hidden when nothing is undoable");
   check(footer().getAttribute("aria-label") === null && footer().getAttribute("role") === null,
     "aria group belongs to the row, not the footer wrapper");
   check(rebuildBtn().disabled === false, "idle local session must allow a rebuild");
@@ -629,7 +629,7 @@ const probe = {
     // and the panel return to it immediately instead of waiting for a provider.
     expectEstimate(98000);
     check(undoBtn().disabled, "undo must be unavailable once the line is gone");
-    expectStatus("chat.contextUndoUnavailable");
+    check(!statusLine(), "status line is hidden once undo is unavailable");
     check(rebuildBtn().disabled === false, "a fresh rebuild stays available after undo");
     return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled,
       estimate: inspectorRoot().getAttribute("data-estimate-after") };
@@ -1091,7 +1091,7 @@ const probe = {
     check(rebuildRows().length === 0, "a successful compaction leaves no rebuild line");
     check(compactionRows().length === 1, "the compaction row stays visible");
     check(undoBtn().disabled, "a successful compaction ends undo availability");
-    expectStatus("chat.contextUndoUnavailable");
+    check(!statusLine(), "status line is hidden once undo is unavailable");
     return { undoDisabled: undoBtn().disabled, compactionRows: compactionRows().length };
   },
   async failedCompactState() {

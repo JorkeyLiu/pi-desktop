@@ -20,9 +20,13 @@ import type {
   UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
-import { isUnconsumedReport } from "./delegation-ownership.js";
+import {
+  isUnconsumedReport,
+  markAcceptedChildReportsDelivered,
+} from "./delegation-ownership.js";
+import { selectAutoSelection } from "./delegation-report-supersession.js";
 import type { DelegationChainRegistry } from "./delegation-chain.js";
-import { taskMessageSnapshot } from "./delegation-message.js";
+import { taskMessageSnapshot, taskRowLineage } from "./delegation-message.js";
 import type { DelegationRecord } from "./runtime.js";
 import { SUBAGENT_TOOL_NAME } from "./subagent.js";
 import { applyValidatedSteer, validateSubagentSteer } from "./subagent-control.js";
@@ -46,7 +50,7 @@ export type DelegationSteerHost = {
   mutationOwners: Map<string, string>;
   delegateToolCalls: Map<string, { name: string; args: unknown }>;
   delegateCallContexts: Map<string, () => readonly unknown[]>;
-  delegationChains: Pick<DelegationChainRegistry, "lookup">;
+  delegationChains: Pick<DelegationChainRegistry, "lookup" | "getChain">;
   appliedContinueMessageIds: Map<string, string>;
   pendingContinues: Map<string, Promise<AgentContinueSubagentResponse>>;
   /** In-flight user resumes per parent chain, reserved before async spawn work. */
@@ -58,8 +62,18 @@ export type DelegationSteerHost = {
   directChildrenOf: (parent: DelegationRecord) => DelegationRecord[];
   runningDelegationIds: () => ReadonlySet<string>;
   getTaskTool: () => AgentTool | undefined;
-  setPendingUserSpawn: (toolCallId: string | undefined) => void;
-  setPendingUserContinueImages: (toolCallId: string, images: ImageContent[]) => void;
+  /**
+   * The one per-spawn context an in-flight user-direct continue hands to
+   * its single `Task` spawn, keyed by the synthetic call id: the direct
+   * parent run resolved by this route (absent for a root-owned chain) and
+   * any images the continuation carries. Set before the spawn executes
+   * and cleared when it returns; never a session-global truth.
+   */
+  setPendingUserSpawn: (
+    toolCallId: string,
+    spawn: { parentDelegationId?: string; images?: ImageContent[] },
+  ) => void;
+  clearPendingUserSpawn: (toolCallId: string) => void;
 };
 
 /** Coded rejection for the user-direct subagent input route (ADR 0353). */
@@ -229,6 +243,8 @@ export function parseChildInputAttachments(value: unknown): MessageAttachment[] 
      if (isCodedSteerError(error)) return host.subagentToolError(toolCallId, error.message);
      throw error;
    }
+  // No wake here: SubagentRun.steer() already woke the child's own
+  // control at the successful pi enqueue, before the echo writes above.
   target.visibleHistory?.appendUserText(validated.validated.text);
   return modelSteerReceipt(validated.delegationId, validated.validated);
  }
@@ -315,6 +331,8 @@ request: AgentSteerSubagentRequest,
     if (isCodedSteerError(error)) throw error;
     throw error;
   }
+  // Applied exactly once (idempotent repeats returned above). No wake
+  // here: SubagentRun.steer() woke the receiving run's control at enqueue.
   target.steeredMessageIds.add(messageId);
   (target.userInterventions ??= []).push({ messageId, text: content, at: Date.now(), kind: "steer" });
   target.visibleHistory?.appendUserText(content);
@@ -408,7 +426,9 @@ request: AgentContinueSubagentRequest,
     throw delegationInputError("Subagent delegation is unavailable in this session.", "DELEGATION_NOT_RUNNING");
   }
   const syntheticToolCallId = randomUUID();
-  const parentRecord = chain.parentChainId
+  // The parent run running NOW, when the parent chain has one: it takes
+  // the reservation below and owns this continuation directly.
+  const runningParent = chain.parentChainId
     ? [...host.delegations.values()].find(
         (record) => record.delegateSessionId === chain.parentChainId && record.status === "running",
       )
@@ -420,7 +440,7 @@ request: AgentContinueSubagentRequest,
   // finished reserves nothing: independent semantics, never a dangling
   // child and never an ancestor wake.
 
-  if (parentRecord && chain.parentChainId) {
+  if (runningParent && chain.parentChainId) {
     let resolveReservation!: () => void;
     const reservation = new Promise<void>((resolve) => (resolveReservation = resolve));
     const reservations = host.pendingParentReservations.get(chain.parentChainId) ?? new Set();
@@ -432,21 +452,63 @@ request: AgentContinueSubagentRequest,
       resolveReservation();
     };
   }
-  const attribution = chain.parentChainId
+  // One direct-parent attribution for this continuation, resolved once
+  // here and consumed unchanged by the synthetic row, the emitted
+  // envelopes, and the new run's record (through the per-spawn context
+  // below) — never re-derived per surface:
+  // - a parent run running now (the reservation above) is the direct
+  //   parent: its id, its own spawn call, and its agent name;
+  // - otherwise the parent run that dispatched this chain's latest
+  //   segment, addressed by the chain's recorded `parentDelegationId`
+  //   (the stable chain id alone never impersonates a run): that run's
+  //   own spawn call and agent name, read from its live record when it
+  //   is retained, else from the latest child Task row itself, by its
+  //   explicit delegation id, after a restart or eviction alike.
+  // A root-owned chain (no parent chain) stays unattributed. Nothing is
+  // guessed from names, activity, or a settled-run catalog.
+  const latestTaskRow = chain.latestDelegationId
+    ? [...host.transcriptHistory]
+        .reverse()
+        .find(
+          (candidate) =>
+            candidate.role === "tool" &&
+            isRecord(candidate.toolResult) &&
+            isRecord(candidate.toolResult.details) &&
+            candidate.toolResult.details.delegationId === chain.latestDelegationId,
+        )
+    : undefined;
+  const latestRowLineage = latestTaskRow
+    ? taskRowLineage(latestTaskRow)
+    : latestRecord?.taskMessage
+      ? taskRowLineage(latestRecord.taskMessage)
+      : undefined;
+  const endedParentRecord = chain.parentDelegationId
+    ? host.delegations.get(chain.parentDelegationId)
+    : undefined;
+  const attribution = runningParent && chain.parentChainId
     ? {
-        parentToolCallId: parentRecord?.parentToolCallId ?? latestRecord?.parentToolCallId,
-        agentName: parentRecord?.agentName,
+        parentDelegationId: runningParent.delegationId,
+        parentChainId: chain.parentChainId,
+        parentToolCallId: runningParent.parentToolCallId,
+        agentName: runningParent.agentName,
       }
-    : {};
-  const turnId = latestRecord?.taskTurnId ?? parentRecord?.taskTurnId;
+    : chain.parentChainId && chain.parentDelegationId
+      ? {
+          parentDelegationId: chain.parentDelegationId,
+          parentChainId: chain.parentChainId,
+          parentToolCallId: endedParentRecord?.parentToolCallId ?? latestRowLineage?.parentToolCallId,
+          agentName: endedParentRecord?.agentName ?? latestRowLineage?.agentName,
+        }
+      : undefined;
+  const turnId = latestRecord?.taskTurnId ?? runningParent?.taskTurnId;
   const emitSynthetic = (event: AgentEventEnvelope["event"]) =>
     host.emit({
       sessionId: host.sessionId,
       ...(turnId ? { turnId } : {}),
       ts: Date.now(),
       event,
-      ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
-      ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
+      ...(attribution?.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
+      ...(attribution?.agentName ? { agentName: attribution.agentName } : {}),
     });
   // `Task` addresses agents by id, never by display name: the chain's
   // recorded id (or its latest record's) is the only valid address; the
@@ -455,8 +517,10 @@ request: AgentContinueSubagentRequest,
   const agentForContinue = chain.agentId ?? latestRecord?.agentId ?? chain.agentName;
   const args = { agent: agentForContinue, task: content, resume: delegationId, source: "user", ...(attachments.length ? { attachments } : {}) };
   emitSynthetic({ type: "tool_start", toolCallId: syntheticToolCallId, toolName: SUBAGENT_TOOL_NAME, args });
-  host.setPendingUserSpawn(syntheticToolCallId);
-  if (images.length > 0) host.setPendingUserContinueImages(syntheticToolCallId, images);
+  host.setPendingUserSpawn(syntheticToolCallId, {
+    parentDelegationId: attribution?.parentDelegationId,
+    ...(images.length > 0 ? { images } : {}),
+  });
   let result: AgentToolResult<unknown>;
   try {
     result = await taskTool.execute(syntheticToolCallId, {
@@ -466,7 +530,7 @@ request: AgentContinueSubagentRequest,
     }, undefined, undefined);
   } finally {
     releaseParentReservation?.();
-    host.setPendingUserSpawn(undefined);
+    host.clearPendingUserSpawn(syntheticToolCallId);
   }
   emitSynthetic({ type: "tool_end", toolCallId: syntheticToolCallId, result, isError: false });
   const details = isRecord(result) && isRecord(result.details) ? result.details : undefined;
@@ -488,12 +552,14 @@ request: AgentContinueSubagentRequest,
     startedAt: record.startedAt,
     endedAt: Date.now(),
     result,
+    owner: attribution
+      ? {
+          parentToolCallId: attribution.parentToolCallId,
+          agentName: attribution.agentName,
+        }
+      : undefined,
   });
-  record.taskMessage = {
-    ...taskMessage,
-    ...(attribution.parentToolCallId ? { parentToolCallId: attribution.parentToolCallId } : {}),
-    ...(attribution.agentName ? { agentName: attribution.agentName } : {}),
-  } as UiMessage;
+  record.taskMessage = taskMessage;
   if (!host.transcriptHistory.some((row) => row.id === syntheticToolCallId)) {
     host.transcriptHistory.push(record.taskMessage);
   }
@@ -525,6 +591,12 @@ request: AgentContinueSubagentRequest,
  * the delegating run aborts. Assembly never marks delivery; the caller
  * marks the batch delivered only after the run consumed it.
  */
+/** The chain registry's lookup, called through the registry object so its
+ * own maps stay authoritative. Chain order never comes from the records. */
+function chainLookupForHost(host: DelegationSteerHost) {
+  return (delegationId: string) => host.delegationChains.lookup(delegationId);
+}
+
 export async function nextChildReportForDelegation(
 host: DelegationSteerHost,
 parent: DelegationRecord,
@@ -537,9 +609,21 @@ parent: DelegationRecord,
   for (;;) {
     if (signal.aborted || parent.status !== "running") return undefined;
     const children = host.directChildrenOf(parent);
-    const settled = children.filter(
-      (child) => child.status !== "running" && isUnconsumedReport(child),
-    );
+    const lookupChain = chainLookupForHost(host);
+    // Supersession was applied at the acceptance boundary itself (explicit
+    // TaskWait acceptance, or markChildReportsDelivered below): an accepted
+    // successful descendant already dispositioned its unconsumed ancestors
+    // for this direct owner. Nothing is re-derived here.
+    // The shared automatic selection: never assemble a stale ancestor
+    // alongside (or ahead of) a newer successful run on its chain, and
+    // wait for a newer still-running run instead of delivering the
+    // ancestor. Explicit by-id reads bypass this selection entirely.
+    const settled = selectAutoSelection(
+      children.filter(
+        (child) => child.status === "running" || isUnconsumedReport(child),
+      ),
+      lookupChain,
+    ).filter((child) => child.status !== "running" && isUnconsumedReport(child));
     if (settled.length > 0) {
       // Assemble WITHOUT marking: delivery is marked by
       // markChildReportsDelivered only after the delegating run actually
@@ -585,12 +669,42 @@ parent: DelegationRecord,
 
 /** Mark a consumed child-report batch delivered (once per result identity). */
 export function markChildReportsDelivered(host: DelegationSteerHost, childIds: readonly string[]): void {
+  // Consumption is an acceptance. This entry point owns its claim lifecycle:
+  // every existing record's claim clears here. It also owns owner policy —
+  // only truthy direct owners supersede (per owner, via the shared
+  // consequence); root-owned (`undefined`) and empty-string owners are
+  // marked `deliveredToParent` only, never superseded, exactly as before.
+  // The explicit receipt path differs deliberately: it passes its record's
+  // `delegateSessionId` verbatim, empty string included. `reportDelivered`
+  // is never set here — no program receipt vouched for this batch.
+  // Already-delivered ancestors are never rewritten.
+  const accepted: string[] = [];
   for (const id of childIds) {
     const child = host.delegations.get(id);
     if (child) {
-      child.deliveredToParent = true;
       child.childReportClaimed = false;
+      accepted.push(id);
     }
+  }
+  if (accepted.length === 0) return;
+  const lookupChain = chainLookupForHost(host);
+  const owners = new Set(
+    accepted.flatMap((id) => {
+      const owner = host.delegations.get(id)?.parentChainId;
+      return owner ? [owner] : [];
+    }),
+  );
+  for (const id of accepted) {
+    const child = host.delegations.get(id);
+    if (child && !child.parentChainId) child.deliveredToParent = true;
+  }
+  for (const ownerParentChainId of owners) {
+    markAcceptedChildReportsDelivered(
+      host.delegations,
+      accepted.filter((id) => host.delegations.get(id)?.parentChainId === ownerParentChainId),
+      ownerParentChainId,
+      lookupChain,
+    );
   }
 }
 

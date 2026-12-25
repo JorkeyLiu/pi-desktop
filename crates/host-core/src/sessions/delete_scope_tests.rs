@@ -1,10 +1,8 @@
 use super::*;
 use serde_json::json;
 
-fn test_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-delete-scope-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn test_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn msg(id: &str, role: &str, ts: &str) -> UiMessage {
@@ -397,10 +395,7 @@ fn seed_two_version_family(
 
 #[test]
 fn turn_scope_retires_the_deleted_turns_variants_and_keeps_the_retained_family() {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-delete-scope-turn-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("test.sqlite");
-    let db = Database::open(&db_path).unwrap();
+    let mut db = crate::db::test_support::TestDb::new();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     seed_two_version_family(&db, &session.id, "u0", "r0a", "r0b", "2026-01-01T00:00:00Z");
     seed_two_version_family(
@@ -439,24 +434,19 @@ fn turn_scope_retires_the_deleted_turns_variants_and_keeps_the_retained_family()
     let restored = activate_message_revision(&db, &session.id, "u0", 2, &[]).unwrap();
     assert_eq!(restored[1].content, "second");
     assert_eq!(ids(&db, &session.id), vec!["u0", "r0b", "u2", "a9"]);
-    drop(db);
-    let reopened = Database::open(&db_path).unwrap();
-    assert!(list_message_revisions(&reopened, &session.id, "u1")
+    let reopened = db.reopen();
+    assert!(list_message_revisions(reopened, &session.id, "u1")
         .unwrap()
         .is_empty());
-    assert!(activate_message_revision(&reopened, &session.id, "u1", 1, &[]).is_err());
-    assert_eq!(ids(&reopened, &session.id), vec!["u0", "r0b", "u2", "a9"]);
-    let detail = get_session(&reopened, &session.id).unwrap().unwrap();
+    assert!(activate_message_revision(reopened, &session.id, "u1", 1, &[]).is_err());
+    assert_eq!(ids(reopened, &session.id), vec!["u0", "r0b", "u2", "a9"]);
+    let detail = get_session(reopened, &session.id).unwrap().unwrap();
     assert_eq!(detail.messages[1].content, "second");
 }
 
 #[test]
 fn after_scope_retires_every_later_turns_variants_and_keeps_the_anchor_family() {
-    let dir =
-        std::env::temp_dir().join(format!("pi-desktop-delete-scope-after-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("test.sqlite");
-    let db = Database::open(&db_path).unwrap();
+    let mut db = crate::db::test_support::TestDb::new();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     seed_two_version_family(&db, &session.id, "u0", "r0a", "r0b", "2026-01-01T00:00:00Z");
     seed_two_version_family(
@@ -493,13 +483,12 @@ fn after_scope_retires_every_later_turns_variants_and_keeps_the_anchor_family() 
     assert_eq!(restored[1].content, "first");
     assert!(activate_message_revision(&db, &session.id, "u0", 2, &[]).is_ok());
     assert_eq!(ids(&db, &session.id), vec!["u0", "r0b"]);
-    drop(db);
-    let reopened = Database::open(&db_path).unwrap();
-    assert!(list_message_revisions(&reopened, &session.id, "u1")
+    let reopened = db.reopen();
+    assert!(list_message_revisions(reopened, &session.id, "u1")
         .unwrap()
         .is_empty());
-    assert!(activate_message_revision(&reopened, &session.id, "u1", 1, &[]).is_err());
-    assert_eq!(ids(&reopened, &session.id), vec!["u0", "r0b"]);
+    assert!(activate_message_revision(reopened, &session.id, "u1", 1, &[]).is_err());
+    assert_eq!(ids(reopened, &session.id), vec!["u0", "r0b"]);
 }
 
 #[test]

@@ -73,4 +73,6 @@ pub fn ms_to_ts(ms: i64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;

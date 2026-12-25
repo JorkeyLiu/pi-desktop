@@ -147,6 +147,14 @@ function callStartedAt(message: UiMessage): number | undefined {
  * replaces the earlier run of the same work instead of adding a second row,
  * and the row keeps the chain's original description as its title.
  *
+ * The returned rows read as one continuous tree derived from each row's own
+ * `parentDelegationId` chain: a parent is immediately followed by its
+ * subtree, while roots and siblings keep their relative candidate order in
+ * which they were first seen. Depth, counts and row identities are computed
+ * from that same chain before the ordering, so reordering changes only the
+ * sequence — never the summary count, the branch counts, or which delegation
+ * a row opens or stops.
+ *
  * Each row also carries the child's own reported counters, read from the same
  * chain aggregation the chain panel uses. They are asked for only on the live
  * rows the dock actually shows, so the added work is bounded by the running
@@ -501,7 +509,39 @@ export function collectDockSubagents({
     while (cursor && !seenDepth.has(cursor)) { depth += 1; seenDepth.add(cursor); cursor = resolveParent(cursor); }
     c.depth = depth;
   }
-  return [...candidates.values()].filter((c) => retained.has(c)).map((c) => ({ ...c, ...(c.kind === "active" ? { outcome: undefined } : {}) }));
+  const retainedRows = [...candidates.values()].filter((c) => retained.has(c));
+  // One tree order derived from the rows' own authoritative parent chain —
+  // never a second tree: a root is followed immediately by its subtree, and
+  // roots and siblings keep their relative candidate order, so a subgroup
+  // launched after unrelated direct rows still reads under its parent. A
+  // row whose parent is not retained (missing, settled away, or itself) is
+  // its own root; a parent cycle is walked with a visited set, so it
+  // terminates and every retained row appears exactly once.
+  const childrenByParent = new Map<Candidate, Candidate[]>();
+  const roots: Candidate[] = [];
+  for (const row of retainedRows) {
+    const parent = resolveParent(row);
+    if (parent && parent !== row && retained.has(parent)) {
+      const siblings = childrenByParent.get(parent);
+      if (siblings) siblings.push(row);
+      else childrenByParent.set(parent, [row]);
+    } else {
+      roots.push(row);
+    }
+  }
+  const ordered: Candidate[] = [];
+  const placed = new Set<Candidate>();
+  const visit = (row: Candidate) => {
+    if (placed.has(row)) return;
+    placed.add(row);
+    ordered.push(row);
+    for (const child of childrenByParent.get(row) ?? []) visit(child);
+  };
+  for (const root of roots) visit(root);
+  // A cycle has no root: place each unplaced row as its own root, in
+  // candidate order, and let the same visited set stop the walk.
+  for (const row of retainedRows) visit(row);
+  return ordered.map((c) => ({ ...c, ...(c.kind === "active" ? { outcome: undefined } : {}) }));
 }
 
 export function dockChildrenOf(rows: readonly DockSubagent[], delegationId: string): DockSubagent[] {

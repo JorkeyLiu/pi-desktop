@@ -24,6 +24,12 @@
  * Receipts are short-lived bookkeeping, never a second delivery protocol:
  * `cancel` drops one, `clear` drops every pending receipt without marking, and
  * the runtime clears them when its run ends or it is disposed.
+ *
+ * One log serves one owner run: the session runtime keeps the root log plus
+ * one per delegating run, so a receipt only ever answers the run that
+ * registered it. Identical tool call ids in sibling runs never consume each
+ * other, and clearing (or cancelling) the root log cannot drop a nested
+ * run's pending receipt — an unclaimed report stays pending for its owner.
  */
 
 import {

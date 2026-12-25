@@ -23,10 +23,8 @@ const LONG_ROWS: usize = 4_000;
 /// Text per row. `LONG_ROWS` of it makes a multi-megabyte transcript.
 const ROW_TEXT: usize = 2_048;
 
-fn fixture_db() -> Database {
-    let dir = std::env::temp_dir().join(format!("pi-desktop-fork-perf-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Database::open(&dir.join("test.sqlite")).unwrap()
+fn fixture_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
 }
 
 fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
@@ -57,6 +55,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         active_revision: None,
         tool_name: None,
         tool_call_id: None,
+        provider_tool_call_id: None,
         tool_status: None,
         tool_args: None,
         tool_result: None,

@@ -1,6 +1,7 @@
 import type { ContextCompactionMark, UiMessage } from "@pi-desktop/shared";
 import {
   buildTranscriptEntries,
+  compactionPlacement,
   createTranscriptAppender,
   delegateRunItems,
   delegateRowHasRunFacts,
@@ -488,22 +489,22 @@ function appendTail(
   // could become its predecessor: its coordinate must sit strictly behind every
   // defined coord among the appended rows. With no defined historical coord the
   // placement rules themselves switch when the first defined coord arrives.
-  const coordMarks = state.compactions.filter(
-    (mark) => typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord),
-  );
+  const coordMarks = state.compactions
+    .map((mark) => compactionPlacement(mark).coord)
+    .filter((coord): coord is number => coord !== undefined);
   if (coordMarks.length > 0) {
     if (!state.hasDefinedCoord) return undefined;
-    const minThroughCoord = Math.min(...coordMarks.map((mark) => mark.throughCoord as number));
+    const minThroughCoord = Math.min(...coordMarks);
     for (const row of visibleAppended) {
       const coord = effectiveTranscriptCoord(row);
       if (coord !== undefined && coord <= minThroughCoord) return undefined;
     }
   }
   // Tuple-placed marks get the same guard on the causal tuple: an appended
-  // row at or before the earliest `throughPosition` could become the
+  // row at or before the earliest placement position could become the
   // mark's predecessor, so the incremental placement no longer holds.
   for (const mark of state.compactions) {
-    const through = mark.throughPosition;
+    const through = compactionPlacement(mark).position;
     if (
       !through ||
       !Number.isSafeInteger(through.anchor) ||
@@ -534,7 +535,7 @@ function appendTail(
   const callFacts = state.callFacts;
   const delegateAppended: UiMessage[] = [];
   for (const row of appended) {
-    if (state.compactions.some((mark) => mark.throughMessageId === row.id)) return undefined;
+    if (state.compactions.some((mark) => compactionPlacement(mark).anchorId === row.id)) return undefined;
     if (row.parentToolCallId) {
       const parent = row.parentToolCallId;
       // A nested facts-carrying `Task` also seeds its OWN run (chain-mapped

@@ -216,3 +216,36 @@ test("a save that does not touch the wake fields forwards neither of them", asyn
   assert.equal(wire.hostBinary, "/tmp/settings-live-forward/host-core");
   assert.equal(wire.dataDir, "/tmp/settings-live-forward/data");
 });
+
+test("a legacy subagentContinueOnText save is accepted but never forwarded", async () => {
+  const harness = registerSettingsHandler({
+    ...initialSettings,
+    subagentContinueOnText: true,
+  });
+  // Old persisted value `true` (and any re-save carrying the stale key) must
+  // not error and must not reach a live runtime: the option no longer exists.
+  const returned = await harness.invoke(IPC.invoke.settingsSet, {
+    subagentContinueOnText: true,
+  });
+  assert.deepEqual(returned, { ok: true });
+  const wire = wireParams(harness.configureCalls[0]);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(wire, "subagentContinueOnText"),
+    false,
+  );
+});
+
+test("a malformed legacy subagentContinueOnText value does not break other settings", async () => {
+  const harness = registerSettingsHandler(initialSettings);
+  const returned = await harness.invoke(IPC.invoke.settingsSet, {
+    subagentContinueOnText: "not-a-boolean",
+    theme: "dark",
+  });
+  assert.deepEqual(returned, { ok: true });
+  assert.equal(harness.persisted().theme, "dark");
+  const wire = wireParams(harness.configureCalls[0]);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(wire, "subagentContinueOnText"),
+    false,
+  );
+});

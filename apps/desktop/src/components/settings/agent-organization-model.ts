@@ -122,3 +122,115 @@ export function parentChoicesFor(
 ): AgentDefinition[] {
   return agents.filter((agent) => agent.id !== childId);
 }
+
+/** One node in the organization forest rendered by the drag-and-drop tree. */
+export type OrganizationTreeNode = {
+  agent: AgentDefinition;
+  children: OrganizationTreeNode[];
+  /** Configured parent is absent or disabled in the current project view. */
+  dangling: boolean;
+  /** Node belongs to a cycle in the current draft parent map. */
+  inCycle: boolean;
+};
+
+/**
+ * Whether `ancestorId` is a strict ancestor of `candidateId` in `parents`.
+ * Cycle-safe: stops if a loop is encountered before reaching a root.
+ */
+export function isAncestorInOrganization(
+  parents: Readonly<Record<string, string>>,
+  ancestorId: string,
+  candidateId: string,
+): boolean {
+  const seen = new Set<string>([candidateId]);
+  let current = parents[candidateId];
+  while (current !== undefined) {
+    if (current === ancestorId) return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
+    current = parents[current];
+  }
+  return false;
+}
+
+/**
+ * Whether dragging `sourceId` onto `targetId` (or `""` for root) is a valid
+ * reparent move that cannot introduce a self-parent or cycle.
+ */
+export function canDropAgentOn(
+  parents: Readonly<Record<string, string>>,
+  sourceId: string,
+  targetId: string,
+): boolean {
+  if (!sourceId) return false;
+  if (targetId === "") return Boolean(parents[sourceId]);
+  if (sourceId === targetId) return false;
+  return !isAncestorInOrganization(parents, sourceId, targetId);
+}
+
+/**
+ * Build a deterministic, cycle-safe forest from the catalog and parent map.
+ * - Dangling children whose parent is missing from `agents` appear at root
+ *   level (marked `dangling`) so they remain visible and draggable.
+ * - Children whose parent is present but disabled stay nested under that
+ *   parent (marked `dangling`) so the stored hierarchy remains legible.
+ * - Nodes trapped in a draft cycle are promoted deterministically and marked
+ *   `inCycle` so rendering always terminates and every agent stays visible.
+ */
+export function buildOrganizationTree(
+  agents: readonly AgentDefinition[],
+  parents: Readonly<Record<string, string>>,
+): { roots: OrganizationTreeNode[]; phantomChildIds: string[] } {
+  const byId = agentsById(agents);
+  const childrenByParent = new Map<string, AgentDefinition[]>();
+  const rootAgents: AgentDefinition[] = [];
+  const cycleIds = new Set<string>();
+
+  for (const issue of organizationIssues(parents)) {
+    if (issue.kind === "self-parent") cycleIds.add(issue.agentId);
+    if (issue.kind === "cycle" && issue.cycle) {
+      for (const id of issue.cycle) cycleIds.add(id);
+    }
+  }
+
+  for (const agent of agents) {
+    const parentId = parents[agent.id];
+    if (!parentId || !byId.has(parentId)) {
+      rootAgents.push(agent);
+    } else {
+      const list = childrenByParent.get(parentId) ?? [];
+      list.push(agent);
+      childrenByParent.set(parentId, list);
+    }
+  }
+
+  const visited = new Set<string>();
+
+  const buildNode = (agent: AgentDefinition): OrganizationTreeNode => {
+    visited.add(agent.id);
+    const parentId = parents[agent.id];
+    const dangling =
+      parentId !== undefined && !isAvailableAgent(byId, parentId);
+    const children = (childrenByParent.get(agent.id) ?? [])
+      .filter((child) => !visited.has(child.id))
+      .map((child) => buildNode(child));
+    return {
+      agent,
+      children,
+      dangling,
+      inCycle: cycleIds.has(agent.id),
+    };
+  };
+
+  const roots: OrganizationTreeNode[] = rootAgents.map((agent) => buildNode(agent));
+
+  // Any node still unvisited belongs to a disconnected cycle in the draft.
+  for (const agent of agents) {
+    if (!visited.has(agent.id)) {
+      roots.push(buildNode(agent));
+    }
+  }
+
+  const phantomChildIds = Object.keys(parents).filter((id) => !byId.has(id));
+  return { roots, phantomChildIds };
+}

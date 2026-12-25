@@ -133,7 +133,7 @@ const explorer: AgentDefinition = {
 function createRuntime(
   overrides: { onEvent?: (envelope: any) => void } = {},
 ) {
-  return new DesktopAgentRuntime({
+  const runtime = new DesktopAgentRuntime({
     host: { call: vi.fn(), onNotification: vi.fn(() => () => {}) } as never,
     sessionId: "session-1",
     turnId: "parent-turn",
@@ -143,6 +143,10 @@ function createRuntime(
     agentCatalog: { agents: [BUILTIN_DEFAULT_AGENT, explorer], organization: { parents: { explorer: "default" } }, diagnostics: [] },
     onEvent: overrides.onEvent ?? vi.fn(),
   });
+  // Fixture arrange: legal active-run state (minted main RunControl)
+  // for the direct idle-resume drives below.
+  (runtime as any).mintMainRunControl();
+  return runtime;
 }
 
 type Internals = {
