@@ -679,3 +679,151 @@ fn display_preview_removal_matches_double_preview_reference() {
         }
     }
 }
+
+/// Anchored announce-order counterpart to the fixture above (which reads
+/// with `announce_order: false`): every row carries `context_anchor` and a
+/// positive `announce_order`, exactly reversed against physical order, so
+/// the canonical tail page observably differs from the physical one.
+/// Control: same session/page, `announce_order: false`. No time asserts.
+/// Run: `cargo test --release -p host-core --bin pi-desktop-host-core -- --ignored --nocapture history_scope_anchored_announce_perf_reports_work`
+const ANCHORED_ROWS: usize = 50_000;
+
+fn anchored_options(announce_order: bool) -> SessionReadOptions {
+    let mut options = scoped_options(100);
+    options.announce_order = announce_order;
+    options
+}
+
+fn seeded_anchored_session() -> (crate::db::test_support::TestDb, String, u64) {
+    let db = perf_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let body = "a".repeat(128);
+    let mut records = Vec::with_capacity(ANCHORED_ROWS);
+    for physical in 0..ANCHORED_ROWS {
+        let mut record = text_record(
+            format!("anchored-{physical:05}"),
+            if physical % 2 == 0 {
+                "user"
+            } else {
+                "assistant"
+            },
+            format!("anchored row {physical} {body}"),
+            physical,
+            None,
+        );
+        record.announce_order = Some((ANCHORED_ROWS - physical) as i64);
+        record.context_anchor = Some(1);
+        records.push(record);
+    }
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    (db, session.id, len)
+}
+
+fn message_ids(detail: &SessionDetail) -> Vec<String> {
+    detail.messages.iter().map(|m| m.id.clone()).collect()
+}
+
+fn timed_page(db: &Database, session_id: &str, announce: bool) -> (f64, SessionDetail) {
+    let started = std::time::Instant::now();
+    let detail = get_session_scoped(
+        db,
+        session_id,
+        anchored_options(announce),
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .expect("synthetic anchored session exists");
+    (started.elapsed().as_secs_f64() * 1_000.0, detail)
+}
+
+#[test]
+#[ignore = "anchored announce-order measurement fixture: run explicitly with --ignored --nocapture"]
+fn history_scope_anchored_announce_perf_reports_work() {
+    let (db, session_id, bytes) = seeded_anchored_session();
+    println!(
+        "\n== anchored fixture: rows={ANCHORED_ROWS} bytes={bytes} page=100 reversed-announce =="
+    );
+    let cold = measure_page(
+        &db,
+        &session_id,
+        "ANCHORED cold announce page",
+        anchored_options(true),
+        HistoryScope::Main,
+    );
+    // Layout is warm by now, so this is a layout-warm first physical sample.
+    let physical = measure_page(
+        &db,
+        &session_id,
+        "ANCHORED first physical page",
+        anchored_options(false),
+        HistoryScope::Main,
+    );
+    for _ in 0..2 {
+        timed_page(&db, &session_id, true);
+        timed_page(&db, &session_id, false);
+    }
+    let (mut announce, mut physical_hot) = (Vec::new(), Vec::new());
+    let mut hot = None;
+    for _ in 0..9 {
+        let (ms, detail) = timed_page(&db, &session_id, true);
+        announce.push(ms);
+        if hot.is_none() {
+            hot = Some(detail);
+        }
+        physical_hot.push(timed_page(&db, &session_id, false).0);
+    }
+    let median = |samples: &mut Vec<f64>| {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        samples[samples.len() / 2]
+    };
+    let (a_med, p_med) = (median(&mut announce), median(&mut physical_hot));
+    println!(
+        "ANCHORED hot announce median={a_med:.2} ms min={:.2} max={:.2}",
+        announce[0],
+        announce[announce.len() - 1]
+    );
+    println!(
+        "ANCHORED hot physical median={p_med:.2} ms min={:.2} max={:.2}",
+        physical_hot[0],
+        physical_hot[physical_hot.len() - 1]
+    );
+    println!(
+        "ANCHORED delta={:+.2} ms samples={announce:?} vs {physical_hot:?}",
+        a_med - p_med
+    );
+
+    // Correctness, separated from timings: canonical order actually served
+    // (order echo + anchored rows), different page than physical, cold==hot ids.
+    assert_eq!(cold.order.as_deref(), Some("announce"));
+    assert!(cold
+        .messages
+        .iter()
+        .all(|m| m.context_anchor == Some(1) && m.announce_order.is_some_and(|o| o > 0)));
+    let expected = |range: std::ops::Range<usize>| {
+        range
+            .map(|i| format!("anchored-{i:05}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        message_ids(&cold),
+        expected(0..100).into_iter().rev().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        message_ids(&physical),
+        expected(ANCHORED_ROWS - 100..ANCHORED_ROWS)
+    );
+    assert_ne!(message_ids(&cold), message_ids(&physical));
+    assert_eq!(
+        message_ids(&cold),
+        message_ids(&hot.expect("hot detail captured"))
+    );
+}
