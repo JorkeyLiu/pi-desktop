@@ -48,7 +48,8 @@ import {
   normalizeAgentId,
   normalizeNetworkProxy,
   OAUTH_AUTH_KIND,
-  readNdjsonLines,
+  NDJSON_HISTORY_ARRAY_PATHS,
+  readNdjsonValues,
 } from "@pi-desktop/shared";
 import type {
   AgentEventEnvelope,
@@ -780,36 +781,33 @@ async function handle(method: string, params: any): Promise<unknown> {
   }
 }
 
-readNdjsonLines(process.stdin, async (line) => {
-  if (!line.trim()) return;
-  let msg: any;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    process.stderr.write(
-      `[agent-sidecar] Invalid NDJSON frame (${Buffer.byteLength(line, "utf8")} bytes)\n`,
-    );
-    return;
-  }
-  // Responses to host.proxy requests from parent
-  if (hostProxy.handleParentMessage(msg)) return;
+readNdjsonValues(process.stdin, { arrayPaths: NDJSON_HISTORY_ARRAY_PATHS }, {
+  onInvalid: (byteLength) => {
+    process.stderr.write(`[agent-sidecar] Invalid NDJSON frame (${byteLength} bytes)\n`);
+  },
+  onValue: async (value) => {
+    const msg = value as any;
+    if (!msg || typeof msg !== "object") return;
+    // Responses to host.proxy requests from parent
+    if (hostProxy.handleParentMessage(msg)) return;
 
-  if (!msg.method || msg.id === undefined) return;
-  try {
-    const result = await handle(msg.method, msg.params ?? {});
-    respond(msg.id, result);
-  } catch (err: any) {
-    // Restore validation can fail before a runtime/stream exists. Preserve its
-    // safe provenance in the existing RPC error data instead of flattening it.
-    const local = readLocalRequestErrorDetails(err) ? classifyAgentError(err) : undefined;
-    respond(msg.id, undefined, {
-      code: err.rpcCode ?? -32000,
-      message: local?.message ?? (err instanceof Error ? err.message : String(err)),
-      data: local
-        ? { errorCode: local.code, retriable: local.retriable, details: local.details }
-        : { errorCode: err.errorCode ?? "INTERNAL" },
-    });
-  }
+    if (!msg.method || msg.id === undefined) return;
+    try {
+      const result = await handle(msg.method, msg.params ?? {});
+      respond(msg.id, result);
+    } catch (err: any) {
+      // Restore validation can fail before a runtime/stream exists. Preserve its
+      // safe provenance in the existing RPC error data instead of flattening it.
+      const local = readLocalRequestErrorDetails(err) ? classifyAgentError(err) : undefined;
+      respond(msg.id, undefined, {
+        code: err.rpcCode ?? -32000,
+        message: local?.message ?? (err instanceof Error ? err.message : String(err)),
+        data: local
+          ? { errorCode: local.code, retriable: local.retriable, details: local.details }
+          : { errorCode: err.errorCode ?? "INTERNAL" },
+      });
+    }
+  },
 });
 
 // A rejected promise nobody awaits (a stray async event handler, a background

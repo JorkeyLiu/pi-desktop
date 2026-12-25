@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { TASK_FLOW_RETAINED_TAIL_SHAPE } from "./compaction-tail.js";
-import { projectMessageFlow } from "./message-flow-projection.js";
+import {
+  findLatestFinalResponseIndex,
+  projectHybridFlow,
+  projectMessageFlow,
+} from "./message-flow-projection.js";
 import { TASK_FLOW_IMAGE_OMISSION_MARKER } from "./task-flow-projection.js";
 
 const usage = {
@@ -383,5 +387,272 @@ describe("projectMessageFlow", () => {
 
   it("keeps the tail shape the projection is replayed under", () => {
     expect(TASK_FLOW_RETAINED_TAIL_SHAPE).toBe("task_flow_v1");
+  });
+});
+
+describe("projectHybridFlow", () => {
+  const stamped = (
+    content: unknown[],
+    responseFinality: "final" | "non_final",
+    stopReason = "stop",
+  ): AgentMessage =>
+    ({
+      ...(assistant(content, stopReason) as unknown as Record<string, unknown>),
+      responseFinality,
+    }) as unknown as AgentMessage;
+
+  /** One turn whose tool work must appear as a receipt under task flow only. */
+  const toolTurn = (question: string, callId: string) => [
+    user(question),
+    assistant([call(callId, "Read")], "toolUse"),
+    toolResult(callId, "Read", { text: "file body" }),
+  ];
+
+  it("cuts at the latest finalized response across later turns", () => {
+    const source = [
+      ...toolTurn("first question", "call-1"),
+      assistant([text("progress before the answer")], "toolUse"),
+      stamped([text("the finalized answer")], "final"),
+      user("new topic after a crash"),
+      assistant([text("partial after restart")], "aborted"),
+      assistant([call("call-2", "Bash")], "toolUse"),
+      toolResult("call-2", "Bash", { text: "ls output" }),
+    ];
+
+    expect(findLatestFinalResponseIndex(source)).toBe(4);
+    const { messages, stats } = projectHybridFlow(source);
+    const joined = JSON.stringify(messages);
+    // Before the cut: conversation only — the first tool pair and the
+    // progress note are gone, the finalized answer stays.
+    expect(joined).not.toContain("progress before the answer");
+    expect(joined).toContain("the finalized answer");
+    expect(joined).toContain("new topic after a crash");
+    // After the cut: task flow — only the second tool pair is receipted.
+    expect(stats.toolReceipts).toBe(1);
+    expect(stats.sourceMessages).toBe(source.length);
+    expect(stats.preservedUsers).toBe(2);
+  });
+
+  it("never falls back for an explicit non_final trailing text", () => {
+    const source = [
+      ...toolTurn("only question", "call-1"),
+      stamped([text("trailing but unfinalized")], "non_final"),
+    ];
+    expect(findLatestFinalResponseIndex(source)).toBeUndefined();
+    const { stats } = projectHybridFlow(source);
+    expect(stats.toolReceipts).toBe(1);
+  });
+
+  it.each(["length", "error", "aborted", "toolUse"])(
+    "does not classify a legacy %s trailing text as final",
+    (stopReason) => {
+      const source = [
+        ...toolTurn("only question", "call-1"),
+        assistant([text("trailing text")], stopReason),
+      ];
+      expect(findLatestFinalResponseIndex(source)).toBeUndefined();
+      expect(projectHybridFlow(source).stats.toolReceipts).toBe(1);
+    },
+  );
+
+  it("keeps a legacy structural final with stop evidence", () => {
+    const source = [
+      ...toolTurn("only question", "call-1"),
+      assistant([text("legacy answer")]),
+    ];
+    expect(findLatestFinalResponseIndex(source)).toBe(3);
+    // Final at the end: the whole history rebuilds as message flow.
+    const { messages, stats } = projectHybridFlow(source);
+    expect(stats.toolReceipts).toBe(0);
+    expect(JSON.stringify(messages)).toContain("legacy answer");
+    expect(JSON.stringify(messages)).not.toContain("file body");
+  });
+
+  it("rebuilds everything as task flow when no response finalized", () => {
+    const source = [
+      ...toolTurn("only question", "call-1"),
+      assistant([text("progress only")], "toolUse"),
+      assistant([call("call-2", "Bash")], "toolUse"),
+    ];
+    expect(findLatestFinalResponseIndex(source)).toBeUndefined();
+    expect(projectHybridFlow(source).stats.toolReceipts).toBeGreaterThan(0);
+  });
+
+  it("does not legacy-qualify slice-trailing progress in a truncated tail", () => {
+    // An anchor stopped right after progress text: in the full transcript
+    // the next rows are tool work retiring it, but the slice alone ends
+    // there. Without the flag it impersonates a final answer.
+    const slice = [
+      user("question"),
+      assistant([text("progress before the tools")]),
+    ];
+    expect(findLatestFinalResponseIndex(slice)).toBe(1);
+    expect(
+      findLatestFinalResponseIndex(slice, { truncatedTail: true }),
+    ).toBeUndefined();
+    // All-task over the slice: the progress text is kept as task text, and
+    // nothing is promoted to a finalized response.
+    const { stats } = projectHybridFlow(slice, { truncatedTail: true });
+    expect(stats.preservedAssistants).toBe(1);
+  });
+
+  it("still honors an explicit final and earlier closed finals in a truncated tail", () => {
+    const stampedSlice = [
+      user("question"),
+      stamped([text("the real final")], "final"),
+      user("follow-up"),
+      assistant([text("progress in the open turn")]),
+    ];
+    expect(
+      findLatestFinalResponseIndex(stampedSlice, { truncatedTail: true }),
+    ).toBe(1);
+    // A legacy final in an earlier CLOSED turn also still qualifies when
+    // only the last turn is truncated.
+    const legacySlice = [
+      user("q1"),
+      assistant([text("closed turn answer")]),
+      user("q2"),
+      assistant([text("open turn progress")]),
+    ];
+    expect(
+      findLatestFinalResponseIndex(legacySlice, { truncatedTail: true }),
+    ).toBe(1);
+  });
+
+  it("does not let blocked indexes (visible-only settles) become the cut", () => {
+    const source = [
+      user("question"),
+      assistant([text("error text the user saw")], "error"),
+      assistant([text("later progress")], "toolUse"),
+    ];
+    (source[1] as unknown as Record<string, unknown>).errorMessage = "boom";
+    expect(
+      findLatestFinalResponseIndex(source, { blockedIndexes: new Set([1]) }),
+    ).toBeUndefined();
+  });
+
+  it("drops an interrupted turn's non_final trailing progress from the hybrid head", () => {
+    // A steer/new user turn ends the first turn on its progress text: the
+    // structural selector would read that trailing text as the turn's direct
+    // reply, but the explicit stamp says it never finalized — the hybrid
+    // head must not carry it, while the later finalized answer still cuts.
+    const source = [
+      user("first question"),
+      stamped([text("progress of the interrupted turn")], "non_final"),
+      user("steer: new topic"),
+      stamped([text("the finalized answer")], "final"),
+      user("follow-up"),
+      assistant([call("call-9", "Read")], "toolUse"),
+      toolResult("call-9", "Read", { text: "file body" }),
+    ];
+    expect(findLatestFinalResponseIndex(source)).toBe(3);
+    const { messages, stats } = projectHybridFlow(source);
+    const joined = JSON.stringify(messages);
+    expect(joined).not.toContain("progress of the interrupted turn");
+    expect(joined).toContain("the finalized answer");
+    expect(joined).toContain("steer: new topic");
+    // After the cut it is all task flow, across the interrupted user turn.
+    expect(stats.toolReceipts).toBe(1);
+  });
+
+  it("retains a non_final error record's plain text in the hybrid head", () => {
+    const failed = stamped([text("error text the user saw")], "non_final", "error");
+    (failed as unknown as Record<string, unknown>).errorMessage = "boom";
+    const source = [
+      user("question"),
+      failed,
+      user("try again"),
+      stamped([text("the finalized answer")], "final"),
+    ];
+    const { messages } = projectHybridFlow(source);
+    const joined = JSON.stringify(messages);
+    expect(joined).toContain("error text the user saw");
+    expect(joined).not.toContain("boom");
+    expect(joined).toContain("the finalized answer");
+  });
+
+  it("retains a provider-refused non_final settle's plain text in the hybrid head", () => {
+    // A visible-only aborted settle carries the non_final stamp but is a
+    // provider-refused record: its plain text stays where message flow
+    // always kept it, at the end of its (interrupted) turn.
+    const aborted = stamped([text("aborted partial the user saw")], "non_final", "aborted");
+    const source = [
+      user("question"),
+      aborted,
+      user("continue"),
+      stamped([text("the finalized answer")], "final"),
+      user("follow-up"),
+    ];
+    const { messages } = projectHybridFlow(source, {
+      blockedIndexes: new Set([1]),
+      providerRefusedIndexes: new Set([1]),
+    });
+    const joined = JSON.stringify(messages);
+    expect(joined).toContain("aborted partial the user saw");
+    expect(joined).toContain("the finalized answer");
+  });
+
+  it("retains an earlier stamped final in the hybrid head even when later same-turn work follows it", () => {
+    // The stamp is execution-end evidence: a finalized reply stays a direct
+    // reply in the head when the cut later advances past work recorded
+    // after it in the same turn, while that work itself drops whole.
+    const source = [
+      user("first question"),
+      stamped([text("the earlier finalized answer")], "final"),
+      assistant([call("call-7", "Read")], "toolUse"),
+      toolResult("call-7", "Read", { text: "file body" }),
+      user("follow-up question"),
+      stamped([text("the latest finalized answer")], "final"),
+      user("after the cut"),
+      assistant([call("call-8", "Bash")], "toolUse"),
+      toolResult("call-8", "Bash", { text: "ls output" }),
+    ];
+    expect(findLatestFinalResponseIndex(source)).toBe(5);
+    const { messages, stats } = projectHybridFlow(source);
+    const joined = JSON.stringify(messages);
+    expect(joined).toContain("the earlier finalized answer");
+    expect(joined).toContain("the latest finalized answer");
+    expect(joined).not.toContain("file body");
+    expect(joined).not.toContain("callId=call-7");
+    expect(stats.toolReceipts).toBe(1);
+  });
+  it("keeps a provider-refused row's visible text as plain history in the task slice", () => {
+    // A failed settle after the cut: never the cut itself, but the text the
+    // reader saw rides the task slice as plain history — thinking dropped,
+    // failure fields stripped — while a refused row that showed nothing
+    // (whitespace only) records nothing.
+    const failed = assistant(
+      [thinking("weighing it"), text("error text the user saw")],
+      "error",
+    );
+    (failed as unknown as Record<string, unknown>).errorMessage = "boom";
+    const empty = assistant([text("   ")], "error");
+    const source = [
+      user("question"),
+      assistant([text("the final answer")]),
+      user("follow-up"),
+      failed,
+      empty,
+    ];
+    const refused = new Set([3, 4]);
+    expect(
+      findLatestFinalResponseIndex(source, { blockedIndexes: refused }),
+    ).toBe(1);
+
+    const { messages, stats } = projectHybridFlow(source, {
+      blockedIndexes: refused,
+      providerRefusedIndexes: refused,
+    });
+    const json = JSON.stringify(messages);
+    expect(json).toContain("error text the user saw");
+    expect(json).not.toContain("weighing it");
+    expect(json).not.toContain("boom");
+    const kept = messages.find((message) => message.role === "assistant" && textsOf(message).includes("error text"));
+    expect(kept).toBeDefined();
+    expect((kept as { stopReason?: string }).stopReason).toBe("stop");
+    expect(stats.preservedAssistants).toBe(2);
+    expect(stats.droppedThinking).toBe(1);
+    expect(stats.droppedMessages).toBe(1);
+    expect(stats.sourceMessages).toBe(source.length);
   });
 });

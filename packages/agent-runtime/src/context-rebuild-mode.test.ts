@@ -13,8 +13,12 @@ import {
 } from "@pi-desktop/shared";
 import { DesktopAgentRuntime } from "./runtime.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
-import { MESSAGE_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
 import {
+  HYBRID_BOUNDARY_NOTICE,
+  MESSAGE_FLOW_BOUNDARY_NOTICE,
+} from "./task-flow-rebuild.js";
+import {
+  HYBRID_FLOW_SUMMARY_MARKER,
   MESSAGE_FLOW_SUMMARY_MARKER,
   projectMessageFlow,
 } from "./message-flow-projection.js";
@@ -166,35 +170,35 @@ function noticeCount(tail: readonly AgentMessage[], notice: string): number {
 }
 
 describe("context rebuild mode", () => {
-  it("defaults a rebuild request to task flow", async () => {
+  it("installs the one hybrid rebuild by default", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
 
     expect(await runtime.requestTaskFlowRebuild()).toBe(true);
 
     const checkpoint = appendedCheckpoints(host)[0]!;
-    expect(checkpoint.summary).toBe(TASK_FLOW_SUMMARY_MARKER);
+    expect(checkpoint.summary).toBe(HYBRID_FLOW_SUMMARY_MARKER);
     expect(checkpoint.details).toMatchObject({
       strategy: "task_flow",
-      rebuildMode: "task_flow",
+      rebuildMode: "hybrid",
       retainedTailShape: "task_flow_v1",
       retainedTailMode: "completed_turn",
     });
-    // The retained task-flow receipts are still there: the default projection
-    // is unchanged.
-    expect(JSON.stringify(checkpoint.retainedTail)).toContain(
+    // The history ends at its finalized answer, so the hybrid cut rebuilds
+    // it wholly as message flow: no task-flow receipts survive.
+    expect(JSON.stringify(checkpoint.retainedTail)).not.toContain(
       "[historical tool record]",
     );
     expect(
       noticeCount(
         checkpoint.retainedTail as AgentMessage[],
-        "[runtime context notice] Earlier history in this session was rebuilt deterministically as task flow",
+        HYBRID_BOUNDARY_NOTICE,
       ),
     ).toBe(1);
     await runtime.dispose();
   });
 
-  it("installs the message-flow projection and records its mode", async () => {
+  it("ignores a legacy message_flow request and installs hybrid, recording its mode", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
 
@@ -202,15 +206,15 @@ describe("context rebuild mode", () => {
 
     const checkpoint = appendedCheckpoints(host)[0]!;
     const mark = contextCompactionMark(checkpoint);
-    expect(checkpoint.summary).toBe(MESSAGE_FLOW_SUMMARY_MARKER);
+    expect(checkpoint.summary).toBe(HYBRID_FLOW_SUMMARY_MARKER);
     expect(checkpoint.details).toMatchObject({
       strategy: "task_flow",
-      rebuildMode: "message_flow",
+      rebuildMode: "hybrid",
       retainedTailShape: "task_flow_v1",
       retainedTailMode: "completed_turn",
     });
     expect(mark.strategy).toBe("task_flow");
-    expect(mark.rebuildMode).toBe("message_flow");
+    expect(mark.rebuildMode).toBe("hybrid");
     expect(mark.taskFlow).toMatchObject({
       version: 1,
       preservedUsers: 1,
@@ -234,13 +238,13 @@ describe("context rebuild mode", () => {
     // the loaded digest still derives from the rebuilt context.
     expect(tail).toContain("skill document body");
     expect(tail).not.toContain("SKILLIMAGE");
-    expect(noticeCount(checkpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE)).toBe(
+    expect(noticeCount(checkpoint.retainedTail as AgentMessage[], HYBRID_BOUNDARY_NOTICE)).toBe(
       1,
     );
     await runtime.dispose();
   });
 
-  it("keeps the requested mode of a queued rebuild and adopts the newest one", async () => {
+  it("ignores the requested mode of a queued rebuild: hybrid is queued", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
     const lifecycle = (runtime as any).contextCheckpoints;
@@ -248,13 +252,13 @@ describe("context rebuild mode", () => {
 
     expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
     expect(lifecycle.queuedOperation).toBe("rebuild");
-    expect(lifecycle.queuedRebuildMode).toBe("message_flow");
+    expect(lifecycle.queuedRebuildMode).toBe("hybrid");
     expect(host.call).not.toHaveBeenCalled();
 
-    // A second accepted request for the same queued rebuild carries the newest
-    // requested projection; nothing has run yet, so nothing is replayed twice.
+    // A second accepted request for the same queued rebuild changes nothing
+    // about the projection: every new manual request installs hybrid.
     expect(await runtime.requestTaskFlowRebuild("task_flow")).toBe(true);
-    expect(lifecycle.queuedRebuildMode).toBe("task_flow");
+    expect(lifecycle.queuedRebuildMode).toBe("hybrid");
 
     (runtime as any).agent.state.isStreaming = false;
     expect(await (runtime as any).applyPendingContextOperation()).toBe(true);
@@ -263,13 +267,13 @@ describe("context rebuild mode", () => {
     expect(checkpoints).toHaveLength(1);
     expect(checkpoints[0]!.details).toMatchObject({
       strategy: "task_flow",
-      rebuildMode: "task_flow",
+      rebuildMode: "hybrid",
     });
     expect(lifecycle.queued).toBe(false);
     await runtime.dispose();
   });
 
-  it("keeps one checkpoint line when rebuilds switch modes", async () => {
+  it("keeps one checkpoint line when rebuilds repeat under legacy mode requests", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
 
@@ -280,7 +284,7 @@ describe("context rebuild mode", () => {
     const modes = appendedCheckpoints(host).map(
       (checkpoint) => (checkpoint.details as { rebuildMode?: string }).rebuildMode,
     );
-    expect(modes).toEqual(["task_flow", "message_flow", "task_flow"]);
+    expect(modes).toEqual(["hybrid", "hybrid", "hybrid"]);
     // One rebuild line: the undo still resolves, and nothing is stacked.
     expect((runtime as any).contextCheckpoints.queued).toBe(false);
     expect(await runtime.undoContextRebuild()).toBe(true);
@@ -387,13 +391,14 @@ describe("context rebuild mode", () => {
     // Attachment paths survive without their bytes.
     expect(tail).toContain("@/scratch/shot.png");
     expect(tail).not.toContain("BASE64IMAGE");
-    // The last turn ends in tool activity, so it has no direct reply: the
-    // rebuild still installs, keeping the user's own message.
+    // The last turn ends in tool activity after the finalized answer, so it
+    // rebuilds as task flow behind the cut: the user's own message and the
+    // synthesized carrier's receipt survive there.
     expect(checkpoint.details).toMatchObject({
       strategy: "task_flow",
-      rebuildMode: "message_flow",
+      rebuildMode: "hybrid",
     });
-    expect((checkpoint.details as { taskFlow: { preservedAssistants: number } }).taskFlow.preservedAssistants).toBe(2);
+    expect((checkpoint.details as { taskFlow: { preservedAssistants: number } }).taskFlow.preservedAssistants).toBe(3);
     await runtime.dispose();
   });
 
@@ -616,8 +621,8 @@ function unfinishedTurn(status: "error" | "aborted"): UiMessage[] {
   ];
 }
 
-describe("message flow keeps the visible history provider replay drops", () => {
-  it("keeps a live failed turn's partial answer and never its failure", async () => {
+describe("hybrid rebuild and the visible history provider replay drops", () => {
+  it("keeps a live failed turn's visible text as plain history when no response ever finalized", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host, history: [] });
     installReply(runtime, streamedReply("half an answer", "error", "invalid api key"));
@@ -631,16 +636,32 @@ describe("message flow keeps the visible history provider replay drops", () => {
       const checkpoint = appendedCheckpoints(host)[0]!;
       const tail = JSON.stringify(checkpoint.retainedTail);
       expect(tail).toContain("explain");
+      // The failed frame is provider-refused and no response finalized, so
+      // the whole history is the task slice. The slice never cuts at it, but
+      // carries its visible text as plain history: the words the reader saw
+      // survive, the failure that made the frame refused does not.
       expect(tail).toContain("half an answer");
-      // Only the text the reader could see travels: the frame itself never does.
       expect(tail).not.toContain("invalid api key");
+      expect(
+        (
+          checkpoint.retainedTail as Array<{
+            stopReason?: string;
+            responseFinality?: string;
+          }>
+        ).some(
+          (message) =>
+            message.stopReason === "stop" &&
+            message.responseFinality === "non_final",
+        ),
+      ).toBe(true);
       expect(
         (checkpoint.retainedTail as Array<{ stopReason?: string }>).some(
           (message) => message.stopReason === "error",
         ),
       ).toBe(false);
-      // The journal's system row is dropped like every other system row; the
-      // user message and the failed reply are the history.
+      // The journal's system row is carried by the checkpoint journal, not
+      // counted by the task slice. The failed reply itself is preserved as
+      // plain assistant history, so nothing the slice read is dropped.
       expect(
         (checkpoint.details as { taskFlow: Record<string, unknown> }).taskFlow,
       ).toMatchObject({
@@ -648,14 +669,14 @@ describe("message flow keeps the visible history provider replay drops", () => {
         projectedMessages: 2,
         preservedUsers: 1,
         preservedAssistants: 1,
-        droppedMessages: 1,
+        droppedMessages: 0,
       });
     } finally {
       await runtime.dispose();
     }
   });
 
-  it("leaves the same failed turn out of task flow, exactly as before", async () => {
+  it("keeps the same failed turn's visible text in the hybrid task slice", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host, history: [] });
     installReply(runtime, streamedReply("half an answer", "error", "invalid api key"));
@@ -667,13 +688,14 @@ describe("message flow keeps the visible history provider replay drops", () => {
       const checkpoint = appendedCheckpoints(host)[0]!;
       const tail = JSON.stringify(checkpoint.retainedTail);
       expect(tail).toContain("explain");
-      // Provider replay never carried it, and the default projection still does
-      // not: nothing about task flow changed.
-      expect(tail).not.toContain("half an answer");
+      // No response finalized, so the whole history is the task slice. The
+      // failed frame never becomes the cut, and its visible text rides the
+      // slice as plain history instead of vanishing with the refused frame.
+      expect(tail).toContain("half an answer");
       expect(
         (checkpoint.details as { taskFlow: { preservedAssistants: number } }).taskFlow
           .preservedAssistants,
-      ).toBe(0);
+      ).toBe(1);
     } finally {
       await runtime.dispose();
     }
@@ -703,9 +725,9 @@ describe("message flow keeps the visible history provider replay drops", () => {
     }
 
     expect(
-      visibleRows(reloadedCheckpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE),
+      visibleRows(reloadedCheckpoint.retainedTail as AgentMessage[], HYBRID_BOUNDARY_NOTICE),
     ).toEqual(
-      visibleRows(liveCheckpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE),
+      visibleRows(liveCheckpoint.retainedTail as AgentMessage[], HYBRID_BOUNDARY_NOTICE),
     );
     expect((reloadedCheckpoint.details as { taskFlow: unknown }).taskFlow).toEqual(
       (liveCheckpoint.details as { taskFlow: unknown }).taskFlow,
@@ -723,7 +745,7 @@ describe("message flow keeps the visible history provider replay drops", () => {
       expect(await live.requestTaskFlowRebuild("message_flow")).toBe(true);
       const checkpoint = appendedCheckpoints(liveHost)[0]!;
       liveTail = JSON.stringify(
-        visibleRows(checkpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE),
+        visibleRows(checkpoint.retainedTail as AgentMessage[], HYBRID_BOUNDARY_NOTICE),
       );
       liveStats = (checkpoint.details as { taskFlow: unknown }).taskFlow;
     } finally {
@@ -737,7 +759,7 @@ describe("message flow keeps the visible history provider replay drops", () => {
       const checkpoint = appendedCheckpoints(reloadedHost)[0]!;
       expect(
         JSON.stringify(
-          visibleRows(checkpoint.retainedTail as AgentMessage[], MESSAGE_FLOW_BOUNDARY_NOTICE),
+          visibleRows(checkpoint.retainedTail as AgentMessage[], HYBRID_BOUNDARY_NOTICE),
         ),
       ).toBe(liveTail);
       expect((checkpoint.details as { taskFlow: unknown }).taskFlow).toEqual(liveStats);

@@ -25,7 +25,7 @@ import type {
   ContextCompactionRecord,
   UiMessage,
 } from "@pi-desktop/shared";
-import type { ContextRebuildMode } from "@pi-desktop/shared";
+import { rebuildWindowMode, type ContextRebuildMode } from "@pi-desktop/shared";
 import { isRecord } from "./agent-messages.js";
 import {
   hydrateAttachmentHistory,
@@ -239,7 +239,10 @@ export async function captureFromSnapshot(
       // The same window read the live transcript serves, over the rows this
       // capture holds: a rebuild or undo running from this capture projects
       // durable rows, not whatever this runtime appended since.
-      windowAfter: (entryId, mode) => transcript.windowAfter(entryId, mode),
+      // Acquisition is mapped to its window here too, so a `hybrid` read
+      // sees the same visible-only rows a `message_flow` read sees.
+      windowAfter: (entryId, mode) =>
+        transcript.windowAfter(entryId, mode ? rebuildWindowMode(mode) : undefined),
     },
   };
 }

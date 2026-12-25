@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Context-lifecycle variants the baseline handoff runner
 // (`scripts/e2e-main-self-handoff.mjs`, phases A–F) does not reach. That
-// runner stays the baseline and is untouched; this thin entry routes one
+// runner stays the baseline; this thin entry routes one
 // mode per invocation to its responsibility module under
 // `scripts/e2e/context-lifecycle/` (shared fixture + one module per mode):
 //
@@ -32,19 +32,21 @@
 //                     malformed/HTTP-500 exhaustion (actual summary sends
 //                     bounded by the raw max of 3 per unchanged boundary,
 //                     no install, no stuck idle).
-//   anchored-rebuild  Anchored rebuild via real `agentRebuildContext` for
-//                     task_flow + message_flow: `throughMessageId = anchor`,
+//   anchored-rebuild  Anchored hybrid rebuild via real
+//                     `agentRebuildContext` (no mode on the wire; legacy
+//                     key kept): `throughMessageId = anchor`, the finalized
+//                     answer kept in the message-flow head, the unanswered
 //                     anchor turn folded to a historical receipt in the
-//                     projected head/tail, rows strictly after the anchor
-//                     verbatim raw in the provider suffix.
+//                     task tail, rows strictly after the anchor verbatim
+//                     raw in the provider suffix.
 //   queued-anchored   Same anchored rebuild QUEUED while a held user turn
 //                     is in flight: installs at the safe boundary with
 //                     `throughMessageId = anchor`, a persisted `source`
 //                     that is absent or names the anchor (never the
 //                     capture's last row — the host CONFLICT), and the
 //                     held turn's rows verbatim in the raw suffix.
-//   busy-divider      Unanchored rebuild QUEUED while TaskWait is gated
-//                     on a held delegate, both projections: the frozen
+//   busy-divider      Unanchored hybrid rebuild QUEUED while TaskWait is
+//                     gated on a held delegate (legacy key kept): the frozen
 //                     cut is the last safely-closed row, the TaskWait pair is
 //                     the untouched waiting batch behind it. Asserts the
 //                     durable logical anchor, the raw pair replayed
@@ -52,10 +54,11 @@
 //                     VISIBLE divider after the Task result / before
 //                     every waiting fragment — live, after a genuine
 //                     renderer reload, and after quit + relaunch.
-//   busy-message-flow Unanchored `message_flow` rebuild QUEUED while a
-//                     live turn's next-batch request is held at the
-//                     provider gate: finished turns keep only their
-//                     formal replies, the current turn's progress and a
+//   busy-message-flow Unanchored hybrid rebuild QUEUED while a live
+//                     turn's next-batch request is held at the provider
+//                     gate (legacy key kept): history through the latest
+//                     finalized reply keeps only formal replies, the
+//                     current turn's progress and a
 //                     payload-free receipt for its closed batch survive
 //                     the install, the in-flight and later tool results
 //                     land verbatim once with no extra input, and the

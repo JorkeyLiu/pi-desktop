@@ -5,7 +5,10 @@
 // desktop instance, or user profile is touched.
 //
 // What this proves — the inverse of `scripts/e2e-taskflow-rebuild.mjs`, and
-// the user-facing contract of `pi-desktop/agent/undoContextRebuild`:
+// the user-facing contract of `pi-desktop/agent/undoContextRebuild`. All
+// manual rebuilds here are the one hybrid projection (manual calls omit
+// `mode` on the wire; the installed checkpoints must record hybrid
+// explicitly — legacy file/scenario names kept stable):
 //
 //   1. `/undo-rebuild` is offered by the composer command service and the
 //      channel is published on the built preload surface.
@@ -46,6 +49,7 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -302,14 +306,15 @@ async function main() {
   // ------------------------------- C. two rebuilds move ONE line, one unique
   const eventsBeforeR1 = (await driver.compactionEvents()).length;
   assert.equal((await driver.invoke(REBUILD_CHANNEL, { sessionId: smallId }))?.accepted, true, "the first rebuild is admitted");
-  const r1 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR1, strategy: TASK_FLOW, label: "first rebuild" });
+  const r1 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR1, strategy: TASK_FLOW, mode: MANUAL_HYBRID_REBUILD_MODE, label: "first rebuild" });
 
   const eventsBeforeR2 = (await driver.compactionEvents()).length;
   await driver.runSlashCommand("rebuild");
-  const r2 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR2, strategy: TASK_FLOW, label: "second rebuild" });
+  const r2 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR2, strategy: TASK_FLOW, mode: MANUAL_HYBRID_REBUILD_MODE, label: "second rebuild" });
   assert.notEqual(r2.mark.id, r1.mark.id, "a repeated rebuild installs a new checkpoint id");
   const afterR2 = await driver.sessionDetail(smallId);
   assert.equal(afterR2.compaction?.details?.strategy, TASK_FLOW, "the newest checkpoint is still a rebuild");
+  assert.equal(afterR2.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the newest rebuild explicitly records the hybrid projection (no fallback)");
   result.phases.stack = { firstMark: r1.mark.id, secondMark: r2.mark.id };
 
   // --------------------- D. the user path: /undo-rebuild from the composer
@@ -348,7 +353,7 @@ async function main() {
   // ----------------------------- G. an undo requested inside a live turn
   const eventsBeforeR3 = (await driver.compactionEvents()).length;
   assert.equal((await driver.invoke(REBUILD_CHANNEL, { sessionId: smallId }))?.accepted, true, "the third rebuild is admitted");
-  const r3 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR3, strategy: TASK_FLOW, label: "third rebuild" });
+  const r3 = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeR3, strategy: TASK_FLOW, mode: MANUAL_HYBRID_REBUILD_MODE, label: "third rebuild" });
 
   fixture.holdNext();
   await driver.sendPrompt("Start a fixture turn that stays open.");
@@ -390,7 +395,7 @@ async function main() {
   const largeId = large.sessionId;
   const eventsBeforeLargeR = (await driver.compactionEvents()).length;
   assert.equal((await driver.invoke(REBUILD_CHANNEL, { sessionId: largeId }))?.accepted, true, "the compaction fixture rebuild is admitted");
-  const largeRebuild = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeLargeR, strategy: TASK_FLOW, label: "rebuild before the retired compact" });
+  const largeRebuild = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeLargeR, strategy: TASK_FLOW, mode: MANUAL_HYBRID_REBUILD_MODE, label: "rebuild before the retired compact" });
   // Raw history after the rebuild: four ~40k-character turns, far under the
   // hard limit, so nothing compacts by itself (nothing compacts at all now).
   for (const index of [1, 2, 3, 4]) {
@@ -447,6 +452,7 @@ async function main() {
   const postRetiredRebuild = await awaitCheckpoint(driver, {
     sinceIndex: eventsBeforeLargeR2,
     strategy: TASK_FLOW,
+    mode: MANUAL_HYBRID_REBUILD_MODE,
     label: "rebuild after the refused compact",
   });
   const requestsAfterRebuild = requests.length;

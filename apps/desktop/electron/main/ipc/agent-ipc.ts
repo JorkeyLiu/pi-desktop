@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { CONTEXT_COMPACTION_RETIRED_MESSAGE, DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { CONTEXT_COMPACTION_RETIRED_MESSAGE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -11,7 +11,7 @@ import {
   type PreparedPromptAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { contextRestoreCheckpointId, resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
+import { contextRestoreCheckpointId, resolveSessionMessageInput } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -122,6 +122,29 @@ async function assertSessionPersistenceReady(
       { errorCode: ErrorCodes.PERSISTENCE_BACKLOG },
     );
   }
+}
+
+/**
+ * The identity of the newest installed manual-rebuild checkpoint, or `null`.
+ *
+ * Manual rebuilds are the single hybrid action and send no caller mode, so
+ * the deadline reconcile below recognizes the rebuild family structurally —
+ * a legacy `task_flow` checkpoint or a hybrid one, by strategy or recorded
+ * projection — independently of any mode an older caller may have put on the
+ * request. Comparing this identity before and after the call is the evidence
+ * that a queued rebuild landed; an unchanged identity proves nothing.
+ */
+function rebuildCheckpointId(session: unknown): string | null {
+  const id = compactionRecordId(session);
+  if (!id || typeof session !== "object" || session === null) return null;
+  const details = (session as { compaction?: { details?: unknown } }).compaction?.details;
+  if (typeof details !== "object" || details === null) return null;
+  const record = details as Record<string, unknown>;
+  return record.strategy === "task_flow" ||
+    record.strategy === "hybrid" ||
+    record.rebuildMode === "hybrid"
+    ? id
+    : null;
 }
 
 function rejectNativeAgentOperation(sessionId: string): void {
@@ -794,12 +817,13 @@ export function registerAgentIpc({
     // the checkpoint at its own safe boundary, so an active turn is never
     // preempted. `accepted` therefore reports admission only.
     //
-    // `mode` names the projection the checkpoint installs; it decides both
-    // what the runtime builds and which checkpoint reconciles a deadline, so
-    // a `message_flow` request is never settled by a `task_flow` record.
-    const mode = req.mode ?? DEFAULT_CONTEXT_REBUILD_MODE;
-    // The anchor is optional and travels beside the mode; a present value
-    // that is not a string is refused rather than coerced into a boundary.
+    // Every manual rebuild is the single hybrid action: no mode is read from
+    // the request (an older caller's optional mode is ignored, never
+    // defaulted) and none is forwarded — the runtime owns the projection.
+    // A deadline therefore reconciles against any newly landed rebuild
+    // checkpoint, hybrid included, never against a requested mode.
+    // The anchor is optional; a present value that is not a string is
+    // refused rather than coerced into a boundary.
     const anchorMessageId = req.anchorMessageId;
     if (
       anchorMessageId !== undefined &&
@@ -810,8 +834,12 @@ export function registerAgentIpc({
       });
     }
     const settings = await host.call<any>("settings.get");
+    // Bounded admission: the launch needs only the session row and the
+    // installed checkpoint saturates a one-row tail, so the transcript
+    // itself never crosses into the main process.
     const detail = await host.call<{ session?: any }>("session.get", {
       id: req.sessionId,
+      messageLimit: 1,
     });
     if (!detail.session) {
       throw Object.assign(new Error("Session not found"), {
@@ -826,25 +854,26 @@ export function registerAgentIpc({
       settings,
     );
     sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-    const startedWith = taskFlowCheckpointId(detail.session, mode);
+    const startedWith = rebuildCheckpointId(detail.session);
     let result: { accepted?: boolean };
     try {
       result = await sidecar.call("agent.rebuildContext", {
         ...launch.sidecarParams,
-        rebuildMode: mode,
         ...(anchorMessageId ? { rebuildAnchorMessageId: anchorMessageId } : {}),
       });
     } catch (error) {
       if (!isRpcTimeoutError(error)) throw error;
       // Only an uncertain transport deadline may reconcile, and only against
-      // a rebuild checkpoint of the requested mode: the request can be admitted
-      // long before its checkpoint exists, so a matching id — never the
-      // acknowledgement, and never another projection's record — is the
-      // evidence that the queued rebuild applied.
+      // a newly landed rebuild checkpoint (hybrid included): the request can
+      // be admitted long before its checkpoint exists, so a changed id —
+      // never the acknowledgement — is the evidence that the queued rebuild
+      // applied. No mode is matched: an older caller's mode on the request
+      // must never make a landed hybrid checkpoint invisible here.
       const settled = await host.call<{ session?: unknown }>("session.get", {
         id: req.sessionId,
+        messageLimit: 1,
       });
-      const landed = taskFlowCheckpointId(settled.session, mode);
+      const landed = rebuildCheckpointId(settled.session);
       if (landed === null || landed === startedWith) throw error;
       logger.app("session", "warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
         sessionId: req.sessionId,
@@ -866,8 +895,10 @@ export function registerAgentIpc({
     // the runtime restores the previous projection at its own safe boundary
     // instead of preempting an active turn. `accepted` is admission only.
     const settings = await host.call<any>("settings.get");
+    // Bounded admission, exactly as the rebuild above.
     const detail = await host.call<{ session?: any }>("session.get", {
       id: req.sessionId,
+      messageLimit: 1,
     });
     if (!detail.session) {
       throw Object.assign(new Error("Session not found"), {
@@ -894,6 +925,7 @@ export function registerAgentIpc({
       // acknowledgement — is the evidence that the queued undo applied.
       const settled = await host.call<{ session?: unknown }>("session.get", {
         id: req.sessionId,
+        messageLimit: 1,
       });
       const landed = contextRestoreCheckpointId(settled.session);
       if (landed === null || landed === startedWith) throw error;

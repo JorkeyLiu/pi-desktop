@@ -4,9 +4,7 @@ import { api } from "../../lib/api";
 import {
   canUndoContextRebuild,
   contextRebuildAvailability,
-  requestedRebuildMode,
   type ContextOperation,
-  type ContextRebuildMode,
   pendingContextOperation,
 } from "../../lib/context-rebuild";
 import type { AppState } from "../app-state";
@@ -19,12 +17,13 @@ export type RebuildSliceDependencies = StoreAccess & {
 /**
  * The rebuild request the renderer sends.
  *
- * `mode` is the projection choice the panel offers. It stays optional on the
- * wire so a caller that never made the choice — `/rebuild`, a palette entry —
- * sends the request this feature has always sent, and the runtime keeps its
- * own `task_flow` default.
+ * Every manual rebuild is the single hybrid action, so the request sends no
+ * projection mode at all: the runtime owns the projection. The shared
+ * request's mode stays optional for older callers, but this slice never
+ * writes one — a caller-supplied mode (the compatibility parameter below)
+ * influences neither the request, the pending record, nor any status.
  */
-type RebuildRequest = AgentRebuildContextRequest & { mode?: ContextRebuildMode };
+type RebuildRequest = AgentRebuildContextRequest;
 
 /**
  * Monotonic renderer request identity.
@@ -68,13 +67,12 @@ const OPERATION_COPY: Record<ContextOperation, OperationCopy> = {
  * A rebuild replaces this session's model context with a deterministic
  * projection of its task flow; its undo restores the context the rebuild
  * replaced — the latest real compaction, or the raw history when the session
- * never compacted. The projection mode is the caller's choice (`task_flow`
- * when the caller makes none) and travels with the queued record, so the
- * pending state and the panel agree on what is waiting; both modes install the
- * same `task_flow` checkpoint family, so the mode never creates a second
- * checkpoint chain or a second undo. Neither reply reports success: `accepted`
- * only says the request was queued, and the pending record is cleared by the
- * runtime's own event for that operation's strategy. A running turn is not a
+ * never compacted. There is one manual rebuild: the hybrid action. The
+ * renderer sends no mode and the queued record carries none; the runtime
+ * owns the projection and reports it on the checkpoint it installs. Neither
+ * reply reports success: `accepted` only says the request was queued, and
+ * the pending record is cleared by the runtime's own event for that
+ * operation's family. A running turn is not a
  * reason to refuse — the runtime applies the operation at its next safe
  * boundary — so the control stays usable while streaming, and a second request
  * for the same session is refused locally instead of reaching the host twice.
@@ -89,7 +87,7 @@ export function createRebuildSlice({
 > {
   const request = async (
     operation: ContextOperation,
-    options: { sessionId?: string; mode?: ContextRebuildMode; anchorMessageId?: string } = {},
+    options: { sessionId?: string; anchorMessageId?: string } = {},
   ) => {
     const state = get();
     const sessionId = options.sessionId ?? state.activeSessionId;
@@ -129,15 +127,11 @@ export function createRebuildSlice({
       return;
     }
 
-    const mode = requestedRebuildMode(options.mode);
     const requestId = ++nextRequestId;
     set((current) => ({
       pendingContextRebuilds: {
         ...current.pendingContextRebuilds,
-        [sessionId]:
-          operation === "rebuild"
-            ? { requestId, operation, phase: "queued", mode }
-            : { requestId, operation, phase: "queued" },
+        [sessionId]: { requestId, operation, phase: "queued" },
       },
     }));
 
@@ -156,7 +150,6 @@ export function createRebuildSlice({
     try {
       const rebuildRequest: RebuildRequest = {
         sessionId,
-        mode,
         ...(operation === "rebuild" && options.anchorMessageId
           ? { anchorMessageId: options.anchorMessageId }
           : {}),
@@ -194,8 +187,12 @@ export function createRebuildSlice({
   };
 
   return {
-    rebuildContext: (sessionId, mode, anchorMessageId) =>
-      request("rebuild", { sessionId, mode, anchorMessageId }),
+    // The middle parameter is the legacy caller-supplied mode. It stays in
+    // the signature so existing callers (which pass `undefined` there) keep
+    // compiling, but it is deliberately dropped: the hybrid action sends no
+    // mode and no pending/status state may be derived from it.
+    rebuildContext: (sessionId, _legacyMode, anchorMessageId) =>
+      request("rebuild", { sessionId, anchorMessageId }),
     undoContextRebuild: () => request("undo"),
   };
 }

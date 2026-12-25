@@ -4,6 +4,7 @@ import { waitFor } from "../wait.mjs";
 import {
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -18,12 +19,12 @@ import {
   SCENARIO,
   count,
   gate,
+  HYBRID_NOTICE,
   lastUserText,
   NOTICE_OPEN,
   noticeIndexes,
   promptAndSettle,
   REBUILD_CHANNEL,
-  TASK_NOTICE,
   waitForRequest,
   withServer,
 } from "./fixture.mjs";
@@ -52,9 +53,11 @@ export async function runQueuedAnchored({ keep, modeArg }) {
   const HOLD_REPLY = "QUEUED-HOLD-REPLY: the held turn completes after the queue.";
   const seedRows = [
     row("anchor-u1", "user", "older task context", { createdAt: new Date(1_760_000_000_000).toISOString() }),
-    row("anchor-a1", "assistant", "older answer", { createdAt: new Date(1_760_000_001_000).toISOString() }),
+    // Positively finalized cut row / unanswered-tail progress (core
+    // `responseFinality` stamp; see anchored-rebuild.mjs).
+    row("anchor-a1", "assistant", "older answer", { createdAt: new Date(1_760_000_001_000).toISOString(), responseFinality: "final" }),
     row("anchor-u2", "user", "now inspect the log", { createdAt: new Date(1_760_000_002_000).toISOString() }),
-    row("anchor-a2", "assistant", "Checking the log now.", { createdAt: new Date(1_760_000_003_000).toISOString() }),
+    row("anchor-a2", "assistant", "Checking the log now.", { createdAt: new Date(1_760_000_003_000).toISOString(), responseFinality: "non_final" }),
     toolRow(ANCHOR_ID, "Read", "anchor-call-raw", { path: "app.log" }, { content: [{ type: "text", text: RAW_LOG_BODY }] }),
     row("anchor-a3", "assistant", RAW_TAIL_TEXT, { createdAt: new Date(1_760_000_005_000).toISOString() }),
     row("anchor-u3", "user", RAW_AFTER_TEXT, { createdAt: new Date(1_760_000_006_000).toISOString() }),
@@ -122,7 +125,8 @@ export async function runQueuedAnchored({ keep, modeArg }) {
 
         // 2. Queue the anchored rebuild through the earlier tool row
         //    while busy. Admission is immediate; installation is not.
-        const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId, mode: "task_flow", anchorMessageId: ANCHOR_ID });
+        // No `mode` on the wire: the single manual hybrid projection owns this.
+        const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId, anchorMessageId: ANCHOR_ID });
         assert.equal(accepted?.accepted, true, "the anchored rebuild queued on the busy session is admitted");
         const duringEvents = (await driver.compactionEvents()).slice(eventsBefore);
         assert.equal(
@@ -160,7 +164,8 @@ export async function runQueuedAnchored({ keep, modeArg }) {
         assert.equal(checkpoint.id, mark.id, "the governing checkpoint is the queued anchored install");
         assert.equal((detail.compactions ?? []).length, compactionsBefore + 1, "exactly one new checkpoint record was filed");
         assert.equal(checkpoint.throughMessageId, ANCHOR_ID, "the checkpoint files throughMessageId at the anchor (inclusive)");
-        assert.equal(checkpoint.details?.rebuildMode ?? "task_flow", "task_flow", "the durable details record the task_flow projection");
+        assert.equal(checkpoint.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the durable details explicitly record the hybrid projection (no fallback)");
+        assert.ok((checkpoint.summary ?? "").includes("[hybrid rebuild:"), "the durable checkpoint carries the hybrid summary marker");
         // Source contract: absent, or naming the anchor — never the
         // capture's last durable row (the held turn's rows or anchor-u3).
         const source = checkpoint.source;
@@ -175,11 +180,13 @@ export async function runQueuedAnchored({ keep, modeArg }) {
           compactions: (detail.compactions ?? []).length,
         };
 
-        // Retained tail: head projected through the anchor inclusive
-        // (task_flow folds the anchor turn to a historical receipt);
-        // rows after the anchor are not in the persisted tail.
+        // Retained tail: hybrid head through the anchor inclusive — the
+        // ended first turn keeps its finalized answer as the message head,
+        // and the unanswered anchor turn after the cut folds to a
+        // historical receipt; rows after the anchor are not in the tail.
         const tailJson = JSON.stringify(checkpoint.retainedTail ?? []);
-        assert.ok(tailJson.includes("[historical tool record]"), "the retained tail folds the anchor turn to a historical receipt");
+        assert.ok(tailJson.includes("older answer"), "the retained tail keeps the ended turn's finalized answer (hybrid message head)");
+        assert.ok(tailJson.includes("[historical tool record]"), "the retained tail folds the unanswered anchor turn to a historical receipt (hybrid task tail)");
         assert.ok(!tailJson.includes(RAW_LOG_BODY), "the retained tail carries no raw tool body");
         assert.ok(!tailJson.includes(RAW_TAIL_TEXT), "rows after the anchor are not in the persisted tail");
         assert.ok(!tailJson.includes(RAW_AFTER_TEXT), "the later user row is not in the persisted tail");
@@ -198,7 +205,7 @@ export async function runQueuedAnchored({ keep, modeArg }) {
         await promptAndSettle(driver, model, sessionId, "QUEUED-AFTER-TURN: continue after the queued anchored rebuild.", "queued anchored next turn");
         const req = await waitForRequest(
           model,
-          (r) => r.index >= beforeNext && requestText(r.body).includes(TASK_NOTICE),
+          (r) => r.index >= beforeNext && requestText(r.body).includes(HYBRID_NOTICE),
           "post-queued-anchored request reached the model",
           beforeNext,
         );
@@ -208,7 +215,8 @@ export async function runQueuedAnchored({ keep, modeArg }) {
         const headJson = JSON.stringify((req.messages ?? []).slice(0, notices[0]));
         const suffix = (req.messages ?? []).slice(notices[0] + 1);
         const suffixJson = JSON.stringify(suffix);
-        assert.ok(headJson.includes("[historical tool record]"), "provider head shows the folded anchor receipt");
+        assert.ok(headJson.includes("older answer"), "provider head keeps the ended turn's finalized answer (hybrid message head)");
+        assert.ok(headJson.includes("[historical tool record]"), "provider head shows the folded anchor receipt (hybrid task tail)");
         assert.ok(!headJson.includes(RAW_LOG_BODY), "provider head carries no raw tool body");
         assert.ok(suffixJson.includes(RAW_TAIL_TEXT), "the first post-anchor row reaches the provider verbatim");
         assert.ok(suffixJson.includes(RAW_AFTER_TEXT), "the later seeded user row reaches the provider verbatim");

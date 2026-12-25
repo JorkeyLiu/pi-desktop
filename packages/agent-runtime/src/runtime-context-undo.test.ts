@@ -17,7 +17,10 @@ import type { RuntimeProviderConfig } from "./runtime.js";
 import { admitContextUndo } from "./sidecar-rebuild-admission.js";
 import { buildSessionContext } from "./session-context.js";
 import { TASK_FLOW_SUMMARY_MARKER } from "./task-flow-projection.js";
-import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import {
+  HYBRID_BOUNDARY_NOTICE,
+  TASK_FLOW_BOUNDARY_NOTICE,
+} from "./task-flow-rebuild.js";
 import { estimateContextTokens } from "./pi-runtime-estimates.js";
 import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 
@@ -308,7 +311,7 @@ function tailJson(tail: unknown[] | undefined): string {
 /** Indexes of request messages that carry the fixed rebuild boundary notice. */
 function noticeIndexes(messages: readonly AgentMessage[]): number[] {
   return messages.flatMap((message, index) =>
-    JSON.stringify(message).includes(TASK_FLOW_BOUNDARY_NOTICE)
+    JSON.stringify(message).includes(HYBRID_BOUNDARY_NOTICE)
       ? [index]
       : [],
   );
@@ -368,7 +371,7 @@ describe("DesktopAgentRuntime context undo", () => {
     const tail = tailJson(restore.retainedTail as unknown[]);
     expect(tail).toContain("older task context");
     expect(tail).toContain("continue the task");
-    expect(tail).not.toContain(TASK_FLOW_BOUNDARY_NOTICE);
+    expect(tail).not.toContain(HYBRID_BOUNDARY_NOTICE);
     await runtime.dispose();
   });
 
@@ -907,7 +910,7 @@ describe("DesktopAgentRuntime context undo", () => {
     expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toEqual([]);
     const restore = appendedCheckpoints(host)[1]!;
     expect(tailJson(restore.retainedTail as unknown[])).not.toContain(
-      TASK_FLOW_BOUNDARY_NOTICE,
+      HYBRID_BOUNDARY_NOTICE,
     );
     await runtime.dispose();
   });

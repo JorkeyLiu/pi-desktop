@@ -6,6 +6,7 @@ import { waitFor } from "../wait.mjs";
 import {
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requireRunnableTree,
   row,
@@ -18,6 +19,7 @@ import {
   assertNoModelHandoffExposure,
   count,
   gate,
+  HYBRID_NOTICE,
   lastUserText,
   NOTICE_OPEN,
   noticeIndexes,
@@ -33,8 +35,8 @@ import {
 // only): proves the VISIBLE rebuild divider lands before the untouched
 // waiting tool batch, live and after a renderer reload and a full
 // restart, while the provider replay carries the raw TaskWait pair
-// exactly once. One choreography, both projections (`task_flow` and
-// `message_flow`, one seeded session each):
+// exactly once. One choreography, the single manual hybrid projection
+// (no mode on the wire; the legacy file/scenario names stay stable):
 //
 //   Req1  (live prompt) Task <brief>          -> delegate starts; its own
 //                                                first request is HELD at
@@ -42,7 +44,7 @@ import {
 //   Req2  Task receipt landed; parent parks `waiting-subagents`.
 //   Req3  (live prompt) TaskWait <id> issued by the parent model; the
 //         wait tool starts and stays gated on the held delegate.
-//         >>> The unanchored rebuild for this mode is queued on the
+//         >>> The unanchored hybrid rebuild is queued on the
 //         busy session HERE (frozen at click): the last safely-closed
 //         durable row (here the wait prompt's steer row, after the
 //         Task result row) is the frozen cut; the TaskWait
@@ -76,10 +78,10 @@ import {
 // shape end to end. No sleeps: every sync point is a provider gate, a
 // recorded request, the agent status, or a DOM waitFor.
 
-const MODES = ["task_flow", "message_flow"];
+const MODES = ["hybrid"];
 
 const modeTokens = (mode) => {
-  const short = mode === "task_flow" ? "TF" : "MF";
+  const short = "HY";
   return {
     short,
     brief: `BD-${short}-BRIEF: read notes.txt and report it.`,
@@ -215,6 +217,7 @@ export async function runBusyDivider({ keep, modeArg }) {
     const markIndex = markIndexes[0];
     const mark = fragments[markIndex];
     assert.equal(mark.checkpointId, checkpoint.id, `${label}: the divider names the installed checkpoint`);
+    assert.equal(mark.mode, MANUAL_HYBRID_REBUILD_MODE, `${label}: the divider row records the hybrid mode (plain generic rebuild label, no segment)`);
     // The logical anchor row (Task result) is the last fragment before
     // the mark that carries the checkpoint's logical id. Tool rows fold
     // call+result into one fragment whose data-message-id is the result
@@ -280,6 +283,7 @@ export async function runBusyDivider({ keep, modeArg }) {
     assert.equal(notices.length, 1, `${label}: exactly one boundary notice`);
     const noticeJson = JSON.stringify((record.messages ?? [])[notices[0]] ?? "");
     assert.ok(noticeJson.includes(NOTICE_OPEN), `${label}: the notice is the runtime context notice`);
+    assert.ok(noticeJson.includes(HYBRID_NOTICE), `${label}: the notice is the hybrid boundary notice`);
     const headJson = JSON.stringify((record.messages ?? []).slice(0, notices[0]));
     const suffix = (record.messages ?? []).slice(notices[0] + 1);
     const suffixJson = JSON.stringify(suffix);
@@ -319,7 +323,8 @@ export async function runBusyDivider({ keep, modeArg }) {
   function assertLogicalRecord(checkpoint, detail, rt, label) {
     const t = rt.tokens;
     assert.ok(checkpoint?.id, `${label}: a governing checkpoint exists`);
-    assert.equal(checkpoint.details?.rebuildMode ?? "task_flow", label === "task_flow" ? "task_flow" : "message_flow", `${label}: durable details record the ${label} projection`);
+    assert.equal(checkpoint.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, `${label}: durable details explicitly record the hybrid projection (no fallback)`);
+    assert.ok((checkpoint.summary ?? "").includes("[hybrid rebuild:"), `${label}: the durable checkpoint carries the hybrid summary marker`);
     assert.ok(checkpoint.logicalThroughMessageId, `${label}: record carries logicalThroughMessageId (busy distinct cut)`);
     assert.notEqual(checkpoint.logicalThroughMessageId, checkpoint.throughMessageId, `${label}: logical cut is distinct from the physical filing row`);
     assert.equal(typeof checkpoint.logicalThroughCoord, "number", `${label}: record carries a numeric logicalThroughCoord`);
@@ -508,10 +513,10 @@ export async function runBusyDivider({ keep, modeArg }) {
           phase.waitIssued = { fromIndex: beforeWait, taskWaitCalls: rt.waitIssued ? 1 : 0 };
           assert.equal(rt.waitIssued, true, `${mode}: the parent model issued TaskWait before the rebuild was queued`);
 
-          // 3. Queue the unanchored rebuild for THIS mode while the
+          // 3. Queue the unanchored hybrid rebuild while the
           //    TaskWait is gated. Frozen at click: before the wait.
-          const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId, mode });
-          assert.equal(accepted?.accepted, true, `${mode}: the unanchored ${mode} rebuild queues on the busy session`);
+          const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId });
+          assert.equal(accepted?.accepted, true, `${mode}: the unanchored hybrid rebuild queues on the busy session`);
           const duringEvents = (await driver.compactionEvents()).slice(eventsBefore);
           assert.equal(
             duringEvents.filter((e) => e.type === "compaction_end" && e.ok === true).length,
@@ -527,7 +532,7 @@ export async function runBusyDivider({ keep, modeArg }) {
 
           const installEvents = (await driver.compactionEvents()).slice(eventsBefore).filter((e) => e.type === "compaction_end" && e.ok === true);
           assert.equal(installEvents.length, 1, `${mode}: exactly one checkpoint installed`);
-          assert.equal(installEvents[0].mark?.rebuildMode ?? "task_flow", mode, `${mode}: the installed mark records the ${mode} projection`);
+          assert.equal(installEvents[0].mark?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, `${mode}: the installed mark explicitly records the hybrid projection (no fallback)`);
           const detail = await driver.sessionDetail(sessionId);
           const checkpoint = detail.compaction;
           const logical = assertLogicalRecord(checkpoint, detail, rt, mode);

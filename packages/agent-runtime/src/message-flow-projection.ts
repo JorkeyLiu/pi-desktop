@@ -40,6 +40,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   selectTurnResponseIndexes,
+  TurnResponseSelector,
   type TaskFlowStats,
   type TurnPartShape,
 } from "@pi-desktop/shared";
@@ -51,6 +52,7 @@ import {
   projectedCall,
   projectedToolResult,
   projectedUserContent,
+  projectTaskFlow,
   SKILL_TOOL_NAME,
   type ProjectedCall,
 } from "./task-flow-projection.js";
@@ -72,6 +74,20 @@ export const MESSAGE_FLOW_SUMMARY_MARKER =
  */
 export type MessageFlowProjectionOptions = {
   imageReferences?: ReadonlyArray<readonly string[] | undefined>;
+  /**
+   * Hybrid head only: honor the explicit finality stamp in both directions.
+   * Drop the text of an assistant explicitly stamped `non_final`, even when
+   * the structural selector reads it as its turn's trailing reply (a steer
+   * or a new user turn ended that turn on progress); and retain the text of
+   * an assistant explicitly stamped `final` even when later work in the
+   * same turn retired it from structural selection — the stamp is
+   * execution-end evidence, as the cut finder already reads it. Error
+   * records and provider-refused visible-only settles keep their plain
+   * text exactly as this projection always has.
+   */
+  suppressNonFinalTexts?: boolean;
+  /** Source indexes whose visible text is retained despite a `non_final` stamp. */
+  providerRefusedIndexes?: ReadonlySet<number>;
 };
 
 /**
@@ -185,6 +201,24 @@ function projectedReply(
   delete base.error;
   delete base.errorMessage;
   return { ...base, content, stopReason } as unknown as AgentMessage;
+}
+
+/**
+ * A provider-refused assistant row as the task slice carries it: the visible
+ * text the reader saw, as plain history. Thinking blocks ride along only so
+ * the task projection counts them as dropped; tool calls, hosted search and
+ * images never travel, and the failure fields that made the frame refused
+ * are stripped with the stop reason normalized — the same visible-only
+ * handling the message-flow slice has always applied to such settles. A
+ * row with no visible text projects to nothing under task flow.
+ */
+function plainRefusedHistory(message: AgentMessage): AgentMessage {
+  const content = contentBlocks(message).filter(
+    (block) =>
+      keptTextBlock(block) !== undefined ||
+      (isRecord(block) && block.type === "thinking"),
+  );
+  return projectedReply(message, content, "stop");
 }
 
 /**
@@ -308,12 +342,26 @@ export function projectMessageFlow(
         continue;
       }
       const calls = pairCalls.get(index) ?? [];
-      const texts = responses.has(index)
-        ? contentBlocks(message).flatMap((block) => {
-            const text = keptTextBlock(block);
-            return text ? [text] : [];
-          })
-        : [];
+      const suppressStampedProgress =
+        options.suppressNonFinalTexts === true &&
+        explicitFinality(message) === "non_final" &&
+        !assistantHasError(message) &&
+        !(options.providerRefusedIndexes?.has(index) ?? false);
+      const retainStampedFinal =
+        options.suppressNonFinalTexts === true &&
+        explicitFinality(message) === "final" &&
+        !assistantHasError(message) &&
+        !(options.providerRefusedIndexes?.has(index) ?? false) &&
+        !contentBlocks(message).some(
+          (block) => isRecord(block) && block.type === "toolCall",
+        );
+      const texts =
+        (responses.has(index) || retainStampedFinal) && !suppressStampedProgress
+          ? contentBlocks(message).flatMap((block) => {
+              const text = keptTextBlock(block);
+              return text ? [text] : [];
+            })
+          : [];
       if (texts.length === 0 && calls.length === 0) {
         stats.droppedMessages += 1;
         continue;
@@ -338,4 +386,239 @@ export function projectMessageFlow(
 
   stats.projectedMessages = messages.length;
   return { messages, stats };
+}
+
+/**
+ * Fixed, non-narrative checkpoint summary for a hybrid manual rebuild. Same
+ * role as the message-flow marker: the host rejects an empty summary and the
+ * model never reads this text.
+ */
+export const HYBRID_FLOW_SUMMARY_MARKER =
+  "[hybrid rebuild: the conversation was rebuilt deterministically from the raw transcript at the latest finalized response; no model summary was generated]";
+
+/** Stop reasons that can never be a positively finalized response. */
+const NON_FINAL_STOP_REASONS = new Set([
+  "error",
+  "length",
+  "aborted",
+  "deferred",
+  "toolUse",
+]);
+
+/** Row statuses that can never be a positively finalized response. */
+const NON_FINAL_STATUSES = new Set(["error", "aborted", "streaming"]);
+
+/** The runtime's explicit finality stamp on one message, when it carries one. */
+function explicitFinality(message: AgentMessage): "final" | "non_final" | undefined {
+  const value = (message as { responseFinality?: unknown }).responseFinality;
+  return value === "final" || value === "non_final" ? value : undefined;
+}
+
+/**
+ * Whether one assistant message is positive evidence of a finalized
+ * user-facing response, independent of where a turn boundary fell.
+ *
+ * An explicit `non_final` stamp is a hard no: it must never fall back to
+ * structural selection. Every candidate — stamped or legacy — must carry
+ * visible text, carry no tool calls, and carry no error/abort/length/tool-use
+ * evidence in its stop reason, row status, or error fields. An explicit
+ * `final` stamp then qualifies on its own; a legacy row (no stamp) qualifies
+ * only as its turn's trailing response candidate, the existing structural
+ * rule — never for being an error record, progress text, or a tool round.
+ * Indexes the caller blocked (provider-refused visible-only rows, or the
+ * still-open turn of a frozen prefix) never qualify under either rule.
+ */
+function isPositivelyFinalResponse(
+  message: AgentMessage,
+  structuralCandidate: boolean,
+  blocked: boolean,
+): boolean {
+  if (blocked || message.role !== "assistant") return false;
+  const finality = explicitFinality(message);
+  if (finality === "non_final") return false;
+  const fields = message as {
+    stopReason?: unknown;
+    status?: unknown;
+    error?: unknown;
+  };
+  if (typeof fields.stopReason === "string" && NON_FINAL_STOP_REASONS.has(fields.stopReason)) {
+    return false;
+  }
+  if (typeof fields.status === "string" && NON_FINAL_STATUSES.has(fields.status)) {
+    return false;
+  }
+  if (assistantHasError(message) || fields.error !== undefined) return false;
+  const blocks = contentBlocks(message);
+  if (!blocks.some((block) => keptTextBlock(block) !== undefined)) return false;
+  if (
+    blocks.some(
+      (block) => isRecord(block) && block.type === "toolCall",
+    )
+  ) {
+    return false;
+  }
+  return finality === "final" || structuralCandidate;
+}
+
+/**
+ * Index of the latest positively finalized user-facing assistant response in
+ * one eligible history, or `undefined` when none qualifies. The search spans
+ * every turn — a steer, a stop-and-continue, a topic change, an error, a
+ * crash, or a retry after the final response does not retire it — and stops
+ * at no user or turn boundary: the cut is the response itself.
+ */
+export function findLatestFinalResponseIndex(
+  source: readonly AgentMessage[],
+  options: {
+    blockedIndexes?: ReadonlySet<number>;
+    /**
+     * The source is a prefix cut inside its last turn (an anchor or freeze
+     * stopped there while the turn continued beyond the slice). The last
+     * turn's trailing text is then only slice-trailing, not turn-trailing:
+     * it may be progress the very next row retires, so it never legacy-
+     * qualifies. An explicit `final` stamp in that turn still qualifies —
+     * execution-end evidence does not depend on the slice boundary. Closed
+     * earlier turns are unaffected. Bare legacy text at a true EOF with no
+     * stamp and no stop-status evidence remains structurally ambiguous and
+     * is read by the existing candidate rule; callers cut inside a turn
+     * must say so via this flag instead of letting the slice impersonate
+     * an ended turn.
+     */
+    truncatedTail?: boolean;
+  } = {},
+): number | undefined {
+  const { turns } = segmentTranscriptTurns(source);
+  const structuralCandidates = new Set<number>();
+  for (const [position, turn] of turns.entries()) {
+    if (options.truncatedTail && position === turns.length - 1) continue;
+    const selector = new TurnResponseSelector();
+    for (const part of turn.parts) selector.push(part);
+    const candidate = selector.candidateIndex();
+    if (candidate >= 0) structuralCandidates.add(turn.partIndexes[candidate]!);
+  }
+  let latest: number | undefined;
+  for (let index = 0; index < source.length; index += 1) {
+    const message = source[index]!;
+    if (message.role !== "assistant") continue;
+    if (
+      isPositivelyFinalResponse(
+        message,
+        structuralCandidates.has(index),
+        options.blockedIndexes?.has(index) ?? false,
+      )
+    ) {
+      latest = index;
+    }
+  }
+  return latest;
+}
+
+/** Options of the hybrid projection: message-flow options plus blocked cut indexes. */
+export type HybridFlowProjectionOptions = MessageFlowProjectionOptions & {
+  /** Source indexes that can never be the cut (see `findLatestFinalResponseIndex`). */
+  blockedIndexes?: ReadonlySet<number>;
+  /** The slice ends inside its last turn; see `findLatestFinalResponseIndex`. */
+  truncatedTail?: boolean;
+  /**
+   * Source indexes provider replay refuses (visible-only failed/aborted
+   * settles). Neither slice may cut at them. The message-flow slice keeps
+   * their visible text exactly as message flow always has, and the
+   * task-flow slice keeps that same visible text as plain history — error
+   * observability does not depend on which side of the cut a failure falls,
+   * and a restored frame whose stop reason was normalized away reads the
+   * same as the live frame it came from.
+   */
+  providerRefusedIndexes?: ReadonlySet<number>;
+};
+
+/** Honest summed counters of two slice projections over one source. */
+function sumHybridStats(a: TaskFlowStats, b: TaskFlowStats): TaskFlowStats {
+  return {
+    version: 1,
+    sourceMessages: a.sourceMessages + b.sourceMessages,
+    projectedMessages: a.projectedMessages + b.projectedMessages,
+    preservedUsers: a.preservedUsers + b.preservedUsers,
+    preservedAssistants: a.preservedAssistants + b.preservedAssistants,
+    droppedThinking: a.droppedThinking + b.droppedThinking,
+    toolReceipts: a.toolReceipts + b.toolReceipts,
+    hostedSearchReceipts: a.hostedSearchReceipts + b.hostedSearchReceipts,
+    delegations: a.delegations + b.delegations,
+    skillCalls: a.skillCalls + b.skillCalls,
+    askToolCalls: a.askToolCalls + b.askToolCalls,
+    todoWrites: a.todoWrites + b.todoWrites,
+    droppedMessages: a.droppedMessages + b.droppedMessages,
+    truncatedReceipts: a.truncatedReceipts + b.truncatedReceipts,
+  };
+}
+
+/**
+ * The single deterministic manual-rebuild projection: message flow through
+ * the latest positively finalized response inclusive, task flow strictly
+ * after it. No finalized response rebuilds the whole history as task flow;
+ * a finalized response at the very end rebuilds it all as message flow. The
+ * two slices are projected independently — no receipt, todo list, or pair is
+ * synthesized across the cut — and tool pairs never tear, because each slice
+ * keeps the existing projections' own pair rules over the rows it read.
+ */
+export function projectHybridFlow(
+  source: readonly AgentMessage[],
+  options: HybridFlowProjectionOptions = {},
+): {
+  messages: AgentMessage[];
+  stats: TaskFlowStats;
+} {
+  const cut = findLatestFinalResponseIndex(source, {
+    blockedIndexes: options.blockedIndexes,
+    truncatedTail: options.truncatedTail,
+  });
+  const refused = options.providerRefusedIndexes ?? new Set<number>();
+  /**
+   * The task-flow rows of one slice. Provider-refused assistant rows ride
+   * along as plain visible history (see `plainRefusedHistory`); every other
+   * row passes through untouched, so the task projection counts each source
+   * row exactly once.
+   */
+  const taskSlice = (
+    from: number,
+    to: number,
+  ): { messages: AgentMessage[]; imageReferences?: (readonly string[] | undefined)[] } => {
+    const messages: AgentMessage[] = [];
+    const imageReferences: (readonly string[] | undefined)[] = [];
+    for (let index = from; index < to; index += 1) {
+      const message = source[index]!;
+      messages.push(
+        refused.has(index) && message.role === "assistant"
+          ? plainRefusedHistory(message)
+          : message,
+      );
+      imageReferences.push(options.imageReferences?.[index]);
+    }
+    return { messages, imageReferences };
+  };
+  if (cut === undefined) {
+    const slice = taskSlice(0, source.length);
+    return projectTaskFlow(slice.messages, {
+      imageReferences: slice.imageReferences,
+    });
+  }
+  if (cut >= source.length - 1) {
+    return projectMessageFlow(source, {
+      imageReferences: options.imageReferences,
+      suppressNonFinalTexts: true,
+      providerRefusedIndexes: refused,
+    });
+  }
+  const prior = projectMessageFlow(source.slice(0, cut + 1), {
+    imageReferences: options.imageReferences?.slice(0, cut + 1),
+    suppressNonFinalTexts: true,
+    providerRefusedIndexes: refused,
+  });
+  const slice = taskSlice(cut + 1, source.length);
+  const current = projectTaskFlow(slice.messages, {
+    imageReferences: slice.imageReferences,
+  });
+  return {
+    messages: [...prior.messages, ...current.messages],
+    stats: sumHybridStats(prior.stats, current.stats),
+  };
 }

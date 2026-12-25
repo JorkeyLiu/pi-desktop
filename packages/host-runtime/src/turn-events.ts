@@ -168,6 +168,26 @@ export class TurnEventPipeline {
   pendingWrites(): number {
     return this.persistence.size();
   }
+  /**
+   * Wait until every queued persistence append has been attempted.
+   *
+   * The capture fence the sidecar awaits before answering a durable-source
+   * read (`session.getCompactionSource`): the runtime emits its terminal
+   * finality promotion on the same ordered sidecar pipe ahead of any
+   * boundary capture request, so by the time the fence runs the promotion
+   * append is already queued on the per-session chain — flushing here is
+   * what makes the capture read the promoted row instead of racing it.
+   */
+  async flushPersistence(): Promise<void> {
+    // Loop to quiescence: an envelope deferred on the hydration chain
+    // enqueues its append only when that chain settles, and an append
+    // enqueued after a flush snapshot still counts in `size()` — either
+    // signal keeps the fence waiting until the queue is truly drained.
+    while (this.inputHydrationChains.size > 0 || this.persistence.size() > 0) {
+      await Promise.allSettled([...this.inputHydrationChains.values()]);
+      await this.persistence.flush();
+    }
+  }
 
   async dispose(): Promise<void> {
     await Promise.allSettled([...this.inputHydrationChains.values()]);

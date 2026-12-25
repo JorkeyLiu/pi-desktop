@@ -16,10 +16,14 @@
 //      answers immediately, no `compaction_start` arrives before the turn
 //      settles, and the checkpoint installs at the safe boundary.
 //   5. The rebuild issues no model request, and the next turn's provider
-//      request carries the deterministic projection: user turns verbatim, the
-//      ordinary tool pair folded into a historical record, the latest committed
-//      checklist, delegation and Skill/asktool pairs preserved as the contract
-//      states.
+//      request carries the ONE manual hybrid projection (legacy file/scenario
+//      names kept stable — this now validates hybrid, and manual calls omit
+//      `mode` on the wire): message flow through the latest positively
+//      finalized assistant answer inclusive (user turns verbatim, the final
+//      answer, Skill/asktool pairs; progress, tool bodies and receipts before
+//      it dropped), then task flow strictly after it (ordinary/delegation
+//      receipts, the latest committed checklist — scoped to that tail slice,
+//      no cross-cut synthesis), behind the one hybrid boundary notice.
 //   6. After a full quit and relaunch on the same data and profile, the newest
 //      checkpoint is still the installed one and the continuation replays it.
 //
@@ -47,6 +51,7 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   awaitCheckpoint,
   removeTaskflowWorkspace,
   requestText,
@@ -70,6 +75,8 @@ const paths = createTaskflowWorkspace("pi-taskflow-rebuild", keep);
 const EARLY_USER = "EARLY-USER: start the rebuild fixture and read notes.txt.";
 const SECOND_USER = "SECOND-USER: continue the fixture task.";
 const ASSISTANT_TEXT = "The first task segment is done.";
+const FINAL_ANSWER = "FINAL-ANSWER: the fixture conversation is settled.";
+const ORDINARY_HEAD_RESULT = "ORDINARY-HEAD-RESULT-BODY";
 const ORDINARY_RESULT = "ORDINARY-RESULT-BODY";
 const STALE_TODO = "STALE-TODO must not survive the rebuild";
 const COMMITTED_TODO = "Wire the rebuild channel";
@@ -79,6 +86,7 @@ const ASKTOOL_ANSWER = "ASKTOOL-ANSWER-MARKER: main";
 const DELEGATION_ID = "tf-delegation-1";
 const calls = {
   ordinary: "tf-call-read",
+  ordinaryHead: "tf-call-read-head",
   staleTodo: "tf-call-todo-stale",
   todo: "tf-call-todo-committed",
   skill: "tf-call-skill",
@@ -87,15 +95,52 @@ const calls = {
 };
 
 /**
- * The fixture transcript the ADR scenarios describe: two user turns, an answer,
- * an ordinary tool pair, two checklist writes whose last one committed, a
- * successful Skill load, a successful asktool answer, and one completed
- * delegation. Everything is a real persisted row, so the rebuild reads the same
- * transcript a user session would.
+ * The fixture transcript the ADR scenarios describe: two user turns, progress
+ * and an ordinary tool pair before a positively finalized answer, a successful
+ * Skill load and asktool answer kept with that answer in the message-flow
+ * head, then — strictly after the cut — an unanswered tail carrying an
+ * ordinary tool pair, two checklist writes whose last one committed, and one
+ * completed delegation as task-flow receipts. Everything is a real persisted
+ * row, so the rebuild reads the same transcript a user session would.
  */
+/**
+ * The empty assistant fragment that issued a tool call. A real transcript
+ * persists that fragment as its own row ahead of the tool row, and restore
+ * attaches the call to it; without it the call would merge into whichever
+ * text assistant precedes it (progress before the cut, the finalized answer
+ * after it) and corrupt both.
+ */
+function carrier(id) {
+  return row(id, "assistant", "");
+}
+
 const fixtureRows = [
   row("tf-user-1", "user", EARLY_USER, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  // Progress before the finalized answer: stamped non_final, so it can never
+  // be the cut and never survives as a reply (message-flow head drops it).
+  row("tf-assistant-1", "assistant", ASSISTANT_TEXT, { createdAt: new Date(1_760_000_002_000).toISOString(), responseFinality: "non_final" }),
+  // Ordinary work BEFORE the cut: dropped whole by the message-flow head —
+  // no receipt is synthesized for it there.
+  carrier("tf-assistant-read-head"),
+  toolRow("tf-row-read-head", "Read", calls.ordinaryHead, { path: "head-notes.txt" }, { content: [{ type: "text", text: ORDINARY_HEAD_RESULT }] }),
+  carrier("tf-assistant-skill"),
+  toolRow("tf-row-skill", "Skill", calls.skill, { name: "taskflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }] }),
+  carrier("tf-assistant-ask"),
+  toolRow(
+    "tf-row-ask",
+    "asktool",
+    calls.ask,
+    { question: "Which branch should the fixture use?" },
+    { content: [{ type: "text", text: ASKTOOL_ANSWER }], details: { answers: [["main"]] } },
+  ),
+  // The positively finalized answer: the hybrid cut lands HERE inclusive.
+  // Explicit `final` stamp (`responseFinality` ⇄ meta `responseFinality` in
+  // host-core; the core reads it via `explicitFinality`).
+  row("tf-assistant-final", "assistant", FINAL_ANSWER, { createdAt: new Date(1_760_000_004_000).toISOString(), responseFinality: "final" }),
+  // ---- unanswered tail strictly after the cut: task-flow receipts ----
+  carrier("tf-assistant-read-tail"),
   toolRow("tf-row-read", "Read", calls.ordinary, { path: "notes.txt" }, { content: [{ type: "text", text: ORDINARY_RESULT }] }),
+  carrier("tf-assistant-todo-stale"),
   toolRow(
     "tf-row-todo-stale",
     "TodoWrite",
@@ -103,6 +148,7 @@ const fixtureRows = [
     { todos: [{ content: STALE_TODO, status: "pending" }] },
     { details: { todos: [{ content: STALE_TODO, status: "pending" }] } },
   ),
+  carrier("tf-assistant-todo-committed"),
   toolRow(
     "tf-row-todo-committed",
     "TodoWrite",
@@ -122,15 +168,7 @@ const fixtureRows = [
       },
     },
   ),
-  row("tf-assistant-1", "assistant", ASSISTANT_TEXT, { createdAt: new Date(1_760_000_002_000).toISOString() }),
-  toolRow("tf-row-skill", "Skill", calls.skill, { name: "taskflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }] }),
-  toolRow(
-    "tf-row-ask",
-    "asktool",
-    calls.ask,
-    { question: "Which branch should the fixture use?" },
-    { content: [{ type: "text", text: ASKTOOL_ANSWER }], details: { answers: [["main"]] } },
-  ),
+  carrier("tf-assistant-task"),
   toolRow(
     "tf-row-task",
     "Task",
@@ -142,35 +180,47 @@ const fixtureRows = [
 ];
 
 /**
- * The projection contract on the wire: every user turn and every parent answer
- * keeps its order and role, tool-only activity is folded into labelled records,
- * one committed checklist survives, and Skill/asktool pairs stay executable.
+ * The hybrid projection contract on the wire, split at the one hybrid
+ * boundary notice (`HYBRID_NOTICE` phrase from `HYBRID_BOUNDARY_NOTICE`):
+ * everything before the notice is the projected prefix — message-flow head
+ * through the finalized answer, then the task-flow tail strictly after it.
+ * Head facts are scoped there; no receipt may appear for head work.
  */
+const HYBRID_NOTICE = "rebuilt deterministically as one hybrid rebuild";
 function assertProjectedRequest(payload, label) {
   const text = requestText(payload);
-  assert.ok(text.includes(EARLY_USER), `${label}: the earliest user turn survives verbatim`);
-  assert.ok(text.includes(SECOND_USER), `${label}: the later user turn survives verbatim`);
-  assert.ok(text.includes(ASSISTANT_TEXT), `${label}: the assistant answer survives verbatim`);
+  const noticeIndex = text.indexOf(HYBRID_NOTICE);
+  assert.ok(noticeIndex >= 0, `${label}: the request carries the one hybrid boundary notice`);
+  assert.equal(text.split(HYBRID_NOTICE).length - 1, 1, `${label}: exactly one hybrid boundary notice`);
+  assert.ok(!text.includes("rebuilt deterministically as task flow"), `${label}: no legacy task-flow notice on a manual rebuild`);
+  assert.ok(!text.includes("rebuilt deterministically as message flow"), `${label}: no legacy message-flow notice on a manual rebuild`);
+  const projected = text.slice(0, noticeIndex);
+  // Message-flow head (through the finalized answer inclusive):
+  assert.ok(projected.includes(EARLY_USER), `${label}: the earliest user turn survives verbatim in the head`);
+  assert.ok(projected.includes(FINAL_ANSWER), `${label}: the positively finalized answer survives inclusive in the head`);
+  assert.ok(!projected.includes(ASSISTANT_TEXT), `${label}: pre-final progress (stamped non_final) is dropped from the head`);
+  assert.ok(!projected.includes(ORDINARY_HEAD_RESULT), `${label}: the pre-cut ordinary tool body is dropped from the head`);
+  assert.ok(!projected.includes(`[historical tool record] callId=${calls.ordinaryHead}`), `${label}: no receipt is synthesized for pre-cut work in the head`);
+  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the Skill call stays an executable pair in the head`);
+  assert.ok(projected.includes(SKILL_BODY), `${label}: the loaded skill document survives verbatim in the head`);
+  assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool call stays an executable pair in the head`);
+  assert.ok(projected.includes(ASKTOOL_ANSWER), `${label}: the real asktool answer survives verbatim in the head`);
+  // Task-flow tail (strictly after the cut, scoped to the pre-notice prefix):
+  assert.ok(projected.includes(SECOND_USER), `${label}: the later user turn survives verbatim in the tail`);
   assert.ok(
-    text.includes(`[historical tool record] callId=${calls.ordinary}`) && text.includes("tool=Read"),
-    `${label}: the ordinary tool pair is folded into a historical record`,
+    projected.includes(`[historical tool record] callId=${calls.ordinary}`) && projected.includes("tool=Read"),
+    `${label}: the tail ordinary tool pair is folded into a historical record`,
   );
-  assert.ok(
-    !toolCallIds(payload).includes(calls.ordinary),
-    `${label}: no raw ordinary tool call survives`,
-  );
-  assert.ok(text.includes("[historical delegation record]"), `${label}: the delegation becomes a historical record`);
-  assert.ok(text.includes(`delegationId=${DELEGATION_ID}`), `${label}: the delegation record names the delegation`);
-  assert.ok(!toolCallIds(payload).includes(calls.task), `${label}: no raw delegation call survives`);
-  assert.ok(text.includes("[historical todo list]"), `${label}: the committed checklist survives as a record`);
-  assert.ok(text.includes(COMMITTED_TODO), `${label}: the latest committed checklist item survives`);
-  assert.ok(text.includes(TODO_PENDING), `${label}: the committed checklist keeps its pending item`);
-  assert.ok(!text.includes(STALE_TODO), `${label}: the superseded checklist write does not survive`);
+  assert.ok(!toolCallIds(payload).includes(calls.ordinary), `${label}: no raw tail ordinary tool call survives`);
+  assert.ok(!projected.includes(ORDINARY_RESULT), `${label}: the tail receipt carries no raw ordinary result body`);
+  assert.ok(projected.includes("[historical delegation record]"), `${label}: the tail delegation becomes a historical record`);
+  assert.ok(projected.includes(`delegationId=${DELEGATION_ID}`), `${label}: the tail delegation record names the delegation`);
+  assert.ok(!toolCallIds(payload).includes(calls.task), `${label}: no raw tail delegation call survives`);
+  assert.ok(projected.includes("[historical todo list]"), `${label}: the tail committed checklist survives as a record`);
+  assert.ok(projected.includes(COMMITTED_TODO), `${label}: the latest tail committed checklist item survives`);
+  assert.ok(projected.includes(TODO_PENDING), `${label}: the tail committed checklist keeps its pending item`);
+  assert.ok(!projected.includes(STALE_TODO), `${label}: the superseded tail checklist write does not survive`);
   assert.ok(!toolCallIds(payload).includes(calls.staleTodo), `${label}: no raw superseded checklist call survives`);
-  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the Skill call stays an executable pair`);
-  assert.ok(text.includes(SKILL_BODY), `${label}: the loaded skill document survives verbatim`);
-  assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool call stays an executable pair`);
-  assert.ok(text.includes(ASKTOOL_ANSWER), `${label}: the real asktool answer survives verbatim`);
 }
 
 let tree = null;
@@ -221,9 +271,11 @@ async function main() {
     assert.equal(acceptedA.accepted, true, "an idle rebuild is admitted");
     // The acknowledgement is admission. Applied evidence is the event below,
     // and the durable checkpoint is asserted only after that event arrives.
-    const checkpointA = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeA, strategy: TASK_FLOW, label: "first rebuild" });
+    const checkpointA = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeA, strategy: TASK_FLOW, mode: MANUAL_HYBRID_REBUILD_MODE, label: "first rebuild" });
     const settledA = await driver.sessionDetail(sessionId);
     assert.equal(settledA.compaction?.id, checkpointA.mark.id, "the installed mark is the durable checkpoint");
+    assert.equal(settledA.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "durable details explicitly record the hybrid projection (no fallback)");
+    assert.ok((settledA.compaction?.summary ?? "").includes("[hybrid rebuild:"), "the durable checkpoint carries the hybrid summary marker");
     assert.equal(requests.length, requestsBeforeA, "the rebuild issued no model request");
     const idA = checkpointA.mark.id;
 
@@ -234,10 +286,12 @@ async function main() {
     const checkpointB = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeB,
       strategy: TASK_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "second rebuild from the inspector action",
     });
     const settledB = await driver.sessionDetail(sessionId);
     assert.equal(settledB.compaction?.id, checkpointB.mark.id, "the inspector action installed its own checkpoint");
+    assert.equal(settledB.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the second durable details explicitly record the hybrid projection");
     assert.notEqual(checkpointB.mark.id, idA, "a repeated rebuild installs a new checkpoint id");
     assert.equal(requests.length, requestsBeforeB, "the repeated rebuild issued no model request");
     result.phases.command = {
@@ -269,10 +323,12 @@ async function main() {
     const checkpointQueue = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeQueue,
       strategy: TASK_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "queued rebuild after the turn settled",
     });
     const settledQueue = await driver.sessionDetail(sessionId);
     assert.equal(settledQueue.compaction?.id, checkpointQueue.mark.id, "the queued rebuild installed at the boundary");
+    assert.equal(settledQueue.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the queued durable details explicitly record the hybrid projection");
     result.phases.queued = { requestedVia: "channel (mid-stream)", mark: checkpointQueue.mark.id };
 
     // ----------------------------------- C. the next turn carries the projection

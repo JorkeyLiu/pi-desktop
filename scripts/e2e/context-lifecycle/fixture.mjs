@@ -24,6 +24,12 @@ export const HANDOFF_TOOL = "MainHandoff";
 export const NOTICE_OPEN = "[runtime context notice]";
 export const MESSAGE_NOTICE = "rebuilt deterministically as message flow";
 export const TASK_NOTICE = "rebuilt deterministically as task flow";
+// The one manual projection's notice (`HYBRID_BOUNDARY_NOTICE` in
+// `packages/agent-runtime/src/context-checkpoint-preparation.ts`): history
+// through the latest finalized assistant response as the conversation,
+// work strictly after it as task-flow receipts. Legacy notices above stay
+// for the preserved self-handoff installs and already-filed records.
+export const HYBRID_NOTICE = "rebuilt deterministically as one hybrid rebuild";
 export const REBUILD_CHANNEL = "window.piDesktop.channels.invoke.agentRebuildContext";
 
 export function count(text, marker) {

@@ -2268,7 +2268,7 @@ Single message render — either user (plaintext) or assistant (markdown streami
   and the expanded markdown is indented by a subtle theme-token left rule. It
   is never concatenated into answer markdown.
 - Hover actions: quiet icon-only action chips under the bubble — Copy on idle
-  assistant turns; Fork, Regenerate, and an anchored Rebuild entry on completed
+  assistant turns; Fork, Regenerate, and the direct anchored Rebuild context here entry on completed
   assistant turns where rebuild is available for the session; Edit and
   Delete on user turns. A streaming assistant turn omits its Copy action until
   the response settles. Assistant rows expose no Edit and no Delete in
@@ -2402,7 +2402,7 @@ Single message render — either user (plaintext) or assistant (markdown streami
   `input + output + cacheRead + cacheWrite` (D355; `output` already carries the
   reasoning tokens, so `reasoningTokens` is a subset and never added again).
   They are not the sum of every model call in the visual tool-loop. After a
-  task-flow rebuild or its undo, while its persisted checkpoint estimate is
+  rebuild or its undo, while its persisted checkpoint estimate is
   newer than any provider measurement, those same leading figures use the
   checkpoint's after estimate instead. The turn total (`This turn` /
   本轮合计） is separate: the summed usage of the latest usage-bearing own
@@ -2487,11 +2487,12 @@ Single message render — either user (plaintext) or assistant (markdown streami
 - The panel keeps one cohesive action footer with two separate controls for the
   visible session — Rebuild context and Undo rebuild. Neither footer control
   appears in the chat stream or on a rebuild row. The sanctioned exception is
-  the per-message anchored rebuild entry on a completed assistant turn's
-  action bar: it opens a menu with the two rebuild modes, asks no
-  confirmation, and dispatches with the turn's last durable message as the
-  inclusive anchor (runtime §5.1a). Both request operations under **D671**,
-  **D672**, and **D678** (ADR 0344) and read their state from one shared rebuild-lifecycle
+  the per-message anchored entry on a completed assistant turn's
+  action bar: **Rebuild context here** is a direct action, not a menu — it
+  asks no confirmation and no projection choice, and dispatches with the
+  turn's last durable message as the inclusive anchor (runtime §5.1a). Both
+  request operations under **D671** and **D672** (ADR 0344) and read their
+  state from one shared rebuild-lifecycle
   source that is restored on startup; neither keeps an independent optimistic
   stack. An idle request starts at once, a streaming request is accepted and
   queued to the next safe turn boundary instead of being refused, and each
@@ -2504,16 +2505,18 @@ Single message render — either user (plaintext) or assistant (markdown streami
   projection; after it settles no rebuild row remains and a second undo stays
   disabled until a new rebuild. A failed, refused, or oversized operation of
   either kind reports the failure while the active context stays unchanged.
-- One shared segmented mode control sits beside the Rebuild control and offers
-  the two projections, `Task flow` and `Message flow`. It selects the mode of
-  its own Rebuild request only: it starts at the default `task_flow`, is
-  renderer-local, and adds no preference or persisted setting (ADR 0344
-  Decision 1's no-setting rule). `/rebuild` ignores the selection and always
-  requests `task_flow`, so a palette or slash invocation cannot change the
-  projection by accident, and no slash argument is added. Undo rebuild, the
-  lifecycle source, and the queued state are unchanged: the control chooses
-  which projection the next rebuild installs, not which line exists
-  (**D678**, the shared `SegmentedControl` primitive).
+- Beside the Rebuild control there is no mode control and no other
+  projection choice, in this footer or anywhere else — not in the anchored
+  entry, the slash menu, the command palette, a shortcut, the context
+  status surface, or an error or recovery path. Every entry point
+  dispatches the same single direct action: new manual requests carry no
+  `mode`, a `mode` still supplied by an older caller is ignored, and
+  `/rebuild` gains no slash argument, so no invocation can change the
+  projection. The installed projection splits history through the latest
+  positively finalized assistant answer, inclusive, from the unanswered
+  tail after it (builtin-commands §4); rows after a frozen cut or an
+  anchor stay verbatim raw. Undo rebuild, the lifecycle source, and the
+  queued state are unchanged.
 - Gap: 12px vertical padding between consecutive message rows (denser than
   consumer chat, closer to WorkBuddy task transcript); assistant turns add a
   little extra bottom air so a completed answer separates from the next prompt
@@ -2545,26 +2548,29 @@ message its checkpoint covers.
   steps up to `--ds-text-secondary`. Margins match the transcript's row rhythm.
 - `role="separator"`. No actions, no hover state, no selection, no disclosure.
   Nothing about a checkpoint is editable, so the row is informational only.
-- At most one rebuild row is drawn: the one active context rebuild, in either
-  projection mode. A later rebuild moves that row to its new checkpoint, a
-  rebuild in the other mode replaces it in place instead of adding a second
+- At most one rebuild row is drawn: the one active context rebuild. A later
+  rebuild moves that row to its new checkpoint instead of adding a second
   row, undo removes it, and no older rebuild row resurfaces. A
   `context_restore` inverse checkpoint draws no rebuild row and is excluded
   from the ordinary compaction count; earlier compaction rows keep the label
-  and detail described above (**D671**, amended by **D672** and **D678**,
-  ADR 0344).
+  and detail described above (**D671**, amended by **D672**, ADR 0344).
 - The rebuild row uses the same centred-muted label and vertical rhythm, and it
   is one static `role="separator"`: no disclosure, caret, expanded statistics,
   or checkpoint generation number. When the checkpoint's persisted
   `details.contextUsage` estimate records a reduction, the label states that
   reduction rounded to a whole percent; an older or metric-less checkpoint
-  keeps the plain rebuild label instead of inventing a figure. The label names
-  the projection mode that installed the row: `task_flow` keeps its current
-  copy, and `message_flow` adds one mode segment — the zh-CN copy is
-  `上下文已重建 · 消息流 · 精简约 {{percent}}%`, and the English copy names the
-  message-flow projection in the same order. The percentage is the same overall
-  boundary saving for either mode. No projection counts are shown in the row;
-  the `taskFlow` statistics remain persisted for diagnostics only (**D678**).
+  keeps the plain rebuild label instead of inventing a figure. A checkpoint
+  recorded under an older projection choice keeps the label that choice
+  already had — `task_flow` keeps its current copy, and `message_flow` adds
+  one mode segment, the zh-CN copy being
+  `上下文已重建 · 消息流 · 精简约 {{percent}}%`, with the English copy naming
+  the message-flow projection in the same order; a missing recorded mode on
+  legacy data reads as `task_flow`, and an older record whose boundary was
+  only inferred keeps its conservative placement. A checkpoint installed by
+  the single direct action uses the plain rebuild label, with no mode
+  segment invented for it. The percentage is the same overall boundary
+  saving in every case. No projection counts are shown in the row; the
+  persisted projection statistics remain for diagnostics only.
 ### 8.4b Delegated-task handoff checkpoint
 
 A delegate's accepted self-handoff, drawn inside the delegation's own

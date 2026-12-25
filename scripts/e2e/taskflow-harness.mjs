@@ -25,6 +25,21 @@ import { e2eEnv } from "./visibility.mjs";
 import { Host, resolveHostBinary } from "./host.mjs";
 import { waitFor } from "./wait.mjs";
 
+/**
+ * The one manual-rebuild projection: there is no mode chooser any more, so
+ * manual rebuild calls omit `mode` entirely and the installed checkpoint
+ * must record this value explicitly in its mark/details `rebuildMode`
+ * (the checkpoint family stays `strategy: "task_flow"`). Manual callers
+ * pass this constant to `awaitCheckpoint` so the expectation lives in one
+ * place; legacy `task_flow`/`message_flow` rebuildMode values remain valid
+ * only on already-filed records and on the preserved self-handoff path.
+ * This mirrors the shared runtime constant
+ * `MANUAL_CONTEXT_REBUILD_MODE` (`packages/shared/src/context-compaction.ts`);
+ * the boundary notice is `HYBRID_BOUNDARY_NOTICE` in
+ * `packages/agent-runtime/src/context-checkpoint-preparation.ts`.
+ */
+export const MANUAL_HYBRID_REBUILD_MODE = "hybrid";
+
 export function sha256(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
 }
@@ -620,9 +635,10 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
               ? {
                   id: event.mark.id,
                   strategy: event.mark.strategy || null,
-                  // The projection rides in the mark: a message_flow checkpoint
-                  // and a task_flow one share the same strategy family, so the
-                  // mode is the only field that tells them apart.
+                  // The projection rides in the mark: every rebuild checkpoint
+                  // shares the same strategy family, so rebuildMode is the
+                  // field that tells the installed projection apart (manual
+                  // installs record MANUAL_HYBRID_REBUILD_MODE).
                   rebuildMode: event.mark.rebuildMode || null,
                   throughMessageId: event.mark.throughMessageId || null,
                   taskFlow: event.mark.taskFlow || null,
@@ -768,7 +784,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     await waitFor(
       () =>
         evaluate(
-          `document.querySelector(".context-inspector")?.getAttribute("data-open") === "true" && Boolean(document.querySelector(".context-inspector-mode"))`,
+          `document.querySelector(".context-inspector")?.getAttribute("data-open") === "true"`,
         ),
       15_000,
       "context usage inspector open",
@@ -790,10 +806,11 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
 
   /**
-   * The rebuild-mode control as the user sees it: the panel's selected mode,
-   * which option each radio reports, and whether the actions are available.
-   * Options are positional (task flow first, message flow second), so the read
-   * never depends on the rendered label's language.
+   * The context panel as the user sees it: whether the actions are
+   * available, and — for the no-chooser assertion — whether any rebuild-mode
+   * control is rendered at all. Manual rebuild is a single hybrid action, so
+   * `chooserPresent` must read false and `mode` stays null on a current
+   * panel; a non-null `mode` can only come from a legacy panel build.
    */
   async function contextModePanel() {
     return evaluate(`(() => {
@@ -803,6 +820,10 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
       const undo = document.querySelector(".context-inspector-undo-action");
       return {
         open: document.querySelector(".context-inspector")?.getAttribute("data-open") ?? null,
+        // No manual-rebuild chooser exists any more: a current panel renders
+        // neither the mode wrapper nor its segment items.
+        chooserPresent: wrapper !== null && wrapper !== undefined,
+        segmentCount: items.length,
         mode: wrapper?.getAttribute("data-rebuild-mode") ?? null,
         // SegmentedControl renders aria-pressed for an unroled group and
         // aria-checked only for an explicit radio/tab role, so accept either.
@@ -821,52 +842,22 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
 
   /**
-   * Choose a projection in the open panel, then confirm the panel reports it.
+   * Assert the open panel offers no rebuild-mode chooser.
    *
-   * The segmented items are real buttons the panel disables while the rebuild
-   * is locked (`modeLocked`: an operation pending, or availability not yet
-   * "available" for the session the panel currently shows). A click on a
-   * disabled button fires nothing, and a session switch re-derives the panel
-   * (its choice is per-session and its availability follows the newly loaded
-   * session), so the click target must be re-observed: wait until the panel
-   * reports this mode's item enabled, click, and confirm the reported mode —
-   * repeating the click only while the panel still reports the other mode.
-   * The loop is bounded by the same 15s budget the single wait had.
+   * Manual rebuild is a single hybrid action: there is nothing to select,
+   * so a manual caller proves the absence instead of choosing — no mode
+   * wrapper, no segment items, and no selected mode. Returns the panel
+   * read so callers can also pin action availability from the same sample.
    */
-  async function selectContextRebuildMode(mode) {
-    const index = mode === "message_flow" ? 1 : 0;
-    const deadline = Date.now() + 15_000;
-    for (;;) {
-      await waitFor(
-        () =>
-          evaluate(`(() => {
-            const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
-            const item = items[${index}];
-            return Boolean(item) && !item.disabled;
-          })()`),
-        Math.max(1, deadline - Date.now()),
-        `context panel projection ${mode} enabled`,
-      );
-      await evaluate(`(() => {
-        const items = document.querySelectorAll(".context-inspector-mode .settings-segment-item");
-        if (items.length !== 2) throw new Error("expected two rebuild projection options");
-        items[${index}]?.click();
-      })()`);
-      try {
-        await waitFor(
-          () => evaluate(`document.querySelector(".context-inspector-mode")?.getAttribute("data-rebuild-mode") === ${JSON.stringify(mode)}`),
-          Math.min(3_000, Math.max(1, deadline - Date.now())),
-          `context panel selected ${mode}`,
-        );
-        break;
-      } catch {
-        if (Date.now() >= deadline) throw new Error(`timeout waiting for context panel selected ${mode}`);
-      }
-    }
-    return contextModePanel();
+  async function assertNoContextRebuildChooser(label) {
+    const panel = await contextModePanel();
+    assert.equal(panel.chooserPresent, false, `${label}: the context panel renders no rebuild-mode chooser`);
+    assert.equal(panel.segmentCount, 0, `${label}: the context panel renders no projection options`);
+    assert.equal(panel.mode, null, `${label}: the context panel reports no selected rebuild mode`);
+    return panel;
   }
 
-  /** The user's rebuild action: the same channel `/rebuild` reaches, with the panel's mode. */
+  /** The user's rebuild action: the same channel `/rebuild` reaches. It sends no mode — manual rebuild is the single hybrid projection. */
   async function rebuildFromContextPanel() {
     await evaluate(`(() => {
       const action = document.querySelector(".context-inspector-rebuild-action");
@@ -928,7 +919,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
     openContextInspector,
     closeContextInspector,
     contextModePanel,
-    selectContextRebuildMode,
+    assertNoContextRebuildChooser,
     rebuildFromContextPanel,
     rebuildRows,
     contextEstimatePanel,
@@ -955,8 +946,10 @@ export function toolCallIds(payload) {
  * The acknowledgement is admission; this event is the installation.
  *
  * A rebuild and its undo share one strategy family, so a caller may also name
- * `mode`: the installed mark must record that projection. Without it, the same
- * checkpoint family for another projection would satisfy the wait.
+ * `mode`: the installed mark must record that projection. Manual rebuild
+ * callers pass `MANUAL_HYBRID_REBUILD_MODE` (their calls omit `mode` on the
+ * wire, so the explicit hybrid stamp is the only evidence). Without `mode`,
+ * the same checkpoint family for another projection would satisfy the wait.
  */
 export async function awaitCheckpoint(
   driver,

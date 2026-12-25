@@ -341,12 +341,31 @@ export type ContextCompactionStrategy =
  * text and attachment paths, the assistant's direct replies, recorded
  * failures, and the real `asktool` question/answer pairs — no receipts at all.
  *
- * Both are the same checkpoint family (`task_flow`) with the same retained
- * tail shape; the mode only selects the projection. A checkpoint that never
- * recorded one was written by the default projection, so absent or unknown
- * values read as `task_flow`.
+ * Both are legacy recorded modes: checkpoints that name them keep decoding
+ * and replaying exactly as they did, but no new manual rebuild installs
+ * either. `hybrid` is the single projection a new manual rebuild installs:
+ * history through the latest positively finalized user-facing assistant
+ * response is rebuilt as message flow, and everything strictly after that
+ * response is rebuilt as task flow. A manual rebuild request may still carry
+ * an old mode (or none) for source compatibility; the runtime ignores that
+ * selection on new requests and installs `hybrid`. Historical records are
+ * never rewritten.
+ *
+ * All three are the same checkpoint family (`task_flow`) with the same
+ * retained tail shape; the mode only selects the projection. A checkpoint that
+ * never recorded one was written by the default projection, so absent or
+ * unknown values read as `task_flow`.
  */
-export type ContextRebuildMode = "task_flow" | "message_flow";
+export type ContextRebuildMode = "task_flow" | "message_flow" | "hybrid";
+
+/**
+ * Whether an assistant row was positively finalized at real execution end:
+ * `final` only on a user-facing assistant response the runtime finalized,
+ * `non_final` on every other settled assistant row, absent on legacy rows.
+ * The canonical definition lives with `UiMessage` in messages.ts; re-exported
+ * here so rebuild consumers need one import for both vocabularies.
+ */
+export type { ResponseFinality } from "./messages.js";
 
 /**
  * Countable facts about a task-flow rebuild. Counts and a version only: the

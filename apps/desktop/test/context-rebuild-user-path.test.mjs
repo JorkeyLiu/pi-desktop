@@ -132,6 +132,10 @@ const taskFlowMark = (id, generation, overrides) => Object.assign({
 // message-flow rebuild is one rebuild: one line, one undo, one chain.
 const messageFlowMark = (id, generation, overrides) =>
   Object.assign(taskFlowMark(id, generation, overrides), { rebuildMode: "message_flow" });
+// The hybrid a manual rebuild installs now: same task_flow family, recorded
+// hybrid projection. Its row is the plain generic line, never a savings copy.
+const hybridMark = (id, generation, overrides) =>
+  Object.assign(taskFlowMark(id, generation, overrides), { rebuildMode: "hybrid" });
 const summaryMark = (id, generation, summaryTokens) => ({
   id: id, throughMessageId: "m3", generation: generation,
   summaryTokens: summaryTokens, summarized: true, strategy: "summary",
@@ -159,51 +163,11 @@ const undoBtn = () => document.querySelector(".context-inspector-undo-action");
 const statusLine = () => document.querySelector(".context-inspector-actions-status");
 const rebuildRows = () => Array.from(document.querySelectorAll(".transcript-rebuild-row"));
 const compactionRows = () => Array.from(document.querySelectorAll(".transcript-compaction-row"));
-// The projection choice above the two actions. One shared segmented control
-// names what a rebuild keeps: both options are the same request with a
-// different mode, so the row states whichever one the panel currently offers.
-const modeRow = () => document.querySelector(".context-inspector-mode");
-const modeSegment = () => document.querySelector(".context-inspector-mode-segment");
-const modeItems = () => Array.from(document.querySelectorAll(".context-inspector-mode-item"));
-const modeHint = () => document.querySelector(".context-inspector-mode-hint");
-const selectedMode = () => (modeRow() ? modeRow().getAttribute("data-rebuild-mode") : "missing");
-function modeItemLabel(mode) {
-  return i18n.t(mode === "message_flow" ? "chat.contextRebuildModeMessageFlow" : "chat.contextRebuildModeTaskFlow");
-}
-function modeItem(mode) {
-  const label = modeItemLabel(mode);
-  return modeItems().find((item) => item.textContent === label);
-}
-function modeHintText(mode) {
-  return i18n.t(mode === "message_flow" ? "chat.contextRebuildModeMessageFlowHint" : "chat.contextRebuildModeTaskFlowHint");
-}
-// Everything the choice must say: which mode is offered, that both options are
-// named and translated, that exactly one is checked, that the hint explains the
-// offered mode, and that the rebuild itself is titled by it.
-function expectMode(mode) {
-  check(modeRow(), "the rebuild mode choice must be present");
-  check(selectedMode() === mode, "the panel must offer " + mode + ", saw " + selectedMode());
-  check(modeSegment(), "the mode choice must be one shared segmented control");
-  check(modeSegment().getAttribute("role") === "radiogroup", "the mode choice must be a radio group");
-  check(modeSegment().getAttribute("aria-label") === i18n.t("chat.contextRebuildModeLabel"),
-    "the mode group must be labelled: " + modeSegment().getAttribute("aria-label"));
-  const items = modeItems();
-  check(items.length === 2, "two modes expected, saw " + items.length);
-  check(items[0].textContent === modeItemLabel("task_flow"), "the task-flow option must be translated: " + items[0].textContent);
-  check(items[1].textContent === modeItemLabel("message_flow"), "the message-flow option must be translated: " + items[1].textContent);
-  check(items.every((item) => item.getAttribute("role") === "radio"), "both options must be radios");
-  check(items.filter((item) => item.getAttribute("aria-checked") === "true").length === 1,
-    "exactly one mode must be checked");
-  check(modeItem(mode) && modeItem(mode).getAttribute("aria-checked") === "true",
-    "the offered mode must be the checked one: " + mode);
-  check(modeHint(), "the choice must explain itself");
-  check(modeHint().textContent === modeHintText(mode), "the hint must describe the offered mode: " + modeHint().textContent);
-  const expectedTitle = i18n.t(mode === "message_flow"
-    ? "chat.contextRebuildActionTitleMessageFlow"
-    : "chat.contextRebuildActionTitle");
-  check(rebuildBtn().getAttribute("title") === expectedTitle, "the rebuild title must follow the mode: " + rebuildBtn().getAttribute("title"));
-  check(rebuildBtn().getAttribute("aria-label") === expectedTitle, "the rebuild aria must follow the mode");
-  return modeHint().textContent;
+// Manual rebuild is the single hybrid action: the panel offers no
+// projection choice at all, in any state.
+function expectNoModeChoice() {
+  check(!document.querySelector(".context-inspector-mode"),
+    "the panel must offer no rebuild mode choice");
 }
 const state = () => (footer() ? footer().getAttribute("data-rebuild-state") : "missing");
 // The inspector is mounted with a fixed 128k window, so the estimate figures
@@ -374,14 +338,9 @@ async function seed(locale) {
   check(rebuildBtn().textContent === i18n.t("chat.contextRebuildAction"), "rebuild label must be localized");
   check(undoBtn().textContent === i18n.t("chat.contextUndoAction"), "undo label must be localized");
   check(rebuildBtn().getAttribute("title") === i18n.t("chat.contextRebuildActionTitle"), "rebuild title must be localized");
-  // The projection choice sits with the two actions and states the default:
-  // the panel has no setting, so an installed chain with no mode means the
-  // original task-flow rebuild.
-  check(modeRow(), "the rebuild mode choice must be present for a local session");
-  const taskFlowHintText = expectMode("task_flow");
-  check(taskFlowHintText === i18n.t("chat.contextRebuildModeTaskFlowHint"),
-    "the default hint must describe the task flow: " + taskFlowHintText);
-  check(modeItems().every((item) => item.disabled === false), "both modes must be selectable while idle");
+  // Manual rebuild is the single hybrid action: no projection choice is
+  // offered beside the two actions, whatever the chain recorded.
+  expectNoModeChoice();
   // Nothing to undo before a rebuild: the control explains itself instead of
   // disappearing.
   check(undoBtn().disabled, "undo must start disabled");
@@ -412,24 +371,9 @@ async function seed(locale) {
     "both controls must stay inside the panel");
   check(popover.scrollWidth <= popover.clientWidth + 1, "footer must not overflow the panel");
   check(state() === "idle", "idle state expected, saw " + state());
-  // The choice lives inside the panel as one compact row: the pair sized to its
-  // own labels, the hint taking the rest of the row, and neither pushing the
-  // popover wider or taller.
-  const modeRect = modeRow().getBoundingClientRect();
-  const modeItemRects = modeItems().map((item) => item.getBoundingClientRect());
-  check(modeRect.left >= popRect.left - 1 && modeRect.right <= popRect.right + 1,
-    "the mode choice must stay inside the panel");
-  check(modeRow().scrollWidth <= modeRow().clientWidth + 1,
-    "the mode choice must not overflow its row: " + modeRow().scrollWidth + " / " + modeRow().clientWidth);
-  check(modeItemRects.length === 2, "two mode options expected, saw " + modeItemRects.length);
-  check(modeItemRects.every((rect) => rect.width > 0 && rect.height > 0), "both modes must be laid out");
-  check(modeItemRects[0].right <= modeItemRects[1].left, "the two modes must not overlap");
-  check(modeSegment().getBoundingClientRect().right <= popRect.right + 1, "the mode pair must stay inside the panel");
-  check(modeRect.height <= 30, "the mode choice must stay one compact row: " + Math.round(modeRect.height));
-  check(modeHint().getBoundingClientRect().height <= 24,
-    "the hint must stay one line: " + Math.round(modeHint().getBoundingClientRect().height));
-  check(modeHint().getBoundingClientRect().right <= popRect.right + 1, "the hint must stay inside the panel");
-  return { label: rebuildBtn().textContent, undo: undoBtn().textContent, width: Math.round(rebuildRect.width), mode: selectedMode(), modeHeight: Math.round(modeRect.height) };
+  // The single hybrid action states no choice beside the controls.
+  expectNoModeChoice();
+  return { label: rebuildBtn().textContent, undo: undoBtn().textContent, width: Math.round(rebuildRect.width) };
 }
 
 const probe = {
@@ -441,11 +385,13 @@ const probe = {
     await click(rebuildBtn());
     const requests = rebuildCalls();
     check(requests[0].payload.sessionId === "s1", "the rebuild request must name the session");
+    check(!("mode" in requests[0].payload), "the rebuild request must omit mode: " + JSON.stringify(requests[0].payload));
     check(lastToast().message === i18n.t("contextRebuild.queued"), "queued toast expected: " + JSON.stringify(toastsText()));
     check(!toastsText().includes(i18n.t("contextRebuild.completed")), "the reply must not report success");
     check(state() === "queued", "queued state expected, saw " + state());
     check(useAppStore.getState().pendingContextRebuilds.s1.phase === "queued", "store pending phase must be queued");
     check(useAppStore.getState().pendingContextRebuilds.s1.operation === "rebuild", "pending must name its operation");
+    check(!("mode" in useAppStore.getState().pendingContextRebuilds.s1), "the queued pending record must carry no mode");
     expectBothDisabled("a rebuild is queued");
     expectStatus("chat.contextRebuildQueued");
     // Double invocation: the public actions refuse locally, no second request.
@@ -471,7 +417,7 @@ const probe = {
   },
   async rebuildApplied(withEvidence) {
     send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp1", 1), willRetry: false });
+      mark: hybridMark("cp1", 1), willRetry: false });
     await settle();
     check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "settlement must clear pending");
     check(lastToast().message === i18n.t("contextRebuild.completed"), "completed toast expected: " + JSON.stringify(toastsText()));
@@ -481,7 +427,8 @@ const probe = {
     renderTranscript();
     // The installed checkpoint's own estimate governs the ring and the panel
     // immediately, before the next provider measurement arrives.
-    expectStaticMarker(28);
+    expectStaticMarker(null);
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the applied line must name the hybrid projection");
     expectEstimate(72000);
     check(providerValues() && providerValues().getAttribute("data-provider-measured") === "true",
       "the provider breakdown must stay the provider's own measurement");
@@ -527,7 +474,7 @@ const probe = {
         + "/" + Math.round(undoRect.bottom) + " panel " + Math.round(popRect.bottom)
         + " content " + popover.scrollHeight + " box " + popover.clientHeight);
     }
-    return expectStaticMarker(28);
+    return expectStaticMarker(null);
   },
   async undoQueued() {
     await click(undoBtn());
@@ -588,7 +535,7 @@ const probe = {
     check(rebuildCalls().length === 2, "second rebuild request expected");
     send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp3", 3), willRetry: false });
+      mark: hybridMark("cp3", 3), willRetry: false });
     await settle();
     check(undoBtn().disabled === false, "undo must be available again");
     await click(undoBtn());
@@ -603,7 +550,7 @@ const probe = {
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp3",
       "a failed undo must keep the rebuild in effect");
-    expectStaticMarker(28);
+    expectStaticMarker(null);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "a failed undo leaves the control available");
     return lastToast();
@@ -643,13 +590,13 @@ const probe = {
     // Settle the queued rebuild through its own family.
     send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     send("s1", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp4", 5), willRetry: false });
+      mark: hybridMark("cp4", 5), willRetry: false });
     await settle();
     check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "the rebuild must settle on its own event");
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "the settled rebuild must be the one in effect");
-    expectStaticMarker(28);
+    expectStaticMarker(null);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "undo is available again");
     return useAppStore.getState().pendingContextRebuilds;
@@ -662,7 +609,7 @@ const probe = {
       willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "summary exploded" } });
     await settle();
     renderTranscript();
-    expectStaticMarker(28);
+    expectStaticMarker(null);
     expectEstimate(72000);
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "a failed compaction must keep the rebuild line");
@@ -670,11 +617,49 @@ const probe = {
     check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "no pending operation may appear");
     return { rows: rebuildRows().length, undoDisabled: undoBtn().disabled };
   },
+  async rebuildFailure() {
+    // A queued rebuild whose transaction fails at its boundary must still
+    // settle: the runtime's failure end clears the pending record and the
+    // host message becomes the error toast, leaving the rebuild in effect.
+    mountInspector();
+    renderTranscript();
+    const beforeRows = rebuildRows();
+    check(beforeRows.length === 1 && beforeRows[0].getAttribute("data-checkpoint-id") === "cp4",
+      "precondition: the cp4 rebuild must be in effect before the failing request, saw " +
+      JSON.stringify(beforeRows.map((row) => row.getAttribute("data-checkpoint-id"))));
+    const beforeChain = (useAppStore.getState().sessionCompactions.s1 || []).map((mark) => mark.id);
+    const before = rebuildCalls().length;
+    await click(rebuildBtn());
+    check(rebuildCalls().length === before + 1, "the failed rebuild request must reach the host");
+    check(!("mode" in rebuildCalls()[rebuildCalls().length - 1].payload), "the failing rebuild must omit mode");
+    check(!("mode" in useAppStore.getState().pendingContextRebuilds.s1), "the failing rebuild pending must carry no mode");
+    check(useAppStore.getState().pendingContextRebuilds.s1?.operation === "rebuild",
+      "the failing rebuild must be pending");
+    send("s1", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
+    send("s1", { type: "compaction_end", reason: "manual", ok: false, strategy: "task_flow",
+      willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "rebuild exploded" } });
+    await settle();
+    check(useAppStore.getState().pendingContextRebuilds.s1 === undefined, "failure must clear pending");
+    check(lastToast().message === "rebuild exploded", "failure must surface the host message: " + JSON.stringify(toastsText()));
+    check(lastToast().variant === "error", "failure toast must be an error");
+    renderTranscript();
+    check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
+      "a failed rebuild must keep the rebuild in effect, saw " +
+      JSON.stringify(rebuildRows().map((row) => row.getAttribute("data-checkpoint-id"))));
+    const afterChain = (useAppStore.getState().sessionCompactions.s1 || []).map((mark) => mark.id);
+    check(JSON.stringify(afterChain) === JSON.stringify(beforeChain),
+      "a failed rebuild must write no checkpoint: before " + JSON.stringify(beforeChain) +
+      " after " + JSON.stringify(afterChain));
+    expectStaticMarker(null);
+    expectEstimate(72000);
+    check(rebuildBtn().disabled === false, "a failed rebuild must leave the control available");
+    return lastToast();
+  },
   async multipleRebuilds() {
     useAppStore.setState({
       activeSessionId: "s1",
       messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
-      sessionCompactions: { s1: [summaryMark("cp0", 1, 90), taskFlowMark("cpA", 2), taskFlowMark("cpB", 3)] },
+      sessionCompactions: { s1: [summaryMark("cp0", 1, 90), taskFlowMark("cpA", 2), hybridMark("cpB", 3)] },
       pendingContextRebuilds: {},
     });
     renderTranscript();
@@ -685,7 +670,7 @@ const probe = {
     check(rows[0].getAttribute("data-checkpoint-id") === "cpB", "the newest rebuild is the line");
     check(compactionRows().length === 1, "ordinary compaction history must still render exactly once");
     check(undoBtn().disabled === false, "the line is undoable");
-    expectStaticMarker(28);
+    expectStaticMarker(null);
     expectEstimate(72000);
     // One undo ends the line at the compaction baseline: the earlier rebuild is
     // not a level to walk back to, so it must never resurface.
@@ -708,12 +693,13 @@ const probe = {
   async reloadRestored() {
     const record = {
       id: "cp-restored", throughMessageId: "m3", summary: "Task flow checkpoint rebuilt", retainedTail: [],
-      details: { strategy: "task_flow", generation: 6, taskFlow: stats(), contextUsage: rebuiltMetric },
+      details: { strategy: "task_flow", generation: 6, taskFlow: stats(), rebuildMode: "hybrid", contextUsage: rebuiltMetric },
       providerId: "p", modelId: "m", createdAt: at,
     };
     const restored = contextCompactionMark(record);
     check(restored.strategy === "task_flow", "a durable task-flow record must restore its strategy");
     check(restored.taskFlow && restored.taskFlow.sourceMessages === 8, "a durable record must restore its counts");
+    check(restored.rebuildMode === "hybrid", "a durable hybrid record must restore its projection: " + JSON.stringify(restored));
     // The mapper must carry the persisted details.contextUsage onto the mark.
     check(restored.contextUsage && restored.contextUsage.afterTokens === 72000,
       "a durable record must restore its context estimate: " + JSON.stringify(restored.contextUsage));
@@ -725,7 +711,7 @@ const probe = {
     });
     renderTranscript();
     check(rebuildRows().length === 1, "a restored checkpoint must render its line");
-    expectStaticMarker(28);
+    expectStaticMarker(null);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "availability must be restored from the persisted chain");
     // Close and reopen the panel: the same mapping decides, so the control and
@@ -757,10 +743,11 @@ const probe = {
     const requests = rebuildCalls();
     check(requests.length === before + 1, "a remote rebuild must be routed to the host");
     check(requests[requests.length - 1].payload.sessionId === "remote:s3", "remote request must carry the remote session id");
+    check(!("mode" in requests[requests.length - 1].payload), "a remote rebuild must omit mode");
     check(lastToast().message === i18n.t("contextRebuild.queued"), "remote queued toast expected");
     send("remote:s3", { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     send("remote:s3", { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp-remote", 7), willRetry: false });
+      mark: hybridMark("cp-remote", 7), willRetry: false });
     await settle();
     const beforeUndo = undoCalls().length;
     await click(undoBtn());
@@ -788,10 +775,9 @@ const probe = {
     check(rebuildBtn().disabled, "a pi-native session must disable the rebuild");
     check(undoBtn().disabled, "a pi-native session must disable undo");
     expectStatus("contextRebuild.unsupported");
-    // The choice belongs to a rebuild that this projection cannot offer, so it
-    // is visible and locked rather than absent.
-    check(modeRow(), "the mode choice stays visible for a read-only projection");
-    check(modeItems().every((item) => item.disabled), "a pi-native session must lock both modes");
+    // The single hybrid action has no choice to lock: nothing mode-shaped
+    // is offered for a read-only projection either.
+    expectNoModeChoice();
     const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
@@ -814,7 +800,7 @@ const probe = {
     check(rebuildBtn().disabled, "an empty transcript disables the rebuild");
     check(undoBtn().disabled, "an empty transcript has nothing to undo");
     expectStatus("contextRebuild.nothingToRebuild");
-    check(modeItems().every((item) => item.disabled), "an empty transcript locks both modes");
+    expectNoModeChoice();
     const before = rebuildCalls().length + undoCalls().length;
     toasts.length = 0;
     await useAppStore.getState().rebuildContext();
@@ -1110,19 +1096,8 @@ const probe = {
     check(rebuildRect.right <= undoRect.left, "the controls must not overlap");
     check(statusLine().getBoundingClientRect().right <= popRect.right + 1, "the status line must stay inside the panel");
     check(undoBtn().disabled === false, "availability follows the chain, not the width");
-    // The choice is compact enough for the same narrow popover: one row, the
-    // pair inside the panel, and a hint that truncates instead of pushing the
-    // panel wider.
-    const modeRect = modeRow().getBoundingClientRect();
-    const modeItemRects = modeItems().map((item) => item.getBoundingClientRect());
-    check(modeRect.left >= popRect.left - 1 && modeRect.right <= popRect.right + 1,
-      "the mode choice must stay inside the narrow panel");
-    check(modeRow().scrollWidth <= modeRow().clientWidth + 1,
-      "the mode row must not scroll sideways when narrow: " + modeRow().scrollWidth + " / " + modeRow().clientWidth);
-    check(modeItemRects.every((rect) => rect.width > 0 && rect.height > 0), "both modes must be laid out when narrow");
-    check(modeItemRects[0].right <= modeItemRects[1].left, "the modes must not overlap when narrow");
-    check(modeRect.height <= 30, "the mode choice must stay one row when narrow: " + Math.round(modeRect.height));
-    check(modeHint().getBoundingClientRect().right <= popRect.right + 1, "the hint must stay inside the narrow panel");
+    // The single hybrid action offers no mode choice to squeeze in either.
+    expectNoModeChoice();
     return { width: Math.round(popRect.width), viewport: window.innerWidth,
       buttons: [Math.round(rebuildRect.width), Math.round(undoRect.width)] };
   },
@@ -1194,11 +1169,12 @@ const probe = {
       viewport: [window.innerWidth, window.innerHeight],
     };
   },
-  // One panel, both projections, one chain. The choice travels with the queued
-  // request, the checkpoint that lands decides the row wording, and changing
-  // the mode never opens a second checkpoint chain or a second undo.
-  async modeFlow() {
-    const sessionId = "s-mode";
+  // One panel, one hybrid action, one chain. A manual rebuild sends no
+  // mode; the hybrid checkpoint that lands decides the row wording, and
+  // repeating it (button or the legacy-signature anchored call) never opens
+  // a second line or a second undo.
+  async hybridFlow() {
+    const sessionId = "s-hybrid";
     useAppStore.setState({
       activeSessionId: sessionId,
       sessions: [session(sessionId)],
@@ -1209,115 +1185,102 @@ const probe = {
     toasts.length = 0;
     renderTranscript();
     mountInspector();
-    const requestBase = rebuildCalls().length;
+    expectNoModeChoice();
     const undoBase = undoCalls().length;
-    // A chain with no rebuild starts on the default projection.
-    expectMode("task_flow");
-    // Choosing is panel state only: nothing reaches the host.
-    await click(modeItem("message_flow"));
-    expectMode("message_flow");
-    check(rebuildCalls().length === requestBase, "choosing a mode must not reach the host");
-    check(rebuildBtn().disabled === false, "the chosen mode keeps the rebuild available");
-    // The queued request names the chosen projection.
     await click(rebuildBtn());
     const request = rebuildCalls()[rebuildCalls().length - 1].payload;
     check(request.sessionId === sessionId, "the request must name the session");
-    check(request.mode === "message_flow", "the request must carry the chosen mode: " + JSON.stringify(request));
+    check(!("mode" in request), "the manual rebuild request must omit mode: " + JSON.stringify(request));
     const queued = useAppStore.getState().pendingContextRebuilds[sessionId];
     check(queued.phase === "queued", "the pending record must be queued");
-    check(queued.mode === "message_flow", "the queued record must keep the requested mode: " + JSON.stringify(queued));
-    expectBothDisabled("a message-flow rebuild is queued");
+    check(queued.operation === "rebuild", "the pending record must name the rebuild");
+    check(!("mode" in queued), "the pending record must carry no mode: " + JSON.stringify(queued));
+    expectBothDisabled("a hybrid rebuild is queued");
     expectStatus("chat.contextRebuildQueued");
-    // The choice is locked while the request is in flight, and the panel states
-    // what is waiting rather than what the installed chain recorded.
-    check(modeItems().every((item) => item.disabled), "the mode choice must lock while a rebuild is queued");
-    expectMode("message_flow");
+    expectNoModeChoice();
     send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     await settle();
-    check(useAppStore.getState().pendingContextRebuilds[sessionId].mode === "message_flow",
-      "the applying record must keep the requested mode");
-    check(modeItems().every((item) => item.disabled), "the mode choice must lock while a rebuild is applying");
-    expectMode("message_flow");
-    // The event's own checkpoint names the projection that landed.
+    check(state() === "applying", "applying state expected, saw " + state());
+    check(!("mode" in useAppStore.getState().pendingContextRebuilds[sessionId]),
+      "the applying record must carry no mode");
     send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: messageFlowMark("cp-m1", 1), willRetry: false });
+      mark: hybridMark("cp-h1", 1), willRetry: false });
     await settle();
     renderTranscript();
     check(useAppStore.getState().sessionCompactions[sessionId].length === 1,
       "one rebuild is one checkpoint, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
     check(rebuildRows().length === 1, "one rebuild line expected, saw " + rebuildRows().length);
-    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-m1", "the line must be the applied checkpoint");
-    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the line must name the message flow");
-    const flowLabel = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
-    check(flowLabel === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
-      "the message-flow line must read its own copy: " + flowLabel);
-    check(undoBtn().disabled === false, "the message-flow rebuild is undoable");
-    expectMode("message_flow");
-    check(modeItems().every((item) => !item.disabled), "the mode choice reopens once the rebuild settled");
-    // Switching is the same rebuild: one line moves, no second checkpoint, no
-    // second undo.
-    await click(modeItem("task_flow"));
-    expectMode("task_flow");
-    await click(rebuildBtn());
-    const switched = rebuildCalls()[rebuildCalls().length - 1].payload;
-    check(switched.mode === "task_flow", "the switched request must carry the task flow: " + JSON.stringify(switched));
+    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-h1", "the line must be the applied checkpoint");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must name the hybrid projection");
+    const hybridLabel = expectStaticMarker(null);
+    expectEstimate(72000);
+    check(undoBtn().disabled === false, "the hybrid rebuild is undoable");
+    // The anchored entry point keeps its legacy signature: the middle
+    // argument stays undefined at every caller and the request it sends
+    // still carries no mode, only the anchor.
+    const anchorBase = rebuildCalls().length;
+    await useAppStore.getState().rebuildContext(sessionId, undefined, "m2");
+    check(rebuildCalls().length === anchorBase + 1, "the anchored rebuild must reach the host");
+    const anchored = rebuildCalls()[rebuildCalls().length - 1].payload;
+    check(anchored.sessionId === sessionId && anchored.anchorMessageId === "m2",
+      "the anchored request must name the session and anchor: " + JSON.stringify(anchored));
+    check(!("mode" in anchored), "the anchored request must omit mode: " + JSON.stringify(anchored));
+    const anchoredQueued = useAppStore.getState().pendingContextRebuilds[sessionId];
+    check(anchoredQueued.operation === "rebuild" && !("mode" in anchoredQueued),
+      "the anchored pending record must name the rebuild with no mode: " + JSON.stringify(anchoredQueued));
     send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
     send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp-m2", 2), willRetry: false });
+      mark: hybridMark("cp-h2", 2), willRetry: false });
     await settle();
     renderTranscript();
-    // The durable chain records each rebuild, as it always has; what must not
-    // double is the user-visible rebuild: one line, one undo.
     check(useAppStore.getState().sessionCompactions[sessionId].length === 2,
       "each rebuild records one checkpoint, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
     check(rebuildRows().length === 1, "one line however many rebuilds, saw " + rebuildRows().length);
-    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-m2", "the line must be the newest rebuild");
-    const taskLabel = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
-    check(taskLabel === i18n.t("chat.contextRebuildSavings", { percent: 28 }),
-      "task-flow copy must stay unchanged: " + taskLabel);
-    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "task_flow", "the line follows the checkpoint that landed");
-    expectMode("task_flow");
-    // One undo ends it, whichever mode installed it.
+    check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-h2", "the line must be the newest rebuild");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must stay hybrid");
+    expectStaticMarker(null);
+    expectEstimate(72000);
+    check(undoBtn().disabled === false, "the newest hybrid rebuild is undoable");
+    // One undo ends it, whatever installed it.
     await click(undoBtn());
     check(undoCalls().length === undoBase + 1, "one undo request expected, saw " + (undoCalls().length - undoBase));
     check(useAppStore.getState().pendingContextRebuilds[sessionId].operation === "undo", "the pending record must name the undo");
-    check(useAppStore.getState().pendingContextRebuilds[sessionId].mode === undefined, "an undo carries no mode");
-    check(modeItems().every((item) => item.disabled), "the mode choice locks while the undo is queued");
+    check(!("mode" in useAppStore.getState().pendingContextRebuilds[sessionId]), "an undo carries no mode");
+    expectNoModeChoice();
     send(sessionId, { type: "compaction_start", reason: "manual", strategy: "context_restore" });
     send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "context_restore",
-      mark: restoreMark("cp-m3", 3, "cp-m2"), willRetry: false });
+      mark: restoreMark("cp-h3", 3, "cp-h2"), willRetry: false });
     await settle();
     renderTranscript();
     check(rebuildRows().length === 0, "undo must remove the line");
     check(compactionRows().length === 0, "the inverse record must never render a compaction row");
     check(useAppStore.getState().sessionCompactions[sessionId].length === 3,
       "two rebuilds and one inverse, saw " + useAppStore.getState().sessionCompactions[sessionId].length);
-    expectMode("task_flow");
-    return { request: request, switched: switched, rows: rebuildRows().length,
-      chain: useAppStore.getState().sessionCompactions[sessionId].length, label: flowLabel };
+    return { request: request, anchored: anchored, rows: rebuildRows().length,
+      chain: useAppStore.getState().sessionCompactions[sessionId].length, label: hybridLabel };
   },
-  // A reopened panel starts on the projection the newest installed checkpoint
-  // recorded, with no global setting involved, and a durable record that
-  // recorded none still reads as the original rebuild.
-  async persistedMode() {
+  // A reopened panel reads a persisted hybrid checkpoint back as hybrid —
+  // plain generic line, estimate and undo intact — while a durable record
+  // that recorded no mode still reads as the original task-flow rebuild.
+  async persistedHybrid() {
     const record = {
-      id: "cp-persist", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
-      details: { strategy: "task_flow", generation: 4, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
+      id: "cp-persist-hybrid", throughMessageId: "m3", summary: "Hybrid checkpoint rebuilt", retainedTail: [],
+      details: { strategy: "task_flow", generation: 4, taskFlow: stats(), rebuildMode: "hybrid", contextUsage: rebuiltMetric },
       providerId: "p", modelId: "m", createdAt: at,
     };
     const restored = contextCompactionMark(record);
-    check(restored.rebuildMode === "message_flow", "a durable record must restore its projection: " + JSON.stringify(restored));
-    check(contextRebuildMode(restored) === "message_flow", "the mapped mark must read as the message flow");
+    check(restored.rebuildMode === "hybrid", "a durable hybrid record must restore its projection: " + JSON.stringify(restored));
+    check(contextRebuildMode(restored) === "hybrid", "the mapped mark must read as hybrid");
     const legacy = contextCompactionMark(Object.assign({}, record, {
       id: "cp-legacy",
       details: { strategy: "task_flow", generation: 5, taskFlow: stats(), contextUsage: rebuiltMetric },
     }));
-    // A record written before the choice existed carries no field of its own;
-    // the contract still reads it as the default rebuild, never as a newer
-    // projection.
+    // A record written before the hybrid action existed carries no field of
+    // its own; the contract still reads it as the default rebuild, never as
+    // a newer projection, so its legacy label is preserved.
     check(legacy.rebuildMode === "task_flow", "a legacy record must read as the default rebuild: " + JSON.stringify(legacy));
     check(contextRebuildMode(legacy) === "task_flow", "an absent projection reads as the default rebuild");
-    const sessionId = "s-persist";
+    const sessionId = "s-persist-hybrid";
     useAppStore.setState({
       activeSessionId: sessionId,
       sessions: [session(sessionId)],
@@ -1327,136 +1290,23 @@ const probe = {
     });
     renderTranscript();
     mountInspector();
-    check(rebuildRows().length === 1, "a persisted rebuild must render its line");
-    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the line must name the persisted projection");
-    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
-    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
-      "the reopened line must read the persisted projection: " + label);
-    expectMode("message_flow");
-    check(undoBtn().disabled === false, "a persisted rebuild stays undoable");
-    // Closing and reopening derives the mode from the chain again: no choice is
-    // remembered, so only the persisted projection can put the panel back on
-    // the message flow.
+    expectNoModeChoice();
+    check(rebuildRows().length === 1, "a persisted hybrid checkpoint must render its line");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must name the persisted hybrid projection");
+    expectStaticMarker(null);
+    expectEstimate(72000);
+    check(undoBtn().disabled === false, "a persisted hybrid rebuild stays undoable");
     flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });
     check(!document.querySelector(".context-inspector-popover"), "the panel must close");
     mountInspector();
     renderTranscript();
-    expectMode("message_flow");
+    check(rebuildRows().length === 1, "reopening must not drop the rebuild line");
+    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "reopening must keep the hybrid line");
     check(undoBtn().disabled === false, "reopening must keep the persisted rebuild");
-    return { mode: selectedMode(), label: label };
-  },
-  // The palette and the slash command take no choice: they send exactly the
-  // request this feature has always sent, whatever the panel shows.
-  async legacyMode() {
-    const sessionId = "s1";
-    useAppStore.setState({
-      activeSessionId: sessionId,
-      sessions: [session(sessionId)],
-      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
-      sessionCompactions: { s1: [summaryMark("cp0", 1, 90)] },
-      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
-    });
-    renderTranscript();
-    mountInspector();
-    // The panel is on the message flow, and the command still asks for the
-    // original rebuild: a command that names no mode sends no mode.
-    await click(modeItem("message_flow"));
-    check(selectedMode() === "message_flow", "the panel must offer the message flow before the command runs");
-    const before = rebuildCalls().length;
-    toasts.length = 0;
-    await runPaletteCommand("builtin.agent.rebuildContext");
-    check(rebuildCalls().length === before + 1, "the command must reach the host");
-    const request = rebuildCalls()[rebuildCalls().length - 1].payload;
-    check(request.sessionId === sessionId, "the command must name the active session");
-    check(request.mode === "task_flow", "a command without a choice must send the default rebuild: " + JSON.stringify(request));
-    const queued = useAppStore.getState().pendingContextRebuilds[sessionId];
-    check(queued.mode === "task_flow", "the queued record must keep the default rebuild: " + JSON.stringify(queued));
-    check(lastToast().message === i18n.t("contextRebuild.queued"), "queued toast expected");
-    send(sessionId, { type: "compaction_start", reason: "manual", strategy: "task_flow" });
-    send(sessionId, { type: "compaction_end", reason: "manual", ok: true, strategy: "task_flow",
-      mark: taskFlowMark("cp-legacy-palette", 2), willRetry: false });
-    await settle();
-    renderTranscript();
-    check(rebuildRows().length === 1, "the command's rebuild must install its line");
-    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "task_flow", "the command's line must be the default projection");
-    return { request: request, mode: selectedMode() };
-  },
-  // The screenshot scene: an installed message-flow checkpoint with the panel
-  // open, in the locale under test. The row and the panel rectangle travel back
-  // to the runner, which captures exactly those regions.
-  async modeScene(locale, sessionId) {
-    await i18n.changeLanguage(locale);
-    await settle();
-    const persisted = contextCompactionMark({
-      id: "cp-shot-flow", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
-      details: { strategy: "task_flow", generation: 3, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
-      providerId: "p", modelId: "m", createdAt: at,
-    });
-    useAppStore.setState({
-      activeSessionId: sessionId,
-      sessions: [session(sessionId)],
-      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
-      sessionCompactions: { [sessionId]: [summaryMark("cp-shot-base", 2, 90), persisted] },
-      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
-    });
-    commandRoot.style.display = "";
-    document.scrollingElement.scrollTop = 0;
-    renderTranscript();
-    mountInspector();
-    await settle();
-    // The visible copy, not the key: both locales name the modes in the reader's
-    // own language.
-    const expectedTaskFlow = locale === "zh-CN" ? "任务流" : "Task flow";
-    const expectedMessageFlow = locale === "zh-CN" ? "消息流" : "Message flow";
-    check(modeItems()[0].textContent === expectedTaskFlow, "the task-flow option must be localized: " + modeItems()[0].textContent);
-    check(modeItems()[1].textContent === expectedMessageFlow, "the message-flow option must be localized: " + modeItems()[1].textContent);
-    const hint = expectMode("message_flow");
-    check(rebuildRows().length === 1, "the scene holds one message-flow line");
-    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
-    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
-      "the scene's line must read the message-flow copy: " + label);
-    const popover = document.querySelector(".context-inspector-popover");
-    // The open panel is fully painted before the region is measured.
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const style = getComputedStyle(popover);
-      if (style.visibility === "visible" && style.opacity === "1") break;
-      await frame();
-    }
-    check(getComputedStyle(popover).opacity === "1", "the panel must be fully open before capture");
-    return { locale: locale, hint: hint, label: label,
-      panel: clipRect(popover, 6),
-      viewport: [window.innerWidth, window.innerHeight] };
-  },
-  // The transcript line alone, in the locale under test: the panel's own root is
-  // hidden so the row sits at the top of the page and is measured whole.
-  async modeRowScene(locale, sessionId) {
-    await i18n.changeLanguage(locale);
-    await settle();
-    const persisted = contextCompactionMark({
-      id: "cp-shot-row", throughMessageId: "m3", summary: "Message flow checkpoint rebuilt", retainedTail: [],
-      details: { strategy: "task_flow", generation: 3, taskFlow: stats(), rebuildMode: "message_flow", contextUsage: rebuiltMetric },
-      providerId: "p", modelId: "m", createdAt: at,
-    });
-    useAppStore.setState({
-      activeSessionId: sessionId,
-      sessions: [session(sessionId)],
-      messages: [message("m1", "user", "first"), message("m2", "assistant", "answer"), message("m3", "user", "second")],
-      sessionCompactions: { [sessionId]: [summaryMark("cp-shot-base", 2, 90), persisted] },
-      pendingContextRebuilds: {}, runningSessions: {}, isRunning: false,
-    });
-    commandRoot.style.display = "none";
-    document.scrollingElement.scrollTop = 0;
-    renderTranscript();
-    await settle();
-    check(rebuildRows().length === 1, "the row scene holds one message-flow line");
-    const label = rebuildRows()[0].querySelector(".transcript-rebuild-label").textContent;
-    check(label === i18n.t("chat.contextRebuildMessageFlowSavings", { percent: 28 }),
-      "the row scene must read the message-flow copy: " + label);
-    check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "message_flow", "the row scene must name the message flow");
-    const rect = rebuildRows()[0].getBoundingClientRect();
-    check(rect.top >= 0 && rect.bottom <= window.innerHeight,
-      "the row scene must keep the line inside the viewport: " + JSON.stringify(rect));
-    return { locale: locale, label: label, rect: clipRect(rebuildRows()[0], 10) };
+    expectEstimate(72000);
+    check(!document.body.textContent.includes("Hybrid checkpoint rebuilt"),
+      "the persisted fixed marker must not surface as a narrative");
+    return { mode: "hybrid", savings: rebuildRows()[0].getAttribute("data-estimate-savings") };
   },
 };
 function compressLabel() {
@@ -1480,7 +1330,7 @@ window.probe = probe;
 window.__shotReady = true;
 `;
 
-test("context rebuild user path: both controls, undo lifecycle, single rebuild line, projection choice, failure, compaction, command, keyboard, narrow", {
+test("context rebuild user path: both controls, undo lifecycle, single hybrid rebuild line, failure, compaction, command, keyboard, narrow", {
   skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
   timeout: 180_000,
 }, async () => {
@@ -1635,6 +1485,7 @@ app.whenReady().then(async () => {
     results.undoFailure = await run("window.probe.undoFailure()");
     results.plain = await run("window.probe.plainCompaction()");
     results.failedCompaction = await run("window.probe.failedCompactionKeeps()");
+    results.rebuildFailure = await run("window.probe.rebuildFailure()");
     results.multi = await run("window.probe.multipleRebuilds()");
     results.restore = await run("window.probe.reloadRestored()");
     results.remote = await run("window.probe.remoteSession()");
@@ -1668,28 +1519,11 @@ app.whenReady().then(async () => {
     await capture(win, "compacted");
     results.failedCompact = await run("window.probe.failedCompactState()");
     await capture(win, "compact-failed");
-    // The projection choice: a chosen mode travels with the request, the
-    // checkpoint that lands decides the row wording, a command that names no
-    // mode sends the default, and a reopened panel starts on the persisted
-    // projection.
-    results.modeFlow = await run("window.probe.modeFlow()");
-    results.persistedMode = await run("window.probe.persistedMode()");
-    results.legacyMode = await run("window.probe.legacyMode()");
-    // The choice and the line it installed, clipped to each region in both
-    // languages so the captured copy is the localized one.
-    const modeShots = {};
-    for (const locale of ["zh-CN", "en"]) {
-      const scene = await run("window.probe.modeScene(" + JSON.stringify(locale) + ", " + JSON.stringify("s-shot-panel-" + locale) + ")");
-      results["mode:" + locale] = scene;
-      results["mode:" + locale + ":panel"] = await captureClip(win, locale + "-mode-panel", scene.panel);
-      const rowScene = await run("window.probe.modeRowScene(" + JSON.stringify(locale) + ", " + JSON.stringify("s-shot-row-" + locale) + ")");
-      results["mode:" + locale + ":row"] = await captureClip(win, locale + "-mode-row", rowScene.rect);
-      modeShots[locale] = {
-        panel: path.join(shotDir, "context-rebuild-" + locale + "-mode-panel.png"),
-        row: path.join(shotDir, "context-rebuild-" + locale + "-mode-row.png"),
-      };
-    }
-    console.log("REBUILD_MODE_SHOTS " + JSON.stringify(modeShots));
+    // The single hybrid action: a manual rebuild sends no mode, the hybrid
+    // checkpoint that lands decides the row wording, and a reopened panel
+    // reads a persisted hybrid checkpoint back as itself.
+    results.hybridFlow = await run("window.probe.hybridFlow()");
+    results.persistedHybrid = await run("window.probe.persistedHybrid()");
     if (consoleErrors.length) throw new Error("renderer console errors: " + JSON.stringify(consoleErrors));
     console.log("REBUILD_PROBE " + JSON.stringify({ passed: true, consoleErrors: consoleErrors.length, results: results }));
     app.exit(0);
@@ -1723,22 +1557,13 @@ app.whenReady().then(async () => {
     assert.equal(report.passed, true);
     const metrics = {};
     for (const locale of ["zh-CN", "en"]) {
-      const scene = report.results["mode:" + locale];
-      assert.ok(scene, "mode screenshot scene missing for " + locale);
       metrics[locale] = {
         idle: report.results[locale].find((step) => step.step === "idle").value,
-        mode: {
-          hint: scene.hint,
-          label: scene.label,
-          panel: join(shots, "context-rebuild-" + locale + "-mode-panel.png"),
-          row: join(shots, "context-rebuild-" + locale + "-mode-row.png"),
-        },
       };
     }
     metrics.narrow = report.results.narrow;
-    metrics.modeFlow = report.results.modeFlow;
-    metrics.persistedMode = report.results.persistedMode;
-    metrics.legacyMode = report.results.legacyMode;
+    metrics.hybridFlow = report.results.hybridFlow;
+    metrics.persistedHybrid = report.results.persistedHybrid;
     console.log("REBUILD_METRICS " + JSON.stringify(metrics));
   } finally {
     await rm(temp, { recursive: true, force: true });
