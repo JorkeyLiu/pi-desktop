@@ -166,6 +166,10 @@ import {
   structuralFactsMessages,
 } from "./e2e/child-facts-fixture.mjs";
 import { assertForkCarriesSource } from "./e2e/scoped-fork-comparison.mjs";
+import {
+  evaluateLoadedBottomClamp,
+  isLoadedBottomCandidate,
+} from "./e2e/scoped-history-loaded-bottom.mjs";
 
 // Scale-fixture message identity: every row id in a scale session is
 // namespaced by scalePrefix(childCount) (see scaleFactsMessages), so the
@@ -3155,9 +3159,11 @@ try {
   // ---------------- 3b. a reader reach at the exact loaded bottom continues
   // The focused window is historical: newer rows exist beyond its end, so its
   // bottom is where the next page begins - not the chain's newest row. A real
-  // wheel that carries the pane onto exactly `scrollHeight - clientHeight` is a
-  // reader reach there, so the window continues forward from its own end
-  // instead of re-pinning a viewport that is nowhere near the tail.
+  // wheel that carries the pane onto its loaded bottom — the clamp at
+  // `scrollHeight - clientHeight`, proven by the shared criterion in
+  // `scoped-history-loaded-bottom.mjs` — is a reader reach there, so the
+  // window continues forward from its own end instead of re-pinning a
+  // viewport that is nowhere near the tail.
   const forwardFrom = mark();
   // The held request is the wire fact to read: the gate withholds the answer,
   // so no response exists yet when the reach has to be measured.
@@ -3189,9 +3195,47 @@ try {
             scrollHeight: scroller.scrollHeight,
             clientHeight: scroller.clientHeight,
             distanceFromBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+            devicePixelRatio: window.devicePixelRatio ?? null,
           },
           jump: Boolean(document.querySelector('.subagent-transcript-jump')),
         };
+      })()`,
+    );
+  // Two post-wheel samples taken on successive animation frames, so the
+  // shared loaded-bottom criterion can require cross-frame stability
+  // instead of trusting one reading. A frame that never fires (hidden
+  // window) resolves after a timeout as not frame-separated — recorded
+  // in the verdict, never silently treated as a frame.
+  const forwardPointerAcrossFrames = () =>
+    desktop.evaluate(
+      `(async () => {
+        const frame = () => new Promise((resolve) => {
+          let settled = false;
+          requestAnimationFrame(() => { if (!settled) { settled = true; resolve(true); } });
+          setTimeout(() => { if (!settled) { settled = true; resolve(false); } }, 2000);
+        });
+        const sample = () => {
+          const scroller = document.querySelector('.subagent-transcript-scroll');
+          if (!scroller) return null;
+          const rect = scroller.getBoundingClientRect();
+          return {
+            x: rect.left + rect.width / 2,
+            y: rect.top + Math.min(rect.height / 2, 240),
+            geometry: {
+              scrollTop: scroller.scrollTop,
+              scrollHeight: scroller.scrollHeight,
+              clientHeight: scroller.clientHeight,
+              distanceFromBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+              devicePixelRatio: window.devicePixelRatio ?? null,
+            },
+            jump: Boolean(document.querySelector('.subagent-transcript-jump')),
+          };
+        };
+        const firstFrame = await frame();
+        const first = sample();
+        const secondFrame = await frame();
+        const second = sample();
+        return { first, second, frameSeparated: firstFrame && secondFrame };
       })()`,
     );
   const focusedEnd = scopedFocusRead.summary.messageEnd;
@@ -3218,6 +3262,7 @@ try {
   let forwardReach = null;
   let forwardRequest = null;
   let forwardAnchorAtReach = null;
+  let forwardBottomVerdict = null;
   try {
     let view = await forwardPointer();
     assert(view, "the delegate pane is open for the forward reach");
@@ -3236,18 +3281,56 @@ try {
     // The read fires as soon as the reach is spent; the mounted slice itself
     // still has to travel to the loaded end behind it, and the measured
     // scroll range settles only once that travel lands. Keep wheeling onto
-    // the end (the answer is still held) until the pane sits exactly on it:
-    // that settled geometry is the reach the assertions below measure.
-    for (let attempt = 0; attempt < 40 && forwardRequest; attempt += 1) {
-      view = await forwardPointer();
-      if (view && view.geometry.distanceFromBottom === 0) break;
+    // the end (the answer is still held) until the shared loaded-bottom
+    // criterion proves the pane is clamped there: a sample inside the 1px
+    // product rounding bound is only a candidate, and one real extra wheel
+    // plus frame-separated samples must then show no advancement, unchanged
+    // heights, and ready hydration. A fractional-DPR remainder (0.5px) is
+    // therefore accepted on that proof, never by widening the bound, and a
+    // still-movable, layout-less, or >1px sample keeps the loop honest
+    // until the attempt budget spends the verdict the assertions judge.
+    for (let attempt = 0; attempt < 40 && forwardRequest && !forwardBottomVerdict?.atBottom; attempt += 1) {
+      const beforeView = await forwardPointer();
+      if (!beforeView) break;
+      if (!isLoadedBottomCandidate(beforeView.geometry)) {
+        await desktop.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel", x: beforeView.x, y: beforeView.y,
+          deltaX: 0, deltaY: 2_000, pointerType: "mouse",
+        });
+        await delay(30);
+        continue;
+      }
+      // Candidate within the rounding bound: spend one real extra wheel
+      // and judge the clamp on the frame-separated samples behind it.
       await desktop.send("Input.dispatchMouseEvent", {
-        type: "mouseWheel", x: view.x, y: view.y,
+        type: "mouseWheel", x: beforeView.x, y: beforeView.y,
         deltaX: 0, deltaY: 2_000, pointerType: "mouse",
       });
-      await delay(30);
+      const frames = await forwardPointerAcrossFrames();
+      forwardBottomVerdict = evaluateLoadedBottomClamp({
+        beforeWheel: beforeView.geometry,
+        afterWheel: frames.first?.geometry ?? null,
+        settled: frames.second?.geometry ?? null,
+        crossFrameStable: frames.frameSeparated === true,
+        hydrationState: (await tabState()).hydrationState,
+      });
+      forwardReach = frames.second ?? frames.first ?? beforeView;
+      if (!forwardBottomVerdict.atBottom) await delay(30);
     }
-    forwardReach = await forwardPointer();
+    if (!forwardBottomVerdict) {
+      // No candidate probe ever ran (no request, no pane, or never within
+      // the bound): judge the final sample by the same criterion so the
+      // failure below carries its geometry and DPR instead of a bare
+      // missing-reach error.
+      forwardReach = await forwardPointer();
+      forwardBottomVerdict = evaluateLoadedBottomClamp({
+        beforeWheel: forwardReach?.geometry ?? null,
+        afterWheel: null,
+        settled: null,
+        crossFrameStable: false,
+        hydrationState: (await tabState()).hydrationState,
+      });
+    }
     forwardAnchorAtReach = (await tabState()).anchor;
     if (forwardAnchorAtReach) {
       await desktop.evaluate(
@@ -3257,6 +3340,19 @@ try {
   } finally {
     rmSync(proxy.gatePath, { force: true });
   }
+  // Record the probe evidence before any assertion can throw, so the
+  // result — and, on failure, the failure JSON the outer catch writes —
+  // carries the verdict's samples (geometry and DPR) and rejection
+  // reasons, not just a bare mismatch.
+  result.phases.searchForwardBottomProbe = {
+    ...forwardBottomVerdict,
+    reach: forwardReach?.geometry ?? null,
+    jump: forwardReach?.jump ?? null,
+  };
+  assert(
+    forwardBottomVerdict?.atBottom,
+    `the reach is proven at the clamped loaded bottom (verdict ${JSON.stringify(forwardBottomVerdict)}; reach ${JSON.stringify(forwardReach)})`,
+  );
   assert(
     forwardRequest,
     `the exact loaded bottom spends a forward read (${JSON.stringify(forwardReach)})`,
@@ -3267,11 +3363,6 @@ try {
     20_000,
   );
   const forwardSummary = forwardAnswer.summary;
-  assert.equal(
-    forwardReach.geometry.distanceFromBottom,
-    0,
-    `the reach lands on the exact loaded bottom (${forwardReach.geometry.distanceFromBottom}px from it)`,
-  );
   assert.equal(
     forwardReach.jump,
     true,
@@ -3480,6 +3571,7 @@ try {
   result.phases.searchForward = {
     from: { start: scopedFocusRead.summary.messageStart, end: focusedEnd },
     reach: { ...forwardReach.geometry, jump: forwardReach.jump },
+    bottomProbe: result.phases.searchForwardBottomProbe,
     input: "CDP Input.dispatchMouseEvent mouseWheel; host response held until pre-commit measurement",
     request: compactEvent({ ...forwardRequest, summary: undefined }),
     page: compactEvent(forwardAnswer),

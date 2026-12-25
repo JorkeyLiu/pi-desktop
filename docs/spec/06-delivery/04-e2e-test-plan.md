@@ -2797,10 +2797,24 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   synchronously right after the scroll and before any batch lands, then release
   it and record every appended commit, the prompt set before, during, and after
   each commit, and whether a second reach while the appended rows are still
-  mounting spends a read. Assert the reach lands on the exact loaded bottom
-  rather than a band above it, that the exact bottom still offers the jump
-  control before any latest read, that the appended page mounts in bounded
-  batches below the run the reader can see, that the held fragment keeps its
+  mounting spends a read. In the real-host harness "exact loaded bottom"
+  is the shared clamp criterion of
+  `scripts/e2e/scoped-history-loaded-bottom.mjs` (deterministic coverage:
+  `node --test scripts/e2e/scoped-history-loaded-bottom.test.mjs`), used
+  identically for the probe's exit condition and its assertion: a
+  candidate within the fixed 1px product rounding bound is proven clamped
+  only when one further real wheel produces no `scrollTop` advancement,
+  frame-separated post-wheel samples agree, `scrollHeight`/`clientHeight`
+  are unchanged, and hydration is `ready` — so a fractional-DPR remainder
+  (observed 0.5px) passes on that proof while a >1px distance, a
+  still-movable pane, a missing/degenerate layout, or unsettled samples
+  reject. The result records the verdict's geometry samples and
+  `devicePixelRatio` on the pass path and, because the evidence is
+  written before the assertion, on the failure path too. Assert the
+  reach lands on the exact loaded bottom rather than a band above it,
+  that the exact bottom still offers the jump control before any latest
+  read, that the appended page mounts in bounded batches below the run
+  the reader can see, that the held fragment keeps its
   offset per batch, that no Task prompt is drawn or flashed, and that a reach
   found on loaded-but-unmounted rows reveals them instead of reading. Then
   issue one more reach as a native `End` key press at the exact bottom and
