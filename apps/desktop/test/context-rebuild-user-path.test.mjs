@@ -133,7 +133,7 @@ const taskFlowMark = (id, generation, overrides) => Object.assign({
 const messageFlowMark = (id, generation, overrides) =>
   Object.assign(taskFlowMark(id, generation, overrides), { rebuildMode: "message_flow" });
 // The hybrid a manual rebuild installs now: same task_flow family, recorded
-// hybrid projection. Its row is the plain generic line, never a savings copy.
+// hybrid projection. Its row uses the generic line, savings included.
 const hybridMark = (id, generation, overrides) =>
   Object.assign(taskFlowMark(id, generation, overrides), { rebuildMode: "hybrid" });
 const summaryMark = (id, generation, summaryTokens) => ({
@@ -427,7 +427,7 @@ const probe = {
     renderTranscript();
     // The installed checkpoint's own estimate governs the ring and the panel
     // immediately, before the next provider measurement arrives.
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the applied line must name the hybrid projection");
     expectEstimate(72000);
     check(providerValues() && providerValues().getAttribute("data-provider-measured") === "true",
@@ -474,7 +474,7 @@ const probe = {
         + "/" + Math.round(undoRect.bottom) + " panel " + Math.round(popRect.bottom)
         + " content " + popover.scrollHeight + " box " + popover.clientHeight);
     }
-    return expectStaticMarker(null);
+    return expectStaticMarker(28);
   },
   async undoQueued() {
     await click(undoBtn());
@@ -550,7 +550,7 @@ const probe = {
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp3",
       "a failed undo must keep the rebuild in effect");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "a failed undo leaves the control available");
     return lastToast();
@@ -596,7 +596,7 @@ const probe = {
     renderTranscript();
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "the settled rebuild must be the one in effect");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "undo is available again");
     return useAppStore.getState().pendingContextRebuilds;
@@ -609,7 +609,7 @@ const probe = {
       willRetry: false, error: { code: "CONTEXT_COMPACTION_FAILED", message: "summary exploded" } });
     await settle();
     renderTranscript();
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(rebuildRows().length === 1 && rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp4",
       "a failed compaction must keep the rebuild line");
@@ -650,7 +650,7 @@ const probe = {
     check(JSON.stringify(afterChain) === JSON.stringify(beforeChain),
       "a failed rebuild must write no checkpoint: before " + JSON.stringify(beforeChain) +
       " after " + JSON.stringify(afterChain));
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(rebuildBtn().disabled === false, "a failed rebuild must leave the control available");
     return lastToast();
@@ -670,7 +670,7 @@ const probe = {
     check(rows[0].getAttribute("data-checkpoint-id") === "cpB", "the newest rebuild is the line");
     check(compactionRows().length === 1, "ordinary compaction history must still render exactly once");
     check(undoBtn().disabled === false, "the line is undoable");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     // One undo ends the line at the compaction baseline: the earlier rebuild is
     // not a level to walk back to, so it must never resurface.
@@ -711,7 +711,7 @@ const probe = {
     });
     renderTranscript();
     check(rebuildRows().length === 1, "a restored checkpoint must render its line");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "availability must be restored from the persisted chain");
     // Close and reopen the panel: the same mapping decides, so the control and
@@ -1212,7 +1212,7 @@ const probe = {
     check(rebuildRows().length === 1, "one rebuild line expected, saw " + rebuildRows().length);
     check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-h1", "the line must be the applied checkpoint");
     check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must name the hybrid projection");
-    const hybridLabel = expectStaticMarker(null);
+    const hybridLabel = expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "the hybrid rebuild is undoable");
     // The anchored entry point keeps its legacy signature: the middle
@@ -1238,7 +1238,7 @@ const probe = {
     check(rebuildRows().length === 1, "one line however many rebuilds, saw " + rebuildRows().length);
     check(rebuildRows()[0].getAttribute("data-checkpoint-id") === "cp-h2", "the line must be the newest rebuild");
     check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must stay hybrid");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "the newest hybrid rebuild is undoable");
     // One undo ends it, whatever installed it.
@@ -1260,7 +1260,7 @@ const probe = {
       chain: useAppStore.getState().sessionCompactions[sessionId].length, label: hybridLabel };
   },
   // A reopened panel reads a persisted hybrid checkpoint back as hybrid —
-  // plain generic line, estimate and undo intact — while a durable record
+  // generic line with its recorded reduction, estimate and undo intact — while a durable record
   // that recorded no mode still reads as the original task-flow rebuild.
   async persistedHybrid() {
     const record = {
@@ -1293,7 +1293,7 @@ const probe = {
     expectNoModeChoice();
     check(rebuildRows().length === 1, "a persisted hybrid checkpoint must render its line");
     check(rebuildRows()[0].getAttribute("data-rebuild-mode") === "hybrid", "the line must name the persisted hybrid projection");
-    expectStaticMarker(null);
+    expectStaticMarker(28);
     expectEstimate(72000);
     check(undoBtn().disabled === false, "a persisted hybrid rebuild stays undoable");
     flushSync(function () { document.querySelector(".context-inspector-trigger").click(); });

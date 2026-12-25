@@ -2567,9 +2567,11 @@ message its checkpoint covers.
   the message-flow projection in the same order; a missing recorded mode on
   legacy data reads as `task_flow`, and an older record whose boundary was
   only inferred keeps its conservative placement. A checkpoint installed by
-  the single direct action uses the plain rebuild label, with no mode
-  segment invented for it. The percentage is the same overall boundary
-  saving in every case. No projection counts are shown in the row; the
+  the single direct action (the hybrid projection) uses the generic rebuild
+  label — no mode segment is invented for it — including the recorded
+  reduction above when its estimate records one, and the plain generic
+  label only when no readable reduction was recorded. The percentage is
+  the same overall boundary saving in every case. No projection counts are shown in the row; the
   persisted projection statistics remain for diagnostics only.
 ### 8.4b Delegated-task handoff checkpoint
 
