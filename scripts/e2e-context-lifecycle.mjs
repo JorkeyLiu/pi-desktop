@@ -43,6 +43,15 @@
 //                     that is absent or names the anchor (never the
 //                     capture's last row — the host CONFLICT), and the
 //                     held turn's rows verbatim in the raw suffix.
+//   busy-divider      Unanchored rebuild QUEUED while TaskWait is gated
+//                     on a held delegate, both projections: the frozen
+//                     cut is the last safely-closed row, the TaskWait pair is
+//                     the untouched waiting batch behind it. Asserts the
+//                     durable logical anchor, the raw pair replayed
+//                     exactly once after the single notice, and the
+//                     VISIBLE divider after the Task result / before
+//                     every waiting fragment — live, after a genuine
+//                     renderer reload, and after quit + relaunch.
 //   busy-message-flow Unanchored `message_flow` rebuild QUEUED while a
 //                     live turn's next-batch request is held at the
 //                     provider gate: finished turns keep only their
@@ -66,6 +75,7 @@ import { runSummaryFailures } from "./e2e/context-lifecycle/summary-failures.mjs
 import { runAnchoredRebuild } from "./e2e/context-lifecycle/anchored-rebuild.mjs";
 import { runQueuedAnchored } from "./e2e/context-lifecycle/queued-anchored.mjs";
 import { runBusyMessageFlow } from "./e2e/context-lifecycle/busy-message-flow.mjs";
+import { runBusyDivider } from "./e2e/context-lifecycle/busy-divider.mjs";
 
 const SCENARIO = "E2E-CONTEXT-LIFECYCLE";
 const root = repositoryRoot();
@@ -81,6 +91,7 @@ const runners = {
   "anchored-rebuild": runAnchoredRebuild,
   "queued-anchored": runQueuedAnchored,
   "busy-message-flow": runBusyMessageFlow,
+  "busy-divider": runBusyDivider,
 };
 if (!(modeArg in runners)) {
   throw new Error(`unknown context-lifecycle mode ${JSON.stringify(modeArg)}; expected one of ${Object.keys(runners).join(", ")}`);

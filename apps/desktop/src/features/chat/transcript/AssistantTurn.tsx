@@ -17,6 +17,7 @@ import {
   sameContextRebuildStats,
 } from "../../../lib/context-rebuild";
 import {
+  compactionPlacementsEqual,
   reuseReadonlyMap,
   type AssistantTurnEntry,
   type TranscriptEntry,
@@ -106,6 +107,7 @@ export function compactionMarksEqual(
   return (
     previous.id === next.id &&
     previous.throughMessageId === next.throughMessageId &&
+    compactionPlacementsEqual(previous, next) &&
     previous.generation === next.generation &&
     previous.summaryTokens === next.summaryTokens &&
     previous.summarized === next.summarized &&

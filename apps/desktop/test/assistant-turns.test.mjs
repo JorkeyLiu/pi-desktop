@@ -525,6 +525,105 @@ test("coord placement wins over a visible anchor elsewhere", () => {
   assert.equal(entries[1].mark.id, "cp-coord");
 });
 
+test("logical tuple placement wins over the physical through position", () => {
+  // The physical filing boundary is row c; the logical (frozen) cut is row a.
+  // The divider belongs after a, where the projection actually stopped.
+  const row = (id, coord) =>
+    message(id, "user", id, {
+      canonicalCoord: coord,
+      canonicalPosition: { anchor: coord, local: 0 },
+    });
+  const { entries } = buildTranscriptEntries(
+    [row("a", 1), row("b", 5), row("c", 9), row("d", 13)],
+    [{
+      id: "cp-logical",
+      throughMessageId: "c",
+      generation: 1,
+      summaryTokens: 1,
+      summarized: true,
+      throughCoord: 9,
+      throughPosition: { anchor: 9, local: 0 },
+      logicalThroughMessageId: "a",
+      logicalThroughCoord: 1,
+      logicalThroughPosition: { anchor: 1, local: 0 },
+    }],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "compaction", "message", "message", "message"]);
+  assert.equal(entries[1].mark.id, "cp-logical");
+});
+
+test("logical scalar placement wins when no visible row carries a tuple", () => {
+  const { entries } = buildTranscriptEntries(
+    [
+      message("a", "user", "A", { canonicalCoord: 1 }),
+      message("b", "user", "B", { canonicalCoord: 5 }),
+      message("c", "user", "C", { canonicalCoord: 9 }),
+    ],
+    [{
+      id: "cp-logical-scalar",
+      throughMessageId: "c",
+      generation: 1,
+      summaryTokens: 1,
+      summarized: true,
+      throughCoord: 9,
+      logicalThroughMessageId: "a",
+      logicalThroughCoord: 5,
+    }],
+  );
+  // The logical coord 5 is row b's, so the divider sits after b.
+  assert.deepEqual(entries.map((e) => e.kind), ["message", "message", "compaction", "message"]);
+  assert.equal(entries[2].mark.id, "cp-logical-scalar");
+});
+
+test("logical tuple before every visible row on a paged read leads the projection", () => {
+  const row = (id, coord) =>
+    message(id, "user", id, {
+      canonicalCoord: coord,
+      canonicalPosition: { anchor: coord, local: 0 },
+    });
+  const { entries } = buildTranscriptEntries(
+    [row("b", 10), row("c", 11)],
+    [{
+      id: "cp-logical-offpage",
+      throughMessageId: "c",
+      generation: 1,
+      summaryTokens: 1,
+      summarized: true,
+      throughCoord: 11,
+      throughPosition: { anchor: 11, local: 0 },
+      logicalThroughMessageId: "gone",
+      logicalThroughCoord: 3,
+      logicalThroughPosition: { anchor: 3, local: 0 },
+    }],
+  );
+  assert.deepEqual(entries.map((e) => e.kind), ["compaction", "message", "message"]);
+  assert.equal(entries[0].mark.id, "cp-logical-offpage");
+});
+
+test("entry reuse notices a changed logical anchor", () => {
+  const rows = [
+    message("a", "user", "A", { canonicalCoord: 1 }),
+    message("b", "user", "B", { canonicalCoord: 5 }),
+  ];
+  const markFor = (logicalThroughMessageId) => ({
+    id: "cp-reuse",
+    throughMessageId: "b",
+    generation: 1,
+    summaryTokens: 1,
+    summarized: true,
+    throughCoord: 5,
+    logicalThroughMessageId,
+    logicalThroughCoord: 1,
+  });
+  const first = buildTranscriptEntries(rows, [markFor("a")]).entries;
+  const same = buildTranscriptEntries(rows, [markFor("a")]).entries;
+  assert.equal(reuseTranscriptEntries(first, same)[1], first[1]);
+  const moved = buildTranscriptEntries(rows, [markFor("a2")]).entries;
+  const shared = reuseTranscriptEntries(first, moved);
+  assert.notEqual(shared[1], first[1]);
+  assert.equal(shared[1].mark.logicalThroughMessageId, "a2");
+});
+
 test("coord mark with no defined visible coords falls through to legacy anchor", () => {
   const { entries } = buildTranscriptEntries(
     [

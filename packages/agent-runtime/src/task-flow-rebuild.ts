@@ -219,6 +219,12 @@ export type ContextCheckpointHost = {
   createCheckpoint: (input: {
     preparation: CompactionPreparation & { firstKeptEntryId?: string };
     throughMessageId: string;
+    /**
+     * The logical projection cut of a frozen busy rebuild, distinct from
+     * `throughMessageId` (the drain filing boundary). The host derives
+     * its coordinates; absent means the filing boundary is the anchor.
+     */
+    logicalThroughMessageId?: string;
     summary: string;
     details: unknown;
     /**
@@ -787,6 +793,9 @@ export class ContextCheckpointLifecycle {
     const checkpoint = this.host.createCheckpoint({
       preparation: prepared.preparation,
       throughMessageId: prepared.throughMessageId,
+      ...(prepared.logicalThroughMessageId
+        ? { logicalThroughMessageId: prepared.logicalThroughMessageId }
+        : {}),
       summary: prepared.summary,
       details: prepared.details,
       source: prepared.source,

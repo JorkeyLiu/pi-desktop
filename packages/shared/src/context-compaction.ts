@@ -163,6 +163,20 @@ export function checkpointFallback(
   return value === "retained_tail" ? value : undefined;
 }
 
+/** A structured canonical position off the wire, or `undefined` when malformed. */
+function validCanonicalPosition(value: unknown): { anchor: number; local: number } | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { anchor, local } = value as { anchor?: unknown; local?: unknown };
+  return typeof anchor === "number" &&
+    Number.isSafeInteger(anchor) &&
+    anchor > 0 &&
+    typeof local === "number" &&
+    Number.isSafeInteger(local) &&
+    local >= 0
+    ? { anchor, local }
+    : undefined;
+}
+
 export function contextCompactionMark(
   record: ContextCompactionRecord,
 ): ContextCompactionMark {
@@ -187,6 +201,25 @@ export function contextCompactionMark(
     ...(fallback ? { fallback } : {}),
     ...(typeof record.throughCoord === "number" && Number.isFinite(record.throughCoord)
       ? { throughCoord: record.throughCoord }
+      : {}),
+    ...(validCanonicalPosition(record.throughPosition)
+      ? { throughPosition: validCanonicalPosition(record.throughPosition) }
+      : {}),
+    // The logical anchor rides only when the record carries a distinct
+    // logical id; its coordinates are host-stamped projections of that id.
+    ...(typeof record.logicalThroughMessageId === "string" && record.logicalThroughMessageId
+      ? { logicalThroughMessageId: record.logicalThroughMessageId }
+      : {}),
+    ...(typeof record.logicalThroughMessageId === "string" &&
+    record.logicalThroughMessageId &&
+    typeof record.logicalThroughCoord === "number" &&
+    Number.isFinite(record.logicalThroughCoord)
+      ? { logicalThroughCoord: record.logicalThroughCoord }
+      : {}),
+    ...(typeof record.logicalThroughMessageId === "string" && record.logicalThroughMessageId
+      ? validCanonicalPosition(record.logicalThroughPosition)
+        ? { logicalThroughPosition: validCanonicalPosition(record.logicalThroughPosition) }
+        : {}
       : {}),
   };
 }

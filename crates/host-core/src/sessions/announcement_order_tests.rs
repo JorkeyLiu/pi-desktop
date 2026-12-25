@@ -589,6 +589,9 @@ fn legacy_prefix_precedes_overlapping_stamped_suffix_everywhere() {
         through_message_id: "legacy-6".into(),
         through_coord: None,
         through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
         tokens_before: 1,
         usage: None,
         retained_tail: None,
@@ -724,6 +727,9 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
             through_message_id: through.into(),
             through_coord: coord,
             through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
             tokens_before: 1,
             usage: None,
             retained_tail: None,
@@ -802,6 +808,14 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
     assert_eq!(served(&bounded, "cp-stamp3"), Some(9));
 
     let scoped = read(&db, &session.id, 4, None, true);
+    eprintln!(
+        "DEBUG scoped compactions={:?}",
+        scoped
+            .compactions
+            .iter()
+            .map(|c| c.id.clone())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(served(&scoped, "cp-sourced"), Some(9));
 
     let snapshot = super::compaction_source_snapshot(&db, &session.id)
@@ -1057,6 +1071,9 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
             anchor: 77,
             local: 77,
         }),
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
         tokens_before: 1,
         usage: None,
         retained_tail: None,
@@ -1111,6 +1128,385 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
         .find(|c| c.id == "cp-ghost")
         .unwrap();
     assert!(served.through_position.is_none());
+}
+
+#[test]
+fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
+    use crate::transcripts::{CanonicalPosition, CompactionRecord};
+
+    fn record(
+        id: &str,
+        through: &str,
+        logical: Option<&str>,
+        logical_coord: Option<i64>,
+        logical_position: Option<CanonicalPosition>,
+    ) -> CompactionRecord {
+        CompactionRecord {
+            id: id.into(),
+            summary: "summary".into(),
+            first_kept_message_id: None,
+            through_message_id: through.into(),
+            through_coord: Some(999),
+            through_position: Some(CanonicalPosition {
+                anchor: 77,
+                local: 77,
+            }),
+            logical_through_message_id: logical.map(str::to_string),
+            logical_through_coord: logical_coord,
+            logical_through_position: logical_position,
+            tokens_before: 1,
+            usage: None,
+            retained_tail: None,
+            source: None,
+            details: None,
+            provider_id: None,
+            model_id: None,
+            created_at: "2026-10-11T00:00:00.000Z".into(),
+        }
+    }
+    fn served_compaction<'a>(detail: &'a SessionDetail, id: &str) -> &'a CompactionRecord {
+        detail
+            .compactions
+            .iter()
+            .find(|record| record.id == id)
+            .unwrap_or_else(|| panic!("compaction {id} served"))
+    }
+
+    // Anchored causal tuple: physical filing row is the plain tail row,
+    // logical row is the anchored generation row before it.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    write(
+        &db,
+        &session,
+        &[
+            user("root", 1),
+            anchored("gen", "assistant", 9, 1),
+            user("tail", 10),
+        ],
+    );
+    let pos77 = Some(CanonicalPosition {
+        anchor: 77,
+        local: 77,
+    });
+    // Caller-supplied logical (and physical) coordinates are never trusted.
+    let stamped = super::append_compaction(
+        &db,
+        &session.id,
+        &record("cp-stamped", "tail", Some("gen"), Some(999), pos77),
+    )
+    .unwrap();
+    assert_eq!(stamped.through_coord, Some(10));
+    assert_eq!(
+        stamped.through_position,
+        Some(CanonicalPosition {
+            anchor: 10,
+            local: 0
+        })
+    );
+    assert_eq!(stamped.logical_through_coord, Some(9));
+    assert_eq!(
+        stamped.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 1,
+            local: 9
+        }),
+        "causal tuple of the logical row, not the physical anchor/local"
+    );
+    // A raw-filed bogus logical coordinate is overwritten on read by id.
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &record("cp-bogus", "tail", Some("gen"), Some(999), pos77),
+    )
+    .unwrap();
+    // Known logical anchor with a missing filed scalar: the read derives
+    // the scalar from the id (filed None never wins once the id is known).
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &record("cp-none-filed", "tail", Some("gen"), None, None),
+    )
+    .unwrap();
+    // Absent logical id with stale filed fields: both serve cleared.
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &record("cp-absent-logical", "tail", None, Some(999), pos77),
+    )
+    .unwrap();
+    // Unknown logical anchor: no fabricated position is served.
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &record(
+            "cp-ghost-logical",
+            "tail",
+            Some("ghost-row"),
+            Some(999),
+            pos77,
+        ),
+    )
+    .unwrap();
+    let detail = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    let bogus = served_compaction(&detail, "cp-bogus");
+    assert_eq!(bogus.logical_through_coord, Some(9));
+    assert_eq!(
+        bogus.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    let ghost = served_compaction(&detail, "cp-ghost-logical");
+    assert_eq!(
+        ghost.logical_through_coord, None,
+        "unknown logical anchor serves no scalar (never the stale filed value)"
+    );
+    assert_eq!(
+        ghost.logical_through_position, None,
+        "unknown logical anchor serves no position"
+    );
+    let none_filed = served_compaction(&detail, "cp-none-filed");
+    assert_eq!(
+        none_filed.logical_through_coord,
+        Some(9),
+        "known logical id rederives a missing filed scalar"
+    );
+    assert_eq!(
+        none_filed.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 1,
+            local: 9
+        })
+    );
+    let absent = served_compaction(&detail, "cp-absent-logical");
+    assert_eq!(
+        absent.logical_through_coord, None,
+        "absent logical id clears a stale filed scalar"
+    );
+    assert_eq!(
+        absent.logical_through_position, None,
+        "absent logical id clears a stale filed position"
+    );
+    // The bounded tail read derives the same way (layout fast path).
+    let bounded = get_session_with_options(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        served_compaction(&bounded, "cp-ghost-logical").logical_through_coord,
+        None,
+        "bounded: unknown logical anchor serves no scalar"
+    );
+    assert_eq!(
+        served_compaction(&bounded, "cp-none-filed").logical_through_coord,
+        Some(9),
+        "bounded: known logical id rederives a missing filed scalar"
+    );
+    let bounded_absent = served_compaction(&bounded, "cp-absent-logical");
+    assert_eq!(bounded_absent.logical_through_coord, None);
+    assert_eq!(bounded_absent.logical_through_position, None);
+    assert_eq!(
+        ghost.through_position,
+        Some(CanonicalPosition {
+            anchor: 10,
+            local: 0
+        })
+    );
+
+    // Overlapping legacy/stamped rows: the logical scalar reprojects into
+    // effective currency on overlap, exactly like the physical scalar.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut rows: Vec<UiMessage> = (1..=6)
+        .map(|n| {
+            let mut row = user(&format!("legacy-{n}"), 1);
+            row.announce_order = None;
+            row
+        })
+        .collect();
+    rows.push(message("prompt", "user", Some(1), json!({})));
+    rows.push(message("reply", "assistant", Some(2), json!({})));
+    rows.push(message("stamp-3", "assistant", Some(3), json!({})));
+    write(&db, &session, &rows);
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &record("cp-overlap", "stamp-3", Some("prompt"), Some(1), pos77),
+    )
+    .unwrap();
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    let served = served_compaction(&full, "cp-overlap");
+    assert_eq!(served.through_coord, Some(9));
+    assert_eq!(served.logical_through_coord, Some(7));
+    assert_eq!(
+        served.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 7,
+            local: 0
+        })
+    );
+    let bounded = get_session_with_options(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        served_compaction(&bounded, "cp-overlap").logical_through_coord,
+        Some(7),
+        "bounded read projects the logical coordinate"
+    );
+    // Scoped canonical pages re-place source-bearing records by boundary
+    // (the busy-rebuild shape), so file the scoped variant with a source
+    // proof on its physical boundary and read its logical projection.
+    let stored = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+    let mut scoped_record = record(
+        "cp-overlap-scoped",
+        "stamp-3",
+        Some("prompt"),
+        Some(1),
+        pos77,
+    );
+    scoped_record.source = Some(transcripts::CompactionSource {
+        through_message_id: "stamp-3".into(),
+        prefix_digest: transcripts::prefix_digest_of(&stored).unwrap(),
+        base_checkpoint_id: Some("cp-overlap".into()),
+    });
+    transcripts::append_compaction(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &scoped_record,
+    )
+    .unwrap();
+    let scoped = read(&db, &session.id, 4, None, true);
+    assert_eq!(
+        served_compaction(&scoped, "cp-overlap-scoped").logical_through_coord,
+        Some(7),
+        "scoped read projects the logical coordinate"
+    );
+    let snapshot = super::compaction_source_snapshot(&db, &session.id)
+        .unwrap()
+        .unwrap();
+    let snap = snapshot
+        .compactions
+        .iter()
+        .find(|record| record.id == "cp-overlap")
+        .unwrap();
+    assert_eq!(
+        snap.logical_through_coord,
+        Some(7),
+        "snapshot projects it too"
+    );
+    assert_eq!(
+        snap.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 7,
+            local: 0
+        })
+    );
+}
+
+#[test]
+fn bounded_page_places_source_divider_by_its_logical_row() {
+    use crate::transcripts::{CanonicalPosition, CompactionRecord};
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let rows: Vec<UiMessage> = (1..=6).map(|n| user(&format!("r{n}"), n)).collect();
+    write(&db, &session, &rows);
+    let stored = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+    // Physical filing boundary r5 (source proof rides there, unchanged);
+    // logical cut r3 is where the divider belongs.
+    let mut filed = CompactionRecord {
+        id: "cp-logical".into(),
+        summary: "summary".into(),
+        first_kept_message_id: None,
+        through_message_id: "r5".into(),
+        through_coord: Some(999),
+        through_position: Some(CanonicalPosition {
+            anchor: 77,
+            local: 77,
+        }),
+        logical_through_message_id: Some("r3".into()),
+        logical_through_coord: Some(999),
+        logical_through_position: Some(CanonicalPosition {
+            anchor: 77,
+            local: 77,
+        }),
+        tokens_before: 1,
+        usage: None,
+        retained_tail: None,
+        source: Some(transcripts::CompactionSource {
+            through_message_id: "r5".into(),
+            prefix_digest: transcripts::prefix_digest(&stored, "r5").unwrap().unwrap(),
+            base_checkpoint_id: None,
+        }),
+        details: None,
+        provider_id: None,
+        model_id: None,
+        created_at: "2026-10-11T00:00:00.000Z".into(),
+    };
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &filed)
+        .unwrap();
+    let _ = &mut filed;
+
+    // Page holding the logical row but not the physical filing row: the
+    // divider is inside it, with host-projected logical coordinates.
+    let page = read(&db, &session.id, 2, Some(4), true);
+    assert_eq!(ids(&page), vec!["r3", "r4"]);
+    let served = page
+        .compactions
+        .iter()
+        .find(|record| record.id == "cp-logical")
+        .expect("divider belongs to the page holding its logical row");
+    assert_eq!(served.logical_through_coord, Some(3));
+    assert_eq!(
+        served.logical_through_position,
+        Some(CanonicalPosition {
+            anchor: 3,
+            local: 0
+        })
+    );
+    // The next page starts after the logical row: divider is in force there.
+    let tail = read(&db, &session.id, 2, None, true);
+    assert_eq!(ids(&tail), vec!["r5", "r6"]);
+    assert!(
+        tail.compactions
+            .iter()
+            .any(|record| record.id == "cp-logical"),
+        "divider in force on the page after its logical row"
+    );
+    // An older page ending before the logical row gains no divider.
+    let older = read(&db, &session.id, 2, Some(2), true);
+    assert_eq!(ids(&older), vec!["r1", "r2"]);
+    assert!(
+        older
+            .compactions
+            .iter()
+            .all(|record| record.id != "cp-logical"),
+        "no divider before its logical row"
+    );
 }
 
 #[test]

@@ -2226,11 +2226,20 @@ export class DesktopAgentRuntime {
     // The prepared plan decides the source proof and the generation base:
     // the source is stamped only at the capture's own boundary, while the
     // base continues the generation even for a source-less anchored record.
-    createCheckpoint: ({ preparation, throughMessageId, summary, details, source, base }) =>
+    createCheckpoint: ({
+      preparation,
+      throughMessageId,
+      logicalThroughMessageId,
+      summary,
+      details,
+      source,
+      base,
+    }) =>
       this.createCheckpoint(
         preparation as ShapedPreparation,
         {
           throughMessageId,
+          ...(logicalThroughMessageId ? { logicalThroughMessageId } : {}),
           ...(source ? { source } : {}),
           ...(base ? { base } : {}),
         },
@@ -7972,6 +7981,7 @@ export class DesktopAgentRuntime {
     preparation: ShapedPreparation,
     boundary: {
       throughMessageId: string;
+      logicalThroughMessageId?: string;
       source?: CompactionSource;
       base?: ContextCompactionRecord;
     },
@@ -7984,6 +7994,9 @@ export class DesktopAgentRuntime {
       summary,
       firstKeptMessageId: preparation.firstKeptEntryId,
       throughMessageId: boundary.throughMessageId,
+      ...(boundary.logicalThroughMessageId
+        ? { logicalThroughMessageId: boundary.logicalThroughMessageId }
+        : {}),
       ...(boundary.source ? { source: boundary.source } : {}),
       tokensBefore: preparation.tokensBefore,
       ...(usage ? { usage } : {}),

@@ -1019,7 +1019,14 @@ transcript row sits after, `throughCoord` (host-stamped effective canonical
 coordinate of that anchor row — the same normalized coordinate the host serves
 on the row itself, so a legacy-prefix rebuild places after the last legacy row
 rather than inside the stamped suffix — absent on legacy records/old-host
-returns, in which case anchor placement applies), `generation` (how many checkpoints this session has
+returns, in which case anchor placement applies), and, only on a busy
+rebuild whose frozen projection cut stops short of the physical filing
+row, `logicalThroughMessageId` with `logicalThroughCoord` /
+`logicalThroughPosition` (the host-derived coordinates of that logical
+row; the divider sits after it, while `throughMessageId` and its
+coordinates keep naming the durable filing boundary), `throughPosition`
+(the structured tuple of the filing row, projected by id at read;
+absent when that row is unknown), `generation` (how many checkpoints this session has
 installed), `summaryTokens` (the summary's estimated context cost), `summarized`
 (`false` when the window rolled over without asking the model for a summary),
 `fallback` (`"retained_tail"` when summary generation failed and the checkpoint

@@ -1,4 +1,5 @@
 import type {
+  CanonicalPosition,
   ContextCompactionMark,
   HostedSearchRound,
   MessageUsage,
@@ -505,6 +506,71 @@ export function stampTranscriptActivityEnds(entries: readonly TranscriptEntry[])
   }
 }
 
+/**
+ * The single placement anchor one compaction mark resolves to.
+ *
+ * A busy rebuild files physically at the drain capture's tail
+ * (`throughMessageId` and its coordinates) but projects only through the
+ * frozen click-time cut, so when the record carries a distinct logical
+ * id the logical tuple, then the logical scalar, then the logical id are
+ * the placement anchor — never a mix with the physical coordinates.
+ * Absent logical fields select the physical anchor exactly as before.
+ */
+export type CompactionPlacement = {
+  anchorId: string;
+  coord?: number;
+  position?: CanonicalPosition;
+};
+
+function validPlacementPosition(value: CanonicalPosition | undefined): CanonicalPosition | undefined {
+  return value &&
+    Number.isSafeInteger(value.anchor) &&
+    value.anchor > 0 &&
+    Number.isSafeInteger(value.local) &&
+    value.local >= 0
+    ? { anchor: value.anchor, local: value.local }
+    : undefined;
+}
+
+export function compactionPlacement(mark: ContextCompactionMark): CompactionPlacement {
+  const logicalId = mark.logicalThroughMessageId;
+  if (typeof logicalId === "string" && logicalId) {
+    return {
+      anchorId: logicalId,
+      ...(typeof mark.logicalThroughCoord === "number" && Number.isFinite(mark.logicalThroughCoord)
+        ? { coord: mark.logicalThroughCoord }
+        : {}),
+      ...(validPlacementPosition(mark.logicalThroughPosition)
+        ? { position: validPlacementPosition(mark.logicalThroughPosition) }
+        : {}),
+    };
+  }
+  return {
+    anchorId: mark.throughMessageId,
+    ...(typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)
+      ? { coord: mark.throughCoord }
+      : {}),
+    ...(validPlacementPosition(mark.throughPosition)
+      ? { position: validPlacementPosition(mark.throughPosition) }
+      : {}),
+  };
+}
+
+/** Whether two marks resolve to the same placement anchor. */
+export function compactionPlacementsEqual(
+  previous: ContextCompactionMark,
+  next: ContextCompactionMark,
+): boolean {
+  const a = compactionPlacement(previous);
+  const b = compactionPlacement(next);
+  return (
+    a.anchorId === b.anchorId &&
+    a.coord === b.coord &&
+    a.position?.anchor === b.position?.anchor &&
+    a.position?.local === b.position?.local
+  );
+}
+
 /** The coordinate a row carries for compaction placement: its host canonical rank, else its announcement order. */
 export function effectiveTranscriptCoord(message: UiMessage): number | undefined {
   if (typeof message.canonicalCoord === "number" && Number.isFinite(message.canonicalCoord)) return message.canonicalCoord;
@@ -537,22 +603,24 @@ export function buildTranscriptEntries(
   // before anchoring. An anchor that is loaded but hidden has no row to
   // follow, so its mark falls back to the nearest preceding visible row —
   // or leads the projection when no visible row precedes it; an anchor that
-  // is not loaded at all still drops from this projection — unless it carries
-  // throughCoord, which places it by coordinate (leading when it precedes
-  // every visible row).
+  // is not loaded at all still drops from this projection — unless its
+  // placement anchor carries host coordinates, which place it (leading
+  // when it precedes every visible row).
   const effectiveCoord = effectiveTranscriptCoord;
   for (const mark of projectableCompactionMarks(compactions)) {
     // Coord placement (host-stamped): place after last visible row with
-    // coord <= throughCoord; lead when all defined visible coords exceed it.
+    // coord <= the placement coord; lead when all defined visible coords exceed it.
     // Rows with undefined coord do not participate; if no visible row has a
     // defined coord, fall through to the exact legacy anchor logic below.
-    // Tuple placement (current hosts): `throughPosition` is the host's
-    // authoritative projection of the through row's causal tuple, read
-    // at projection time from `throughMessageId`. Place after the last
-    // visible row whose tuple compares <= it; rows without a position do
-    // not participate, and when no visible row has one we fall through
-    // to the legacy scalar/anchor logic below.
-    const throughPosition = mark.throughPosition;
+    // Tuple placement (current hosts): the placement position is the
+    // host's authoritative projection of the anchor row's causal tuple,
+    // read at projection time from the placement anchor id (the logical
+    // cut for a busy rebuild, else `throughMessageId`). Place after the
+    // last visible row whose tuple compares <= it; rows without a
+    // position do not participate, and when no visible row has one we
+    // fall through to the legacy scalar/anchor logic below.
+    const placement = compactionPlacement(mark);
+    const throughPosition = placement.position;
     if (
       throughPosition &&
       Number.isSafeInteger(throughPosition.anchor) &&
@@ -579,14 +647,14 @@ export function buildTranscriptEntries(
         continue;
       }
     }
-    if (typeof mark.throughCoord === "number" && Number.isFinite(mark.throughCoord)) {
+    if (placement.coord !== undefined) {
       let sawDefined = false;
       let predecessorId: string | undefined;
       for (const candidate of visible) {
         const coord = effectiveCoord(candidate);
         if (coord === undefined) continue;
         sawDefined = true;
-        if (coord <= mark.throughCoord) predecessorId = candidate.id;
+        if (coord <= placement.coord) predecessorId = candidate.id;
       }
       if (sawDefined) {
         if (predecessorId) addAnchored(predecessorId, mark);
@@ -594,11 +662,11 @@ export function buildTranscriptEntries(
         continue;
       }
     }
-    if (visibleIds.has(mark.throughMessageId)) {
-      addAnchored(mark.throughMessageId, mark);
+    if (visibleIds.has(placement.anchorId)) {
+      addAnchored(placement.anchorId, mark);
       continue;
     }
-    const anchorIndex = positionById.get(mark.throughMessageId);
+    const anchorIndex = positionById.get(placement.anchorId);
     if (anchorIndex === undefined) continue;
     let predecessorId: string | undefined;
     for (let index = anchorIndex - 1; index >= 0; index -= 1) {
@@ -745,7 +813,7 @@ function reuseTranscriptEntry(
   if (previous.kind === "compaction" && next.kind === "compaction") {
     return previous.mark === next.mark ||
       (previous.mark.id === next.mark.id &&
-        previous.mark.throughMessageId === next.mark.throughMessageId &&
+        compactionPlacementsEqual(previous.mark, next.mark) &&
         previous.mark.generation === next.mark.generation &&
         previous.mark.summaryTokens === next.mark.summaryTokens &&
         previous.mark.summarized === next.mark.summarized &&

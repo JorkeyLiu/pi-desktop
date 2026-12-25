@@ -399,6 +399,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(await runtime.rebuildContext()).toBe(true);
 
     const checkpoint = appendedCheckpoints(host)[0]!;
+    // An idle rebuild files at its projection boundary: no distinct
+    // logical anchor is stamped.
+    expect(checkpoint).not.toHaveProperty("logicalThroughMessageId");
     const messages = (runtime as any).liveSessionContext()
       .messages as AgentMessage[];
     expect(noticeIndexes(messages)).toHaveLength(1);
@@ -2343,6 +2346,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
         checkpoint?.details as { taskFlow?: { sourceMessages?: number } } | undefined
       )?.taskFlow;
       expect(checkpoint?.throughMessageId).toBe("steer-1");
+      expect(checkpoint?.logicalThroughMessageId).toBe(assistantEntries[1]!.id);
       expect(taskFlowStats?.sourceMessages).toBe(entriesBeforeRequest.length);
       // The projection was normalized with the binding the request is sent to,
       // not the model the steer switched away from.
@@ -2375,6 +2379,8 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(checkpoints).toHaveLength(1);
     const checkpoint = checkpoints[0]!;
     expect(checkpoint.throughMessageId).toBe("anchor-t2");
+    // An explicit anchor is its own logical boundary: no separate stamp.
+    expect(checkpoint).not.toHaveProperty("logicalThroughMessageId");
     expect(contextUsageOf(checkpoint).afterTokens).toBeGreaterThan(0);
     expect(contextUsageOf(checkpoint).beforeTokens).toBeGreaterThan(0);
 

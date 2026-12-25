@@ -389,6 +389,9 @@ describe("busy rebuild boundaries (frozen at click)", () => {
       )!.id;
       expect(checkpoint.throughMessageId).toBe(waitRowId);
       expect(checkpoint.throughMessageId).not.toBe(safeRowId);
+      // The divider's logical anchor is the frozen click-time cut, while
+      // the durable filing boundary above stays the drain capture tail.
+      expect(checkpoint.logicalThroughMessageId).toBe(safeRowId);
       const { prefix, suffix } = splitAtNotice(checkpoint.retainedTail as AgentMessage[]);
       const prefixJson = JSON.stringify(prefix);
       expect(prefixJson).not.toContain(FULL_REPORT);
@@ -657,6 +660,7 @@ describe("busy rebuild boundaries (frozen at click)", () => {
       )!.id;
       expect([ "steer-row-mf", mfWaitRowId ]).toContain(checkpoint.throughMessageId);
       expect(checkpoint.throughMessageId).not.toBe(safeRowId);
+      expect(checkpoint.logicalThroughMessageId).toBe(safeRowId);
       expect(mfRows.findIndex((r) => r.id === checkpoint.throughMessageId))
         .toBeGreaterThan(mfRows.findIndex((r) => r.id === safeRowId));
       const { prefix, suffix } = splitAtNotice(checkpoint.retainedTail as AgentMessage[]);

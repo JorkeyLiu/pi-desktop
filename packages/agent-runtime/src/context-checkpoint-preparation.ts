@@ -181,6 +181,13 @@ export type PreparedCheckpoint = {
   strategy: ContextCompactionStrategy;
   preparation: CompactionPreparation & { firstKeptEntryId?: string };
   throughMessageId: string;
+  /**
+   * The logical projection cut of a frozen busy rebuild, when it stops
+   * short of the physical filing boundary above: the row the divider
+   * belongs after. Absent for idle, anchored, and undo plans, whose
+   * filing boundary already is the logical boundary.
+   */
+  logicalThroughMessageId?: string;
   summary: string;
   details: unknown;
   source?: CompactionSource;
@@ -460,6 +467,14 @@ export function prepareRebuild(
   const throughId = frozenBoundary
     ? frozenFilingBoundary(view)
     : anchoredThroughId ?? view.throughMessageId;
+  // The divider's logical anchor: only a frozen cut that stops short of
+  // the filing boundary is distinct enough to stamp. When the drain
+  // capture closes exactly on the frozen cut, the physical boundary
+  // already names the logical row and no separate anchor is carried.
+  const logicalThroughMessageId =
+    frozenBoundary && frozenThroughId && frozenThroughId !== throughId
+      ? frozenThroughId
+      : undefined;
   if (!throughId) {
     return fail("no-boundary", "Context rebuild has no durable transcript boundary");
   }
@@ -600,6 +615,7 @@ export function prepareRebuild(
         throughId,
       ),
       throughMessageId: throughId,
+      ...(logicalThroughMessageId ? { logicalThroughMessageId } : {}),
       summary: summaryMarkerFor(mode),
       details: {
         strategy: "task_flow",

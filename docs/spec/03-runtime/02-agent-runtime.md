@@ -831,6 +831,17 @@ to that queued non-anchored case: an idle rebuild still projects through the
 tail at request time, an explicit anchor still ends inclusively at its
 message, and undo keeps its existing restore target and drain. No new
 projection mode, checkpoint strategy, or request field is introduced.
+The transcript divider follows the *logical* boundary, not the filing
+one: when the frozen cut stops short of the drain capture tail, the
+checkpoint record carries it as the additive optional
+`logicalThroughMessageId` (with host-derived `logicalThroughCoord` /
+`logicalThroughPosition` projected from that id), and the renderer
+places the divider after that row — live, after reload, and after a
+restart alike. The durable `throughMessageId`, its coordinates, and the
+`source` proof stay the physical filing boundary, unchanged; absent
+logical fields (idle, anchored, undo, legacy records, old hosts) place
+by the physical boundary exactly as before, and no raw row is rewritten
+to move the row.
 
 **Events.** A rebuild or undo reports through the compaction pair and adds no
 event type of its own. `compaction_start` with `reason: "manual"` and

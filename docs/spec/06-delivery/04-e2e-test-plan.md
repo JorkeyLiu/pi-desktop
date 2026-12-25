@@ -13962,6 +13962,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
 | C / E / F / Quality — Anchored per-message context rebuild | E2E-REBUILD-anchored-user-path |
 | C / E / F / Quality — Queued non-anchored rebuild freezes its safe prefix at acceptance | E2E-REBUILD-queued-nonanchored-freeze-user-path |
+| C / E / F / Quality — Busy (queued) rebuild divider follows the logical frozen cut, live / reload / restart | E2E-REBUILD-busy-divider-user-path |
 | C / E / Quality — Handoff summary request sees full tool text and direct-task context | E2E-HANDOFF-summary-request-input |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
 
@@ -22801,16 +22802,84 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   (whether that receipt rides beside a live call is deliberately not
   asserted); the in-flight and later batch results each reach their next
   request verbatim exactly once, with no duplicate after install; the raw
-  transcript is unchanged; the same split replays after relaunch. This
+  transcript is unchanged; the rebuild divider renders immediately after
+  the frozen click-time cut — not after the drain capture tail the
+  checkpoint files at — in the live view, after reload, and after
+  relaunch, while the durable record's `throughMessageId`/`source` still
+  name the filing boundary and its `logicalThroughMessageId` names the
+  cut; the same split replays after relaunch. This
   script does **not** assert a `task_flow` freeze variant, a `TaskWait`
   report produced by the in-flight batch, or the idle/anchored/undo
   controls (existing scenarios); the `message_flow` UI-turn cut it pins is
   ended turns folded as message flow plus the click-current turn's closed
   slice kept as task-flow receipts.
-- **Status:** Specified 2026-12-24 (D683, ADR 0344 amendment). Runner named
-  above; **NOT RUN** in the docs pass that specified it — no pass is
-  claimed. A run must record source/base/result/environment per §16.1
-  before this scenario is marked run.
+- **Status:** Specified 2026-12-24 (D683, ADR 0344 amendment); **PASS** on
+  the final host build (`final-busy-message-flow.log`: status PASS, head
+  `38c4f3d6…`). Source/base/environment are recorded once in the
+  `E2E-REBUILD-busy-divider-user-path` run record below, which ran the
+  same tree; the rendered divider placement itself is asserted there,
+  not by this runner.
+
+### E2E-REBUILD-busy-divider-user-path
+
+- **Preconditions:** Same built Desktop/Host/sidecar and isolated local SSE
+  fixture as `E2E-REBUILD-task-flow-user-path`. Each projection drives a
+  live turn whose delegate `Task` is gated, then a `TaskWait` on it is
+  held; the unanchored rebuild is queued while the wait is still gated.
+- **Runner:** `node scripts/e2e-context-lifecycle.mjs busy-divider`
+  (`scripts/e2e/context-lifecycle/busy-divider.mjs`, registered mode).
+  The script was untracked at run time, so it is outside the worktree
+  diff hash below and is recorded separately: sha256
+  `81d594f10bfe49caeb6b9a2e993a070723cd01421a191b1f76cb6c778150af52`.
+- **Steps (script boundary):** 1) Queue the rebuild while `TaskWait` is
+  gated (accepted, unstarted), release the gate, let it install.
+  2) Read the durable checkpoint and the next provider request.
+  3) Genuine `location.reload()`, read the rendered divider.
+  4) Quit and relaunch, send one more prompt, re-read request and divider.
+  5) Repeat 1–4 under the other projection in a fresh session.
+- **Expected (script boundary):** Both projections: the divider renders
+  immediately after the logical row (`markIndex 6`, `logicalIndex 5` —
+  the wait-prompt steering row, the last safe row before the `TaskWait`
+  batch) and before every waiting fragment (`waitIndexes [7]`, the
+  `bd-tf-wait-call` / `bd-mf-wait-call` “Task wait” row), live, after
+  reload, and after relaunch. The durable record files physically
+  through the `TaskWait` result (`throughCoord 9`) with the logical cut
+  alongside (`logicalThroughCoord 7`, tuple `{7, 0}`). The captured
+  `TaskWait` pair replays exactly once behind the single boundary
+  notice (call/result at replay indices 0/1) in the installed request
+  and again after relaunch; no duplicate tool pair anywhere.
+- **Fixture limitations:** the delegate report text is asserted on the
+  provider wire; in the DOM the `TaskWait` row is identified by its
+  call id and “Task wait” label, not by full report text. The logical
+  row is the wait-prompt steering row — durable tool rows file at batch
+  end, so the frozen safe row sits before the wait call, not at the
+  `Task` start row.
+- **Run record (§16.1):** Tested source: HEAD
+  `38c4f3d6d77ba9b643abb52a7c4d611cce641e55` plus the uncommitted change
+  (worktree diff sha256
+  `ffb7b9247f8ef8c1a24287c91966743b1ff86207f38cd8cfaf94ae5c2757afe9`).
+  Assigned validation base: integration `38c4f3d6…`; the harness RESULT
+  `base` field instead reports its default provenance `origin/main`
+  `e98d83a05f7ed048a1d54611e169dca450b59579` — recorded as reported, not
+  as the change base. Suites: `busy-divider` **PASS** (both
+  projections, `busy-divider-run10.log`); `busy-message-flow` **PASS**;
+  legacy rebuild mark **PASS** both modes across open/live/switch/
+  relaunch; causal order **PASS** including restart. Environment:
+  `main` js sha256 `c26222e44a079514175d599b8226d445a65c5bddaddc344839dd461bd5ca2e49`,
+  renderer index sha256
+  `22052869814760e6b027637d3ad0ac9e9b4ab9e57410c15d6e6805eaf158bfe3`,
+  host-core binary sha256
+  `8fad5d47c4e08d737af5a37267b21ec43405b0ce1906fad99b2b582decaa376a`,
+  node v24.12.0, darwin-arm64, isolated temp HOME/data/profile/project,
+  loopback scripted model only. Artifacts:
+  `/var/folders/9v/733tfwtj2jvgwygmtrbwj9gm0000gn/T/pi-ctx-busy-divider-e2e-Ciqr2D`;
+  logs `busy-divider-run10.log`, `final-busy-message-flow.log`,
+  `final-legacy-mark.log`, `final-causal-order.log` in the session
+  scratch directory. Executable source was unchanged after this PASS;
+  only comments, script headers, and docs moved afterward.
+- **Acceptance:** C / E / F / Quality. **Specs linked:**
+  `03-runtime/02-agent-runtime.md` §5.1a, `03-runtime/01-ipc-protocol.md`
+  (compaction mark), `03-runtime/04-data-storage.md` §2.1.
 
 ### E2E-REBUILD-task-flow-user-path
 

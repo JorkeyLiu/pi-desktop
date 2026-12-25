@@ -802,6 +802,8 @@ describe("prepareRebuild frozen suffix from the capture window", () => {
     // Filed at the capture boundary, source-less here only because this
     // view carries no capture to stamp from.
     expect(prepared.throughMessageId).toBe("a3");
+    // The frozen cut (u2) is the logical anchor; a3 stays the filing row.
+    expect(prepared.logicalThroughMessageId).toBe("u2");
     const tail = JSON.stringify(prepared.preparation.retainedTail);
     expect(tail.split("STREAMED-VISIBLE-TEXT").length - 1).toBe(1);
     expect(tail.indexOf("[runtime context notice]")).toBeLessThan(
