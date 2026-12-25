@@ -274,10 +274,10 @@ fn layout_recovery_rebuilds_once_and_recomputes_the_window() {
     // Point into the second byte of a Chinese character so read_line sees
     // invalid UTF-8 at a cached boundary and activates the common retry.
     stale.message_offsets[250] += (text_start + 1) as u64;
-    layout_cache()
-        .lock()
-        .unwrap()
-        .insert(layout_key(dir.path(), "layout-regression"), Arc::new(stale));
+    seed_cached_layout(
+        &layout_key(dir.path(), "layout-regression"),
+        Arc::new(stale),
+    );
 
     let (total, actual) = with_layout_recovery(dir.path(), "layout-regression", |layout| {
         let total = layout.message_count();
@@ -977,5 +977,355 @@ fn refresh_shared_append_without_old_reader_reuses_the_allocation() {
         refreshed.message_offsets.as_ptr(),
         offsets_ptr,
         "a uniquely owned snapshot must be extended in place, not deep-cloned"
+    );
+}
+#[test]
+fn delayed_layout_publication_cannot_regress_newer_cache_snapshot() {
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let _first = session_layout(dir.path(), "layout-regression").unwrap();
+    let key = layout_key(dir.path(), "layout-regression");
+    let first_expectation = cached_expectation(&key);
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    let middle = session_layout(dir.path(), "layout-regression").unwrap();
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m3", "three"),
+    )
+    .unwrap();
+    let newest = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(newest.message_count(), 3);
+
+    // Deterministically replay the interleaving in which a reader that
+    // refreshed from `_first` (producing `middle`) is delayed until after a
+    // fresher reader has already published `newest`. Its delayed publish
+    // must not regress the cache entry other readers hot-hit.
+    publish_layout(&key, first_expectation, &middle);
+    let cached = layout_cache()
+        .lock()
+        .unwrap()
+        .slots
+        .get(&key)
+        .and_then(|slot| slot.layout.clone())
+        .expect("cache entry present");
+    assert!(
+        Arc::ptr_eq(&cached, &newest),
+        "a delayed publisher must not overwrite a newer published snapshot"
+    );
+    let hot = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(
+        Arc::ptr_eq(&hot, &newest),
+        "the next read must hot-hit the newest snapshot, not rescan a regressed one"
+    );
+    assert_eq!(hot.message_count(), 3);
+
+    // A legitimate publisher based on the current entry still advances it.
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m4", "four"),
+    )
+    .unwrap();
+    let advanced = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(advanced.message_count(), 4);
+    assert!(!Arc::ptr_eq(&advanced, &newest));
+}
+
+#[test]
+fn stale_refresh_cannot_refill_invalidated_slot_and_recovery_publishes() {
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let _first = session_layout(dir.path(), "layout-regression").unwrap();
+    let key = layout_key(dir.path(), "layout-regression");
+    let first_expectation = cached_expectation(&key);
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    // A snapshot a pre-invalidate reader refreshed from `_first`. Its
+    // content is valid for the pre-invalidate file, but it must not
+    // become the cached snapshot once invalidate has vacated the slot.
+    let stale = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(stale.message_count(), 2);
+
+    invalidate(dir.path(), "layout-regression");
+    publish_layout(&key, first_expectation, &stale);
+    {
+        let state = layout_cache().lock().unwrap();
+        assert!(
+            !state.slots.contains_key(&key),
+            "a stale pre-invalidate publisher must not refill the vacated slot"
+        );
+    }
+
+    // Recovery after its own invalidate publishes into the still-vacant
+    // slot: the stale refill above must not block it (which would leave
+    // every later read rescanning instead of hot-hitting).
+    let rebuilt = Arc::new(scan_current_file(dir.path(), "layout-regression").unwrap());
+    cache_rebuilt_layout(dir.path(), "layout-regression", &rebuilt);
+    let hot = session_layout(dir.path(), "layout-regression").unwrap();
+    assert!(
+        Arc::ptr_eq(&hot, &rebuilt),
+        "recovery's rebuilt snapshot must be the cached hot snapshot"
+    );
+    assert_eq!(hot.message_count(), 2);
+}
+
+#[test]
+fn concurrent_readers_see_valid_prefixes_while_appending() {
+    const ROUNDS: usize = 8;
+    const READERS: usize = 4;
+    let dir = tempdir().unwrap();
+    let dir_path = dir.path().to_path_buf();
+    let seed = vec![message("m0", "zero")];
+    let appended: Vec<MessageRecord> = (1..=ROUNDS)
+        .map(|index| message(&format!("m{index}"), &format!("appended {index}")))
+        .collect();
+    let mut expected_all = seed.clone();
+    expected_all.extend(appended.iter().cloned());
+    write_transcript(&dir_path, "layout-regression", CREATED_AT, &seed).unwrap();
+    // Populate the process cache before the concurrent phase.
+    assert_eq!(
+        session_layout(&dir_path, "layout-regression")
+            .unwrap()
+            .message_count(),
+        1
+    );
+
+    // Per-reader channels instead of barriers: if a reader panics, its
+    // channels disconnect and the writer's recv fails instead of hanging.
+    let mut start_txs = Vec::new();
+    let mut done_rxs = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..READERS {
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        start_txs.push(start_tx);
+        done_rxs.push(done_rx);
+        let expected_all = expected_all.clone();
+        let reader_dir = dir_path.clone();
+        handles.push(std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                if start_rx.recv().is_err() {
+                    return;
+                }
+                // The writer appends this round's message concurrently
+                // with these reads, so the count may be the pre-append
+                // total or include the new row -- never anything else.
+                for _ in 0..2 {
+                    let layout = session_layout(&reader_dir, "layout-regression").unwrap();
+                    let count = layout.message_count();
+                    assert!(
+                        (round + 1..=round + 2).contains(&count),
+                        "round {round}: layout count {count} outside the append window"
+                    );
+                    assert!(
+                        layout
+                            .message_offsets
+                            .windows(2)
+                            .all(|pair| pair[0] < pair[1]),
+                        "round {round}: message offsets must be strictly increasing"
+                    );
+                    let read = read_transcript_window_with_layout(
+                        &reader_dir,
+                        "layout-regression",
+                        &layout,
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                    assert_messages(&read.messages, &expected_all[..count]);
+                }
+                if done_tx.send(()).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    for appended_message in &appended {
+        for start_tx in &start_txs {
+            start_tx.send(()).expect("reader start channel open");
+        }
+        append_message(&dir_path, "layout-regression", CREATED_AT, appended_message).unwrap();
+        for done_rx in &done_rxs {
+            done_rx.recv().expect("reader finished its round");
+        }
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let layout = session_layout(&dir_path, "layout-regression").unwrap();
+    assert_eq!(layout.message_count(), ROUNDS + 1);
+    let read = read_transcript_window_with_layout(&dir_path, "layout-regression", &layout, 0, None)
+        .unwrap();
+    assert_messages(&read.messages, &expected_all);
+}
+#[test]
+fn held_layout_stays_stable_while_cache_is_invalidated_and_rewritten() {
+    let dir = tempdir().unwrap();
+    let dir_path = dir.path().to_path_buf();
+    let seed = vec![message("m1", "one"), message("m2", "two")];
+    write_transcript(&dir_path, "layout-regression", CREATED_AT, &seed).unwrap();
+    let held = session_layout(&dir_path, "layout-regression").unwrap();
+    let held_offsets = held.message_offsets.clone();
+    assert_eq!(held.message_count(), 2);
+
+    // Channels instead of barriers: a panic on either side disconnects
+    // the channel and fails the test instead of hanging it.
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let observed_first_offsets: std::sync::Arc<std::sync::Mutex<Vec<u64>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker_observed = observed_first_offsets.clone();
+    let worker_dir = dir_path.clone();
+    let worker = std::thread::spawn(move || {
+        let mut calls = 0usize;
+        with_layout_recovery(&worker_dir, "layout-regression", |layout| {
+            calls += 1;
+            if calls == 1 {
+                *worker_observed.lock().unwrap() = layout.message_offsets.clone();
+                started_tx.send(()).expect("main thread is listening");
+                // If the main thread went away, stop instead of hanging.
+                release_rx
+                    .recv()
+                    .map_err(|_| anyhow::anyhow!("released channel closed"))?;
+                // The held snapshot must be unchanged by everything the
+                // main thread did while this operation was paused.
+                assert_eq!(layout.message_count(), 2);
+                assert_eq!(&layout.message_offsets, &*worker_observed.lock().unwrap());
+                return Err(invalid_boundary());
+            }
+            let read = read_transcript_window_with_layout(
+                &worker_dir,
+                "layout-regression",
+                layout,
+                0,
+                None,
+            )?;
+            Ok(read
+                .messages
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<Vec<_>>())
+        })
+    });
+
+    started_rx
+        .recv()
+        .expect("worker reached its first operation");
+    // While the recovery operation above holds its (soon to be rejected)
+    // layout, invalidate and rewrite the transcript, then publish and read
+    // the rewritten layout through the normal path.
+    invalidate(&dir_path, "layout-regression");
+    let rewritten = vec![
+        message("r1", "rewritten one"),
+        message("r2", "rewritten two"),
+    ];
+    write_transcript(&dir_path, "layout-regression", CREATED_AT, &rewritten).unwrap();
+    let current = session_layout(&dir_path, "layout-regression").unwrap();
+    assert_eq!(current.message_count(), 2);
+    let current_read =
+        read_transcript_window_with_layout(&dir_path, "layout-regression", &current, 0, None)
+            .unwrap();
+    assert_messages(&current_read.messages, &rewritten);
+    release_tx.send(()).expect("worker is listening");
+
+    let recovered_ids = worker.join().unwrap().unwrap();
+    assert_eq!(recovered_ids, ["r1", "r2"]);
+    assert_eq!(held.message_offsets, held_offsets);
+    assert_eq!(held.message_count(), 2);
+
+    // Neither the pre-rewrite held snapshot nor the paused recovery may
+    // leave stale content published: reads now serve the rewritten rows.
+    let after = session_layout(&dir_path, "layout-regression").unwrap();
+    let after_read =
+        read_transcript_window_with_layout(&dir_path, "layout-regression", &after, 0, None)
+            .unwrap();
+    assert_messages(&after_read.messages, &rewritten);
+    let hot = session_layout(&dir_path, "layout-regression").unwrap();
+    assert!(Arc::ptr_eq(&after, &hot));
+}
+#[test]
+fn session_layout_append_reuses_cache_snapshot_only_without_old_reader() {
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    if !base.identity.is_available() {
+        // Without a file identity the refresh path cannot reuse offsets;
+        // see unavailable_file_identity_disables_disk_cache_but_keeps_reads_available.
+        return;
+    }
+    base.message_offsets.reserve(8);
+    let offsets_ptr = base.message_offsets.as_ptr();
+    seed_cached_layout(&layout_key(dir.path(), "layout-regression"), Arc::new(base));
+
+    // No old reader holds the cached snapshot: although the cache itself
+    // references it, the append path drops that reference first and
+    // extends the allocation in place.
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    let reused = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(reused.message_count(), 2);
+    assert_eq!(
+        reused.message_offsets.as_ptr(),
+        offsets_ptr,
+        "a reader-free append through session_layout must reuse the cached snapshot allocation"
+    );
+
+    // Once an old reader holds the snapshot, the next append must copy on
+    // write so the held snapshot stays stable.
+    let held_offsets = reused.message_offsets.clone();
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m3", "three"),
+    )
+    .unwrap();
+    let cloned = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(cloned.message_count(), 3);
+    assert_eq!(reused.message_offsets, held_offsets);
+    assert_eq!(reused.message_count(), 2);
+    assert_ne!(
+        cloned.message_offsets.as_ptr(),
+        reused.message_offsets.as_ptr(),
+        "a shared snapshot must be cloned on write, not mutated under its readers"
     );
 }
