@@ -87,6 +87,15 @@ import {
   sawTurnStarted,
 } from "./e2e/heavy-session-product-sustained.mjs";
 import {
+  TAB_TRACE_PREFIX,
+  assessTabTrace,
+  buildTabSwitchTiming,
+  summarizeTabTimingSamples,
+  tabTraceCleanupScript,
+  tabTraceInstallScript,
+  tabTraceReadScript,
+} from "./e2e/heavy-session-tab-timing.mjs";
+import {
   buildSeed,
   historicalChainTargets,
   repositoryRootFromHere,
@@ -789,6 +798,19 @@ async function runFull(config) {
     const closePanelExposure = (atEpochMs) => panelExposureTracker.close(atEpochMs);
     const panelExposureSnapshot = () => panelExposureTracker.snapshot();
     const tabSwitchMs = [];
+    // P0 tab-switch timing: bounded retained timing samples for the
+    // result-level summary (per-probe timing also rides each probe).
+    const tabTimingSamples = [];
+    let tabTraceSeq = 0;
+    let tabTimingDroppedCount = 0;
+    const retainTabTiming = (timing) => {
+      if (!timing) return;
+      tabTimingSamples.push(timing);
+      if (tabTimingSamples.length > 512) {
+        tabTimingDroppedCount += tabTimingSamples.length - 512;
+        tabTimingSamples.splice(0, tabTimingSamples.length - 512);
+      }
+    };
     // Deliberate main-pane DIAGNOSTIC (explicit --card-diagnostic only;
     // never on by default in any mode): while a worker panel is active,
     // wheel the MAIN transcript scroller (real wheel input only; never
@@ -897,6 +919,18 @@ async function runFull(config) {
       return result;
     };
     const openWorkerTab = async (index) => {
+      // Scoped test-only invoke/panel trace for THIS switch only. Install
+      // precedes t0 so its CDP cost never lands in totalMs; read/cleanup
+      // below follow the totalMs capture. Failure to install only marks
+      // RPC coverage unavailable (see heavy-session-tab-timing.mjs); the
+      // switch itself is unchanged.
+      const tabTraceToken = `${TAB_TRACE_PREFIX}${Date.now()}_${++tabTraceSeq}`;
+      // Install returns {invoke, observer} independently: a frozen
+      // contextBridge refuses invoke wrapping but panel marks still work.
+      // Only an object result means a trace record exists to read/clean.
+      const tabTraceInstall = await driver.evaluate(tabTraceInstallScript(tabTraceToken, workerTitle(index))).catch(() => null);
+      const tabTraceAttempted = tabTraceInstall !== null && typeof tabTraceInstall === "object";
+      const tabTraceInvokeInstalled = tabTraceInstall?.invoke === true;
       const t0 = Date.now();
       // Bounded decomposition at existing public seams only: time the
       // same dock-row resolve-check the shared helper performs first
@@ -937,6 +971,30 @@ async function runFull(config) {
       }
       const ms = Date.now() - t0;
       const atMs = Date.now();
+      // Read/restore the scoped trace AFTER totalMs is captured (cost
+      // excluded from the sample); cleanup runs even when the read fails.
+      // The bracket width (read evaluate round-trip) bounds the
+      // renderer->harness clock-placement uncertainty for overlap classes.
+      let tabTraceRead = null;
+      let tabTraceCleaned = null;
+      let tabTraceCleanedAttempts = 0;
+      let tabTraceUncertaintyMs = 0;
+      if (tabTraceAttempted) {
+        const traceReadStart = Date.now();
+        try {
+          tabTraceRead = await driver.evaluate(tabTraceReadScript(tabTraceToken)).catch(() => null);
+        } finally {
+          tabTraceUncertaintyMs = Date.now() - traceReadStart;
+          // Cleanup is retried once: a missing/remaining response must
+          // not silently leave the in-page trace installed. If both
+          // attempts fail, assessTabTrace flags it as unconfirmed.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            tabTraceCleanedAttempts += 1;
+            tabTraceCleaned = await driver.evaluate(tabTraceCleanupScript(tabTraceToken)).catch(() => null);
+            if (tabTraceCleaned && tabTraceCleaned.remaining === false) break;
+          }
+        }
+      }
       const at = (phase) => stamps.find((s) => s.phase === phase)?.atMs ?? null;
       const between = (a, b) => {
         const from = at(a);
@@ -974,6 +1032,33 @@ async function runFull(config) {
         },
           error: openError ? String(openError?.message ?? openError).slice(0, 400) : openResult?.panelReady === false ? "panel-ready-timeout" : null,
       };
+      // P0 decomposition (diagnostic only; legacy phases/totalMs above and
+      // the tabSwitchMs budget push below are untouched). Segments are
+      // consecutive between present stamps, so harness setup/CDP,
+      // stabilization, any-panel presence and identity readiness never
+      // double-count, and inter-landmark time stays unattributed.
+      const tabTiming = buildTabSwitchTiming({
+        startMs: t0,
+        endMs: atMs,
+        totalMs: ms,
+        runnerResolveStartMs: resolveStart,
+        runnerResolveEndMs: resolveStart + resolveMs,
+        stamps,
+        panelReady: openResult ? openResult.panelReady === true : null,
+        sampleOutcome: openError ? "error" : openResult ? (openResult.panelReady === true ? "ready" : "timeout") : "unknown",
+        clickDiagnosticEnabled: config.clickDiagnostic === true,
+      });
+      tabTiming.rpc = assessTabTrace({
+        invokeInstalled: tabTraceInvokeInstalled,
+        cleaned: tabTraceCleaned,
+        cleanedAttempts: tabTraceCleanedAttempts,
+        read: tabTraceRead,
+        activationWindowMs: { startMs: tabTiming.landmarks.pointerCall, endMs: tabTiming.landmarks.panelReadyEnd },
+        pointerDoneMs: tabTiming.landmarks.pointerDone,
+        uncertaintyMs: tabTraceUncertaintyMs,
+      });
+      tabProbe.timing = tabTiming;
+      retainTabTiming(tabTiming);
       // One exact payload, two sinks: sustained accumulation (unchanged)
       // or the standard-mode list serialized into the existing
       // performance.panelSamples field below. No new timing is taken here.
@@ -2056,6 +2141,7 @@ async function runFull(config) {
       longtasks: sustained ? { count: sustainedState.longtaskCount, note: "count only (sustained drain); legacy duration stats not retained" } : longtaskStats(longtasks),
       tabSwitchMs: sustained ? { samples: tabSwitchMs.length, ...statsOf(tabSwitchMs), bounded: "stats-only in sustained mode (raw arrays not retained in result)" } : tabSwitchMs,
       inputMs: sustained ? { samples: inputMs.length, ...statsOf(inputMs), bounded: "stats-only in sustained mode (raw arrays not retained in result)" } : inputMs,
+      tabSwitchTiming: summarizeTabTimingSamples(tabTimingSamples, { droppedCount: tabTimingDroppedCount }),
       settlePhaseMs,
       retiredFields: { drainMs: "retired: lastWrite->finalize settle cost (see settlePhaseMs); not comparable to streamReceiptCatchUpMs" },
       streamReceiptCatchUp: receiptCatchUp,
@@ -2155,6 +2241,7 @@ async function runFull(config) {
     result.status = "FAIL";
     result.performance = { ...(result.performance ?? {}), clickDiagnosticRecords };
     if (!sustainedStateRef) result.performance.panelSamples = standardTabProbeRecord(standardTabProbes, actualSessionId);
+    result.performance.tabSwitchTiming = summarizeTabTimingSamples(tabTimingSamples, { droppedCount: tabTimingDroppedCount });
     // Preserve this run's temp profile/workspace for trace-back; the
     // runner's own processes are still stopped in `finally` below.
     if (paths) { paths.keep = true; result.preservedTempRoot = paths.tempRoot; }

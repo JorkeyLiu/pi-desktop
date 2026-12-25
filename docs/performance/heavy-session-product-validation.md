@@ -2805,3 +2805,125 @@ asserted. Identity held: HEAD `2b30d91d806a…`, 189 dirty, diff SHA
 that validator (prior runtime pins above stand). ~4 s delete rewrite.
 post-fix deletion E2E valid. Overlay `91b01285…` stale vs
 `2b30d91d806a…`. Not ready to ship; stage closure is the user's call.
+Not ready to ship; stage closure is the user's call.
+
+## P0 tab-switch timing decomposition — accurate per-sample segments (measurement-only)
+
+Status: implemented in the heavy-session test harness only (no product,
+protocol, Rust, or shared-helper change); Electron NOT RUN in this slice
+(parent-coordinated). The legacy `totalMs` per tab probe, the
+`tabSwitchMs` samples and the `tabSwitchP95Ms` 500 ms budget gate are
+unchanged; the decomposition below is diagnostic evidence attached per
+sample, never a replacement gate.
+
+Why: a legacy sample such as 1,036 ms (expand 346 ms + stable-wait
+403 ms) mixes runner/CDP resolve, harness settle/stabilization polls,
+the CDP pointer round-trip, panel presence/readiness polls, and (when
+opted in) a click-diagnostic post-wait. Attributing that aggregate to
+the renderer or to Host latency was invalid. Each sample now partitions
+into consecutive, disjoint segments between present observer stamps
+(`buildTabSwitchTiming` in `scripts/e2e/heavy-session-tab-timing.mjs`):
+
+| Segment | Clock / class | Meaning |
+| --- | --- | --- |
+| `runnerResolve` | node-Date.now, harness-setup-cdp | runner dock-row resolve evaluate before the helper (duplicates helper resolve) |
+| `helperResolve` | node-Date.now, harness-setup-cdp | helper dock-row resolve evaluate |
+| `dockExpand` | node-Date.now, harness-preparation | dock polls + header resolve + at most one real header-toggle click; sub-split NOT MEASURED (no stamps inside `clickCandidate`) |
+| `settlePoll` | node-Date.now, harness-stabilization | settle condition polls (25 ms cadence); may include real wheel ticks — sub-split NOT MEASURED |
+| `rectStabilization` | node-Date.now, harness-stabilization | two-identical-rect polls + final verify (+ diagnostic bind); harness rect stability, NOT paint stability |
+| `pointerCdp` | node-Date.now, harness-cdp-transport | CDP realClick round-trip; browser dispatch inside is NOT MEASURED and overlaps this span |
+| `diagnosticPostWait` | node-Date.now, harness-diagnostic | click-diagnostic post-wait (only when the `--click-diagnostic` opt-in is on) |
+| `panelPresentPoll` | node-Date.now, renderer-visible-presence | first ANY subagent panel (25 ms polls); ~0 when a previous panel is already mounted, so it does not prove target visibility |
+| `panelReadyPoll` | node-Date.now, renderer-readiness | identity-bound ready polls (100 ms cadence); true ready in (value−100 ms−eval, value] |
+| `unattributedGap` | node-Date.now, unattributed | every inter-landmark remainder; never assigned to renderer/Host |
+
+Derived per sample: `activationMs` (pointer-call → panel-ready),
+`harnessPreClickMs` (start → pointer-call), `postPointerMs`,
+`settlePlusStabilizationMs`, `pointerDoneToPanelFoundMs`. Segment sums
++ gaps reconstruct `totalMs` exactly when stamps are ordered; missing
+or out-of-order stamps yield nulls (never 0) plus explicit
+`invalidSegments`/`coverageMissing` entries.
+
+RPC/Host spans (scoped, test-only): around each single switch the runner
+installs an in-page wrapper on the existing `window.piDesktop.invoke`
+bridge (delegates untouched, restores after; channel names + durations
+only, never payloads) plus a MutationObserver recording first
+any/target panel present and hydration-ready marks. Install precedes
+`t0` and read/cleanup follow the `totalMs` capture, so tracing cost is
+never inside the sample. Invoke durations are renderer
+`performance.now()` deltas spanning renderer → preload → Electron main
+→ Host; the Host-only queue/store split is NOT MEASURED. Placement
+against the activation window uses a paired-read offset bracket
+(uncertainty = read round-trip width): overlaps are reported as
+`proven-overlap` / `borderline` / `no-overlap`, wall time as an interval
+union, and the per-call duration sum separately (concurrent calls are
+not wall time). Unsettled invokes are excluded from the proven union.
+Install failure ⇒ `rpc.coverage: "unavailable"` for that sample, never
+implied zero RPC.
+
+Clock domains: harness segments share the runner's node `Date.now()`;
+invoke durations are page-local; panel marks are page-local converted
+through the same bracket with ±uncertainty. DOM present/ready is not
+visual paint.
+
+Output: per-probe `timing` (segments, derived, landmarks, `rpc`,
+`coverageMissing`) inside the existing panel-sample payloads, plus a
+result-level `performance.tabSwitchTiming` summary (per-segment stats
+with missing counts and mean share of total, activation coverage, and
+per-channel RPC aggregates). Sustained windows carry the same per-probe
+`timing` objects through the existing probe retention.
+
+Tests (no Electron): `node --test
+scripts/e2e/heavy-session-tab-timing.test.mjs` (partition sums,
+activation vs pre-click, diagnostic segment, missing/out-of-order
+stamps, overlap classes, vm fake-page install→invoke→read→cleanup with
+error passthrough and no payload recording, runner seam/budget
+preservation), plus the existing heavy-product suites and
+`node scripts/e2e-heavy-session-product.mjs --check`.
+
+How to parse a real run: in `result.json`, read
+`performance.panelSamples.tabProbes[].timing` (standard) or the
+sustained window probes, and
+`performance.tabSwitchTiming.segments/derived/rpc` for aggregates.
+Compare `activationMs` (not `totalMs`) against harness pre-click time
+before attributing any switch cost to renderer or Host; check
+`rpc.samples` traced vs unavailable before drawing RPC conclusions.
+Electron execution remains parent-coordinated (NOT RUN here).
+Electron execution remains parent-coordinated (NOT RUN here).
+
+### Audit amendments (frozen bridge, cleanup, populations)
+
+Electron `contextBridge` objects are typically frozen, so invoke
+wrapping is opportunistic and verified: the trace record is stored
+first, wrapping is attempted, and coverage is claimed only if the
+assignment stuck. Under a frozen bridge a sample reports
+`rpc.invokeInstalled:false` with RPC/Host spans explicitly NOT MEASURED,
+while panel DOM marks (present/target/hydration-ready) remain usable —
+expected live outcome in the real AppShell is therefore observer marks
+with `rpc.coverage:"partial"`, not invoke spans. No isolation bypass,
+no protocol change, no production code.
+
+Cleanup resilience: the runner retries the in-page cleanup once when
+the response is missing or still reports a remaining record; a double
+failure is flagged per sample (`cleanup unconfirmed … may remain
+installed`, `cleanedAttempts` recorded) instead of assumed restored.
+Cleanup is idempotent. The panel observer is throttled to one full DOM
+check per 50 ms during streaming and disconnects itself as soon as the
+target panel is ready, bounding per-mutation work; ready marks carry
+that ≤50 ms quantization in addition to the read-bracket uncertainty.
+In-sample overhead (wrapper `performance.now()` calls, throttled DOM
+checks inside the activation window) is documented per sample as
+`rpc.inSampleOverhead` and is itself NOT MEASURED; install/read/cleanup
+CDP cost stays outside `totalMs`.
+
+Summary populations: every sample carries `sampleOutcome`
+(`ready`/`timeout`/`error`/`unknown`). Segment and derived statistics
+in `performance.tabSwitchTiming` cover success samples only;
+error/timeout samples are counted under `outcomes`/`nonSuccess`, and a
+timeout's readiness/activation values are truncated at the 30 s
+readyCheck deadline (never true ready latency, never in a success
+p95). Retention eviction at the 512-sample cap is counted
+(`retainedDroppedCount`/`retainedNote`): when >0 the summary describes
+the retained tail only. Parse rule adjustment: check
+`tabSwitchTiming.outcomes` and `rpc.invokeInstalled` counts before
+interpreting any aggregate.
