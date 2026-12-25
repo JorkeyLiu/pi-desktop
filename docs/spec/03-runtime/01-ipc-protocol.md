@@ -435,7 +435,7 @@ the MCP `pi_agent_compact` operation is removed from the catalog entirely.
 ### 5.4a rebuildContext
 
 ```ts
-type ContextRebuildMode = "task_flow" | "message_flow";
+type ContextRebuildMode = "task_flow" | "message_flow" | "hybrid";
 type AgentRebuildContextRequest = {
   sessionId: string;
   mode?: ContextRebuildMode;
@@ -444,13 +444,17 @@ type AgentRebuildContextRequest = {
 type AgentRebuildContextResponse = { accepted: boolean };
 ```
 
-`pi-desktop/agent/rebuildContext` requests a manual context rebuild
-for one session (**D671**, **D678**, ADR 0344, runtime §5.1a). The optional
-`mode` selects the projection: `"task_flow"` — the default when the field is
-absent — or `"message_flow"`; any other value is refused with
-`INVALID_ARGUMENT` instead of being defaulted. Both modes append the same
-`strategy: "task_flow"` checkpoint family and record the projection in the
-optional `details.rebuildMode` and `mark.rebuildMode`. It reuses the §5.4 error
+`pi-desktop/agent/rebuildContext` requests the one manual context rebuild
+for one session (**D671**, ADR 0344, runtime §5.1a). The request shape is
+source-compatible: the optional `mode` field remains, new manual requests
+carry none, and a valid `mode` supplied by an older caller is ignored on a
+new manual rebuild — it does not select the projection; a value outside
+`ContextRebuildMode` is refused with `INVALID_ARGUMENT` instead of being
+defaulted, exactly as before. A new manual rebuild appends the same
+`strategy: "task_flow"` checkpoint family recording
+`details.rebuildMode: "hybrid"` for the single projection installed; a
+historical record's `rebuildMode` (`"task_flow"` or `"message_flow"`) keeps
+its former reading unchanged. It reuses the §5.4 error
 envelope and the same provider/session configuration requirement; the sidecar
 handler is `agent.rebuildContext`. The projection starts from the most recent
 actual compaction checkpoint plus the raw transcript rows after its boundary,
@@ -483,25 +487,28 @@ drain.
 The call is not a status poll: it resolves once the request is admitted, not
 when the checkpoint exists, because a streaming session admits a rebuild long
 before its safe boundary arrives. The installed checkpoint is reported as the
-`compaction_start` / `compaction_end` pair with `strategy: "task_flow"` whatever
-mode ran (runtime §5.1a), and the installed mark's optional `rebuildMode` names
-the projection. It needs no provider-inclusive budget at all: `agent.compact`
+`compaction_start` / `compaction_end` pair with `strategy: "task_flow"` for
+the single manual projection (runtime §5.1a); a historical installed mark's
+optional `rebuildMode` names the projection that ran. It needs no provider-inclusive budget at all: `agent.compact`
 spends a model request, while this call only acknowledges a queue, so it keeps
 the ordinary transport deadline. An uncertain deadline is reconciled against a
 landed task-flow checkpoint rather
 than the acknowledgement: the host re-reads the session and reports success only
-when a `strategy: "task_flow"` checkpoint it did not see before is now present
-in the requested mode — its `rebuildMode` matching the request, with an absent
-value read as `task_flow`.
+when a `strategy: "task_flow"` checkpoint it did not see before is now present.
+For a new manual rebuild that checkpoint is identified by
+`rebuildMode: "hybrid"`, never by matching a caller-supplied `mode` (which
+the rebuild ignores); a historical record's `rebuildMode` keeps its former
+matching reading, with an absent value read as `task_flow`.
 
 A refusal the handler itself reported, such as `CAPABILITY_UNAVAILABLE` or a
 session that cannot launch, is never reconciled this way.
 
 The response reports admission only. The checkpoint's details, the projection
-counts, the recorded `rebuildMode`, and the replay tail are the durable
+counts, its recorded projection metadata (a historical record's
+`rebuildMode`), and the replay tail are the durable
 `details` described in runtime §5.1a; the request and the event names are the
 whole IPC contract, and a rebuild that fails installs nothing, with no
-in-memory switch and no summary fallback.
+in-memory switch and no summary, trimming, or other-projection fallback.
 
 ### 5.4b undoContextRebuild
 
@@ -511,8 +518,8 @@ type AgentUndoContextRebuildResponse = { accepted: boolean };
 ```
 
 `pi-desktop/agent/undoContextRebuild` inverts the one active context rebuild —
-whichever projection mode installed it — for one session (**D672**, **D678**,
-ADR 0344, runtime §5.1b). It reuses the §5.4 error envelope and the same
+including one installed under the historical two-mode choice — for one
+session (**D672**, ADR 0344, runtime §5.1b). It reuses the §5.4 error envelope and the same
 provider/session configuration requirement; the sidecar handler is
 `agent.undoContextRebuild`.
 
@@ -1036,10 +1043,11 @@ family, absent on records written before it was stamped, where an absent value
 reads as `summary`; `context_restore` is the inverse snapshot of a task-flow
 rebuild and names no older rebuild to restore), and `taskFlow` (`version: 1`
 counts, present only on a `task_flow` mark and never conversation text; runtime
-§5.1a defines them), and `rebuildMode` (the projection that ran, `"task_flow"`
-or `"message_flow"`, present only on a `task_flow` mark and never on
-`context_restore` or the compaction families; a record without it reads as
-`task_flow`). `contextUsage` is the optional before/after model-input
+§5.1a defines them), and `rebuildMode` — `"hybrid"` on a new manual rebuild's
+mark, the projection that ran (`"task_flow"` or `"message_flow"`) on a
+historical one, never on `context_restore` or the compaction families; a
+record without it reads as `task_flow`. An undo mark carries no such field.
+`contextUsage` is the optional before/after model-input
 estimate of the installed checkpoint — `version: 1`, `beforeTokens`, and
 `afterTokens` with `measurement: "estimate"` — and appears on every checkpoint
 family whose record carries it, ordinary compaction included. Both numbers come
@@ -1060,8 +1068,9 @@ when the request arrives, because each is admitted and queued and the pair is
 emitted only when it runs at its safe boundary. Both events then carry the
 operation's strategy, so a queued request whose turn is aborted or disposed
 settles through an `ok: false` end carrying the `TURN_ABORTED` code instead of
-leaving the renderer waiting. Both rebuild modes queue the same way and report
-the same family; `rebuildMode` distinguishes the projection, never the strategy.
+leaving the renderer waiting. The single manual rebuild queues the same way
+and reports the same family; historical `rebuildMode` distinguishes the
+projection that ran, never the strategy.
 
 Stored `fallback: "retained_tail"` checkpoints from before the retirement
 (ADR 0355) still replay their retained window; no new fallback checkpoint is

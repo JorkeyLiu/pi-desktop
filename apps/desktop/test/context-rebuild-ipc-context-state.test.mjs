@@ -116,26 +116,28 @@ const timeout = (method) => new Error(`sidecar RPC timeout: ${method}`);
 
 // --- rebuild: queued (admission) semantics --------------------------------
 
-test("rebuild task_flow queues via metadata only and forwards rebuildMode + anchor", async () => {
+test("rebuild queues via metadata only, sends no mode, and forwards the anchor", async () => {
   const h = harness({ record: baseRecord() });
   assert.deepEqual(await h.rebuild({ sessionId: "s1", mode: "task_flow", anchorMessageId: "m1" }), { accepted: true });
   assert.deepEqual(h.hostCalls.map((c) => c.method), ["settings.get", "session.getContextState"]);
   assert.equal(h.launchCalls[0].session.projectPath, "/work/project");
   assert.equal(h.sidecarCalls.length, 1);
   assert.equal(h.sidecarCalls[0].method, "agent.rebuildContext");
-  assert.equal(h.sidecarCalls[0].input.rebuildMode, "task_flow");
+  // Manual rebuild is the single hybrid action: a caller mode is ignored,
+  // never forwarded or defaulted — the runtime owns the projection.
+  assert.equal("rebuildMode" in h.sidecarCalls[0].input, false);
   assert.equal(h.sidecarCalls[0].input.rebuildAnchorMessageId, "m1");
   assert.equal("mode" in h.sidecarCalls[0].input, false);
 });
 
-test("rebuild message_flow queues via metadata only and defaults are task_flow", async () => {
+test("rebuild ignores any caller mode and injects no default", async () => {
   const h = harness({ record: baseRecord() });
   await h.rebuild({ sessionId: "s1", mode: "message_flow" });
-  assert.equal(h.sidecarCalls[0].input.rebuildMode, "message_flow");
+  assert.equal("rebuildMode" in h.sidecarCalls[0].input, false);
   assert.equal("rebuildAnchorMessageId" in h.sidecarCalls[0].input, false);
   const dflt = harness({ record: baseRecord() });
   await dflt.rebuild({ sessionId: "s1" });
-  assert.equal(dflt.sidecarCalls[0].input.rebuildMode, "task_flow");
+  assert.equal("rebuildMode" in dflt.sidecarCalls[0].input, false);
   assert.ok(!h.hostCalls.some((c) => c.method === "session.get"));
   assert.ok(!dflt.hostCalls.some((c) => c.method === "session.get"));
 });
@@ -191,8 +193,8 @@ function harnessForSwap() {
   return { hostCalls, rebuild: (req) => handlers.get(IPC.invoke.agentRebuildContext)(req) };
 }
 
-test("rebuild timeout reconciles a message_flow landing only for a message_flow request", async () => {
-  const mk = (landedMode) => {
+test("rebuild timeout reconciles on any newly landed rebuild-family checkpoint, caller mode ignored", async () => {
+  const mk = (landed) => {
     const handlers = new Map();
     let current = baseRecord(checkpoint("c-m1", "task_flow", "message_flow"));
     registerAgentIpc({
@@ -207,7 +209,7 @@ test("rebuild timeout reconciles a message_flow landing only for a message_flow 
       }),
       getSidecar: () => ({
         call: async () => {
-          current = baseRecord(checkpoint("c-m2", "task_flow", landedMode));
+          current = baseRecord(landed);
           throw timeout("agent.rebuildContext");
         },
         setProjectInstructionRoot: () => {},
@@ -220,9 +222,13 @@ test("rebuild timeout reconciles a message_flow landing only for a message_flow 
     });
     return (req) => handlers.get(IPC.invoke.agentRebuildContext)(req);
   };
-  assert.deepEqual(await mk("message_flow")({ sessionId: "s1", mode: "message_flow" }), { accepted: true });
-  // A task_flow record is not evidence for a message_flow request.
-  await assert.rejects(mk("task_flow")({ sessionId: "s1", mode: "message_flow" }), /sidecar RPC timeout/);
+  // A hybrid landing settles the deadline even when an older caller put a
+  // legacy mode on the request: no mode is matched here.
+  assert.deepEqual(await mk(checkpoint("c-m2", "task_flow", "hybrid"))({ sessionId: "s1", mode: "message_flow" }), { accepted: true });
+  // A legacy task_flow landing is the same rebuild family.
+  assert.deepEqual(await mk(checkpoint("c-m2", "task_flow"))({ sessionId: "s1", mode: "message_flow" }), { accepted: true });
+  // A checkpoint outside the rebuild family is not evidence the rebuild applied.
+  await assert.rejects(mk(checkpoint("c-x1", "summary"))({ sessionId: "s1" }), /sidecar RPC timeout/);
 });
 
 test("rebuild timeout with nothing landed rethrows the deadline", async () => {

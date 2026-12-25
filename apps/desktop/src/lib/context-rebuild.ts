@@ -4,8 +4,6 @@ import {
   checkpointGeneration,
   contextLifecycle,
   contextRebuildMode,
-  DEFAULT_CONTEXT_REBUILD_MODE,
-  isContextRebuildMode,
   type ContextCompactionMark,
   type ContextCompactionStrategy,
   type ContextRebuildMode,
@@ -52,6 +50,23 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** A recorded rebuild projection, read structurally, including hybrid. */
+export type CheckpointRebuildMode = ContextRebuildMode;
+
+function stringField(value: unknown, field: string): string | undefined {
+  const candidate = record(value)?.[field];
+  return typeof candidate === "string" ? candidate : undefined;
+}
+
+/** The strategy fields a checkpoint mark or a live event carried, outer first. */
+function strategyFields(value: unknown): string[] {
+  const outer = record(value);
+  const mark = record(outer?.mark);
+  return [outer?.strategy, mark?.strategy].filter(
+    (strategy): strategy is string => typeof strategy === "string",
+  );
+}
+
 /**
  * The strategy recorded with a checkpoint or carried by a live compaction
  * event, when one was recorded.
@@ -62,7 +77,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 export function checkpointStrategy(
   value: unknown,
 ): ContextCheckpointStrategy | undefined {
-  const strategy = record(value)?.strategy;
+  const strategy = strategyFields(value)[0];
   return strategy === "summary" ||
     strategy === "fresh_window" ||
     strategy === TASK_FLOW_STRATEGY ||
@@ -71,43 +86,79 @@ export function checkpointStrategy(
     : undefined;
 }
 
-/** Whether a checkpoint mark or compaction event is a task-flow rebuild. */
-export function isTaskFlowCompaction(value: unknown): boolean {
-  return checkpointStrategy(value) === TASK_FLOW_STRATEGY;
-}
-
-/** Whether a checkpoint mark or compaction event reverts a task-flow rebuild. */
-export function isContextRestore(value: unknown): boolean {
-  return checkpointStrategy(value) === CONTEXT_RESTORE_STRATEGY;
+/**
+ * The rebuild projection a checkpoint mark, compaction event, or persisted
+ * details object recorded, read structurally (`task_flow`, `message_flow`, or
+ * the hybrid projection manual rebuilds now install). `undefined` when none
+ * was recorded — legacy checkpoints keep their own reading in the display
+ * helpers below; this never invents a default.
+ */
+export function checkpointRebuildMode(
+  value: unknown,
+): CheckpointRebuildMode | undefined {
+  const outer = record(value);
+  const candidates = [
+    outer,
+    record(outer?.mark),
+    record(outer?.details),
+    record(record(outer?.mark)?.details),
+  ];
+  for (const candidate of candidates) {
+    const mode = stringField(candidate, "rebuildMode");
+    if (mode === "task_flow" || mode === "message_flow" || mode === "hybrid") {
+      return mode;
+    }
+  }
+  // A future hybrid strategy name records the projection by itself.
+  return strategyFields(value).includes("hybrid") ? "hybrid" : undefined;
 }
 
 /**
- * What one rebuild asks the projection to keep.
+ * Whether a checkpoint mark or compaction event belongs to the manual-rebuild
+ * family — a legacy `task_flow` rebuild or the hybrid rebuild that replaced
+ * the manual mode choice. Hybrid is recognized by its recorded projection or
+ * strategy so its events settle and render without any caller-chosen mode.
+ */
+export function isRebuildCompaction(value: unknown): boolean {
+  return (
+    strategyFields(value).includes(TASK_FLOW_STRATEGY) ||
+    checkpointRebuildMode(value) === "hybrid"
+  );
+}
+
+/**
+ * Whether a checkpoint mark or compaction event is a manual rebuild. The
+ * name is the legacy family name kept for existing readers; hybrid rebuilds
+ * are the same family (see `isRebuildCompaction`).
+ */
+export function isTaskFlowCompaction(value: unknown): boolean {
+  return isRebuildCompaction(value);
+}
+
+/** Whether a checkpoint mark or compaction event reverts a manual rebuild. */
+export function isContextRestore(value: unknown): boolean {
+  return strategyFields(value).includes(CONTEXT_RESTORE_STRATEGY);
+}
+
+/**
+ * The legacy projections a stored checkpoint may have recorded.
  *
- * `task_flow` — the default, and every request written before this choice
- * existed — rebuilds the boundary from the whole task flow: the execution
+ * `task_flow` rebuilds the boundary from the whole task flow: the execution
  * process together with its responses. `message_flow` keeps the user messages
- * and the direct replies and omits the execution process. The mode only
- * chooses what the projection keeps; both install the same `task_flow`
- * checkpoint family, so a rebuild still moves one transcript line and shares
- * one undo chain however often the mode changes. The contract and the reading
- * rule live in the shared package; the renderer renames the type here so a
- * reader of this module does not have to reach across packages.
+ * and the direct replies and omits the execution process. Manual rebuilds no
+ * longer choose between them — every new manual request is the single hybrid
+ * action and sends no mode — but checkpoints written under either legacy
+ * projection keep their reading and their row label. The renderer renames the
+ * type here so a reader of this module does not have to reach across packages.
  */
 export type { ContextRebuildMode };
 
 /**
- * The mode one request asked for: an absent or unknown argument is the
- * `task_flow` rebuild a command typed without a choice still performs.
- */
-export function requestedRebuildMode(value: unknown): ContextRebuildMode {
-  return isContextRebuildMode(value) ? value : DEFAULT_CONTEXT_REBUILD_MODE;
-}
-
-/**
  * Which projection a checkpoint installed, by the shared rule: a mark that
  * recorded none — including every checkpoint persisted before the mode existed
- * — is the default projection, never a guess at a newer one.
+ * — is the default projection, never a guess at a newer one. Kept for legacy
+ * readers; the rebuild row reads `checkpointRebuildMode` instead so a hybrid
+ * checkpoint is never defaulted into a false legacy projection.
  */
 export { contextRebuildMode };
 
@@ -167,8 +218,7 @@ function positiveFinite(value: unknown): number | undefined {
 export function contextRebuildMetric(
   mark: ContextCompactionMark,
 ): ContextRebuildMetric | undefined {
-  const strategy = checkpointStrategy(mark);
-  if (strategy !== TASK_FLOW_STRATEGY && strategy !== CONTEXT_RESTORE_STRATEGY) {
+  if (!isRebuildCompaction(mark) && !isContextRestore(mark)) {
     return undefined;
   }
   const value = record(mark)?.contextUsage;
@@ -221,18 +271,11 @@ function currentCheckpointMark(
 ): ContextCompactionMark | undefined {
   let candidate: ContextCompactionMark | undefined;
   for (const mark of marks ?? []) {
-    const strategy = checkpointStrategy(mark);
-    if (
-      strategy === undefined ||
-      strategy === "summary" ||
-      strategy === "fresh_window"
-    ) {
-      candidate = undefined;
+    if (isRebuildCompaction(mark) || isContextRestore(mark)) {
+      candidate = mark;
       continue;
     }
-    if (strategy === TASK_FLOW_STRATEGY || strategy === CONTEXT_RESTORE_STRATEGY) {
-      candidate = mark;
-    }
+    candidate = undefined;
   }
   return candidate;
 }
@@ -405,14 +448,6 @@ export type ContextRebuildPending = {
    * turn, whose own lifecycle owns that state.
    */
   ownsRun?: boolean;
-  /**
-   * The projection the request asked for. A rebuild keeps the mode it was
-   * queued with, so the panel and the pending state agree about what is
-   * waiting even if the reader changes the selection afterwards; an undo
-   * carries none. Absent on records written before the choice existed, which
-   * are `task_flow`.
-   */
-  mode?: ContextRebuildMode;
 };
 
 export type ContextRebuildPendingMap = Record<string, ContextRebuildPending>;
@@ -426,16 +461,21 @@ export function pendingContextOperation(
 }
 
 /**
- * The strategy family whose `compaction_end` settles one pending operation.
+ * The family whose `compaction_end` settles one pending operation.
  *
  * Only the matching family settles it: an ordinary summary compaction finishing
  * beside a queued rebuild or undo is a different request and leaves the record
  * waiting, and a rebuild must never be settled by the undo's inverse record.
+ * Manual rebuilds carry no caller mode any more, so the rebuild family is
+ * recognized structurally (legacy `task_flow` or the hybrid projection)
+ * rather than matched against a requested mode or a single strategy string.
  */
-const OPERATION_STRATEGY: Record<ContextOperation, ContextCheckpointStrategy> = {
-  rebuild: TASK_FLOW_STRATEGY,
-  undo: CONTEXT_RESTORE_STRATEGY,
-};
+function operationFamilyMatches(
+  event: unknown,
+  operation: ContextOperation,
+): boolean {
+  return operation === "undo" ? isContextRestore(event) : isRebuildCompaction(event);
+}
 
 export type ContextRebuildOutcome = "completed" | "failed";
 
@@ -449,7 +489,7 @@ export function contextOperationOutcome(
 ): ContextRebuildOutcome | undefined {
   const fields = record(event);
   if (!fields || fields.type !== "compaction_end") return undefined;
-  if (checkpointStrategy(event) !== OPERATION_STRATEGY[operation]) {
+  if (!operationFamilyMatches(event, operation)) {
     return undefined;
   }
   return fields.ok === true ? "completed" : "failed";
@@ -468,5 +508,5 @@ export function startsContextOperation(
 ): boolean {
   const fields = record(event);
   if (!pending || fields?.type !== "compaction_start") return false;
-  return checkpointStrategy(event) === OPERATION_STRATEGY[pending.operation];
+  return operationFamilyMatches(event, pending.operation);
 }

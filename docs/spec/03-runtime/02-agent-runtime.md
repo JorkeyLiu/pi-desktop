@@ -587,7 +587,7 @@ swallowed, and the boundary is charged once to the shared failure
 streak. Counters reset only after a successful install.
 
 A validated summary installs through the checkpoint transaction below:
-system + the §5.1a **message-flow** projection of the raw transcript
+system + the §5.1a message-flow retention (this automatic install is unchanged by the manual rebuild) of the raw transcript
 after the latest real compaction + the boundary notice + exactly the
 latest injection (the summary text, user-role, transient; its only home
 is the retained tail — the durable `details.mainHandoff {version,
@@ -655,27 +655,31 @@ ends `ok:false` with `TURN_ABORTED`), while a handoff install emits no
 manual queue event and returns a typed soft outcome, leaving the run on
 its original context when the summary or the write failed.
 
-### 5.1a Context rebuild and its projection modes (D671, D678, ADR 0344)
+### 5.1a Context rebuild: one deterministic projection (D671, ADR 0344)
 
 A context rebuild is a manual, deterministic second projection of the same
 transcript: it installs a model-context checkpoint built from the session's
 current baseline plus the raw rows after it, without asking the model for a
-summary. It has two projection modes (**D678**, ADR 0344): `task_flow` is the
-default and keeps the retention rules below; `message_flow` projects a
-conversation-only view from the same baseline. The request carries an optional
-`mode` of `"task_flow"` or `"message_flow"`; an absent field means `task_flow`,
-and an unknown value is refused with `INVALID_ARGUMENT` instead of being
-silently defaulted. The rebuild triggers are the builtin command
-`builtin.agent.rebuildContext` (`/rebuild`, which always requests `task_flow`),
-the Rebuild action in the composer context inspector, whose shared mode
-control selects the mode of its own request, and the per-message anchored
-entry on a completed assistant turn's action bar, whose menu offers the same
-two modes and asks no confirmation — a rebuild is undoable and the raw
-transcript is untouched, unlike delete; undo has its own entry points in
-§5.1b. Main-session summary compaction is retired (ADR 0355, §5.1): neither
-operation adds a threshold, setting, schedule, or model tool, and a rebuild
-or undo is refused only when its installed view would reach the true hard
-limit.
+summary. There is exactly **one** manual rebuild operation and one projection
+it installs; no surface offers a projection choice, and no caller can select
+one. The `mode` field stays in the request shape for source compatibility
+only: new manual requests carry no `mode`, and a `mode` still supplied by an
+older caller is ignored on a new manual rebuild — it does not select, refuse,
+or alter the projection (a value outside the existing
+`ContextRebuildMode` type remains an invalid request, exactly as before).
+Historical checkpoints written under the former two-mode choice keep decoding
+and replaying exactly as they did, including their recorded `rebuildMode`
+reading; only a new manual rebuild is governed by the single projection
+below. The rebuild triggers are the builtin command
+`builtin.agent.rebuildContext` (`/rebuild`, with no slash argument), the
+Rebuild action in the composer context inspector, and the per-message
+anchored **Rebuild context here** entry on a completed assistant turn's
+action bar — each a direct action asking no confirmation and no projection
+choice, because a rebuild is undoable and the raw transcript is untouched,
+unlike delete; undo has its own entry points in §5.1b. Main-session summary
+compaction is retired (ADR 0355, §5.1): neither operation adds a threshold,
+setting, schedule, or model tool, and a rebuild or undo is refused only when
+its installed view would reach the true hard limit.
 
 An anchored rebuild carries `anchorMessageId` — the last durable message id
 of the chosen turn — as an inclusive end: the transcript head through the
@@ -691,43 +695,105 @@ forward as its summary/window, plus the raw transcript rows after its boundary;
 with no actual compaction the baseline is the full raw transcript. Earlier
 rebuild and `context_restore` checkpoints are never a source, so repeated
 rebuilds converge on the same baseline and a rebuild after a compaction never
-resurrects raw rows from before that boundary. **`task_flow` retention.** The
-baseline's raw rows are retained explicitly:
+resurrects raw rows from before that boundary. The eligible history for the
+cut is exactly this baseline's raw rows inside the rebuild's eligible range —
+through the anchor, or through the frozen cut for a queued non-anchored
+rebuild (§ below) — never widened past it. Rows deleted, forked away, or
+superseded by a revision are not part of that replayed history and can never
+supply the cut.
 
-- every original user message and every parent assistant text message is kept
-  as itself, in transcript order and with its own role;
-- historical thinking, and ordinary tool calls and results — arguments and
-  results, including a subagent `Task` instruction and its report — become a
-  short execution record naming the tool and its outcome;
-- only the latest successful session checklist (`TodoWrite`) state is kept;
-- a successful `Skill` load and a successful `asktool` question are kept as
-  complete call/result pairs, because a loaded body or an answered question is
-  instruction, not execution noise;
-- the chronological system journal keeps its declarations and tool
-  activation/removal state, so the next request carries the effective tool set
-  without invented historical instructions (§7.0.0).
-- no original image bytes are kept in the projected prefix, in a user or
-  assistant message or in the retained `Skill` / `asktool` result content.
-  Every text block, role, and order stays exactly as recorded, so a path or link
-  the message itself carried stays and nothing is invented, captioned, or
-  summarized. Where the message recorded the placement its image block replaced
-  — the `@path` text the prompt carried — that recorded reference is put back
-  where the block sat, once per image and never duplicated, never derived from
-  the image bytes and never a path the message did not record; a message whose
-  only content was an image keeps its place and role as that reference, or
-  behind one fixed omission marker when no reference was recorded, because an
-  empty user message or tool result is not a request a provider accepts. Rows
-  recorded after the boundary are the full raw transcript, images included, and
-  undo replays the raw rows with their images subject to the existing
-  attachment limits.
+**The single cut.** The projection makes one deterministic cut inside the
+eligible history, at the latest positively finalized user-facing assistant
+response (defined next). History **through** that response — inclusive of
+its turn — projects under the message-flow retention below; history
+**strictly after** that response projects under the task-flow retention
+below. With no positively finalized response in the eligible history, the
+whole eligible history is task flow; when that response is the last row of
+the eligible history, the whole eligible history is message flow. The
+search spans every turn and stops at no user or turn boundary: a steer, a
+stop-and-continue, a change of topic, an error, a crash, or a retry after
+that response does not retire it — only a later positively finalized
+response replaces it as the cut. Rows after the anchor or frozen cut are
+not projected at all: they stay verbatim raw, exactly once, as the suffix.
+The cut is a single response boundary, never a position inside a tool
+call/result pair: no projection slice tears a call from its result, and a
+turn whose work is still open has no finalized response to cut at. The two
+slices are independent — no receipt, checklist, or pair is synthesized
+across the cut and no `TodoWrite` state crosses it or a round — and their
+statistics are the sum of the two slices. A new manual rebuild records this
+projection truthfully as `rebuildMode: "hybrid"` in its checkpoint
+`details` and in the installed mark (below), in the same `task_flow`
+strategy family and with the same retained-tail shape as the historical
+records.
 
-**`message_flow` retention.** The same baseline and raw rows project into a
-conversation-only view:
+**Positively finalized responses.** Persisted assistant messages may carry
+the additive optional per-message field `responseFinality`:
+`"non_final" | "final"` — in a Rust transcript stored in the message metadata,
+in a native SDK session carried as described below — omitted from the wire
+when absent; an unknown stored value reads as absent.
+Every newly persisted assistant message starts `"non_final"`, including
+tool-only, progress-only, and automatic-continuation messages. It becomes
+`"final"` only at the runtime's terminal boundary — reached with every
+suppression and continuation gate behind it, after the
+automatic-continuation decisions for that execution have settled — never
+at `message_end`, never at a bare status-complete or turn-completion
+signal, and never at a bare end that a continuation may yet follow.
+Promotion applies only to the trailing, positively settled answer of the
+run: `status: "complete"`, non-empty text, no error (including not
+error-flagged), the provider's normal stop (`stopReason: "stop"` on the
+frame — never `length`, `toolUse`, `error`, `aborted`, `pending`, or
+`deferred`), and no tool activity after it settled. It is a metadata-only
+transition: every other field of the row stays byte-identical, and the two
+explicit states digest differently by design. An unclean shutdown
+therefore leaves the message `"non_final"`, and no restart or later replay
+promotes it retroactively.
+Native SDK sessions use the same birth stamp and the same promotion rule in
+the append-only shape their session file allows (there is no entry-update
+API): a newly appended assistant message itself carries the canonical
+`non_final` field at SDK append, and promotion appends a separate `custom`
+seal entry `pi-desktop/response-finality` carrying
+`{messageId, responseFinality: "final"}` on the active branch — the sealed
+row is never rewritten. Read projections overlay a row's seal over its
+birth stamp, so the effective value every reader sees is the same `final`;
+a seal that fails to land leaves the row `non_final` everywhere. Legacy
+native rows carry neither stamp nor seal and stay absent. Qualification for
+the cut is
+stricter than the stamp alone: an explicit `"non_final"` is a hard no and
+never falls back to structural selection, and every candidate — stamped
+`"final"` or legacy — must carry visible text, carry no tool calls, and
+carry no error/abort/length evidence (no `error`, `length`, `aborted`,
+`deferred`, or `toolUse` stop reason, no `error`/`aborted`/`streaming`
+status, and no error fields). An explicit `"final"` then qualifies on its
+own. A message with no `responseFinality` at all is legacy/unmarked —
+absence is neither `"final"` nor `"non_final"` — and carries no positive
+execution receipt: it qualifies only as its turn's trailing user-facing
+response candidate under the existing structural selection, subject to the
+same evidence disqualifiers above, never for being an error record,
+progress text, or a tool round. That fallback has an explicit limit. When
+the eligible slice ends inside its last turn — an anchor stopped there
+while the turn continued beyond the slice — the last turn yields no
+structural candidate at all: its slice-trailing text is only
+slice-trailing, may be progress the next row retires, and never
+legacy-qualifies as the cut (an explicit `"final"` stamp in that turn
+still qualifies, since execution-end evidence does not depend on the slice
+boundary, and closed earlier turns are unaffected). The symmetric limit is
+acknowledged, not hidden: bare legacy text at a true end of history, with
+no stamp and no stop/status evidence either way, is inherently ambiguous —
+no receipt distinguishes a finished answer from progress whose execution
+died before settling — and the existing structural rule reads it as the
+trailing candidate as a compatibility fallback for old closed direct
+replies. Where the fallback does not establish a candidate, the uncertain
+turn stays on the task-flow side of the cut and is not folded as a final
+answer. Rows provider replay refuses (visible-only failed/aborted
+settles) and, for a frozen prefix, every row of the click-current turn can
+never be the cut under either rule. No boundary is widened to make an
+uncertain turn the cut.
+
+**Through the cut: message-flow retention.** The same baseline and raw rows
+project into a conversation-only view for this slice:
 
 - every original user message is kept as itself, in transcript order and with
-  its own role, and the image rule above applies unchanged: no original image
-  bytes, the recorded `@path` placement put back where its block sat, and the
-  fixed omission marker only for a block with no recorded reference;
+  its own role, and the shared image rule below applies unchanged;
 - each assistant turn folds into one reply message — that turn's answer text as
   it was recorded, including the error text or partial text of a turn that
   failed, was aborted, or ended mid-answer — so a failed or interrupted reply
@@ -737,36 +803,73 @@ conversation-only view:
 - reasoning, process chatter (the intermediate status narration a turn emits
   while it works, which is not that turn's reply), historical ordinary tool
   calls and results, hosted-search rounds, delegation instructions and reports,
-  the `TodoWrite` checklist payload are omitted rather than folded into
+  and the `TodoWrite` checklist payload are omitted rather than folded into
   receipts; a successful `Skill` load keeps its complete call/result pair,
-  exactly as in `task_flow`, because a loaded document is instruction rather
-  than execution noise, and a failed or skipped one is omitted;
+  because a loaded document is instruction rather than execution noise, and a
+  failed or skipped one is omitted;
 - a successful `asktool` question with the answer the user actually gave is kept
   as one complete pair, because the answer is the user's own semantics rather
   than execution noise;
 - the system journal's declarations and tool activation state, and whatever a
-  running turn already holds, stay the runtime's own frame exactly as in
-  `task_flow`; the projection neither rewrites nor summarizes them, so the
+  running turn already holds, stay the runtime's own frame exactly as in the
+  task-flow slice; the projection neither rewrites nor summarizes them, so the
   next request keeps the effective tool set.
+
+**Strictly after the cut: task-flow retention.** The remaining eligible rows
+are retained explicitly:
+
+- every original user message and every parent assistant text message is kept
+  as itself, in transcript order and with its own role — so an unanswered
+  tail after the last finalized answer (a new prompt, a steer, a stop, a
+  failure, or a still-open turn) stays task flow across those events rather
+  than being folded as an answer;
+- historical thinking, and ordinary tool calls and results — arguments and
+  results, including a subagent `Task` instruction and its report — become a
+  short execution record naming the tool and its outcome;
+- only the latest successful session checklist (`TodoWrite`) state recorded
+  inside this slice is kept; no checklist state crosses the cut;
+- a successful `Skill` load and a successful `asktool` question are kept as
+  complete call/result pairs, because a loaded body or an answered question is
+  instruction, not execution noise;
+- the chronological system journal keeps its declarations and tool
+  activation/removal state, so the next request carries the effective tool set
+  without invented historical instructions (§7.0.0).
+
+**Shared image rule.** In either projected slice no original image bytes are
+kept in the projected prefix, in a user or assistant message or in the
+retained `Skill` / `asktool` result content. Every text block, role, and order
+stays exactly as recorded, so a path or link the message itself carried stays
+and nothing is invented, captioned, or summarized. Where the message recorded
+the placement its image block replaced — the `@path` text the prompt carried —
+that recorded reference is put back where the block sat, once per image and
+never duplicated, never derived from the image bytes and never a path the
+message did not record; a message whose only content was an image keeps its
+place and role as that reference, or behind one fixed omission marker when no
+reference was recorded, because an empty user message or tool result is not a
+request a provider accepts. Rows recorded after the boundary are the full raw
+transcript, images included, and undo replays the raw rows with their images
+subject to the existing attachment limits.
 
 **Context boundary notice.** The model reads exactly one fixed notice at the
 boundary the rebuild created. It sits at the end of the projected history and
 before the first message recorded after the rebuild boundary, so every later
 request carries it once at that seam instead of once per rebuild or beside
 each later raw row. The text is a fixed literal, never model output, and it
-states the reading rules for the rebuilt range together with the mode that
-built it: for `task_flow`, earlier messages were rebuilt deterministically into
-historical records, the original user and assistant text is retained, images
-from that earlier history are omitted while the paths and links the original
-message carried are preserved, earlier tool calls and their results appear as
-receipts and earlier reasoning was not retained, those receipts describe
-completed calls and are not calls awaiting action, and messages after the
-notice are the unmodified raw transcript. For `message_flow` it says the
-earlier conversation was rebuilt from the message flow, that assistant answers
-are kept as one reply per turn, and that process chatter, tool receipts, and
-checklist payloads were omitted while a successful Skill pair was kept, with
-the same raw-transcript rule
-after it. It is not a summary, carries no conversation content, and costs no
+states the reading rules for the rebuilt range together with the single cut
+that built it: history through the latest positively finalized assistant
+answer reads as conversation-only replies — one reply per turn, with process
+chatter, tool receipts, and checklist payloads omitted and a successful
+`Skill` pair kept — while history strictly after that answer (the whole
+range when there is no such answer) keeps the original user and assistant
+text, with earlier tool calls and their results appearing as receipts that
+describe completed calls and are not calls awaiting action, and earlier
+reasoning not retained; in both parts images from the earlier history are
+omitted while the paths and links the original message carried are preserved,
+and messages after the notice are the unmodified raw transcript. A new
+manual rebuild installs the fixed hybrid notice (`HYBRID_BOUNDARY_NOTICE`);
+a historical checkpoint replays the notice stored with it verbatim; no
+notice is invented for an older record.
+It is not a summary, carries no conversation content, and costs no
 provider request —
 it only tells the model how to read the rebuilt range. A second or third
 rebuild moves that one notice to the newest boundary instead of adding
@@ -808,15 +911,17 @@ to the drain (tool results keyed by provider call id, other rows by row id,
 system rows excluded from the key sequence); a changed baseline or any
 exact-prefix mismatch refuses the rebuild (`frozen-boundary-invalid`) and
 installs nothing — there is no widening to the drain-time tail. Inside the
-prefix, `task_flow` projects the batches that had already closed, in
-`task_flow` retention. In `message_flow` the cut falls at the frozen start of
-the click-current UI turn: ended turns before it fold in `message_flow`,
-while that turn's closed slice (frozen start through the frozen cut) keeps
-`task_flow` retention because an unfinished turn has no foldable reply and
-the message-flow selector would misread its progress as a final answer or
-drop it; stats are the sum of the two slices, and a fully-ended prefix
-projects wholly as `message_flow` as before. Two boundaries must not be
-conflated. The *projection* (logical) boundary is the frozen cut: only
+prefix, the single cut is searched in that frozen eligible history only:
+history through the latest positively finalized response inside the prefix
+projects in message-flow retention, and history strictly after it — including
+the click-current still-open turn's closed slice, whose progress is not a
+positively finalized answer and must neither be folded as one nor dropped,
+with its closed batches kept whole — projects in task-flow retention; stats
+are the sum of the two slices. A fully-ended prefix ending at a positively
+finalized response projects wholly as message flow, and a prefix containing
+no such response projects wholly as task flow. Rows recorded after
+acceptance never move the cut.
+Two boundaries must not be conflated. The *projection* (logical) boundary is the frozen cut: only
 messages up to it are projected. The *physical filing* boundary is the drain
 capture's own boundary, past every row in that capture: the checkpoint is
 filed there, and the rows after the logical cut ride *inside* the installed
@@ -829,8 +934,8 @@ different: the anchor is both its projection and its physical boundary, and
 rows after it stay entries after the checkpoint.) This freeze applies only
 to that queued non-anchored case: an idle rebuild still projects through the
 tail at request time, an explicit anchor still ends inclusively at its
-message, and undo keeps its existing restore target and drain. No new
-projection mode, checkpoint strategy, or request field is introduced.
+message, and undo keeps its existing restore target and drain. The freeze
+introduces no request field and widens nothing.
 The transcript divider follows the *logical* boundary, not the filing
 one: when the frozen cut stops short of the drain capture tail, the
 checkpoint record carries it as the additive optional
@@ -850,22 +955,51 @@ emitted when the operation actually runs at its safe boundary, never when the
 request is queued. `compaction_end` carries the same strategy: `ok: true` with
 the installed `mark`, or `ok: false` with an `error`. A queued operation cleared
 by abort or dispose settles as `ok: false` under the `TURN_ABORTED` code, so no
-pending request outlives its turn. Neither mode changes the strategy: the family
-stays `task_flow`, and the rebuild's `task_flow` mark carries the optional
-`rebuildMode` (`"task_flow"` or `"message_flow"`) naming the projection that
-ran. An undo mark carries none, and a legacy record without the field reads as
-`task_flow`.
+pending request outlives its turn. An unexpected exception while the operation
+runs — in the capture, in preparation, or in the commit's create, budget
+preview, or candidate derivation — settles the same pair exactly once as
+`ok: false`, typed by stage in the transaction outcome (`capture-failed`,
+`unexpected-failure`, `persist-failed`); a lifecycle exception carries only
+that stage's safe fallback wording, never the thrown text, so no freeform
+fault content reaches a surface. A cancel that landed while the stage ran
+still settles as cancelled, not failed. One channel is deliberately
+preserved as it was: a host append refusal is reported with the host's own
+message (the pre-existing persist contract), installs nothing, and leaves
+the previously installed boundary untouched. The append is the commit
+point. After it, the original install order runs — boundary, active
+checkpoint, chain — and the live context is refreshed from the transcript,
+so rows recorded while the durable write was in flight are included; if
+that refresh faults, the precomputed candidate is installed instead and
+the fault is reported through the sanitized diagnostic channel. Ancillary
+bookkeeping (the system journal, a stamped mark recomputation) is isolated
+the same way, the rich precomputed mark remains the fallback when a stamp
+recomputation faults, and exactly one success end is attempted — never
+retried when the sink throws, never followed by a failure end, and never
+itself turned into a failure by a throwing diagnostic sink. A checkpoint
+is reported installed only when it was durably appended and installed.
+The single manual operation does not change the strategy family: a new
+manual rebuild still reports `strategy: "task_flow"`, and its mark's
+`rebuildMode` is `"hybrid"`, the projection that was installed. A historical
+rebuild record instead carries `rebuildMode` `"task_flow"` or
+`"message_flow"` naming the projection that ran, and that reading is
+unchanged: a legacy record without the field reads as `task_flow`. An undo
+mark carries no such field.
 
 **Persistence.** A successful rebuild appends one ordinary checkpoint through
 host-core and installs its projection for the next provider request. Its opaque
 `details` carry `strategy: "task_flow"`, `retainedTailShape: "task_flow_v1"`
 beside the `retainedTail` that replays the projection — a restore replays the
-whole projected tail verbatim instead of narrowing it — and the `taskFlow`
-projection statistics: `version: 1` plus counts only, and an optional
-`rebuildMode` of `"task_flow"` or `"message_flow"` naming which projection
-produced the tail — present only on a rebuild record, so a `summary`,
-`fresh_window`, or `context_restore` record never carries it, and a rebuild
-record written before the mode existed reads as `task_flow`. The counts cover the
+whole projected tail verbatim instead of narrowing it — the `taskFlow`
+projection statistics (`version: 1` plus counts only), and
+`rebuildMode: "hybrid"` recording the single projection that produced the
+tail. The checkpoint `summary` is the fixed hybrid marker
+(`HYBRID_FLOW_SUMMARY_MARKER`), never model output and never read by the
+model. A historical rebuild record instead carries `rebuildMode`
+`"task_flow"` or `"message_flow"` — present only on a rebuild record, so a
+`summary`, `fresh_window`, or `context_restore` record never carries it
+(the handoff install of §5.1c continues to record `"message_flow"`), and a
+rebuild record written before the mode existed reads as `task_flow`. That
+historical reading is unchanged by the single manual operation. The counts cover the
 messages read from the raw rows after the baseline boundary and the messages
 projected, the user and assistant messages preserved, and the thinking blocks,
 ordinary tool receipts, hosted-search receipts, delegation receipts, retained
@@ -882,15 +1016,15 @@ over the current request input and the candidate request input, including the
 system prompt and tool definitions; they are never provider-billed usage or
 message counts.
 
-For a rebuild in either mode, `beforeTokens` is the boundary the rebuild
+For a rebuild, `beforeTokens` is the boundary the rebuild
 replaces — the baseline view plus every replayable raw row through that
 boundary, with no projection applied — and `afterTokens` is the candidate
 projection. Both are read by the same estimator over the same system prompt,
 journal, and tool frame, so the rounded percentage the label shows is the
 overall saving at that boundary, never a delta against the projection already
 installed: a rebuild with no new rows records the same figure again, and a
-rebuild in the other mode prices the complete boundary again rather than
-the projection it replaces. A `context_restore` (undo)
+later rebuild prices the complete boundary again rather than the projection
+it replaces. A `context_restore` (undo)
 checkpoint keeps its restore measurement: `beforeTokens` is the view it
 replaces and `afterTokens` the restored one. The metric is additive: records
 written before it existed carry none, a missing or malformed value is treated
@@ -926,8 +1060,9 @@ not emitted for a rebuild. No provider request is issued for one.
 
 An oversized projection, or a checkpoint the host refuses to persist, installs
 nothing: the active context, the checkpoint chain, and the transcript stay as
-they were, no in-memory projection is switched in, and no summary fallback is
-attempted. The failure is reported as the `compaction_end` failure above.
+they were, no in-memory projection is switched in, and no summary, trimming,
+or other-projection fallback is attempted and no model request is made to
+make it fit. The failure is reported as the `compaction_end` failure above.
 
 **What it never does.** A rebuild makes no provider request, builds no task
 database or graph, rewrites no transcript row, and deletes no earlier
@@ -937,32 +1072,31 @@ row resurfaces. That row is one static label: it states the checkpoint's
 rounded estimated reduction when `contextUsage` recorded one, and the plain
 label when an older record has no usable metric. The inverse checkpoint draws
 no rebuild row and does not enter the ordinary compaction history; earlier
-compaction rows keep their existing presentation. The mode belongs to that one
-line: a rebuild in the other mode reprojects the raw baseline instead of the
-projection already installed, moves the same row, and records its own mode in
-`details.rebuildMode`, so the marker names the mode in force
-(`04-ux/08-component-spec.md` §8.4a). All conversation content stays
+compaction rows keep their existing presentation. The single projection
+belongs to that one line: a later rebuild reprojects the raw baseline
+instead of the projection already installed, moves the same row, and records
+`rebuildMode: "hybrid"` (`04-ux/08-component-spec.md` §8.4a). All conversation content stays
 local to the app and the host: this path has no network or provider boundary.
 
 ### 5.1b Undo context rebuild (D672, ADR 0344)
 
-Undo is the manual inverse of the one active context rebuild, whichever
-projection mode installed it. Its only entry points are the builtin command
+Undo is the manual inverse of the one active context rebuild — including a
+rebuild installed under the historical two-mode choice. Its only entry points are the builtin command
 `builtin.agent.undoContextRebuild`
 (`/undo-rebuild`) and the Undo rebuild control in the context inspector's
 action footer. There is no automatic trigger, setting, schedule, or model tool.
 
 **One line, not a stack.** A successful rebuild moves the single logical rebuild
 line to its checkpoint; another rebuild replaces that line instead of adding an
-undo level, and a rebuild in the other projection mode replaces the same line
-rather than adding a second one. Undo is available exactly while the active
+undo level, and a later rebuild replaces the same line rather than adding a
+second one. Undo is available exactly while the active
 projection is that one rebuild, including after restart because the shared
 lifecycle state is read from the durable checkpoint chain. It disappears once
 undone, so a second undo is unavailable until a new rebuild installs another
 active line.
 
 A successful actual compaction — `summary`, `fresh_window`, or retained-tail
-fallback — clears the active line, its recorded `rebuildMode`, and undo
+fallback — clears the active line, its recorded projection metadata, and undo
 availability, because the compaction
 is now the effective view; it does not restore raw rows from before that
 boundary. A failed or cancelled compaction leaves the active rebuild and undo
@@ -984,8 +1118,9 @@ row, checkpoint record, or earlier compaction is deleted or edited. Its opaque
 `details` carry `strategy: "context_restore"`, the `undoOf` id of the single
 rebuild it inverts as its only identity metadata, and the replayable tail
 snapshot. The inverse records no `rebuildMode`; it inverts whichever
-projection is in force, and that projection is read from the rebuild record's
-own `details.rebuildMode`. The detail keys are
+projection is in force — read from the inverted rebuild record's own
+`details.rebuildMode` (`"hybrid"` for a new manual rebuild, `"task_flow"` or
+`"message_flow"` for a historical one). The detail keys are
 runtime-owned; the metadata names no older task-flow checkpoint to restore, and
 the host stays opaque to it. Like every installed checkpoint, the inverse also
 carries the common optional `details.contextUsage` estimate from the current

@@ -39,6 +39,7 @@ import type {
   ContextCompactionMark,
   ContextCompactionRecord,
   ContextCompactionStrategy,
+  ContextRebuildMode,
   TaskFlowStats,
 } from "./types.js";
 import {
@@ -46,6 +47,8 @@ import {
   checkpointGeneration,
   checkpointSummarized,
   checkpointUndoOf,
+  contextRebuildMode,
+  isContextRebuildMode,
   contextCompactionStrategy,
   taskFlowStats,
 } from "./context-compaction.js";
@@ -61,6 +64,12 @@ export type ContextCheckpointNode = {
   throughMessageId: string;
   /** Deterministic rebuild counts, present only for a `task_flow` checkpoint. */
   taskFlow?: TaskFlowStats;
+  /**
+   * Which projection the rebuild installed (`task_flow` family only),
+   * decoded exactly as recorded — legacy modes included. Absent on records
+   * that named none (they read as the default) and on non-rebuild nodes.
+   */
+  rebuildMode?: ContextRebuildMode;
   /**
    * `context_restore` only: the rebuild this inverse restore reverted. Audit
    * metadata — the restore target itself is the compaction baseline, never an
@@ -104,6 +113,7 @@ function nodeFromMark(mark: ContextCompactionMark): ContextCheckpointNode {
     generation: mark.generation,
     throughMessageId: mark.throughMessageId,
     ...(mark.taskFlow ? { taskFlow: mark.taskFlow } : {}),
+    ...(mark.rebuildMode ? { rebuildMode: mark.rebuildMode } : {}),
     ...(typeof mark.undoOf === "string" ? { undoOf: mark.undoOf } : {}),
   };
 }
@@ -114,6 +124,12 @@ function nodeFromRecord(record: ContextCompactionRecord): ContextCheckpointNode 
   const taskFlow =
     strategy === "task_flow" ? taskFlowStats(record.details) : undefined;
   const undoOf = strategy === "context_restore" ? checkpointUndoOf(record.details) : undefined;
+  const recordedMode = (record.details as { rebuildMode?: unknown } | null | undefined)
+    ?.rebuildMode;
+  const rebuildMode =
+    strategy === "task_flow" && isContextRebuildMode(recordedMode)
+      ? contextRebuildMode(record.details)
+      : undefined;
   return {
     id: record.id,
     strategy,
@@ -122,6 +138,7 @@ function nodeFromRecord(record: ContextCompactionRecord): ContextCheckpointNode 
     generation: checkpointGeneration(record.details),
     throughMessageId: record.throughMessageId,
     ...(taskFlow ? { taskFlow } : {}),
+    ...(rebuildMode ? { rebuildMode } : {}),
     ...(undoOf ? { undoOf } : {}),
   };
 }

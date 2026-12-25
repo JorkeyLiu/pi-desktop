@@ -1,27 +1,32 @@
 import { useTranslation } from "react-i18next";
 import type { ContextCompactionMark } from "@pi-desktop/shared";
 import {
+  checkpointRebuildMode,
   contextRebuildMetric,
-  contextRebuildMode,
   contextRebuildSavingsPercent,
   isTaskFlowCompaction,
 } from "../../../lib/context-rebuild";
 
 /**
- * The transcript trace of a task-flow rebuild. It is one centred static line,
- * like the ordinary compaction divider: the checkpoint is deterministic, so
- * there is no narrative to open and no counts to disclose. If the checkpoint
+ * The transcript trace of a manual context rebuild. It is one centred static
+ * line, like the ordinary compaction divider: the checkpoint is deterministic,
+ * so there is no narrative to open and no counts to disclose. If the checkpoint
  * recorded a before/after estimate and the estimate improved, the line states
  * the rounded saving; older or malformed records keep the plain label rather
  * than inventing a number.
  *
- * A `message_flow` rebuild is the same line, named by the projection it
- * installed; the plain task-flow wording is unchanged for every checkpoint that
- * records no mode.
+ * Legacy checkpoints keep the label of the projection they recorded:
+ * `message_flow` names the message flow, and a checkpoint that recorded no
+ * mode is the original task-flow rebuild. New hybrid checkpoints are the
+ * plain generic rebuild line — no mode segment and no savings claim — never
+ * a false legacy projection read back through a default.
  */
 export function ContextRebuildRow({ mark }: { mark: ContextCompactionMark }) {
   const { t } = useTranslation();
-  const mode = contextRebuildMode(mark);
+  // Read the recorded projection structurally (including hybrid) instead of
+  // the legacy normalizer, which would default an absent or hybrid mode to
+  // `task_flow`. Absent still means the pre-choice task-flow rebuild.
+  const mode = checkpointRebuildMode(mark) ?? "task_flow";
   const metric = contextRebuildMetric(mark);
   const savings = metric ? contextRebuildSavingsPercent(metric) : undefined;
   const label =
@@ -29,16 +34,20 @@ export function ContextRebuildRow({ mark }: { mark: ContextCompactionMark }) {
       ? savings === undefined
         ? t("chat.contextRebuildMessageFlowRow")
         : t("chat.contextRebuildMessageFlowSavings", { percent: savings })
-      : savings === undefined
+      : mode === "hybrid"
         ? t("chat.contextRebuildRow")
-        : t("chat.contextRebuildSavings", { percent: savings });
+        : savings === undefined
+          ? t("chat.contextRebuildRow")
+          : t("chat.contextRebuildSavings", { percent: savings });
   return (
     <div
       className="transcript-rebuild-row"
       role="separator"
       data-checkpoint-id={mark.id}
       data-rebuild-mode={mode}
-      data-estimate-savings={savings === undefined ? undefined : String(savings)}
+      data-estimate-savings={
+        mode === "hybrid" || savings === undefined ? undefined : String(savings)
+      }
     >
       <span className="transcript-rebuild-label">{label}</span>
     </div>

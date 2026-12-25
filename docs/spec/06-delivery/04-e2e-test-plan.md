@@ -3144,7 +3144,8 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   coordinates, both checkpoint stamps, and a fresh append, with a companion
   layout-level remap tests in `transcripts_layout_tests.rs`). Steps 6–7 are
   automated end to end by `scripts/e2e-legacy-rebuild-mark-real-host.mjs`
-  (both rebuild modes: divider after the last legacy row live, after refresh,
+  (the single unified no-mode rebuild, driven through that legacy-named
+  runner: divider after the last legacy row live, after refresh,
   across session switches and a relaunch; stamped suffix 1/2/2 served at
   effective 7/8/8; seed clears the effective range). Run record: tested
   source = `24c581b54` (fix `5dcc91276` merged with `jorkey/integration`
@@ -14033,11 +14034,11 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C — Conversation & stream (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | Quality (loop context ownership) | E2E-RUNTIME-loop-context-ownership |
 | G — Plugin host lifecycle (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
-| C / E / F / Security / Quality — Task-flow context rebuild and undo rebuild | E2E-REBUILD-task-flow-user-path |
-| C / E / F / Quality — Message-flow context rebuild mode | E2E-REBUILD-message-flow-user-path |
+| C / E / F / Security / Quality — Unified (hybrid) context rebuild and undo rebuild (legacy ID retained; single no-mode action) | E2E-REBUILD-task-flow-user-path |
+| C / E / F / Quality — Unified context rebuild folds history through the latest finalized answer as message flow and the unanswered tail as task flow (legacy ID retained) | E2E-REBUILD-message-flow-user-path |
 | C / F / Quality — windowed checkpoint visibility after rebuild | E2E-REBUILD-switch-session-after-rebuild |
-| C / E / F / Quality — Anchored per-message context rebuild | E2E-REBUILD-anchored-user-path |
-| C / E / F / Quality — Queued non-anchored rebuild freezes its safe prefix at acceptance | E2E-REBUILD-queued-nonanchored-freeze-user-path |
+| C / E / F / Quality — Anchored per-message context rebuild (anchor suffix stays raw) | E2E-REBUILD-anchored-user-path |
+| C / E / F / Quality — Queued non-anchored rebuild freezes its safe prefix at acceptance (frozen suffix stays raw) | E2E-REBUILD-queued-nonanchored-freeze-user-path |
 | C / E / F / Quality — Busy (queued) rebuild divider follows the logical frozen cut, live / reload / restart | E2E-REBUILD-busy-divider-user-path |
 | C / E / Quality — Handoff summary request sees full tool text and direct-task context | E2E-HANDOFF-summary-request-input |
 | Quality (crash report) | E2E-PLUGIN-crash-report-names-the-exit-code |
@@ -22820,14 +22821,26 @@ row; and a valid append after those refusals lands last in transcript order.
   i64`, and the four new outbox cases failed against the old outbox.
 - **Environment**: macOS host, isolated temporary data directory, no
   `verify:ui:*`, no user desktop instance, no paid provider, no network.
-## Task-flow context rebuild (D671 / ADR 0344)
+## Unified (hybrid) context rebuild (D671 / ADR 0344)
 
-A manual rebuild reprojects the current baseline instead of summarizing it, and the
-single active rebuild can be undone. The runtime contract is
+A manual rebuild is a single direct action with no mode: it reprojects the
+current baseline instead of summarizing it, no surface offers a projection
+choice, new requests carry no `mode` (a legacy `mode` from an older caller
+is ignored), and the single active rebuild can be undone. The projection
+splits the baseline at the latest positively finalized assistant answer,
+inclusive — history through that answer as message flow, the unanswered
+tail after it (including a steered, stopped, failed, or new-task turn) as
+task flow, the whole baseline as task flow when there is no such answer,
+and any frozen-cut or anchor suffix verbatim raw. The runtime contract is
 [03-runtime/02-agent-runtime §5.1a/§5.1b](../03-runtime/02-agent-runtime.md),
 the protocol is
 [01-ipc-protocol §5.4a/§5.4b](../03-runtime/01-ipc-protocol.md), and the
 decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
+Scenario IDs and script CLI names from the former two-mode design
+(`task-flow` / `message-flow`) are retained for compatibility; each such
+legacy name now tests the single unified behavior, and historical run
+records below keep their original mode wording as evidence for their
+recorded trees.
 
 ### E2E-REBUILD-anchored-user-path
 
@@ -22837,8 +22850,10 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   tool call in the later turn, plus a pi-native session with a completed turn.
 - **Steps:**
   1. Open the Rebuild menu from the first completed assistant turn's action
-     bar and select `Task flow` — no confirmation appears; exactly one
-     `rebuildContext` request is dispatched, carrying the turn's last message
+     bar and invoke the single Rebuild action — no confirmation and no
+     projection choice appears anywhere (no menu, slash, palette, shortcut,
+     status, or error-recovery chooser); exactly one `rebuildContext`
+     request is dispatched, carrying no `mode` and the turn's last message
      id as `anchorMessageId`.
   2. Check the rendered rebuild row sits after the anchor turn, and send the
      next prompt; read the fixture request.
@@ -22846,10 +22861,20 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
      return.
   4. Open the same completed turn in the pi-native session and confirm no
      rebuild entry is offered.
-- **Expected:** The installed checkpoint projects the head through the anchor
-  only; rows after the anchor reach the provider verbatim raw in the next
-  request, the raw transcript is unchanged, and undo restores the plain
-  transcript view. The pi-native session shows Copy/Fork/Regenerate only.
+- **Expected:** The installed checkpoint's `details.rebuildMode` is
+  `"hybrid"` (the core seam `MANUAL_CONTEXT_REBUILD_MODE`; no guessed
+  strategy or notice literal is asserted) and it
+  projects the head through the anchor only, under the hybrid split: history
+  through the latest positively finalized assistant answer at or before the
+  anchor, inclusive, folds as message flow, and any unanswered tail up to
+  the anchor projects under task-flow retention (with no such answer, the
+  whole projected head is task flow; where an older record does not
+  positively establish the split, the conservative inferred boundary is
+  kept). No checklist state is carried across a turn boundary. Rows after
+  the anchor are the raw suffix and reach the provider verbatim raw in the
+  next request, the raw transcript is unchanged, and undo restores the plain
+  transcript view. A legacy `mode` supplied by an older caller is ignored.
+  The pi-native session shows Copy/Fork/Regenerate only.
 
 ### E2E-REBUILD-queued-nonanchored-freeze-user-path
 
@@ -22865,30 +22890,35 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   (`scripts/e2e/context-lifecycle/busy-message-flow.mjs`).
 - **Steps (script boundary):**
   1. While the live turn's next-batch request is held, queue an unanchored
-     `message_flow` rebuild on the busy session (admission only, no
-     `compaction_start` before release), then release the gate so the
-     in-flight batch issues and the queued rebuild installs.
+     rebuild on the busy session through the single no-mode action (the
+     request carries no `mode`; admission only, no `compaction_start`
+     before release), then release the gate so the in-flight batch issues
+     and the queued rebuild installs.
   2. Read the post-install requests and the durable checkpoint tail.
   3. Quit and relaunch, send one more prompt, and confirm the same split
      replays from the installed checkpoint (one boundary notice).
-- **Expected (script boundary):** The finished turn contributes only its
-  user text and formal reply (progress narration and tool body absent
-  everywhere); the click-current turn's progress survives exactly once and
-  its already-closed batch survives as a receipt without its raw payload
-  (whether that receipt rides beside a live call is deliberately not
-  asserted); the in-flight and later batch results each reach their next
-  request verbatim exactly once, with no duplicate after install; the raw
-  transcript is unchanged; the rebuild divider renders immediately after
-  the frozen click-time cut — not after the drain capture tail the
-  checkpoint files at — in the live view, after reload, and after
-  relaunch, while the durable record's `throughMessageId`/`source` still
-  name the filing boundary and its `logicalThroughMessageId` names the
-  cut; the same split replays after relaunch. This
-  script does **not** assert a `task_flow` freeze variant, a `TaskWait`
-  report produced by the in-flight batch, or the idle/anchored/undo
-  controls (existing scenarios); the `message_flow` UI-turn cut it pins is
-  ended turns folded as message flow plus the click-current turn's closed
-  slice kept as task-flow receipts.
+- **Expected (script boundary):** Under the single hybrid split at the
+  frozen cut, the finished turn — through its positively finalized formal
+  reply, inclusive — contributes only its user text and formal reply
+  (progress narration and tool body absent everywhere); the click-current
+  live turn is the unanswered tail, so its progress survives exactly once
+  and its already-closed batch survives as a receipt without its raw
+  payload (whether that receipt rides beside a live call is deliberately
+  not asserted); rows after the frozen cut — the in-flight and later batch
+  results — are the raw suffix and each reaches its next request verbatim
+  exactly once, with no duplicate after install; the raw transcript is
+  unchanged; the rebuild divider renders immediately after the frozen
+  click-time cut — not after the drain capture tail the checkpoint files
+  at — in the live view, after reload, and after relaunch, while the
+  durable record's `throughMessageId`/`source` still name the filing
+  boundary and its `logicalThroughMessageId` names the cut; the same split
+  replays after relaunch. No checklist state is carried across a turn
+  boundary. This script (legacy name `busy-message-flow`, retained for
+  compatibility) tests that unified behavior; it does not assert a
+  mode-selected freeze variant or a `TaskWait` report produced by the
+  in-flight batch, or the idle/anchored/undo controls (existing scenarios).
+  The PASS recorded in Status below is historical evidence for its recorded
+  tree and legacy runner, not for the unified behavior specified here.
 - **Status:** Specified 2026-12-24 (D683, ADR 0344 amendment); **PASS** on
   the final host build (`final-busy-message-flow.log`: status PASS, head
   `38c4f3d6…`). Source/base/environment are recorded once in the
@@ -22899,9 +22929,10 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
 ### E2E-REBUILD-busy-divider-user-path
 
 - **Preconditions:** Same built Desktop/Host/sidecar and isolated local SSE
-  fixture as `E2E-REBUILD-task-flow-user-path`. Each projection drives a
+  fixture as `E2E-REBUILD-task-flow-user-path`. The scenario drives a
   live turn whose delegate `Task` is gated, then a `TaskWait` on it is
-  held; the unanchored rebuild is queued while the wait is still gated.
+  held; the unanchored rebuild is queued through the single no-mode action
+  while the wait is still gated.
 - **Runner:** `node scripts/e2e-context-lifecycle.mjs busy-divider`
   (`scripts/e2e/context-lifecycle/busy-divider.mjs`, registered mode).
   The script was untracked at run time, so it is outside the worktree
@@ -22912,18 +22943,19 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   2) Read the durable checkpoint and the next provider request.
   3) Genuine `location.reload()`, read the rendered divider.
   4) Quit and relaunch, send one more prompt, re-read request and divider.
-  5) Repeat 1–4 under the other projection in a fresh session.
-- **Expected (script boundary):** Both projections: the divider renders
-  immediately after the logical row (`markIndex 6`, `logicalIndex 5` —
-  the wait-prompt steering row, the last safe row before the `TaskWait`
-  batch) and before every waiting fragment (`waitIndexes [7]`, the
-  `bd-tf-wait-call` / `bd-mf-wait-call` “Task wait” row), live, after
-  reload, and after relaunch. The durable record files physically
-  through the `TaskWait` result (`throughCoord 9`) with the logical cut
-  alongside (`logicalThroughCoord 7`, tuple `{7, 0}`). The captured
-  `TaskWait` pair replays exactly once behind the single boundary
-  notice (call/result at replay indices 0/1) in the installed request
-  and again after relaunch; no duplicate tool pair anywhere.
+  5) Repeat 1–4 in a fresh session through the same single no-mode action.
+- **Expected (script boundary):** The single unified rebuild (queued with no
+  `mode`; the legacy runner name is retained and now tests that one action):
+  the divider renders immediately after the logical row (`markIndex 6`,
+  `logicalIndex 5` — the wait-prompt steering row, the last safe row before
+  the `TaskWait` batch) and before every waiting fragment (`waitIndexes [7]`,
+  the `bd-tf-wait-call` / `bd-mf-wait-call` “Task wait” row), live, after
+  reload, and after relaunch. The durable record files physically through
+  the `TaskWait` result (`throughCoord 9`) with the logical cut alongside
+  (`logicalThroughCoord 7`, tuple `{7, 0}`); rows after the frozen cut are
+  the raw suffix. The captured `TaskWait` pair replays exactly once behind
+  the single boundary notice (call/result at replay indices 0/1) in the
+  installed request and again after relaunch; no duplicate tool pair anywhere.
 - **Fixture limitations:** the delegate report text is asserted on the
   provider wire; in the DOM the `TaskWait` row is identified by its
   call id and “Task wait” label, not by full report text. The logical
@@ -22971,10 +23003,12 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   1. Seed the session, let the earlier compaction install its marker, then run
      `/rebuild` from the composer while idle through the rendered control.
   2. Send a prompt whose answer streams, request a rebuild from the context
-     usage inspector while the answer is still streaming, and let the turn
+     usage inspector through the single Rebuild action while the answer is
+     still streaming (no mode choice is offered anywhere), and let the turn
      finish.
-  3. Rebuild a second and a third time after the first projection installed;
-     check that the one rebuild row moved rather than stacked.
+  3. Rebuild a second and a third time through the same no-mode action after
+     the first projection installed; check that the one rebuild row moved
+     rather than stacked.
   4. Request Undo rebuild from the action footer, then try a second undo before
      any new rebuild; install one new rebuild and undo it again.
   5. Let one actual compaction succeed after a rebuild, and separately let one
@@ -22983,12 +23017,19 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
      restored footer state, then continue the session.
   7. Read the durable checkpoint records, every request the fixture received,
      and the rendered transcript rows.
-- **Expected:** Each rebuild appends one checkpoint whose `details.strategy` is
-  `task_flow`, whose `retainedTailShape` is `task_flow_v1` beside the replayed
-  `retainedTail`, and whose `taskFlow` statistics are `version: 1` counts
-  matching the projection; no summary request is issued for it, and the fixture
-  receives no model request from any rebuild. Every installed checkpoint in the
-  chain, including the earlier ordinary compaction and the undo, also carries
+- **Expected:** Every rebuild is the single no-mode manual action: no surface
+  offers a projection choice (no slash argument, palette, shortcut, status,
+  or error-recovery chooser), new calls omit `mode`, and a legacy `mode`
+  supplied by an older caller is ignored without selecting, refusing, or
+  altering the projection. Each rebuild appends one checkpoint whose
+  `details.rebuildMode` is `"hybrid"` — the single installed projection,
+  recorded through the core seam (`MANUAL_CONTEXT_REBUILD_MODE`) beside the
+  replayed `retainedTail`, with the same `rebuildMode` on the
+  `compaction_end` mark. This scenario asserts that recorded metadata
+  explicitly and guesses no notice or strategy literal beyond it. No summary
+  request is issued for it, and the fixture receives no model request from
+  any rebuild. Every installed checkpoint in the chain, including the
+  earlier ordinary compaction and the undo, also carries
   `details.contextUsage` as `{version: 1, beforeTokens, afterTokens,
   measurement: "estimate"}`. For a rebuild, `beforeTokens` is the boundary it
   replaces — the latest actual compaction's view plus every replayable raw row
@@ -22999,10 +23040,12 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   against the projection already installed. A rebuild with no new rows records
   the same figure again, and an undo keeps its restore measurement. Neither
   number is provider-billed usage or a message count. An oversized, refused, or
-  failed append installs no checkpoint and emits no metric. A task-flow
-  projection or a `context_restore` view is priced from its own content: no
-  provider usage replayed inside those tails anchors either number, the
-  installed context, or the next request's budget, while an ordinary assistant
+  failed append installs no checkpoint and emits no metric; an over-budget
+  unified projection installs nothing and never falls back to another
+  projection or a summary. The unified projection or a `context_restore` view
+  is priced from its own content: no provider usage replayed inside those
+  tails anchors either number, the installed context, or the next request's
+  budget, while an ordinary assistant
   reported after the boundary keeps its usage and re-anchors the leading
   figures exactly as above. The fixture seeds no provider usage inside the
   replayed range, so that rule rests on the focused runtime suite
@@ -23025,13 +23068,29 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   summary, and it carries no conversation content. A second or third rebuild
   still leaves exactly one notice at the newest boundary instead of stacking
   another.
-  Historical thinking, hosted-search rounds, and the ordinary tool pair in the
-  projected range appear only as short execution records; only the latest
-  successful checklist state is present; the `Skill` body and the `asktool`
-  answer appear as their complete call/result pairs; the system journal's
-  declaration and tool activation survive; no provider-invalid tool call or
-  unmatched tool result exists; and the receipt count never shortens an original
-  user or assistant message. No original image bytes survive in the projected
+  The projected range splits at the latest positively finalized assistant
+  answer, inclusive. History through that answer folds as message flow:
+  every original user text verbatim, one reply per assistant turn including
+  a recorded error or partial answer, no reasoning or process narration, no
+  historical generic tool or delegation receipts or `TodoWrite` payloads;
+  a successful `Skill` load and the successful `asktool` question/answer
+  appear as their complete call/result pairs (a failed or skipped `Skill`
+  load is omitted); the system journal's declaration and tool activation
+  survive; no provider-invalid tool call or unmatched tool result exists;
+  and the receipt count never shortens an original user or assistant
+  message. The unanswered tail after that answer — a prompt or turn with no
+  positively finalized answer yet, including one that was steered, stopped,
+  failed, or superseded by a new task — projects under task-flow retention
+  instead and is not folded as a final answer: historical thinking,
+  hosted-search rounds, and ordinary tool pairs in that tail appear only as
+  short execution records, with the retained `Skill` / `asktool` pairs and
+  the system journal surviving as above and no provider-invalid tool call
+  or unmatched tool result. With no positively finalized assistant answer
+  at all, the whole baseline is that unanswered tail. Where an older record
+  does not positively establish the split, the conservative inferred
+  boundary is kept and the uncertain turn is not folded as a final answer.
+  No `TodoWrite` checklist state is carried across a turn boundary in
+  either part. No original image bytes survive in the projected
   range, in user or assistant messages or in the retained `Skill` / `asktool`
   result content either: each message keeps its recorded text blocks, role, and
   order, and the `@path` placement its image block replaced is put back where
@@ -23043,14 +23102,18 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   replays the raw rows with their images subject to the existing attachment
   limits. A rebuild requested mid-stream returns admission
   with no `compaction_start` yet, so nothing installs before the turn settles;
-  `compaction_start` with `reason: "manual"` and `strategy: "task_flow"` then
-  arrives at the safe boundary, no answer is swapped out unterminated, and
-  `compaction_end` reports the installed mark. Aborting or quitting while an
+  `compaction_start` with `reason: "manual"` then arrives at the safe
+  boundary carrying the single manual action (no `mode`), no answer is
+  swapped out unterminated, and `compaction_end` reports the installed mark
+  with its explicit core-owned rebuild metadata. Aborting or quitting while an
   operation is queued settles it as `compaction_end` `ok: false` with the
   `TURN_ABORTED` code, never as a silent pending state. Repeated rebuilds read
   the same baseline again, never an earlier rebuild or `context_restore`
   checkpoint, and agree on the retained rows and counts. The persisted
-  `taskFlow` counts are not shown in the row. Exactly one static rebuild row is
+  projection counts are not shown in the row. A checkpoint installed before
+  unification still displays its row and remains undoable until it is
+  superseded, undone, or invalidated by a successful actual compaction.
+  Exactly one static rebuild row is
   drawn and it moves to the newest active rebuild; no second or older rebuild
   row appears, and the row has no disclosure, caret, expanded statistics, or
   checkpoint generation. Its label states the rounded estimated reduction when
@@ -23088,8 +23151,25 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   an oversized projection, and a host append refusal each install nothing:
   the active context, the chain, the transcript, and undo availability stay
   unchanged, the failure arrives as `compaction_end` `ok: false` with an error,
-  no summary fallback runs, and no fabricated success appears. The remote
-  `session/rebuildContext` and `session/undoContextRebuild` operations apply
+  no summary fallback runs, and no fabricated success appears (that refusal
+  alone keeps the host's own message, the pre-existing persist contract).
+  An unexpected fault in the capture, in preparation, or in the commit's
+  create, budget preview, or candidate derivation settles the same
+  start/end pair exactly once as `ok: false` carrying only the stage's
+  safe fallback wording — never the thrown text — and a cancel that landed
+  while the stage ran settles as cancelled instead, with no boundary or
+  other state leaked. After the append succeeds, the original install
+  runs: boundary, active checkpoint, chain, and a live-context refresh
+  that includes rows recorded while the durable write was in flight (if
+  the refresh faults, the precomputed candidate is installed instead).
+  Ancillary faults (system-journal bookkeeping, a stamped-mark
+  recomputation, a throwing event sink, even a throwing diagnostic sink)
+  never convert the committed checkpoint into a failure and never suppress
+  its end — exactly one `ok: true` end carrying the installed checkpoint's
+  mark reports the install, no failure end follows it, the sink is never
+  re-emitted to, and any fault appears only as a sanitized runtime
+  diagnostic (stage and safe code, no thrown text). The
+  remote `session/rebuildContext` and `session/undoContextRebuild` operations apply
   the same rules to a controller on a Host that offers their hooks, and answer
   `CAPABILITY_UNAVAILABLE` on a Host whose operations object omits them.
   `/compact`, automatic threshold compaction, and `new_context` behave exactly
@@ -23103,13 +23183,14 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
 - **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
   F — Persistence; Security; Quality
-- **Status:** PASS for the boundary-saving and image-free-prefix revision
-  (D675) — see the run record below. NOT RUN for the earlier static
-  rebuild-marker and checkpoint-estimate revision. Acceptance is the behavior in
-  the Expected section above. The D675
-  revision changes the runtime measurement source and the projection's image
-  rule, not the rendered label logic, so its executable proof is the two
-  task-flow runners recorded below plus the
+- **Status:** The PASS recorded here is historical evidence for the
+  boundary-saving and image-free-prefix revision (D675) on its recorded tree
+  — see the run records below. The normative Expected above now specifies
+  the single unified no-mode action; the legacy scenario ID and the
+  legacy-named task-flow runners are retained for compatibility and test
+  that unified behavior, and no PASS below is claimed for it. Acceptance is
+  the behavior in the Expected section above. For that earlier revision, the
+  executable proof was the two legacy-named runners recorded below plus the
   focused runtime suite (`runtime-context-rebuild.test.ts`,
   `runtime-context-undo.test.ts`, `task-flow-projection.test.ts`), which covers
   the repeated-rebuild figure, the whole-boundary `before`, the shared
@@ -23303,70 +23384,82 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
 - **Steps:**
   1. Seed the session, let the earlier compaction install its marker, then run
      `/rebuild` from the composer while idle through the rendered control.
-  2. Switch the context inspector's shared mode control to `Message flow`,
-     request a rebuild from the action footer, and read the rendered row.
-  3. Rebuild again in `Message flow`, then switch the control back to
-     `Task flow` and rebuild; check which mode segment the one rebuild row
-     shows and that it moved rather than stacked.
+  2. Request a rebuild from the action footer through the single Rebuild
+     action and read the rendered row. At no point does any surface offer a
+     projection choice: there is no mode control or chooser in the slash
+     command, command palette, shortcut, status, or error-recovery surfaces.
+  3. Rebuild again through the same single action, with no `mode`; check that
+     the one rebuild row moved rather than stacked.
   4. Request Undo rebuild from the action footer, then try a second undo before
      any new rebuild.
-  5. Let one actual compaction succeed after a `Message flow` rebuild and
-     inspect the row and undo availability.
+  5. Let one actual compaction succeed after a rebuild and inspect the row
+     and undo availability.
   6. Quit and relaunch with the same isolated profile and data, inspect the
-     restored rebuild row, its recorded mode, and the footer state, and note
-     that the renderer-local mode control starts at the default again because
-     nothing persists it; then continue the session.
+     restored rebuild row and the footer state, and continue the session.
+     No mode preference exists to restore.
   7. From a controller bound to a Host that offers the rebuild hooks, send
-     `session/rebuildContext` with an explicit `mode`, with no `mode`, and with
-     an unknown mode.
+     `session/rebuildContext` with no `mode`, and again with a legacy `mode`
+     still supplied by an older caller.
   8. Read the durable checkpoint records, every request the fixture received,
      and the rendered transcript rows.
-- **Expected:** `/rebuild` and every caller that omits `mode` request
-  `task_flow`, so the first and fourth rebuilds behave exactly as the default
-  mode described above, and the composer exposes no mode argument. Each
-  rebuild appends one checkpoint whose `details.strategy` is `task_flow` and
-  whose `taskFlow` counts match the projection; a `Message flow` checkpoint
-  records `details.rebuildMode: "message_flow"` and its `compaction_end` mark
-  carries the same `rebuildMode`, while a `Task flow` checkpoint records
-  `"task_flow"` or leaves the optional field absent, which a legacy read treats
-  as `task_flow`. No `summary`, `fresh_window`, or `context_restore` checkpoint
-  carries `rebuildMode`, no summary request is issued for any rebuild, and the
-  fixture receives no model request from a rebuild. The request after a
-  `Message flow` rebuild carries the latest actual compaction prefix plus every
-  raw row recorded after its boundary, then exactly one fixed boundary notice
-  that names the message-flow projection, then the projection: every original
-  user text verbatim, one reply message per assistant turn carrying that turn's
-  answer text including the recorded error and partial text, and no reasoning,
-  answer text including the recorded error and partial text, no reasoning or
+- **Expected:** `/rebuild` and every new manual caller omit `mode`; there is
+  no mode argument and no chooser anywhere, and a legacy `mode` supplied by
+  an older caller is ignored — it does not select, refuse, or alter the
+  projection. Each rebuild appends one checkpoint whose `details.rebuildMode`
+  is `"hybrid"` — the single installed projection, recorded through the core
+  seam (`MANUAL_CONTEXT_REBUILD_MODE`) on `details` and on the
+  `compaction_end` mark; this scenario asserts that recorded metadata
+  explicitly and guesses no strategy or notice literal beyond it. No
+  `summary`, `fresh_window`, or
+  `context_restore` checkpoint carries that rebuild-projection metadata, no
+  summary request is issued for any rebuild, and the fixture receives no
+  model request from a rebuild. The request after a rebuild carries the
+  latest actual compaction prefix plus every raw row recorded after its
+  boundary, then exactly one fixed boundary notice, then the single hybrid
+  projection. History through the latest positively finalized assistant
+  answer, inclusive, folds as message flow: every original user text
+  verbatim, one reply message per assistant turn carrying that turn's answer
+  text including the recorded error and partial text, no reasoning or
   process narration, no historical generic tool or delegation receipt or
   `TodoWrite` payload, and a successful `Skill` load kept as its complete
   call/result pair without original image bytes (a failed or skipped one is
-  omitted). The successful `asktool` question and answer stay
-  as their complete pair, the system journal's declaration and tool activation
+  omitted). The successful `asktool` question and answer stay as their
+  complete pair, the system journal's declaration and tool activation
   survive, no provider-invalid empty message, unmatched tool result, or
   call-without-result appears, and image content is omitted with the `@path`
-  the message recorded put back where the image block sat, or behind one fixed
-  omission marker when no reference was recorded. Rows after the boundary are
-  the unmodified raw transcript. The rounded percentage compares that
-  complete-view boundary before figure with the candidate projection at the
-  same boundary, never with the projection already installed. Switching mode
-  reprojects the raw baseline, never the earlier projection, and replaces the
-  same one rebuild row in place rather than adding a second; the row's mode
-  segment names the projection, and in `zh-CN` the `Message flow` marker reads
-  `上下文已重建 · 消息流 · 精简约 {{percent}}%`, while the `Task flow` copy is
-  unchanged.
-  Undo clears whichever mode is in force, leaves no rebuild row, and a second
-  undo stays unavailable until a new rebuild; a successful actual compaction
-  invalidates the rebuild and the mode it recorded, while a failed or cancelled
-  one leaves both untouched. The remote `session/rebuildContext` accepts the
-  optional `mode`, records it on the installed checkpoint (its reply reports
-  admission only), defaults an absent mode to `task_flow`, and refuses an
-  unknown value as `INVALID_ARGUMENT` without installing anything; on a Host
-  whose operations object omits the hooks it stays `CAPABILITY_UNAVAILABLE`.
-  No second checkpoint strategy, undo
-  stack, persisted preference, slash argument, or schema version exists, and
-  `/compact`, automatic threshold compaction, and `new_context` behave exactly
-  as they did before this change.
+  the message recorded put back where the image block sat, or behind one
+  fixed omission marker when no reference was recorded. The unanswered tail
+  after that answer — a prompt or turn with no positively finalized answer
+  yet, including one that was steered, stopped, failed, or superseded by a
+  new task — projects under task-flow retention instead and is not folded
+  as a final answer; with no positively finalized assistant answer at all,
+  the whole baseline is task flow. Where an older history does not
+  positively establish that split, the conservative inferred boundary is
+  kept and the uncertain turn is not folded as a final answer. No
+  `TodoWrite` checklist state is carried across a turn boundary. Rows after
+  the boundary — and any frozen-cut or anchor suffix — are the unmodified
+  raw transcript. If the unified projection would exceed the hard limit it
+  installs nothing and never falls back to another projection or a summary.
+  The rounded percentage compares that complete-view boundary before figure
+  with the candidate projection at the same boundary, never with the
+  projection already installed. A later rebuild reprojects the raw baseline,
+  never the earlier projection, and replaces the same one rebuild row in
+  place rather than adding a second; the row carries no mode segment naming
+  a selectable projection. A checkpoint installed before unification still
+  displays its row and remains undoable until it is superseded, undone, or
+  invalidated by a successful actual compaction.
+  Undo clears the active rebuild, leaves no rebuild row, and a second undo
+  stays unavailable until a new rebuild; a successful actual compaction
+  invalidates the rebuild, while a failed or cancelled one leaves it
+  untouched. The remote `session/rebuildContext` accepts a new manual
+  request with no `mode`, ignores a legacy `mode` from an older caller, and
+  records the explicit core metadata on the installed checkpoint (its reply
+  reports admission only); on a Host whose operations object omits the
+  hooks it stays `CAPABILITY_UNAVAILABLE`. Delegate self-handoff is
+  unchanged. No second checkpoint strategy, undo stack, persisted
+  preference, slash argument, or schema version exists, and `/compact`,
+  automatic threshold compaction, and `new_context` behave exactly as they
+  did before this change.
 - **Specs linked:** `03-runtime/02-agent-runtime.md` §5.1a/§5.1b,
   `03-runtime/01-ipc-protocol.md` §5.4a/§5.4b,
   `03-runtime/19-remote-agent-control-protocol.md` §6.2,
@@ -23374,11 +23467,14 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   `04-ux/08-component-spec.md` §8.4a and the context inspector, ADR 0344.
 - **Acceptance criterion:** C — Conversation & stream; E — Tools & permissions;
   F — Persistence; Quality
-- **Status:** PASS for the executed scope — see the run record below. Error and
-  partial-answer rendering, the image `@path` rule, and the RACP mode argument
-  with its invalid-mode refusal rest on the focused runtime and host contract
-  suites, not on this runner; the Expected section above stays the acceptance
-  definition, and `verify:ui:*` was not authorized for this revision.
+- **Status:** The PASS and run record below are historical evidence for their
+  recorded tree and its legacy mode runners; the normative Expected above now
+  specifies the single unified no-mode action, and the legacy scenario and
+  script names are retained for compatibility and test that unified behavior.
+  Error and partial-answer rendering and the image `@path` rule rest on the
+  focused runtime and host contract suites, not on this runner; the Expected
+  section above stays the acceptance definition, and `verify:ui:*` was not
+  authorized for this revision.
 
 ### E2E-REBUILD-message-flow-user-path — run record
 
@@ -23602,7 +23698,11 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   handoff — final validation recorded in ADR 0357 ## Evidence and in the
   final-record bullet under `E2E-MAIN-SELF-HANDOFF-runtime-owned` above;
   the older PASS results below remain scoped to their ADR 0356 sources;
-  generic `task_flow`/`message_flow` projectors, host checkpoint chain).
+  the single unified hybrid manual-rebuild projector and the host
+  checkpoint chain, with delegate self-handoff unchanged). The normative
+  mode descriptions in this section state the unified no-mode manual
+  action; PASS claims and run records below are historical evidence for
+  their recorded sources and legacy mode runners, retained unchanged.
 - **Runner:** `scripts/e2e-context-lifecycle.mjs <mode>` — a thin entry
   routing to responsibility modules under
   `scripts/e2e/context-lifecycle/` (`fixture.mjs` shared loopback
@@ -23660,17 +23760,19 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
     the derived output/hard-limit clamps and would not prove the
     full-window denominator.
   - `anchored-rebuild` (P4): real `agentRebuildContext` with
-    `anchorMessageId` = the tool-result row of a `Read` turn, for both
-    `task_flow` and `message_flow`. Durable checkpoint files
+    `anchorMessageId` = the tool-result row of a `Read` turn and no `mode` —
+    the single no-mode manual action (the legacy script name is retained and
+    now tests the unified behavior). The durable checkpoint files
     `throughMessageId` at the anchor inclusive; retained tail and the
-    provider head project through the anchor with that turn folded to a
-    `[historical tool record]` receipt (no raw tool body, no `toolResult`
-    role, no raw `toolCall`); the provider suffix after the single notice
-    carries the rows strictly after the anchor verbatim and no dangling
-    tool result (the anchor's pair lives inside the projection). Generic
-    projector difference kept: task-flow retains the anchor turn's
-    narration, message-flow drops it.
-  - `queued-anchored`: the same anchored rebuild (task_flow, anchor =
+    provider head project through the anchor under the single hybrid split
+    (history through the latest positively finalized assistant answer at or
+    before the anchor, inclusive, folds as message flow — the anchor turn's
+    finished narration dropped, no raw tool body, no `toolResult` role, no
+    raw `toolCall` — while any unanswered tail up to the anchor projects
+    under task-flow retention); the provider suffix after the single notice
+    carries the rows strictly after the anchor verbatim raw and no dangling
+    tool result (the anchor's pair lives inside the projection).
+  - `queued-anchored`: the same anchored rebuild (no `mode`, anchor =
     the earlier tool row) QUEUED via the real `agentRebuildContext`
     channel while a held user turn is genuinely in flight at the
     provider gate (busy asserted; no sleeps). After the stream releases,
@@ -23679,7 +23781,7 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
     names the anchor — never the capture's last durable row (the host
     rejects a mismatched pair as a CONFLICT, so host acceptance is part
     of the evidence). The held turn's prompt/reply and every other
-    post-anchor row reach the next provider request verbatim behind the
+    post-anchor row reach the next provider request verbatim raw behind the
     single notice. On failure the runner dumps compaction events and
     the durable checkpoint/source state to its log before cleanup.
     Status: PASS on the final integrated source (see the final-record
@@ -23808,8 +23910,12 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   Two seeded sessions each hold one user, one assistant, and one final user row.
 - **Steps:**
   1. Rebuild the first idle session through the rendered desktop's real preload
-     IPC, wait for the installed `task_flow` checkpoint, and read the rendered
-     rebuild row, checkpoint estimate, and undo action.
+     IPC with the single no-mode Rebuild action, wait for the installed
+     checkpoint whose `details.rebuildMode` is `"hybrid"`, and read the
+     rendered rebuild row,
+     checkpoint estimate, and undo action. No surface offers a projection
+     choice (no slash argument, palette, shortcut, status, or error-recovery
+     chooser), and the request carries no `mode`.
   2. Click the second session's sidebar row, then the first one again without
      sending a message; read the exact session-switch `session/get` page
      (`messageLimit: 100`, `contentLimit: 65536`, `historyScope: { kind: "main" }`)

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { DEFAULT_RPC_TIMEOUT_MS, IMAGE_BATCH_TIMEOUT_MS, PERMISSION_MODES, imageGenerationPrompts, isGlobalPermissionMode, readNdjsonLines, rpcTimeoutMs, rpcErrorFromWire, rpcErrorToWire } from "@pi-desktop/shared";
 import type { ProcessExitHandler, StderrHandler } from "./host-process.js";
+import { SidecarFrameWriter, historyReplyPieces } from "./sidecar-frame-writer.js";
 
 // stderr lines kept per sidecar so an unexpected exit can be reported with the
 // process's last words instead of a bare "agent sidecar exited".
@@ -149,6 +150,10 @@ export class AgentSidecar {
   private unsubscribeHost: (() => void) | null = null;
   private unsubscribeHostExit: (() => void) | null = null;
   private stdoutReader?: ReturnType<typeof readNdjsonLines>;
+  // The single serialized stdin queue every frame goes through (replies,
+  // notifications, outgoing calls, error frames). Not exported: the package
+  // index re-exports this module but never the frame-writer helper.
+  private frameWriter: SidecarFrameWriter;
   // Tools served by the embedding host itself (e.g. BrowserPreview drives the
   // work panel's WebContentsView) — host-core never sees these.
   private localToolControllers = new Map<string, AbortController>();
@@ -165,6 +170,11 @@ export class AgentSidecar {
   // ask for auth it is already using, and a session that never bound an OAuth
   // row can ask for nothing at all.
   private vendorAuthBindings = new Map<string, Set<string>>();
+  // Awaited before a durable-source capture read is forwarded, so every
+  // persistence append queued ahead of the capture request on this pipe —
+  // terminal finality promotion included — is durable before host-core
+  // answers. Registered by the RuntimeService that owns the turn pipeline.
+  private captureFence: (() => Promise<void>) | null = null;
 
   constructor(options: AgentSidecarOptions) {
     const { launch, onStderr } = options;
@@ -174,6 +184,19 @@ export class AgentSidecar {
       ...(launch.cwd ? { cwd: launch.cwd } : {}),
     });
 
+    this.frameWriter = new SidecarFrameWriter(this.child.stdin, (error) => {
+      this.closeTransport(error);
+      this.notifyExit({ code: null, signal: null, intentional: this.disposed });
+    });
+
+    // A destroyed stdin (frame failure, dispose) raises 'error' on the
+    // socket; without a listener that is an uncaught exception. Route it
+    // through the same close path as a write callback failure.
+    this.child.stdin.on("error", (error) => {
+      if (this.closed) return;
+      this.closeTransport(error instanceof Error ? error : new Error(String(error)));
+      this.notifyExit({ code: null, signal: null, intentional: this.disposed });
+    });
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (text: string) => {
       if (!text) return;
@@ -208,6 +231,9 @@ export class AgentSidecar {
   private closeTransport(error: Error) {
     if (this.closed) return;
     this.closed = true;
+    // Settle any in-flight or queued frame first: its promise must never
+    // dangle waiting on a write callback that will never fire.
+    this.frameWriter.close(error);
     this.unsubscribeHost?.();
     this.unsubscribeHost = null;
     this.unsubscribeHostExit?.();
@@ -246,26 +272,37 @@ export class AgentSidecar {
 
   private writeToChild(payload: string): boolean {
     if (this.closed || this.disposed) return false;
-    if (this.child.stdin.destroyed || !this.child.stdin.writable) {
-      const failure = new Error("agent sidecar stdin is unavailable");
-      this.closeTransport(failure);
-      this.notifyExit({ code: null, signal: null, intentional: this.disposed });
-      return false;
-    }
-    try {
-      this.child.stdin.write(payload, (error) => {
-        if (error) {
-          this.closeTransport(error);
-          this.notifyExit({ code: null, signal: null, intentional: this.disposed });
+    // Fire-and-forget frames (notifications, ordinary replies, error
+    // frames): failures are surfaced through the writer's onFailure, which
+    // closes the transport, so the rejection is intentionally consumed here.
+    void this.frameWriter.writeFrame(payload).catch(() => undefined);
+    return true;
+  }
+
+  /**
+   * Stream one history reply (session.get / session.getCompactionSource)
+   * frame incrementally instead of stringifying the whole result. Reports
+   * through `onFirstPiece` as soon as the frame starts emitting so the
+   * caller can suppress the JSON-RPC error frame after that point: a
+   * partial frame must close the transport, never be glued to an error.
+   */
+  private async writeHistoryReply(
+    id: unknown,
+    method: string,
+    result: unknown,
+    onFirstPiece: () => void,
+  ): Promise<void> {
+    function* pieces(): Generator<unknown> {
+      let reported = false;
+      for (const piece of historyReplyPieces(id, method, result)) {
+        if (!reported) {
+          reported = true;
+          onFirstPiece();
         }
-      });
-      return true;
-    } catch (error) {
-      const failure = error instanceof Error ? error : new Error(String(error));
-      this.closeTransport(failure);
-      this.notifyExit({ code: null, signal: null, intentional: this.disposed });
-      return false;
+        yield piece;
+      }
     }
+    await this.frameWriter.writeFrame(pieces());
   }
 
   private async runLocalTool(
@@ -319,6 +356,11 @@ export class AgentSidecar {
 
   setProjectInstructionResolver(resolver: ProjectInstructionResolver): void {
     this.projectInstructionResolver = resolver;
+  }
+
+  /** Register the durability fence awaited before capture-source reads. */
+  setCaptureFence(fence: (() => Promise<void>) | null): void {
+    this.captureFence = fence;
   }
 
   setProjectInstructionRoot(sessionId: string, projectPath?: string): void {
@@ -466,6 +508,7 @@ export class AgentSidecar {
 
     // Reverse RPC from sidecar → host proxy
     if (msg.method === "host.proxy" && msg.id !== undefined) {
+      let replyFrameStarted = false;
       try {
         const method = String(msg.params?.method || "");
         if (!HOST_PROXY_ALLOWED.has(method)) {
@@ -613,11 +656,30 @@ export class AgentSidecar {
           return;
         }
         if (!this.host) throw new Error("host unavailable");
+        // Capture fence: a compaction-source read must observe every append
+        // queued ahead of this request on the pipe (terminal finality
+        // promotion included), so the registered fence drains persistence
+        // before host-core answers. A fence failure refuses the read rather
+        // than serving a source that is behind the queued appends.
+        if (method === "session.getCompactionSource" && this.captureFence) {
+          await this.captureFence();
+        }
         const result = await this.host.call(method, params);
-        this.writeToChild(
-          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
-        );
+        if (method === "session.get" || method === "session.getCompactionSource") {
+          await this.writeHistoryReply(msg.id, method, result, () => {
+            replyFrameStarted = true;
+          });
+        } else {
+          this.writeToChild(
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n",
+          );
+        }
       } catch (e: unknown) {
+        // Once a reply frame has started emitting, a failure midway must
+        // close the transport (the writer already did) — appending an error
+        // frame would glue a second frame onto the partial one. Before the
+        // first piece, keep the legacy JSON-RPC error reply.
+        if (replyFrameStarted) return;
         this.writeToChild(
           JSON.stringify({
             jsonrpc: "2.0",

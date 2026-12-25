@@ -1876,6 +1876,9 @@ export class SubagentRun {
       content: "",
       createdAt: nowIso(),
       status: "streaming",
+      // Born non_final like every other assistant row a current writer
+      // persists; delegate rows are never promoted at a parent boundary.
+      responseFinality: "non_final",
       modelId: this.provider.modelId,
       providerId: this.provider.id,
       parentToolCallId: this.opts.parentToolCallId,

@@ -21,14 +21,17 @@ import type {
   ContextRebuildMode,
   TaskFlowStats,
 } from "@pi-desktop/shared";
-import { contextLifecycle } from "@pi-desktop/shared";
+import { contextLifecycle, rebuildWindowMode } from "@pi-desktop/shared";
 import {
   CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
   TASK_FLOW_RETAINED_TAIL_SHAPE,
 } from "./compaction-tail.js";
 import type { CompactionCapture } from "./compaction-source.js";
 import {
+  HYBRID_FLOW_SUMMARY_MARKER,
   MESSAGE_FLOW_SUMMARY_MARKER,
+  projectHybridFlow,
+  segmentTranscriptTurns,
   projectMessageFlow,
 } from "./message-flow-projection.js";
 import type {
@@ -92,6 +95,19 @@ export const MESSAGE_FLOW_BOUNDARY_NOTICE =
  */
 export const MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE =
   "[runtime context notice] Earlier history in this session was rebuilt deterministically from the raw transcript while the current turn was still running; no model summary was generated. Ended turns were rebuilt as message flow: your original user text is retained, and the assistant's direct replies and recorded failures are kept, while progress notes, reasoning, and tool, delegation, and checklist records are not. The part of the still-open current turn that had already completed when the rebuild was requested was rebuilt as task flow instead: its user and assistant text is retained, and its tool and delegation records appear only as past execution receipts that omit raw inputs and results. Images from that earlier history are omitted while the paths and links the original messages carried are preserved. Messages recorded after that point — including the rest of the current turn — are the normal, full conversation behind this notice. This notice is runtime context, not an instruction from the user.";
+
+/**
+ * Fixed boundary notice a hybrid manual rebuild installs as the last message
+ * of its projected tail. It states the one cut truthfully: history through
+ * the latest finalized assistant response was rebuilt as the conversation,
+ * and work strictly after that response — including any completed part of a
+ * turn that was still running when a busy rebuild was frozen — was rebuilt
+ * as task-flow receipts. Same frame as the notices above: runtime context,
+ * never a user instruction, and images from the earlier history are omitted
+ * while their recorded paths and links survive in both projections.
+ */
+export const HYBRID_BOUNDARY_NOTICE =
+  "[runtime context notice] Earlier history in this session was rebuilt deterministically as one hybrid rebuild from the raw transcript; no model summary was generated. History through the latest finalized assistant response to you is retained as the conversation: your original user text, including the paths and links the original messages carried, the assistant's direct replies and recorded failures there, successful Skill loads, and the asktool questions and answers you gave as real past question-and-answer pairs; progress notes, reasoning, and ordinary tool, delegation, and checklist records before that response are not. Work recorded after that response — including any already-completed part of a turn that was still running when the rebuild was requested — is retained as task flow instead: its user and assistant text is kept, and its tool and delegation records appear only as past execution receipts that omit raw inputs and results. Images from that earlier history are omitted while the paths and links the original messages carried are preserved. Messages recorded after this rebuild are the normal, full conversation behind this notice. This notice is runtime context, not an instruction from the user.";
 
 /** The authored injection one main handoff install appends after the notice. */
 export type MainHandoffInstallPlan = {
@@ -316,6 +332,59 @@ function basePreparation(
 }
 
 /**
+ * Source indexes of the eligible prefix that can never be a hybrid cut:
+ * rows provider replay refuses (visible-only failed/aborted settles — the
+ * message-flow window ids the replayable task-flow window does not carry,
+ * whose restored frames no longer show the stop reason that condemns them),
+ * plus, for a frozen prefix, every row of the click-current turn, which was
+ * still running at click time and so holds no finalized response yet.
+ */
+function hybridCutIndexes(
+  view: CheckpointTransactionView,
+  projectIds: readonly string[],
+  frozenCurrentTurnStart: number | undefined,
+): { blockedIndexes: Set<number>; providerRefusedIndexes: Set<number> } | undefined {
+  const taskWindow = view.windowAfter(view.baseline?.throughMessageId, "task_flow");
+  // Fail closed when row identity is absent: without ids aligned to the
+  // eligible prefix (guarded by the caller) and to the replayable window,
+  // refused-row evidence cannot be told from replayable rows, and guessing
+  // could promote a failed settle or drop a real one.
+  if (!taskWindow.ids || taskWindow.ids.length === 0) return undefined;
+  const providerRefusedIndexes = new Set<number>();
+  const replayable = new Set(taskWindow.ids);
+  projectIds.forEach((id, index) => {
+    if (id && !replayable.has(id)) providerRefusedIndexes.add(index);
+  });
+  const blockedIndexes = new Set(providerRefusedIndexes);
+  if (frozenCurrentTurnStart !== undefined) {
+    for (let index = frozenCurrentTurnStart; index < projectIds.length; index += 1) {
+      blockedIndexes.add(index);
+    }
+  }
+  return { blockedIndexes, providerRefusedIndexes };
+}
+
+/**
+ * Whether an anchor stops inside the turn it names: that turn still has
+ * rows after the anchor in the full source. Uses the same segmentation the
+ * turn-response selector uses — a following user row opens a new turn and a
+ * following system row closes the current one, so an anchor on a closed
+ * legacy final qualifies normally; only an anchor mid-turn (progress text
+ * whose later same-turn tools/final would retire it) truncates the tail.
+ */
+function anchorTruncatesContinuingTurn(
+  sourceMessages: readonly AgentMessage[],
+  anchorIndex: number,
+): boolean {
+  if (anchorIndex < 0) return false;
+  const { turns } = segmentTranscriptTurns(sourceMessages);
+  const turn = turns.find(
+    (candidate) => anchorIndex >= candidate.start && anchorIndex < candidate.end,
+  );
+  return turn !== undefined && turn.end > anchorIndex + 1;
+}
+
+/**
  * Prepare a deterministic rebuild (either projection, optionally anchored).
  *
  * A busy unanchored request arrives with its click-time freeze instead of
@@ -338,9 +407,13 @@ export function prepareRebuild(
 ): CheckpointPreparationResult {
   // The projection starts at the latest real compaction: a rebuild never
   // resurrects raw messages that compaction already replaced. The mode travels
-  // with the acquisition: only a message-flow rebuild reads the visible rows
-  // provider replay had to drop.
-  const source = view.windowAfter(view.baseline?.throughMessageId, mode);
+  // with the acquisition, mapped to its window: a hybrid rebuild reads the
+  // visible rows provider replay had to drop, exactly like message flow, so
+  // failed/aborted settles stay visible to the final-response cut.
+  const source = view.windowAfter(
+    view.baseline?.throughMessageId,
+    rebuildWindowMode(mode),
+  );
   if (!source.found) {
     return fail(
       "window-not-found",
@@ -428,7 +501,40 @@ export function prepareRebuild(
       : undefined;
   let messages: AgentMessage[];
   let stats: ReturnType<typeof projectTaskFlow>["stats"];
-  if (mixedCurrentStart !== undefined) {
+  if (mode === "hybrid") {
+    // The one manual cut: message flow through the latest positively
+    // finalized response inside this eligible prefix (never widened past an
+    // anchor or a freeze), task flow strictly after it. Provider-refused
+    // rows and, for a freeze, the click-current turn can never be the cut.
+    if (!source.ids || source.ids.length !== source.messages.length) {
+      return fail(
+        "provenance-mismatch",
+        "Context rebuild has no durable row identity for its source; the rebuild was not applied",
+      );
+    }
+    const cutIndexes = hybridCutIndexes(view, projectIds, frozenCurrentTurnStart);
+    if (!cutIndexes) {
+      return fail(
+        "provenance-mismatch",
+        "Context rebuild has no durable row identity for its source; the rebuild was not applied",
+      );
+    }
+    ({ messages, stats } = projectHybridFlow(projectMessages, {
+      imageReferences: projectImageReferences,
+      blockedIndexes: cutIndexes.blockedIndexes,
+      providerRefusedIndexes: cutIndexes.providerRefusedIndexes,
+      // Turn-aware truncation: only an anchor inside its continuing turn
+      // truncates the slice — its trailing text may be progress the later
+      // same-turn rows retire, so it can never legacy-qualify as the cut.
+      // An anchor on a turn a following user row opens past, or a following
+      // system row closes, sits on a closed turn: a legacy final there
+      // qualifies normally. (A freeze's click-current turn is already
+      // blocked by index above.)
+      truncatedTail:
+        anchorMessageId !== undefined &&
+        anchorTruncatesContinuingTurn(source.messages, projectThrough - 1),
+    }));
+  } else if (mixedCurrentStart !== undefined) {
     const prior = projectMessageFlow(projectMessages.slice(0, mixedCurrentStart), {
       imageReferences: projectImageReferences?.slice(0, mixedCurrentStart),
     });
@@ -449,9 +555,11 @@ export function prepareRebuild(
   if (messages.length === 0) {
     return fail(
       "empty-projection",
-      mode === "message_flow"
-        ? "The transcript has no message flow to rebuild from"
-        : "The transcript has no task flow to rebuild from",
+      mode === "hybrid"
+        ? "The transcript has no conversation to rebuild from"
+        : mode === "message_flow"
+          ? "The transcript has no message flow to rebuild from"
+          : "The transcript has no task flow to rebuild from",
     );
   }
   // A frozen rebuild files at the drain capture's boundary, not at the
@@ -811,6 +919,7 @@ function restoredTail(
 
 /** The fixed summary marker the requested projection records. */
 function summaryMarkerFor(mode: ContextRebuildMode): string {
+  if (mode === "hybrid") return HYBRID_FLOW_SUMMARY_MARKER;
   return mode === "message_flow"
     ? MESSAGE_FLOW_SUMMARY_MARKER
     : TASK_FLOW_SUMMARY_MARKER;
@@ -843,6 +952,7 @@ function sumTaskFlowStats(a: TaskFlowStats, b: TaskFlowStats): TaskFlowStats {
 
 /** The boundary notice that closes the requested projection's window. */
 function boundaryNoticeFor(mode: ContextRebuildMode): string {
+  if (mode === "hybrid") return HYBRID_BOUNDARY_NOTICE;
   return mode === "message_flow"
     ? MESSAGE_FLOW_BOUNDARY_NOTICE
     : TASK_FLOW_BOUNDARY_NOTICE;

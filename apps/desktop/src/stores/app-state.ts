@@ -338,14 +338,16 @@ export type AppState = {
   refreshQueuedPrompts: (sessionId: string) => Promise<void>;
   applyQueueChanged: (event: AgentQueueChangedEvent) => void;
   /**
-   * Ask the runtime to rebuild this session's context from its own task flow.
+   * Ask the runtime to rebuild this session's context (the single hybrid
+   * manual action).
    *
    * The optional session is the one whose context is rebuilt (the active one
-   * when omitted), and the optional mode is the projection asked for —
-   * `task_flow` when the caller states none, which is what `/rebuild` and the
-   * palette entry send. Both modes install the same checkpoint family. The
-   * optional anchor is the inclusive end of an anchored rebuild; absent means
-   * the whole transcript is projected.
+   * when omitted). The middle mode parameter is retained only for call-site
+   * compatibility — callers pass `undefined` there — and is ignored: manual
+   * rebuilds send no mode, the runtime owns the projection, and no pending,
+   * error, or status state is derived from it. The optional anchor is the
+   * inclusive end of an anchored rebuild; absent means the whole transcript
+   * is projected.
    */
   rebuildContext: (
     sessionId?: string,

@@ -6,6 +6,7 @@ import { waitFor } from "../wait.mjs";
 import {
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -19,6 +20,7 @@ import {
   assertNoModelHandoffExposure,
   count,
   gate,
+  HYBRID_NOTICE,
   lastUserText,
   NOTICE_OPEN,
   noticeIndexes,
@@ -29,12 +31,14 @@ import {
   withServer,
 } from "./fixture.mjs";
 
-// Busy unanchored message_flow rebuild (real host), calibrated against
-// the 1858246d1 baseline request shape. Choreography (provider gates
-// only, no sleeps, exactly one user prompt drives the whole live turn):
+// Busy unanchored hybrid rebuild (real host; legacy file/scenario names
+// kept stable — this now validates the single manual hybrid), calibrated
+// against the 1858246d1 baseline request shape. Choreography (provider
+// gates only, no sleeps, exactly one user prompt drives the whole live
+// turn):
 //
 //   Req1  progress text + Read batch1  -> batch1 closes (unique result)
-//   Req2  HELD at the provider gate while an unanchored message_flow
+//   Req2  HELD at the provider gate while an unanchored hybrid
 //         rebuild is queued on the busy session; releasing it issues
 //         Read batch2 (the in-flight tool at the install boundary)
 //   Req3  first post-install request: batch2's result must land verbatim
@@ -52,11 +56,14 @@ import {
 //     reach their next request as original text, exactly once;
 //   - after quit + relaunch the same split replays from the installed
 //     checkpoint: one notice, same head facts, same once-counts.
-//   - the busy install is FROZEN, so its notice is the mixed one (ended
-//     turns as message flow, the still-open current turn's completed
-//     prefix as task flow) and the raw suffix captured behind it — the
-//     in-flight batch2 call/result — is inside the persisted tail,
-//     strictly after that notice, before and after the relaunch.
+//   - the busy install is FROZEN: the hybrid cut lands on the latest
+//     positively finalized response in the frozen prefix (the seeded
+//     turn's final reply; the still-open current turn can never be the
+//     cut), so ended history before it is the message head and the
+//     current turn's completed prefix after it is task receipts; the raw
+//     suffix captured behind the freeze — the in-flight batch2
+//     call/result — rides verbatim inside the persisted tail, strictly
+//     after the one hybrid notice, before and after the relaunch.
 // On the 1858246d1 baseline the post-install request drops the current
 // turn's closed batch whole (no progress, no receipt) and folds the
 // in-flight result into the projection, so the Req3 assertions are red
@@ -75,37 +82,23 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
   const BATCH3_MARKER = "BF-BATCH3-BODY: third batch line";
   const LIVE_FINAL = "BF-FINAL-REPLY: all batches read.";
   const RESTART_PROMPT = "BF-AFTER-RESTART: continue after the relaunch.";
-  // Scenario-local identification of the FROZEN mixed boundary notice the
-  // runtime installs for this busy rebuild
-  // (`MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE` in
-  // `context-checkpoint-preparation.ts`). It deliberately does NOT key on
-  // the fixture's plain message-flow phrase: the mixed notice never
-  // contains "rebuilt deterministically as message flow" — it says ended
-  // turns were rebuilt as message flow and the still-open current turn's
-  // completed prefix as task flow instead. Identification goes through
-  // the shared NOTICE_OPEN / noticeIndexes seam, then pins those exact
-  // mixed semantics on the one notice message.
-  const MIXED_NOTICE =
-    "rebuilt deterministically from the raw transcript while the current turn was still running";
-  const MIXED_ENDED = "Ended turns were rebuilt as message flow";
-  const MIXED_CURRENT =
-    "part of the still-open current turn that had already completed when the rebuild was requested was rebuilt as task flow instead";
+  // Identification of the one hybrid boundary notice
+  // (`HYBRID_BOUNDARY_NOTICE` in `context-checkpoint-preparation.ts`)
+  // through the shared NOTICE_OPEN / noticeIndexes seam.
   const noticeMessageOf = (record) => {
     const indexes = noticeIndexes(record);
     return indexes.length === 1 ? JSON.stringify((record.messages ?? [])[indexes[0]] ?? "") : "";
   };
-  const isMixedNoticeRequest = (record) =>
-    noticeIndexes(record).length === 1 && noticeMessageOf(record).includes(MIXED_NOTICE);
-  const assertMixedNotice = (record, label) => {
+  const isHybridNoticeRequest = (record) =>
+    noticeIndexes(record).length === 1 && noticeMessageOf(record).includes(HYBRID_NOTICE);
+  const assertHybridNotice = (record, label) => {
     assert.equal(noticeIndexes(record).length, 1, `${label}: exactly one boundary notice message`);
     const notice = noticeMessageOf(record);
     assert.ok(notice.includes(NOTICE_OPEN), `${label}: the notice opens with the runtime context notice frame`);
-    assert.ok(notice.includes(MIXED_NOTICE), `${label}: the notice is the frozen mixed notice (rebuilt while the current turn was still running)`);
-    assert.ok(notice.includes(MIXED_ENDED), `${label}: the notice states ended turns were rebuilt as message flow`);
-    assert.ok(notice.includes(MIXED_CURRENT), `${label}: the notice states the still-open current turn's completed prefix was rebuilt as task flow`);
+    assert.ok(notice.includes(HYBRID_NOTICE), `${label}: the notice is the hybrid boundary notice`);
     assert.ok(notice.includes("past execution receipts"), `${label}: the notice frames historical tool records as past execution receipts`);
     assert.equal(count(record.raw, NOTICE_OPEN), 1, `${label}: exactly one runtime context notice in the raw request`);
-    assert.equal(count(record.raw, MIXED_NOTICE), 1, `${label}: exactly one mixed boundary notice in the raw request`);
+    assert.equal(count(record.raw, HYBRID_NOTICE), 1, `${label}: exactly one hybrid boundary notice in the raw request`);
   };
   const beforeNoticeJson = (record) =>
     JSON.stringify((record.messages ?? []).slice(0, noticeIndexes(record)[0]));
@@ -113,9 +106,9 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
     JSON.stringify((record.messages ?? []).slice(noticeIndexes(record)[0] + 1));
   const seedRows = [
     row("bf-u0", "user", SEED_TASK, { createdAt: new Date(1_760_000_000_000).toISOString() }),
-    row("bf-a0p", "assistant", SEED_PROGRESS, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+    row("bf-a0p", "assistant", SEED_PROGRESS, { createdAt: new Date(1_760_000_001_000).toISOString(), responseFinality: "non_final" }),
     toolRow("bf-seed-t0", "Read", "bf-seed-call", { path: "seed.log" }, { content: [{ type: "text", text: SEED_TOOL_BODY }] }),
-    row("bf-a0f", "assistant", SEED_FINAL, { createdAt: new Date(1_760_000_003_000).toISOString() }),
+    row("bf-a0f", "assistant", SEED_FINAL, { createdAt: new Date(1_760_000_003_000).toISOString(), responseFinality: "final" }),
   ];
   const holdGate = gate();
   function respond(record) {
@@ -167,7 +160,7 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         const eventsBefore = (await driver.compactionEvents()).length;
         const detailBefore = await driver.sessionDetail(sessionId);
         const compactionsBefore = (detailBefore.compactions ?? []).length;
-        assert.equal(detailBefore.compaction, undefined, "no checkpoint governs before the busy message_flow rebuild");
+        assert.equal(detailBefore.compaction, undefined, "no checkpoint governs before the busy hybrid rebuild");
 
         // 1. One live prompt runs batch1 to completion (progress text +
         //    Read), then its Req2 stream is held at the provider gate.
@@ -190,9 +183,9 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         );
         assert.equal(busyStatus?.isRunning, true, "the session is busy with Req2 in flight");
 
-        // 2. Queue the UNANCHORED message_flow rebuild while busy.
-        const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId, mode: "message_flow" });
-        assert.equal(accepted?.accepted, true, "the unanchored message_flow rebuild queues on the busy session");
+        // 2. Queue the UNANCHORED hybrid rebuild while busy (no mode on the wire).
+        const accepted = await driver.invoke(REBUILD_CHANNEL, { sessionId });
+        assert.equal(accepted?.accepted, true, "the unanchored hybrid rebuild queues on the busy session");
         const duringEvents = (await driver.compactionEvents()).slice(eventsBefore);
         assert.equal(
           duringEvents.filter((e) => e.type === "compaction_end" && e.ok === true).length,
@@ -210,7 +203,7 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
 
         const liveRequests = model.state.requests.slice(beforeLive);
         const installedReq = liveRequests.find(
-          (r) => r.index > req2.index && isMixedNoticeRequest(r),
+          (r) => r.index > req2.index && isHybridNoticeRequest(r),
         );
         assert.ok(installedReq, "a post-install request reached the model after the held Req2");
         const afterReq = liveRequests.find(
@@ -221,35 +214,36 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
           "no extra user input was sent between the queue and the settled live turn",
         );
 
-        // Installed checkpoint: message_flow, filed once; the persisted
+        // Installed checkpoint: hybrid, filed once; the persisted
         // tail keeps the finished turn's formal reply only.
         const installEvents = (await driver.compactionEvents()).slice(eventsBefore)
           .filter((e) => e.type === "compaction_end" && e.ok === true);
-        assert.equal(installEvents.length, 1, "exactly one message_flow checkpoint installed");
-        assert.equal(installEvents[0].mark?.rebuildMode ?? "task_flow", "message_flow", "the installed mark records the message_flow projection");
+        assert.equal(installEvents.length, 1, "exactly one hybrid checkpoint installed");
+        assert.equal(installEvents[0].mark?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the installed mark explicitly records the hybrid projection (no fallback)");
         const detail = await driver.sessionDetail(sessionId);
         const checkpoint = detail.compaction;
         assert.ok(checkpoint?.id, "a governing checkpoint exists after the busy install");
         assert.equal((detail.compactions ?? []).length, compactionsBefore + 1, "exactly one new checkpoint record was filed");
-        assert.equal(checkpoint.details?.rebuildMode ?? "task_flow", "message_flow", "the durable details record the message_flow projection");
+        assert.equal(checkpoint.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the durable details explicitly record the hybrid projection (no fallback)");
+        assert.ok((checkpoint.summary ?? "").includes("[hybrid rebuild:"), "the durable checkpoint carries the hybrid summary marker");
         const tailJson = JSON.stringify(checkpoint.retainedTail ?? []);
         assert.ok(tailJson.includes(SEED_TASK), "the retained tail keeps the finished turn's user text");
         assert.ok(tailJson.includes(SEED_FINAL), "the retained tail keeps the finished turn's formal reply");
         assert.ok(!tailJson.includes(SEED_PROGRESS), "the retained tail drops the finished turn's progress narration");
         assert.ok(!tailJson.includes(SEED_TOOL_BODY), "the retained tail drops the finished turn's tool body");
         // Durable frozen split inside the persisted tail itself: exactly
-        // one mixed notice; before it the finished-turn projection plus
-        // the current turn's task-flow prefix (progress + payload-free
+        // one hybrid notice; before it the finished-turn projection plus
+        // the current turn's task-flow tail prefix (progress + payload-free
         // batch1 receipt, no raw batch1 body); strictly after it the
         // verbatim raw suffix carrying batch2 exactly once.
         const tail = checkpoint.retainedTail ?? [];
         const tailNoticeIndexes = tail.flatMap((m, i) =>
-          JSON.stringify(m).includes(NOTICE_OPEN) && JSON.stringify(m).includes(MIXED_NOTICE) ? [i] : [],
+          JSON.stringify(m).includes(NOTICE_OPEN) && JSON.stringify(m).includes(HYBRID_NOTICE) ? [i] : [],
         );
-        assert.equal(tailNoticeIndexes.length, 1, "the persisted retained tail holds exactly one mixed boundary notice");
+        assert.equal(tailNoticeIndexes.length, 1, "the persisted retained tail holds exactly one hybrid boundary notice");
         const tailNotice = JSON.stringify(tail[tailNoticeIndexes[0]] ?? "");
-        assert.ok(tailNotice.includes(MIXED_ENDED), "the persisted notice states ended turns were rebuilt as message flow");
-        assert.ok(tailNotice.includes(MIXED_CURRENT), "the persisted notice states the still-open current turn was rebuilt as task flow");
+        assert.ok(tailNotice.includes("History through the latest finalized assistant response"), "the persisted notice states history through the latest finalized response is the conversation");
+        assert.ok(tailNotice.includes("Work recorded after that response"), "the persisted notice states work after that response is retained as task flow");
         const tailHeadJson = JSON.stringify(tail.slice(0, tailNoticeIndexes[0]));
         assert.ok(tailHeadJson.includes(SEED_TASK), "the persisted tail before the notice keeps the finished turn's user text");
         assert.ok(tailHeadJson.includes(SEED_FINAL), "the persisted tail before the notice keeps the finished turn's formal reply");
@@ -266,7 +260,7 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         assert.equal(tailSuffixBatch2.length, 1, "the persisted tail strictly after the notice carries the verbatim batch2 result in exactly one message");
         assert.equal(tailSuffixBatch2[0]?.role, "toolResult", "the persisted batch2 suffix message is the verbatim tool result");
         assert.equal(tail.filter((m) => JSON.stringify(m).includes(BATCH2_MARKER)).length, 1, "the persisted tail carries batch2's result in exactly one message overall");
-        assert.ok(tailJson.indexOf(MIXED_NOTICE) < tailJson.indexOf(BATCH2_MARKER), "in the persisted tail the mixed notice precedes the verbatim batch2 suffix");
+        assert.ok(tailJson.indexOf(HYBRID_NOTICE) < tailJson.indexOf(BATCH2_MARKER), "in the persisted tail the hybrid notice precedes the verbatim batch2 suffix");
         runResult.phases.durableTail = { noticeIndex: tailNoticeIndexes[0], tailLength: tail.length };
         runResult.phases.installed = {
           checkpointId: checkpoint.id,
@@ -279,16 +273,16 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         // closed batch1 survives as a payload-free receipt (its unique
         // result body absent — call/receipt coexistence not asserted);
         // the in-flight batch2 result lands verbatim exactly once.
-        assertMixedNotice(installedReq, "post-install request");
+        assertHybridNotice(installedReq, "post-install request");
         const headJson = beforeNoticeJson(installedReq);
         const suffixJson = afterNoticeJson(installedReq);
         assert.ok(headJson.includes(SEED_TASK), "provider head keeps the finished turn's user text");
         assert.ok(headJson.includes(SEED_FINAL), "provider head keeps the finished turn's formal reply");
-        assert.equal(count(headJson, PROGRESS1), 1, "the current turn's progress sits before the mixed notice exactly once");
-        assert.ok(/historical tool record|batch1\.txt/.test(headJson), "the closed batch1 receipt sits before the mixed notice");
-        assert.ok(!headJson.includes(BATCH1_MARKER), "no raw batch1 payload before the mixed notice");
+        assert.equal(count(headJson, PROGRESS1), 1, "the current turn's progress sits before the hybrid notice exactly once");
+        assert.ok(/historical tool record|batch1\.txt/.test(headJson), "the closed batch1 receipt sits before the hybrid notice");
+        assert.ok(!headJson.includes(BATCH1_MARKER), "no raw batch1 payload before the hybrid notice");
         assert.ok(!headJson.includes(BATCH2_MARKER), "the verbatim batch2 result is not in the projected head before the notice");
-        assert.equal(count(suffixJson, BATCH2_MARKER), 1, "the verbatim batch2 result sits strictly after the mixed notice exactly once");
+        assert.equal(count(suffixJson, BATCH2_MARKER), 1, "the verbatim batch2 result sits strictly after the hybrid notice exactly once");
         assert.ok(!installedReq.raw.includes(SEED_PROGRESS), "the finished turn's progress narration appears nowhere in the post-install request");
         assert.ok(!installedReq.raw.includes(SEED_TOOL_BODY), "the finished turn's tool body appears nowhere in the post-install request");
         assert.equal(count(installedReq.raw, PROGRESS1), 1, "the current turn's progress text survives the install exactly once");
@@ -331,14 +325,14 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
       try {
         await openSession(driver, sessionId, "busy message-flow session after relaunch");
         const detail = await driver.sessionDetail(sessionId);
-        assert.equal(detail.compaction?.details?.rebuildMode ?? "task_flow", "message_flow", "after relaunch the governing checkpoint is still the busy message_flow install");
+        assert.equal(detail.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "after relaunch the governing checkpoint is still the busy hybrid install");
         // The persisted tail itself survives the relaunch unchanged in
-        // its frozen split: one mixed notice, batch2 strictly after it.
+        // its frozen split: one hybrid notice, batch2 strictly after it.
         const restartedTail = detail.compaction?.retainedTail ?? [];
         const restartedNoticeIndexes = restartedTail.flatMap((m, i) =>
-          JSON.stringify(m).includes(NOTICE_OPEN) && JSON.stringify(m).includes(MIXED_NOTICE) ? [i] : [],
+          JSON.stringify(m).includes(NOTICE_OPEN) && JSON.stringify(m).includes(HYBRID_NOTICE) ? [i] : [],
         );
-        assert.equal(restartedNoticeIndexes.length, 1, "after relaunch the persisted retained tail still holds exactly one mixed boundary notice");
+        assert.equal(restartedNoticeIndexes.length, 1, "after relaunch the persisted retained tail still holds exactly one hybrid boundary notice");
         const restartedSuffixBatch2 = restartedTail.slice(restartedNoticeIndexes[0] + 1).filter((m) => JSON.stringify(m).includes(BATCH2_MARKER));
         assert.equal(restartedSuffixBatch2.length, 1, "after relaunch the persisted tail still carries the verbatim batch2 result strictly after the notice in exactly one message");
         assert.equal(restartedSuffixBatch2[0]?.role, "toolResult", "after relaunch the persisted batch2 suffix message is still the verbatim tool result");
@@ -346,20 +340,20 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
         await promptAndSettle(driver, model, sessionId, RESTART_PROMPT, "busy message-flow resumed turn");
         const resumed = await waitForRequest(
           model,
-          (r) => r.index >= beforeRestart && isMixedNoticeRequest(r),
+          (r) => r.index >= beforeRestart && isHybridNoticeRequest(r),
           "resumed request reached the model after relaunch",
           beforeRestart,
         );
-        assertMixedNotice(resumed, "resumed request after relaunch");
+        assertHybridNotice(resumed, "resumed request after relaunch");
         const headJson = beforeNoticeJson(resumed);
         const suffixJson = afterNoticeJson(resumed);
         assert.ok(headJson.includes(SEED_FINAL), "after relaunch the head still keeps the finished turn's formal reply");
-        assert.equal(count(headJson, PROGRESS1), 1, "after relaunch the current progress sits before the mixed notice exactly once");
-        assert.ok(/historical tool record|batch1\.txt/.test(headJson), "after relaunch the closed batch1 receipt still sits before the mixed notice");
-        assert.ok(!headJson.includes(BATCH1_MARKER), "after relaunch no raw batch1 payload before the mixed notice");
+        assert.equal(count(headJson, PROGRESS1), 1, "after relaunch the current progress sits before the hybrid notice exactly once");
+        assert.ok(/historical tool record|batch1\.txt/.test(headJson), "after relaunch the closed batch1 receipt still sits before the hybrid notice");
+        assert.ok(!headJson.includes(BATCH1_MARKER), "after relaunch no raw batch1 payload before the hybrid notice");
         assert.ok(!headJson.includes(BATCH2_MARKER), "after relaunch batch2's verbatim result is not in the head before the notice");
-        assert.equal(count(suffixJson, BATCH2_MARKER), 1, "after relaunch the verbatim batch2 result sits strictly after the mixed notice exactly once");
-        assert.equal(count(suffixJson, BATCH3_MARKER), 1, "after relaunch the verbatim batch3 result sits strictly after the mixed notice exactly once");
+        assert.equal(count(suffixJson, BATCH2_MARKER), 1, "after relaunch the verbatim batch2 result sits strictly after the hybrid notice exactly once");
+        assert.equal(count(suffixJson, BATCH3_MARKER), 1, "after relaunch the verbatim batch3 result sits strictly after the hybrid notice exactly once");
         assert.ok(!resumed.raw.includes(SEED_PROGRESS), "after relaunch the finished turn's progress stays absent");
         assert.equal(count(resumed.raw, PROGRESS1), 1, "after relaunch the current progress replays exactly once");
         assert.equal(count(resumed.raw, BATCH1_MARKER), 0, "after relaunch batch1's raw payload stays absent");
@@ -378,7 +372,7 @@ export async function runBusyMessageFlow({ keep, modeArg }) {
       const dump = evidenceModel.state.requests.map((r) => ({
         index: r.index,
         notice: noticeIndexes(r).length,
-        mixedNotice: r.raw.includes(MIXED_NOTICE),
+        hybridNotice: r.raw.includes(HYBRID_NOTICE),
         noticeOpen: r.raw.includes(NOTICE_OPEN),
         seedProgress: r.raw.includes(SEED_PROGRESS),
         seedFinal: r.raw.includes(SEED_FINAL),

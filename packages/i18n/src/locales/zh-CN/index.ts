@@ -557,7 +557,7 @@ export const zhCN = {
     contextRebuildDroppedMessages: "被折叠掉的消息",
     contextRebuildAction: "重建上下文",
     rebuildContextHere: "在此处重建上下文",
-    contextRebuildActionTitle: "按任务流重建模型上下文，不请求模型生成摘要",
+    contextRebuildActionTitle: "确定性地重建模型上下文，不请求模型生成摘要",
     contextRebuildActionTitleMessageFlow: "按消息流重建模型上下文，不请求模型生成摘要",
     contextRebuildQueued: "重建已排队，将在下一个安全边界执行",
     contextRebuildApplying: "正在重建上下文…",
@@ -2423,7 +2423,7 @@ sklm: {
     },
   },
   commands: {
-    rebuildContext: "从任务流重建上下文",
+    rebuildContext: "确定性地重建上下文",
     undoRebuildContext: "撤销上下文重建",
   },
   palette: {
@@ -2996,7 +2996,7 @@ sklm: {
     dismiss: "关闭通知",
   },
   contextRebuild: {
-    completed: "已从任务流重建上下文",
+    completed: "上下文已确定性重建",
     failed: "上下文重建失败",
     queued: "上下文重建已排队，将在下一个安全边界执行",
     alreadyPending: "本会话已有一个上下文操作在排队",

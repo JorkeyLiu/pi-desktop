@@ -65,15 +65,40 @@ export function contextCompactionStrategy(
  * A request that omits the mode asked for the original rebuild, and a
  * checkpoint persisted before the mode existed was written by it. Both read
  * as `task_flow`, so old requests, old records, and an older host keep their
- * exact behavior.
+ * exact behavior. This default is a *decode* default for historical records;
+ * it is never what a new manual rebuild installs (see
+ * {@link MANUAL_CONTEXT_REBUILD_MODE}).
  */
 export const DEFAULT_CONTEXT_REBUILD_MODE: ContextRebuildMode = "task_flow";
+
+/**
+ * The single projection every new manual rebuild installs. A request may
+ * still carry an old mode (`task_flow` / `message_flow`) or none for source
+ * compatibility; that selection is ignored for new manual requests and this
+ * mode is installed instead. The installed checkpoint records `hybrid`
+ * truthfully (same `task_flow` strategy family, same retained tail shape),
+ * while records naming the old modes keep decoding as themselves.
+ */
+export const MANUAL_CONTEXT_REBUILD_MODE: ContextRebuildMode = "hybrid";
 
 /** Whether a value from untrusted input is a known rebuild projection. */
 export function isContextRebuildMode(
   value: unknown,
 ): value is ContextRebuildMode {
-  return value === "task_flow" || value === "message_flow";
+  return value === "task_flow" || value === "message_flow" || value === "hybrid";
+}
+
+/**
+ * The transcript window a rebuild mode acquires rows through. Only the
+ * replayable provider view (`task_flow`) is filtered; every other mode —
+ * the legacy `message_flow` and the manual `hybrid` — must also see the
+ * visible-only rows (failed/aborted settles) provider replay dropped, so
+ * acquisition never loses evidence the projection has to classify.
+ */
+export function rebuildWindowMode(
+  mode: ContextRebuildMode,
+): "task_flow" | "message_flow" {
+  return mode === "task_flow" ? "task_flow" : "message_flow";
 }
 
 /**

@@ -36,13 +36,15 @@
 //   C. Reentry / latest-only: a second oversized prompt fires a second
 //      isolated summary; the following request carries generation 2's
 //      text as its sole framed injection (never both summaries).
-//   D. Manual generic rebuilds end to end: task_flow then message_flow
-//      requests reach the model with their notices and this turn's
-//      prompt, and BOTH exclude the framed handoff injection — the
-//      summary lives only in the handoff checkpoint's retained tail,
-//      never in a raw row a rebuild projects (see phase D rationale).
+//   D. The one manual hybrid rebuild end to end (no chooser, no mode on
+//      the wire): its request reaches the model with the hybrid notice
+//      and this turn's prompt, and excludes the framed handoff injection
+//      — the summary lives only in the handoff checkpoint's retained
+//      tail, never in a raw row a rebuild projects (see phase D
+//      rationale). The self-handoff installs in B/C remain the preserved
+//      legacy `message_flow` path; only the manual rebuild changed.
 //   E. Restart/resume: quit + relaunch on the same data/profile; the
-//      installed message_flow projection still reaches the model.
+//      installed hybrid projection from phase D still reaches the model.
 //   F. Off + delegate: with the setting Off, no summary request fires;
 //      the main model delegates via Task and answers from the report.
 //
@@ -67,6 +69,7 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -96,6 +99,7 @@ const ORDINARY_RESULT = "ORDINARY-RESULT-BODY: the raw notes file contents.";
 const NOTICE_OPEN = "[runtime context notice]";
 const MESSAGE_NOTICE = "rebuilt deterministically as message flow";
 const TASK_NOTICE = "rebuilt deterministically as task flow";
+const HYBRID_NOTICE = "rebuilt deterministically as one hybrid rebuild";
 const DELEGATE_BRIEF = "Read notes.txt and report its contents.";
 const DELEGATE_PROMPT = "DELEGATE-NOW: delegate reading notes.txt to the explorer.";
 
@@ -551,7 +555,7 @@ async function main() {
       summaryCalls,
     };
 
-    // ---------------- D. manual generic rebuilds replace the projection
+    // ---------------- D. the manual hybrid rebuild replaces the projection
     // Retained/excluded semantics, adapted to the runtime-owned shape
     // (grounded in `context-checkpoint-preparation.ts`):
     // - `prepareMainHandoff` files the summary ONLY as the final user
@@ -560,49 +564,44 @@ async function main() {
     //   carry identity only (`{version, generation}`), and the text is
     //   never a raw transcript row.
     // - That checkpoint is `strategy: "task_flow"` with
-    //   `rebuildMode: "message_flow"`, so in the shared lifecycle it is
-    //   a rebuild node, NOT the baseline (baseline = latest real
+    //   `rebuildMode: "message_flow"` (the preserved self-handoff path,
+    //   still asserted in B/C), so in the shared lifecycle it is a
+    //   rebuild node, NOT the baseline (baseline = latest real
     //   compaction, `summary`/`fresh_window` only; none exists here).
-    // - `prepareRebuild` (either manual mode) projects the raw window
-    //   after the baseline plus the baseline's own view, then its
-    //   notice — it never re-appends a prior checkpoint's retained
-    //   tail. The framed injection therefore belongs to the handoff
-    //   checkpoint alone: BOTH manual rebuilds exclude it.
+    // - The one manual rebuild (hybrid; the panel has no chooser and the
+    //   call omits `mode`) projects the raw window after the baseline
+    //   plus the baseline's own view, then its hybrid notice — it never
+    //   re-appends a prior checkpoint's retained tail. The framed
+    //   injection therefore belongs to the handoff checkpoint alone:
+    //   the manual hybrid rebuild excludes it, exactly as both legacy
+    //   manual modes did.
     // The retired protocol differed (task flow retained the
     // model-authored prose generically, message flow excluded it)
     // because that prose WAS raw transcript text. What is preserved
     // here is the underlying rule: a manual rebuild replaces the
     // projection in force, built from raw rows after the baseline —
-    // and the summary, not being one, does not survive either mode.
+    // and the summary, not being one, does not survive it.
     const summariesBeforeD = summaryCalls;
     await driver.openContextInspector();
-    const eventsBeforeTask = (await driver.compactionEvents()).length;
-    const switchedTask = await driver.selectContextRebuildMode("task_flow");
-    assert.equal(switchedTask.mode, "task_flow", "phase D: panel switches to task_flow");
+    const eventsBeforeD = (await driver.compactionEvents()).length;
+    const panelD = await driver.assertNoContextRebuildChooser("phase D panel");
+    assert.equal(panelD.mode, null, "phase D: the panel has no mode to choose (single manual hybrid)");
+    assert.deepEqual(panelD.checked, [], "phase D: no mode option is checked — there is no chooser");
     await driver.rebuildFromContextPanel();
-    await awaitCheckpoint(driver, { sinceIndex: eventsBeforeTask, strategy: "task_flow", label: "phase D manual task_flow rebuild", mode: "task_flow" });
-    const beforeTaskReq = model.state.requests.length;
-    await prompt(driver, sessionId, "After the manual task rebuild.", "phase D task-flow turn");
-    const taskReq = await waitForRequest((r) => requestText(r.body).includes(TASK_NOTICE), "phase D: task-flow request reached the model", beforeTaskReq);
-    assert.ok(!requestText(taskReq.body).includes(HANDOFF_TWO), "phase D: manual task_flow rebuild excludes the handoff injection (it lives only in the handoff checkpoint's retained tail, never in a raw row)");
-    assert.ok(!requestText(taskReq.body).includes("[main-session handoff"), "phase D: no framed handoff injection rides the task-flow rebuild");
-    assert.ok(requestText(taskReq.body).includes("After the manual task rebuild."), "phase D: the task-flow request carries this turn's prompt verbatim");
-    assertNoModelHandoffExposure(model.state.requests.slice(beforeTaskReq), "phase D task-flow");
-
-    await driver.openContextInspector();
-    await driver.selectContextRebuildMode("message_flow");
-    const eventsBeforeMessage = (await driver.compactionEvents()).length;
-    await driver.rebuildFromContextPanel();
-    await awaitCheckpoint(driver, { sinceIndex: eventsBeforeMessage, strategy: "task_flow", label: "phase D manual message_flow rebuild", mode: "message_flow" });
-    const beforeMessageReq = model.state.requests.length;
-    await prompt(driver, sessionId, "After the manual message rebuild.", "phase D message-flow turn");
-    const messageReq = await waitForRequest((r) => requestText(r.body).includes(MESSAGE_NOTICE), "phase D: message-flow request reached the model", beforeMessageReq);
-    assert.ok(!requestText(messageReq.body).includes(HANDOFF_TWO), "phase D: manual message_flow rebuild excludes the handoff injection (same retained-tail-only home as task_flow)");
-    assert.ok(!requestText(messageReq.body).includes("[main-session handoff"), "phase D: no framed handoff injection rides the message-flow rebuild");
-    assert.ok(requestText(messageReq.body).includes("After the manual message rebuild."), "phase D: the message-flow request carries this turn's prompt verbatim");
-    assertNoModelHandoffExposure(model.state.requests.slice(beforeMessageReq), "phase D message-flow");
-    assert.equal(summaryCalls, summariesBeforeD, "phase D: manual rebuilds fire no isolated summary");
-    runResult.phases.manualRebuilds = { taskIndex: taskReq.index, messageIndex: messageReq.index, handoffTwoExcludedByTaskFlow: !requestText(taskReq.body).includes(HANDOFF_TWO), handoffTwoExcludedByMessageFlow: !requestText(messageReq.body).includes(HANDOFF_TWO) };
+    const manualRebuild = await awaitCheckpoint(driver, { sinceIndex: eventsBeforeD, strategy: "task_flow", label: "phase D manual hybrid rebuild", mode: MANUAL_HYBRID_REBUILD_MODE });
+    const detailD = await driver.sessionDetail(sessionId);
+    assert.equal(detailD.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "phase D: durable details explicitly record the hybrid projection (no fallback)");
+    assert.ok((detailD.compaction?.summary ?? "").includes("[hybrid rebuild:"), "phase D: the durable checkpoint carries the hybrid summary marker");
+    const beforeHybridReq = model.state.requests.length;
+    await prompt(driver, sessionId, "After the manual hybrid rebuild.", "phase D hybrid turn");
+    const hybridReq = await waitForRequest((r) => requestText(r.body).includes(HYBRID_NOTICE), "phase D: hybrid request reached the model", beforeHybridReq);
+    assert.ok(!requestText(hybridReq.body).includes(HANDOFF_TWO), "phase D: manual hybrid rebuild excludes the handoff injection (it lives only in the handoff checkpoint's retained tail, never in a raw row)");
+    assert.ok(!requestText(hybridReq.body).includes("[main-session handoff"), "phase D: no framed handoff injection rides the hybrid rebuild");
+    assert.ok(requestText(hybridReq.body).includes("After the manual hybrid rebuild."), "phase D: the hybrid request carries this turn's prompt verbatim");
+    assert.ok(!requestText(hybridReq.body).includes(TASK_NOTICE) && !requestText(hybridReq.body).includes(MESSAGE_NOTICE), "phase D: no legacy manual notice rides the hybrid rebuild (the self-handoff message_flow notice in B/C is a different, preserved path)");
+    assertNoModelHandoffExposure(model.state.requests.slice(beforeHybridReq), "phase D hybrid");
+    assert.equal(summaryCalls, summariesBeforeD, "phase D: the manual rebuild fires no isolated summary");
+    runResult.phases.manualRebuilds = { mode: MANUAL_HYBRID_REBUILD_MODE, mark: manualRebuild.mark.id, requestIndex: hybridReq.index, handoffTwoExcludedByHybrid: !requestText(hybridReq.body).includes(HANDOFF_TWO) };
     exceptions.push(...driver.exceptions);
   } finally {
     await driver.stop();
@@ -615,10 +614,10 @@ async function main() {
     await openSession(driver, sessionId, "handoff session after relaunch");
     runResult.phases.hidden.afterRelaunch = await driver.assertHiddenWindow("after relaunch");
     const detail = await driver.sessionDetail(sessionId);
-    assert.equal(detail.compaction?.details?.rebuildMode, "message_flow", "phase E: installed projection survives the restart");
+    assert.equal(detail.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "phase E: the installed manual hybrid projection from phase D survives the restart");
     const beforeRestartReq = model.state.requests.length;
     await prompt(driver, sessionId, "After the restart.", "phase E resumed turn");
-    const resumed = await waitForRequest((r) => requestText(r.body).includes(MESSAGE_NOTICE), "phase E: resumed request uses the installed message-flow projection", beforeRestartReq);
+    const resumed = await waitForRequest((r) => requestText(r.body).includes(HYBRID_NOTICE), "phase E: resumed request uses the installed hybrid projection from phase D", beforeRestartReq);
     runResult.phases.restartResume = { checkpoint: detail.compaction?.id ?? null, requestIndex: resumed.index };
 
     // ---------------- F. delegate delivery with the setting Off

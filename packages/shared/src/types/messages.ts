@@ -209,6 +209,8 @@ export function isProjectedChildMessage(
 /** Structured transcript position: consumed-input anchor + generation-local stamp. */
 export type CanonicalPosition = { anchor: number; local: number };
 
+/** Durable assistant-response finality; see `UiMessage.responseFinality`. */
+export type ResponseFinality = "non_final" | "final";
 export type UiMessage = {
   id: string;
   role: UiMessageRole;
@@ -280,6 +282,17 @@ export type UiMessage = {
    */
   canonicalCoord?: number;
   createdAt: string;
+  /**
+   * Durable assistant-response finality. Every assistant row persisted by a
+   * writer that knows this field is born `non_final`; only a positive
+   * settlement at the real end of execution promotes that same row to
+   * `final`. Absent means the row predates the field (legacy) and must never
+   * be upgraded implicitly — absence is distinct from both explicit states.
+   * The provider stop reason is not persisted on the row: promotion already
+   * encodes the eligibility outcome, and the frame in the agent transcript
+   * keeps the pi `stopReason` natively.
+   */
+  responseFinality?: ResponseFinality;
   status?: "streaming" | "complete" | "error" | "aborted";
   /** Provider/model that produced this assistant turn, when known. */
   modelId?: string;

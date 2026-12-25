@@ -322,7 +322,14 @@ test("the transcript shows one row per compaction, the inspector the newest", ()
   // The generation counter and the family both ride inside the opaque details
   // value, so the host persists them without a record schema change.
   assert.match(runtime, /checkpointDetailsWithGeneration/);
-  assert.match(runtime, /mark: contextCompactionMark\(checkpoint\)/);
+  // The success mark is derived from the checkpoint (precomputed before the
+  // durable append, recomputed only for an adopted host stamp) and carried
+  // on compaction_end; its full payload is proven behaviorally by the
+  // agent-runtime rebuild tests, which assert the emitted mark equals
+  // contextCompactionMark(checkpoint) for the filed record.
+  assert.match(runtime, /const candidateMark = contextCompactionMark\(checkpoint\);/);
+  assert.match(runtime, /let mark = candidateMark;/);
+  assert.match(runtime, /type: "compaction_end",\s*reason,\s*ok: true,[\s\S]*?\n\s+mark,\s*\n\s+\}\);/);
   // Both the durable records and the live event feed the same per-session list.
   assert.match(store, /sessionCompactions: Record<string, \(ContextCompactionMark & \{ summary\?: string \}\)\[\]>/);
   assert.match(store, /rememberSessionCompactions\(id, detail\.session\)/);
@@ -371,16 +378,21 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(rebuild, /resolveAgentRuntimeLaunch/);
   assert.match(rebuild, /setProjectInstructionRoot/);
   // Only an uncertain transport deadline reconciles, and only against a
-  // rebuild checkpoint of the requested projection: admission is not
-  // installation, and another mode's record proves nothing.
+  // newly landed rebuild checkpoint: admission is not installation. Manual
+  // rebuilds are the single hybrid action, so the handler reads and forwards
+  // no mode and injects no legacy default; the reconcile recognizes the
+  // rebuild family (legacy or hybrid) independent of any requested mode.
   assert.match(rebuild, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
-  assert.match(rebuild, /const mode = req\.mode \?\? DEFAULT_CONTEXT_REBUILD_MODE/);
-  assert.match(rebuild, /taskFlowCheckpointId\(detail, mode\)/);
-  assert.match(rebuild, /fetchSessionContextState\(host, req\.sessionId\)/);
-  assert.doesNotMatch(rebuild, /"session\.get"/);
-  assert.match(rebuild, /taskFlowCheckpointId\(settled, mode\)/);
-  assert.match(rebuild, /rebuildMode: mode/);
+  assert.doesNotMatch(rebuild, /DEFAULT_CONTEXT_REBUILD_MODE/);
+  assert.doesNotMatch(rebuild, /req\.mode/);
+  assert.doesNotMatch(rebuild, /rebuildMode:\s*mode/);
+  assert.match(rebuild, /rebuildCheckpointId\(detail\)/);
+  assert.match(rebuild, /rebuildCheckpointId\(settled\)/);
   assert.match(rebuild, /landed === null \|\| landed === startedWith/);
+  // Admission is bounded: the launch and the deadline reconcile read only
+  // the narrow context state, never the transcript body.
+  assert.equal((rebuild.match(/fetchSessionContextState\(host, req\.sessionId\)/g) ?? []).length, 2, "rebuild reads context state at admission and at reconcile");
+  assert.doesNotMatch(rebuild, /"session\.get",/);
   assert.match(taskFlowCheckpoint, /TASK_FLOW_STRATEGY = "task_flow"/);
   // The checkpoint's projection is read through the shared normalizer, so an
   // absent or unknown recorded mode cannot be promoted into another one.
@@ -388,11 +400,20 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   assert.match(taskFlowCheckpoint, /contextRebuildMode\(checkpoint\.details\) === mode/);
   assert.match(runtimeService, /DEFAULT_CONTEXT_REBUILD_MODE/);
   // The same queued semantics exist on the Host runtime path, which forwards
-  // the requested mode and reconciles against that mode's checkpoint.
+  // the requested mode for source compatibility and reconciles against the
+  // manual projection it installs.
   assert.match(runtimeService, /async rebuildContext\(\s*sessionId: string,\s*mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,\s*anchorMessageId\?: string,?\s*\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
-  assert.match(runtimeService, /taskFlowCheckpointId\(detail, mode\)/);
-  assert.match(runtimeService, /taskFlowCheckpointId\(settled, mode\)/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(detail, MANUAL_CONTEXT_REBUILD_MODE\)/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(settled, MANUAL_CONTEXT_REBUILD_MODE\)/);
+  // The Host-runtime admission path is bounded the same way: both of its
+  // reads go through the narrow context state, never a transcript read.
+  const runtimeRebuild = runtimeService.slice(
+    runtimeService.indexOf("async rebuildContext("),
+    runtimeService.indexOf("async undoContextRebuild("),
+  );
+  assert.equal((runtimeRebuild.match(/fetchSessionContextState\(host, sessionId\)/g) ?? []).length, 2, "runtime rebuild reads context state at admission and at reconcile");
+  assert.doesNotMatch(runtimeRebuild, /"session\.get",/);
   assert.doesNotMatch(
     runtimeService.slice(
       runtimeService.indexOf("async rebuildContext("),
@@ -438,10 +459,20 @@ test("task-context rebuild undo is the same queued contract on every transport",
   assert.match(undo, /contextRestoreCheckpointId\(settled\)/);
   assert.match(undo, /landed === null \|\| landed === startedWith/);
   assert.match(undo, /accepted: result\?\.accepted !== false/);
+  // The inverse admission is bounded the same way on both transports: the
+  // narrow context state only, never the transcript body.
+  assert.equal((undo.match(/fetchSessionContextState\(host, req\.sessionId\)/g) ?? []).length, 2, "undo reads context state at admission and at reconcile");
+  assert.doesNotMatch(undo, /"session\.get",/);
   assert.match(taskFlowCheckpoint, /CONTEXT_RESTORE_STRATEGY = "context_restore"/);
   // The same queued semantics exist on the Host runtime path.
   assert.match(runtimeService, /async undoContextRebuild\(sessionId: string\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.undoContextRebuild"/);
+  const runtimeUndo = runtimeService.slice(
+    runtimeService.indexOf("async undoContextRebuild("),
+    runtimeService.indexOf("async getStatus("),
+  );
+  assert.equal((runtimeUndo.match(/fetchSessionContextState\(host, sessionId\)/g) ?? []).length, 2, "runtime undo reads context state at admission and at reconcile");
+  assert.doesNotMatch(runtimeUndo, /"session\.get",/);
   assert.doesNotMatch(
     runtimeService.slice(
       runtimeService.indexOf("async undoContextRebuild("),

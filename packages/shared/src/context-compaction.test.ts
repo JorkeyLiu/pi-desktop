@@ -12,6 +12,8 @@ import {
   contextRebuildMode,
   DEFAULT_CONTEXT_REBUILD_MODE,
   isContextRebuildMode,
+  MANUAL_CONTEXT_REBUILD_MODE,
+  rebuildWindowMode,
   taskFlowStats,
 } from "./context-compaction.js";
 
@@ -367,6 +369,9 @@ describe("contextRebuildMode", () => {
     expect(
       contextRebuildMode({ strategy: "task_flow", rebuildMode: "message_flow" }),
     ).toBe("message_flow");
+    expect(
+      contextRebuildMode({ strategy: "task_flow", rebuildMode: "hybrid" }),
+    ).toBe("hybrid");
   });
 
   it("reads every checkpoint written before the mode existed as task flow", () => {
@@ -384,9 +389,13 @@ describe("contextRebuildMode", () => {
     expect(contextRebuildMode("details")).toBe(DEFAULT_CONTEXT_REBUILD_MODE);
   });
 
-  it("only admits the two known modes from untrusted input", () => {
+  it("only admits the known modes from untrusted input", () => {
     expect(isContextRebuildMode("task_flow")).toBe(true);
     expect(isContextRebuildMode("message_flow")).toBe(true);
+    expect(isContextRebuildMode("hybrid")).toBe(true);
+    expect(MANUAL_CONTEXT_REBUILD_MODE).toBe("hybrid");
+    expect(rebuildWindowMode("hybrid")).toBe("message_flow");
+    expect(rebuildWindowMode("task_flow")).toBe("task_flow");
     expect(isContextRebuildMode("summary")).toBe(false);
     expect(isContextRebuildMode(undefined)).toBe(false);
     expect(isContextRebuildMode({ mode: "message_flow" })).toBe(false);

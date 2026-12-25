@@ -568,7 +568,7 @@ export const en = {
     contextRebuildDroppedMessages: "Messages folded away",
     contextRebuildAction: "Rebuild context",
     rebuildContextHere: "Rebuild context here",
-    contextRebuildActionTitle: "Rebuild the model context from the task flow without asking the model for a summary",
+    contextRebuildActionTitle: "Rebuild the model context deterministically without asking the model for a summary",
     contextRebuildActionTitleMessageFlow: "Rebuild the model context from the message flow without asking the model for a summary",
     contextRebuildQueued: "Rebuild queued; it runs at the next safe boundary",
     contextRebuildApplying: "Rebuilding context…",
@@ -2454,7 +2454,7 @@ sklm: {
     },
   },
   commands: {
-    rebuildContext: "Rebuild context from the task flow",
+    rebuildContext: "Rebuild context deterministically",
     undoRebuildContext: "Undo the context rebuild",
   },
   palette: {
@@ -3048,7 +3048,7 @@ importConfirm: "Imported extensions run inside the agent process with the same a
     dismiss: "Dismiss notification",
   },
   contextRebuild: {
-    completed: "Context rebuilt from the task flow",
+    completed: "Context rebuilt deterministically",
     failed: "Context rebuild failed",
     queued: "Context rebuild queued; it runs at the next safe boundary",
     alreadyPending: "A context operation is already queued for this session",

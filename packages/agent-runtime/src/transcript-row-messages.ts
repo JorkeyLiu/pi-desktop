@@ -90,7 +90,7 @@ function restoredContent(
 export function assistantRowMessage(
   row: Pick<
     UiMessage,
-    "thinking" | "content" | "usage" | "thinkingSignature" | "thinkingRedacted"
+    "thinking" | "content" | "usage" | "thinkingSignature" | "thinkingRedacted" | "responseFinality"
   >,
   identity: AssistantTransportIdentity,
   timestamp: number,
@@ -105,6 +105,12 @@ export function assistantRowMessage(
     usage: usageToPi(row.usage),
     stopReason: "stop",
     timestamp,
+    // The row's durable finality rides its restored frame, so a live
+    // transcript and a restarted one agree on the same message. Legacy
+    // rows restore exactly as before, with no field minted.
+    ...(row.responseFinality !== undefined
+      ? { responseFinality: row.responseFinality }
+      : {}),
   } as AssistantMessage;
 }
 

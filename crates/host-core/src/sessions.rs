@@ -306,6 +306,15 @@ where
     }
 }
 
+/// Closed durable finality discriminator for an assistant response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResponseFinality {
+    #[serde(rename = "non_final")]
+    NonFinal,
+    #[serde(rename = "final")]
+    Final,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiMessage {
@@ -340,6 +349,13 @@ pub struct UiMessage {
     pub thinking_redacted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Durable assistant-response finality: absent on legacy rows,
+    /// `non_final` when execution has not positively settled the response,
+    /// and `final` only after positive settlement. Absent is never
+    /// upgraded implicitly; the field round-trips through transcript
+    /// metadata and is omitted from the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_finality: Option<ResponseFinality>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -665,6 +681,9 @@ pub(crate) fn ui_to_record(message: &UiMessage) -> (MessageRecord, Option<String
     if let Some(status) = &message.status {
         meta_obj.insert("status".into(), json!(status));
     }
+    if let Some(response_finality) = &message.response_finality {
+        meta_obj.insert("responseFinality".into(), json!(response_finality));
+    }
     if let Some(model_id) = &message.model_id {
         meta_obj.insert("modelId".into(), json!(model_id));
     }
@@ -842,6 +861,9 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
         .get("status")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let response_finality = meta
+        .get("responseFinality")
+        .and_then(|value| serde_json::from_value::<ResponseFinality>(value.clone()).ok());
     let model_id = meta
         .get("modelId")
         .and_then(|v| v.as_str())
@@ -1024,6 +1046,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             thinking_signature,
             thinking_redacted,
             status,
+            response_finality,
             model_id,
             provider_id,
             usage,
@@ -1080,6 +1103,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             thinking_signature,
             thinking_redacted,
             status,
+            response_finality,
             model_id,
             provider_id,
             usage,
@@ -3598,6 +3622,23 @@ pub fn append_message(
                     params![session_id, record.id, text, record.is_error],
                 )?;
             }
+        } else if let Some(promoted) = response_finality_promotion(db, session_id, &record)? {
+            // The one sanctioned duplicate rewrite: the stored row is
+            // explicit `non_final`, the replay is the identical terminal row
+            // with only `final` promoted (see the helper). File first; a
+            // missing transcript row leaves the duplicate a no-op rather
+            // than resurrecting the row from the index.
+            let stamped = "UPDATE messages SET text = ?3, is_error = ?4, streaming = 0
+                 WHERE session_id = ?1 AND id = ?2";
+            if transcripts::update_message(db.data_dir(), session_id, &promoted)? {
+                db.conn().execute(
+                    stamped,
+                    params![session_id, promoted.id, text, promoted.is_error],
+                )?;
+            } else {
+                update_delegation_snapshot(db, session_id, &record)?;
+                return Ok(());
+            }
         } else {
             update_delegation_snapshot(db, session_id, &record)?;
             return Ok(());
@@ -3880,6 +3921,89 @@ fn indexed_message_record(
         }
         Ok(None)
     })
+}
+
+/// The `non_final` → `final` promotion a duplicate assistant replay may
+/// perform, and the only duplicate rewrite `append_message` sanctions.
+///
+/// Returns the promoted record — the STORED record with only
+/// `meta.responseFinality` changed to `"final"` — when every gate holds,
+/// and `None` (the ordinary duplicate no-op) otherwise:
+/// - incoming is an assistant row, terminal (status not `"streaming"`),
+///   carrying explicit `final`;
+/// - the stored row is an assistant row carrying explicit `non_final`
+///   (legacy absent never upgrades, and a second `final` is idempotence,
+///   not promotion);
+/// - incoming and stored are byte-identical full records once
+///   `responseFinality` is stripped from both metas and the stored
+///   write-once stamp halves (`announce_order`, `context_anchor`, each
+///   positive half independently) are restored onto the incoming copy —
+///   the same merge `transcripts::update_message` applies on write.
+///   Content, status, and every other metadata key must already match.
+///
+/// Building the result from the stored record (never the incoming one)
+/// makes "only finality changed" true by construction, and the changed
+/// meta byte changes the row's prefix digest, so a source checkpoint
+/// filed against the `non_final` row goes stale through the ordinary
+/// digest comparison. The read-compare-write sequence is serialized by
+/// the host state lock the `session.appendMessage` RPC route holds across
+/// the call.
+fn response_finality_promotion(
+    db: &Database,
+    session_id: &str,
+    incoming: &MessageRecord,
+) -> Result<Option<MessageRecord>> {
+    fn meta_finality(record: &MessageRecord) -> Option<ResponseFinality> {
+        record
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("responseFinality"))
+            .and_then(|value| serde_json::from_value::<ResponseFinality>(value.clone()).ok())
+    }
+    fn strip_finality(record: &mut MessageRecord) {
+        if let Some(meta) = record.meta.as_mut().and_then(Value::as_object_mut) {
+            meta.remove("responseFinality");
+            if meta.is_empty() {
+                record.meta = None;
+            }
+        }
+    }
+    if incoming.role != "assistant" || meta_finality(incoming) != Some(ResponseFinality::Final) {
+        return Ok(None);
+    }
+    if incoming
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("status"))
+        .and_then(Value::as_str)
+        == Some("streaming")
+    {
+        return Ok(None);
+    }
+    let Some(stored) = indexed_message_record(db, session_id, &incoming.id)? else {
+        return Ok(None);
+    };
+    if stored.role != "assistant" || meta_finality(&stored) != Some(ResponseFinality::NonFinal) {
+        return Ok(None);
+    }
+    let mut normalized = incoming.clone();
+    if let Some(order) = stored.announce_order.filter(|value| *value > 0) {
+        normalized.announce_order = Some(order);
+    }
+    if let Some(anchor) = stored.context_anchor.filter(|value| *value > 0) {
+        normalized.context_anchor = Some(anchor);
+    }
+    let mut stored_stripped = stored.clone();
+    strip_finality(&mut normalized);
+    strip_finality(&mut stored_stripped);
+    if serde_json::to_vec(&normalized)? != serde_json::to_vec(&stored_stripped)? {
+        return Ok(None);
+    }
+    let mut promoted = stored;
+    if let Some(meta) = promoted.meta.as_mut().and_then(Value::as_object_mut) {
+        meta.insert("responseFinality".into(), json!(ResponseFinality::Final));
+    }
+    Ok(Some(promoted))
 }
 
 /// Task is already a completed tool call while its delegated work is running.
@@ -7288,6 +7412,8 @@ mod update_performance_tests;
 #[cfg(test)]
 mod announcement_order_tests;
 #[cfg(test)]
+mod bounded_checkpoint_tests;
+#[cfg(test)]
 mod delete_scope_tests;
 #[cfg(test)]
 mod fork_tests;
@@ -7316,6 +7442,7 @@ mod tests {
             thinking_signature: None,
             thinking_redacted: None,
             status: None,
+            response_finality: None,
             model_id: None,
             provider_id: None,
             usage: None,
@@ -7385,6 +7512,425 @@ mod tests {
         assert!(!serde_json::to_string(&restored_value)
             .unwrap()
             .contains("thinkingStatus"));
+    }
+
+    fn assistant_with_finality(id: &str, finality: Option<ResponseFinality>) -> UiMessage {
+        let mut message = user_msg(id, "answer", "2025-05-01T00:00:01Z");
+        message.role = "assistant".into();
+        message.status = Some("complete".into());
+        message.response_finality = finality;
+        message
+    }
+
+    #[test]
+    fn response_finality_absent_stays_absent_and_keeps_the_legacy_digest() {
+        let incoming = serde_json::json!({
+            "id": "a1", "role": "assistant", "content": "answer",
+            "createdAt": "2025-05-01T00:00:01Z", "status": "complete",
+        });
+        let message: UiMessage = serde_json::from_value(incoming).unwrap();
+        assert_eq!(message.response_finality, None);
+        let (record, _) = ui_to_record(&message);
+        // No metadata is minted for a legacy row: the stored record is the
+        // pre-field record, so its canonical digest is unchanged.
+        assert!(record
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("responseFinality"))
+            .is_none());
+        let legacy_record: MessageRecord = serde_json::from_value(serde_json::json!({
+            "id": "a1", "role": "assistant", "isError": false,
+            "blocks": [{"type": "text", "text": "answer"}],
+            "meta": {"status": "complete"},
+            "createdAt": "2025-05-01T00:00:01Z",
+        }))
+        .unwrap();
+        assert_eq!(
+            transcripts::prefix_digest_of(&[record.clone()]).unwrap(),
+            transcripts::prefix_digest_of(&[legacy_record]).unwrap()
+        );
+        let restored = record_to_ui(record);
+        assert_eq!(restored.response_finality, None);
+        let wire = serde_json::to_value(&restored).unwrap();
+        assert!(
+            wire.get("responseFinality").is_none(),
+            "absent must not serialize: {wire}"
+        );
+    }
+
+    #[test]
+    fn response_finality_explicit_values_round_trip_through_metadata() {
+        for (value, expected) in [
+            ("non_final", ResponseFinality::NonFinal),
+            ("final", ResponseFinality::Final),
+        ] {
+            let incoming = serde_json::json!({
+                "id": "a1", "role": "assistant", "content": "answer",
+                "createdAt": "2025-05-01T00:00:01Z", "status": "complete",
+                "responseFinality": value,
+            });
+            let message: UiMessage = serde_json::from_value(incoming).unwrap();
+            assert_eq!(message.response_finality, Some(expected));
+            let (record, _) = ui_to_record(&message);
+            assert_eq!(
+                record
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("responseFinality")),
+                Some(&serde_json::json!(value))
+            );
+            let restored = record_to_ui(record.clone());
+            assert_eq!(restored.response_finality, Some(expected));
+            assert_eq!(
+                serde_json::to_value(&restored)
+                    .unwrap()
+                    .get("responseFinality"),
+                Some(&serde_json::json!(value))
+            );
+            // A second mapping pass is a fixed point, not a re-minting.
+            let (again, _) = ui_to_record(&restored);
+            assert_eq!(
+                serde_json::to_value(&again).unwrap(),
+                serde_json::to_value(&record).unwrap()
+            );
+        }
+        // The two explicit states digest differently, so a checkpoint filed
+        // against one cannot silently validate against the other.
+        let (non_final_record, _) = ui_to_record(&assistant_with_finality(
+            "a1",
+            Some(ResponseFinality::NonFinal),
+        ));
+        let (final_record, _) = ui_to_record(&assistant_with_finality(
+            "a1",
+            Some(ResponseFinality::Final),
+        ));
+        assert_ne!(
+            transcripts::prefix_digest_of(&[non_final_record]).unwrap(),
+            transcripts::prefix_digest_of(&[final_record]).unwrap()
+        );
+    }
+
+    #[test]
+    fn response_finality_unknown_stored_value_reads_as_absent() {
+        let (mut record, _) = ui_to_record(&assistant_with_finality(
+            "a1",
+            Some(ResponseFinality::Final),
+        ));
+        record.meta = Some(serde_json::json!({ "responseFinality": "settled-somehow" }));
+        assert_eq!(record_to_ui(record).response_finality, None);
+    }
+
+    #[test]
+    fn response_finality_survives_append_restore_fork_and_revision() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let user = user_msg("u1", "question", "2025-05-01T00:00:00Z");
+        append_message(&db, &session.id, &user, None).unwrap();
+        let assistant = assistant_with_finality("a1", Some(ResponseFinality::Final));
+        append_message(&db, &session.id, &assistant, None).unwrap();
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail.messages[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+
+        // Orphan restore re-reads the transcript file verbatim.
+        db.conn()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session.id])
+            .unwrap();
+        assert!(restore_orphaned_session(&db, &session.id).unwrap());
+        let restored = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            restored.messages[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+
+        // A fork copies the record, metadata included.
+        let ForkSessionResult::Created(fork) =
+            fork_session_through(&db, &session.id, None, None).unwrap()
+        else {
+            panic!("expected forked session");
+        };
+        assert_eq!(
+            fork.messages
+                .iter()
+                // Fork remaps message ids; the copied answer row is the one
+                // carrying this content.
+                .find(|message| message.content == "answer")
+                .and_then(|message| message.response_finality),
+            Some(ResponseFinality::Final)
+        );
+
+        // A saved revision branch carries the value through its records and
+        // back out on activation.
+        let other = assistant_with_finality("a2", Some(ResponseFinality::NonFinal));
+        let mut other = other;
+        other.content = "other answer".into();
+        save_message_revision(
+            &db,
+            &session.id,
+            "u1",
+            &[user.clone(), assistant.clone()],
+            true,
+        )
+        .unwrap();
+        save_message_revision(&db, &session.id, "u1", &[user, other], true).unwrap();
+        let activated = activate_message_revision(&db, &session.id, "u1", 1, &[]).unwrap();
+        assert_eq!(activated[1].id, "a1");
+        assert_eq!(
+            activated[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+    }
+
+    #[test]
+    fn response_finality_absent_reads_under_a_legacy_checkpoint() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "question", "2025-05-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        append_message(&db, &session.id, &assistant_with_finality("a1", None), None).unwrap();
+        append_compaction(
+            &db,
+            &session.id,
+            &CompactionRecord {
+                id: "cp-legacy".into(),
+                summary: "legacy summary".into(),
+                first_kept_message_id: None,
+                through_message_id: "a1".into(),
+                through_coord: None,
+                through_position: None,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 100,
+                usage: None,
+                retained_tail: None,
+                details: Some(json!({ "strategy": "task_flow" })),
+                provider_id: None,
+                model_id: None,
+                source: None,
+                created_at: "2025-05-01T00:00:02Z".into(),
+            },
+        )
+        .unwrap();
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail.compaction.as_ref().map(|record| record.id.as_str()),
+            Some("cp-legacy")
+        );
+        assert_eq!(detail.messages[1].response_finality, None);
+    }
+
+    fn live_prefix_digest(db: &Database, session_id: &str, anchor: &str) -> Option<String> {
+        let live = TranscriptPreimage::read(db, session_id)
+            .unwrap()
+            .live_records(db, session_id)
+            .unwrap();
+        transcripts::prefix_digest(&live, anchor).unwrap()
+    }
+
+    #[test]
+    fn response_finality_promotion_lands_once_and_stales_the_sourced_checkpoint() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let user = user_msg("u1", "question", "2025-05-01T00:00:00Z");
+        append_message(&db, &session.id, &user, None).unwrap();
+        let mut stored = assistant_with_finality("a1", Some(ResponseFinality::NonFinal));
+        stored.announce_order = Some(7);
+        append_message(&db, &session.id, &stored, None).unwrap();
+        let digest_before = live_prefix_digest(&db, &session.id, "a1").unwrap();
+
+        // A source checkpoint filed against the `non_final` row.
+        append_compaction(
+            &db,
+            &session.id,
+            &CompactionRecord {
+                id: "cp-sourced".into(),
+                summary: "sourced summary".into(),
+                first_kept_message_id: None,
+                through_message_id: "a1".into(),
+                through_coord: None,
+                through_position: None,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 100,
+                usage: None,
+                retained_tail: None,
+                details: Some(json!({ "strategy": "task_flow" })),
+                provider_id: None,
+                model_id: None,
+                source: Some(transcripts::CompactionSource {
+                    through_message_id: "a1".into(),
+                    prefix_digest: digest_before.clone(),
+                    base_checkpoint_id: None,
+                }),
+                created_at: "2025-05-01T00:00:02Z".into(),
+            },
+        )
+        .unwrap();
+
+        // The sanctioned replay: identical terminal row, only finality
+        // promoted (and no announce stamp of its own — the stored
+        // write-once stamp must survive).
+        let promoted_msg = assistant_with_finality("a1", Some(ResponseFinality::Final));
+        append_message(&db, &session.id, &promoted_msg, None).unwrap();
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            detail.messages[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+        assert_eq!(detail.messages[1].announce_order, Some(7));
+        assert_eq!(detail.messages[1].content, "answer");
+        let digest_after = live_prefix_digest(&db, &session.id, "a1").unwrap();
+        assert_ne!(
+            digest_after, digest_before,
+            "promotion must stale the sourced digest"
+        );
+
+        // Idempotent: the same terminal replay again changes nothing.
+        append_message(&db, &session.id, &promoted_msg, None).unwrap();
+        assert_eq!(
+            live_prefix_digest(&db, &session.id, "a1").unwrap(),
+            digest_after
+        );
+        let detail = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(
+            detail.messages[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+
+        // The promoted value is retained by fork and revision exactly like
+        // a directly appended `final`.
+        let ForkSessionResult::Created(fork) =
+            fork_session_through(&db, &session.id, None, None).unwrap()
+        else {
+            panic!("expected forked session");
+        };
+        assert_eq!(
+            fork.messages
+                .iter()
+                .find(|message| message.content == "answer")
+                .and_then(|message| message.response_finality),
+            Some(ResponseFinality::Final)
+        );
+        let other = assistant_with_finality("a2", Some(ResponseFinality::NonFinal));
+        let mut other = other;
+        other.content = "other answer".into();
+        save_message_revision(
+            &db,
+            &session.id,
+            "u1",
+            &[user.clone(), promoted_msg.clone()],
+            true,
+        )
+        .unwrap();
+        save_message_revision(&db, &session.id, "u1", &[user, other], true).unwrap();
+        let activated = activate_message_revision(&db, &session.id, "u1", 1, &[]).unwrap();
+        assert_eq!(
+            activated[1].response_finality,
+            Some(ResponseFinality::Final)
+        );
+    }
+
+    #[test]
+    fn response_finality_promotion_rejects_every_other_difference() {
+        let run = |stored: UiMessage, incoming: UiMessage| -> UiMessage {
+            let db = test_db();
+            let session = create_session(&db, None, None, None, None, None).unwrap();
+            append_message(
+                &db,
+                &session.id,
+                &user_msg("u1", "question", "2025-05-01T00:00:00Z"),
+                None,
+            )
+            .unwrap();
+            append_message(&db, &session.id, &stored, None).unwrap();
+            append_message(&db, &session.id, &incoming, None).unwrap();
+            get_session(&db, &session.id).unwrap().unwrap().messages[1].clone()
+        };
+        let non_final = || assistant_with_finality("a1", Some(ResponseFinality::NonFinal));
+        let final_msg = || assistant_with_finality("a1", Some(ResponseFinality::Final));
+
+        // Changed content.
+        let mut incoming = final_msg();
+        incoming.content = "different answer".into();
+        let got = run(non_final(), incoming);
+        assert_eq!(got.response_finality, Some(ResponseFinality::NonFinal));
+        assert_eq!(got.content, "answer");
+
+        // Changed status.
+        let mut incoming = final_msg();
+        incoming.status = Some("aborted".into());
+        let got = run(non_final(), incoming);
+        assert_eq!(got.response_finality, Some(ResponseFinality::NonFinal));
+
+        // Changed metadata.
+        let mut incoming = final_msg();
+        incoming.model_id = Some("other-model".into());
+        let got = run(non_final(), incoming);
+        assert_eq!(got.response_finality, Some(ResponseFinality::NonFinal));
+
+        // Streaming replay is not a terminal promotion.
+        let mut incoming = final_msg();
+        incoming.status = Some("streaming".into());
+        let got = run(non_final(), incoming);
+        assert_eq!(got.response_finality, Some(ResponseFinality::NonFinal));
+
+        // Legacy absent never upgrades.
+        let got = run(assistant_with_finality("a1", None), final_msg());
+        assert_eq!(got.response_finality, None);
+
+        // Already `final` with different content: ordinary duplicate no-op.
+        let mut incoming = final_msg();
+        incoming.content = "rewritten answer".into();
+        let got = run(final_msg(), incoming);
+        assert_eq!(got.response_finality, Some(ResponseFinality::Final));
+        assert_eq!(got.content, "answer");
+    }
+
+    #[test]
+    fn response_finality_promotion_does_not_resurrect_a_missing_transcript_row() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &user_msg("u1", "question", "2025-05-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        append_message(
+            &db,
+            &session.id,
+            &assistant_with_finality("a1", Some(ResponseFinality::NonFinal)),
+            None,
+        )
+        .unwrap();
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        append_message(
+            &db,
+            &session.id,
+            &assistant_with_finality("a1", Some(ResponseFinality::Final)),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !path.exists(),
+            "promotion must not resurrect the transcript row"
+        );
+        assert!(transcripts::read_transcript(db.data_dir(), &session.id)
+            .unwrap()
+            .is_empty());
     }
 
     /// A failed transcript device flush must not leave an index row that makes
@@ -9443,6 +9989,7 @@ mod tests {
             thinking_signature: None,
             thinking_redacted: None,
             status: Some("complete".into()),
+            response_finality: None,
             model_id: None,
             provider_id: None,
             usage: None,
@@ -10370,6 +10917,7 @@ mod tests {
             thinking_signature: None,
             thinking_redacted: None,
             status: Some("complete".into()),
+            response_finality: None,
             model_id: Some("model-1".into()),
             provider_id: Some("provider-1".into()),
             usage: Some(MessageUsage {
@@ -10638,6 +11186,7 @@ mod tests {
             thinking_signature: None,
             thinking_redacted: None,
             status: Some("complete".into()),
+            response_finality: None,
             model_id: Some("model-1".into()),
             provider_id: Some("provider-1".into()),
             usage: None,
