@@ -788,21 +788,34 @@
   white-space: nowrap;
 }
 
+/* Expansion switches the geometry in one step. The composer publishes the
+   dock's height from a ResizeObserver, so animating `grid-template-rows` (or
+   displacing the content) would republish that height on every frame; the
+   collapsed `0fr` row and the expanded `1fr` row are final states, never
+   interpolated. The only retained feedback is the short opacity fade-in,
+   which changes no box. Collapsed, the content is hidden rather than merely
+   transparent: `visibility: hidden` and `pointer-events: none` keep its rows
+   out of the tab order and stop the invisible layer intercepting a click
+   meant for what is below it. The delayed visibility flip on the way out
+   lets the fade finish first; on the way in the delay is zero, so the
+   fade-in starts from a visible box. */
 .subagent-dock-content {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transform: translateY(-4px);
+  visibility: hidden;
+  pointer-events: none;
   transition:
-    grid-template-rows var(--motion-duration-normal) var(--motion-ease-out),
     opacity var(--motion-duration-fast) var(--motion-ease-out),
-    transform var(--motion-duration-normal) var(--motion-ease-out);
+    visibility 0s linear var(--motion-duration-fast);
 }
 
 .subagent-dock.is-expanded .subagent-dock-content {
   grid-template-rows: 1fr;
   opacity: 1;
-  transform: translateY(0);
+  visibility: visible;
+  pointer-events: auto;
+  transition-delay: 0s;
 }
 
 /* Same collapse contract as the todo dock: the clip layer carries the `0fr`

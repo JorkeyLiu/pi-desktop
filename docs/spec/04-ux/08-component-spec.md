@@ -4326,6 +4326,16 @@ reasoning-level control.
   states always read as two blocks; the list keeps the same inset at its sides
   and bottom, and the gap lives inside the collapse layer so the closed dock is
   still exactly its header's height.
+- Expansion switches the dock's height in one step between its collapsed
+  (header-only) and expanded final heights; neither the height nor the
+  content's position is animated, because the composer publishes the dock
+  height from a ResizeObserver and per-frame geometry changes would
+  republish it on every frame. The only transition feedback is a short
+  opacity fade-in on expansion, which changes no box. While collapsed the
+  content is hidden (`visibility: hidden`, `pointer-events: none`), not
+  merely transparent, so its rows are unreachable by keyboard and pointer
+  and never intercept clicks meant for the surface below; reduced motion
+  removes the fade as well.
 - The expanded dock lists one row per running child in one scrollport inside its
   own box, keyboard reachable only while the disclosure is open, so a fan-out
   wider than the box never truncates. A row reads the task title, the role

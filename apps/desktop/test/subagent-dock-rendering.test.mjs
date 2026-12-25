@@ -511,6 +511,53 @@ test("the dock keeps the todo dock's disclosure contract in the stylesheet", asy
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.subagent-dock-content/);
 });
 
+test("expansion switches the dock geometry in one step, keeping only an opacity fade", async () => {
+  const css = await readFile(
+    fileURLToPath(new URL("../src/styles/composer.css", import.meta.url)),
+    "utf8",
+  );
+  const collapsed =
+    css.match(/\.subagent-dock-content\s*\{([^}]*)\}/)?.[1] ?? "";
+  const expanded =
+    css.match(/\.subagent-dock\.is-expanded \.subagent-dock-content\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(collapsed, "the collapsed dock content rule is missing");
+  assert.ok(expanded, "the expanded dock content rule is missing");
+  // The geometry endpoints are unchanged: collapsed stays header-high behind
+  // the clip layer and expanded takes its final height at once.
+  assert.match(collapsed, /grid-template-rows:\s*0fr;/);
+  assert.match(expanded, /grid-template-rows:\s*1fr;/);
+  // No per-frame geometry or displacement may be animated: the composer's
+  // ResizeObserver publishes the dock height, so animating either would
+  // republish it on every frame of the expansion.
+  const transition =
+    collapsed.match(/transition:\s*([^;]+);/)?.[1].replace(/\s+/g, " ") ?? "";
+  assert.doesNotMatch(
+    transition,
+    /grid-template-rows|transform/,
+    "the dock content must not animate its geometry or position",
+  );
+  assert.doesNotMatch(collapsed, /transform\s*:/, "the collapsed dock content is displaced");
+  assert.doesNotMatch(expanded, /transform\s*:/, "the expanded dock content is displaced");
+  // The only retained feedback is a short opacity fade-in.
+  assert.match(transition, /opacity var\(--motion-duration-fast\) var\(--motion-ease-out\)/);
+  assert.match(collapsed, /opacity:\s*0;/);
+  assert.match(expanded, /opacity:\s*1;/);
+  // The collapsed content is hidden, not merely transparent: it cannot be
+  // clicked, tabbed to, or intercept the surface below it. The visibility
+  // flip is delayed only on the way out, so the fade-in starts visible.
+  assert.match(collapsed, /visibility:\s*hidden;/);
+  assert.match(collapsed, /pointer-events:\s*none;/);
+  assert.match(transition, /visibility 0s linear var\(--motion-duration-fast\)/);
+  assert.match(expanded, /visibility:\s*visible;/);
+  assert.match(expanded, /pointer-events:\s*auto;/);
+  assert.match(expanded, /transition-delay:\s*0s;/);
+  // Reduced motion drops even the fade.
+  assert.match(
+    css,
+    /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\.subagent-dock-content,[\s\S]*?transition:\s*none;/,
+  );
+});
+
 /** Every declaration body whose selector list contains `selector`, in source order. */
 function blocksFor(css, selector) {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
