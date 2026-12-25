@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Context causal order in a real Electron window: main-session steal above
-// the steer that consumed it, child replies sandwiched between the two
-// steers that anchored them, and the same order after reopen + full restart.
+// the steer that consumed it, the batched child reply behind both queued
+// steers, and the same order after reopen + full restart.
 //
 // Real: built Desktop renderer + Electron Main + Rust host-core + agent
 // sidecar, driven through the shared taskflow CDP driver (hidden window,
@@ -46,9 +46,8 @@ const PROMPT_A = "CAUSAL-A: start the child and wait for it.";
 const CHILD_TASK = "CAUSAL-CHILD-TASK: report the fixture file contents.";
 const CHILD_REPLY_0 = "CAUSAL-CHILD-REPLY-0: first child report.";
 const STEER_A = "CAUSAL-STEER-A: check the second file too.";
-const CHILD_REPLY_A = "CAUSAL-CHILD-REPLY-A: answer to the first steer.";
 const STEER_B = "CAUSAL-STEER-B: also check the third file.";
-const CHILD_REPLY_FINAL = "CAUSAL-CHILD-REPLY-FINAL: answer to the second steer.";
+const CHILD_REPLY_FINAL = "CAUSAL-CHILD-REPLY-FINAL: answer to the batched steers.";
 const STEER_MAIN = "CAUSAL-STEER-MAIN: parent, change course now.";
 const PARENT_STEER_REPLY = "CAUSAL-PARENT-REPLY-TO-STEER: course changed.";
 const PARENT_FINAL = "CAUSAL-PARENT-FINAL: child report integrated.";
@@ -140,8 +139,10 @@ function createCausalModelFixture() {
 
   function childScript(payload, res) {
     const last = lastUserText(payload);
-    if (last.includes(STEER_B)) replyText(res, payload.model, CHILD_REPLY_FINAL, null);
-    else if (last.includes(STEER_A)) replyText(res, payload.model, CHILD_REPLY_A, "child-reply-a");
+    // The batched request ends with steer B (the latest queued steer), so
+    // its reply is the final one; hold it so the window can be observed
+    // mid-generation behind both steer echoes.
+    if (last.includes(STEER_B)) replyText(res, payload.model, CHILD_REPLY_FINAL, "child-reply-final");
     else replyText(res, payload.model, CHILD_REPLY_0, "child-reply-0");
   }
 
@@ -216,7 +217,6 @@ function subagentOrderExpr() {
       const text = node.textContent ?? '';
       let tok = null;
       if (text.includes(${JSON.stringify(CHILD_REPLY_FINAL)})) tok = 'replyFinal';
-      else if (text.includes(${JSON.stringify(CHILD_REPLY_A)})) tok = 'replyA';
       else if (text.includes(${JSON.stringify(CHILD_REPLY_0)})) tok = 'reply0';
       else if (text.includes(${JSON.stringify(STEER_B)})) tok = 'steerB';
       else if (text.includes(${JSON.stringify(STEER_A)})) tok = 'steerA';
@@ -374,42 +374,59 @@ async function main() {
     assertSubsequence(mainWhileHeld, ["userA", "task", "steerMain", "replySteer"], "main held order");
     fixture.release("parent-steer-reply");
 
-    // -- Release child reply 0; child consumes STEER_A only (one-at-a-time).
-    fixture.armHold("child-reply-a");
+    // -- Release child reply 0; the queued steers drain together into the
+    // child's single next request, as separate ordered user messages.
+    // Hold that batched reply open so its rendered position can be checked
+    // while it streams.
+    fixture.armHold("child-reply-final");
     fixture.release("child-reply-0");
-    await waitFor(() => childRequests(fixture).some((r) => reqText(r).includes(STEER_A) && !reqText(r).includes(CHILD_REPLY_A)),
-      90_000, "child second request consumed steer A");
-    const childReq2 = childRequests(fixture).find((r) => reqText(r).includes(STEER_A));
-    assert(!reqText(childReq2).includes(STEER_B), "one-at-a-time: child request 2 carries steer A but not steer B");
+    await waitFor(() => childRequests(fixture).length >= 2
+      && reqText(childRequests(fixture)[1]).includes(STEER_A)
+      && reqText(childRequests(fixture)[1]).includes(STEER_B),
+      90_000, "child second request consumed both queued steers as one batch");
+    const childReq2 = childRequests(fixture)[1];
+    const steerEntries = (childReq2.payload.messages ?? []).flatMap((m, index) => {
+      const text = JSON.stringify(m.content ?? "");
+      return m.role === "user" && (text.includes(STEER_A) || text.includes(STEER_B))
+        ? [{ index, text }] : [];
+    });
+    assert.equal(steerEntries.length, 2, "batch: child request 2 carries exactly two steer user messages");
+    assert(steerEntries[0].text.includes(STEER_A) && !steerEntries[0].text.includes(STEER_B),
+      "batch: first steer entry carries steer A only (not merged with B)");
+    assert(steerEntries[1].text.includes(STEER_B) && !steerEntries[1].text.includes(STEER_A),
+      "batch: second steer entry carries steer B only (not merged with A)");
+    assert(steerEntries[0].index < steerEntries[1].index,
+      "batch: steer A precedes steer B as separate ordered messages in the same request");
     await waitFor(async () => {
       const s = await driver.evaluate(subagentOrderExpr());
-      return s && idx(s.tokens, "replyA") >= 0;
-    }, 60_000, "child reply A rendered");
-    const childWhileA = await driver.evaluate(subagentOrderExpr());
-    phases.childWhileReplyAHeld = childWhileA;
+      return s && idx(s.tokens, "replyFinal") >= 0;
+    }, 60_000, "batched child reply rendered");
+    const childWhileFinal = await driver.evaluate(subagentOrderExpr());
+    phases.childWhileFinalReplyHeld = childWhileFinal;
     console.log("CAUSAL_DIAG " + JSON.stringify({
-      dom: childWhileA,
-      envForReplyA: (await envelopes()).filter((e) => e.parentToolCallId === TASK_CALL_ID && (e.type.startsWith("message") || e.text.includes("CAUSAL"))),
+      dom: childWhileFinal,
+      envForReplyFinal: (await envelopes()).filter((e) => e.parentToolCallId === TASK_CALL_ID && (e.type.startsWith("message") || e.text.includes("CAUSAL"))),
       envForSteerB: (await envelopes()).filter((e) => e.text.includes(STEER_B)),
     }));
-    assertSubsequence(childWhileA.tokens, ["prompt", "reply0", "steerA", "replyA", "steerB"], "child sandwiched order");
-    assert.equal(childWhileA.promptPresent, true, "prompt retained while reply A streams");
-    assert.equal(childWhileA.stopPresent, true, "running stop retained while reply A streams");
-    fixture.release("child-reply-a");
+    assertSubsequence(childWhileFinal.tokens, ["prompt", "reply0", "steerA", "steerB", "replyFinal"], "child batched order");
+    assert.equal(childWhileFinal.promptPresent, true, "prompt retained while batched reply streams");
+    assert.equal(childWhileFinal.stopPresent, true, "running stop retained while batched reply streams");
+    fixture.release("child-reply-final");
 
-    // -- Child consumes STEER_B and finishes.
+    // -- Batched child reply settles (already rendered while held above).
     await waitFor(async () => {
       const s = await driver.evaluate(subagentOrderExpr());
       return s && idx(s.tokens, "replyFinal") > idx(s.tokens, "steerB");
     }, 90_000, "child final reply below steer B");
     const childFinal = await driver.evaluate(subagentOrderExpr());
     phases.childFinal = childFinal;
-    assertSubsequence(childFinal.tokens, ["prompt", "reply0", "steerA", "replyA", "steerB", "replyFinal"], "child final order");
+    assertSubsequence(childFinal.tokens, ["prompt", "reply0", "steerA", "steerB", "replyFinal"], "child final order");
     await waitFor(async () => {
       const s = await driver.evaluate(subagentOrderExpr());
       return s && s.stopPresent === false;
     }, 60_000, "stop control gone after child settles");
     await driver.waitForIdle(sessionId, "session idle after child settles");
+    assert.equal(childRequests(fixture).length, 2, "batch semantics: initial child request + one batched steer request (no third one-at-a-time request)");
 
     // -- Envelope identities (live boundary, before any restart).
     const env = await envelopes();
@@ -424,6 +441,7 @@ async function main() {
     const steerBEnv = findEnv((e) => e.parentToolCallId === TASK_CALL_ID && e.role === "user" && e.text.includes(STEER_B), "child steer B echo");
     assert.equal(userAEnv.contextInputId, null, "user input identity: echo carries no contextInputId");
     assert.equal(steerMainEnv.contextInputId, null, "steer echo carries no contextInputId");
+    assert.notEqual(steerAEnv.messageId, steerBEnv.messageId, "batch: steer echoes keep distinct message identities");
     const taskEnd = findEnv((e) => !e.parentToolCallId && e.type === "tool_end" && e.toolCallId === TASK_CALL_ID, "Task tool_end");
     assert.equal(taskEnd.contextInputId, `message:${userAEnv.messageId}`, "Task generation anchored to user A");
     const steerReplyStart = findEnv((e) => !e.parentToolCallId && e.type === "message_start" && e.role === "assistant"
@@ -431,11 +449,14 @@ async function main() {
     assert.equal(steerReplyStart.contextInputId, `message:${steerMainEnv.messageId}`, "parent steer reply anchored to the steer, not A");
     const child0 = findEnv((e) => e.parentToolCallId === TASK_CALL_ID && e.type === "message_start" && e.role === "assistant", "child reply0 generation");
     assert.equal(child0.contextInputId, `tool:${TASK_CALL_ID}`, "child first generation anchored to the Task row");
+    const childBatched = findEnv((e) => e.parentToolCallId === TASK_CALL_ID && e.type === "message_start" && e.role === "assistant"
+      && env.indexOf(e) > env.indexOf(steerAEnv) && env.indexOf(e) > env.indexOf(steerBEnv), "child batched-reply generation");
+    assert.equal(childBatched.contextInputId, `message:${steerBEnv.messageId}`, "child batched reply anchored to the latest consumed steer (B), not steer A");
     phases.envelopeIdentities = {
       userA: userAEnv.messageId, steerMain: steerMainEnv.messageId,
       steerA: steerAEnv.messageId, steerB: steerBEnv.messageId,
       taskEndAnchor: taskEnd.contextInputId, steerReplyAnchor: steerReplyStart.contextInputId,
-      child0Anchor: child0.contextInputId,
+      child0Anchor: child0.contextInputId, childBatchedAnchor: childBatched.contextInputId,
     };
 
     // -- Durable + served positions (real host reads behind the DOM).
@@ -467,15 +488,17 @@ async function main() {
       // Child rows through the real delegation-scoped read.
       const childRows = delegation.session.messages;
       const cReply0 = byText(childRows, CHILD_REPLY_0);
-      const cSteerA = byText(childRows, STEER_A); const cReplyA = byText(childRows, CHILD_REPLY_A);
+      const cSteerA = byText(childRows, STEER_A);
       const cSteerB = byText(childRows, STEER_B); const cReplyFinal = byText(childRows, CHILD_REPLY_FINAL);
-      assert(cReply0 && cSteerA && cReplyA && cSteerB && cReplyFinal, `${label}: child rows persisted (${childRows.map((r) => r.id).join(",")})`);
+      assert(cReply0 && cSteerA && cSteerB && cReplyFinal, `${label}: child rows persisted (${childRows.map((r) => r.id).join(",")})`);
+      assert.notEqual(cSteerA.id, cSteerB.id, `${label}: batched steer echoes keep distinct row identities`);
       assert.equal(cReply0.contextAnchor, task.announceOrder, `${label}: reply0 anchored to Task stamp`);
-      assert.equal(cReplyA.contextAnchor, cSteerA.announceOrder, `${label}: replyA anchored to steer A stamp`);
-      assert.equal(cReplyFinal.contextAnchor, cSteerB.announceOrder, `${label}: replyFinal anchored to steer B stamp`);
+      // One batched generation consumed both steers: it anchors to the
+      // latest consumed steer (B), so it sorts behind both echoes.
+      assert.equal(cReplyFinal.contextAnchor, cSteerB.announceOrder, `${label}: batched reply anchored to latest steer B stamp`);
       assert.equal(cSteerA.contextAnchor ?? undefined, undefined, `${label}: steer A echo unanchored`);
-      assertPosLess(cReplyA, cSteerB, `${label}: replyA sorts before steer B echo (sandwich)`);
-      assertPosLess(cSteerB, cReplyFinal, `${label}: steer B before its reply`);
+      assertPosLess(cSteerA, cReplyFinal, `${label}: batched reply sorts behind steer A echo`);
+      assertPosLess(cSteerB, cReplyFinal, `${label}: steer B before batched reply`);
       return {
         main: rows.map((r) => [r.id, r.canonicalPosition ?? null]),
         child: childRows.map((r) => [r.id, r.canonicalPosition ?? null]),
@@ -510,7 +533,7 @@ async function main() {
     }, 90_000, "child order after relaunch");
     const childAfter = (await driver.evaluate(subagentOrderExpr())).tokens;
     phases.childAfterRelaunch = childAfter;
-    assertSubsequence(childAfter, ["prompt", "reply0", "steerA", "replyA", "steerB", "replyFinal"], "child after relaunch");
+    assertSubsequence(childAfter, ["prompt", "reply0", "steerA", "steerB", "replyFinal"], "child after relaunch");
     assert.deepEqual(childAfter, childOrderBefore, "child token order identical before/after restart");
     const afterRestart = await checkDurable("after restart");
     assert.deepEqual(afterRestart, beforeRestart, "served canonical positions unchanged across restart");
