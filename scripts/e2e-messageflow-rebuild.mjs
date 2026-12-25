@@ -4,41 +4,44 @@
 // the only model boundary. No real provider, paid account, user desktop
 // instance, user profile, or network endpoint is touched.
 //
-// What this proves — the projection choice on the same rebuild the task-flow
-// scenario already covers (`scripts/e2e-taskflow-rebuild.mjs`):
+// What this proves — the single manual hybrid projection on the same rebuild
+// the task-flow scenario already covers (`scripts/e2e-taskflow-rebuild.mjs`).
+// The legacy file/scenario names are kept stable for crosslinks; this runner
+// now validates hybrid everywhere, and every manual call omits `mode`:
 //
-//   1. A session that has never been rebuilt opens the context panel on the
-//      `task_flow` default, and its rebuild action performs exactly that
-//      projection: the next provider request still carries the execution
-//      process (historical tool/delegation/checklist records, the loaded skill
-//      document) behind one boundary notice.
-//   2. Selecting `message_flow` in the panel and pressing rebuild queues the
-//      same operation with that projection: one `task_flow` checkpoint whose
-//      `details.rebuildMode` is `message_flow`, no model request.
-//   3. The next provider request carries what was said and drops what was
-//      done: every original user turn verbatim, the turn's selected final
-//      reply, a successful `Skill` call, and the real `asktool` question/answer
-//      pair; the progress note, the ordinary tool result body, the generic
-//      historical receipts, the skill result's image bytes, the checklist
-//      payload and the delegation record are all absent, and the message-flow
-//      boundary notice appears exactly once.
+//   1. A session that has never been rebuilt opens the context panel with NO
+//      mode chooser (no segment control at all), and its rebuild action
+//      installs the one hybrid projection explicitly recorded in the mark and
+//      durable details: message flow through the latest positively finalized
+//      assistant answer inclusive, task flow strictly after it, behind the
+//      one hybrid boundary notice.
+//   2. The next provider request carries both slices scoped at the notice:
+//      head — every original user turn verbatim, the finalized reply, a
+//      successful `Skill` call and the real `asktool` pair, with progress,
+//      the pre-cut ordinary tool body/receipt and the skill result's image
+//      bytes dropped; tail — the post-cut ordinary/delegation/checklist rows
+//      as historical receipts (latest committed checklist only). No receipt
+//      is synthesized for pre-cut work, and no pair tears across the cut.
+//   3. A second panel rebuild installs a NEW hybrid checkpoint; because the
+//      intervening live turn's answer was positively finalized (promoted by
+//      the runtime), the cut advances to it and the earlier tail is now
+//      message-flow history: receipts and checklist payloads are gone.
 //   4. The transcript draws exactly one rebuild marker for the line in force,
-//      naming the installed mode and the checkpoint's own savings percent;
+//      naming mode `hybrid` with NO savings percent (plain generic label);
 //      the panel reports the checkpoint's after-tokens estimate.
-//   5. Closing and reopening the panel — and quitting and relaunching on the
-//      same data and profile — keeps `message_flow` selected, because the
-//      installed checkpoint records it.
-//   6. Switching the panel back to `task_flow` and rebuilding recovers the
-//      process from the raw transcript: the receipts, checklist, skill document
-//      and delegation record are back and only one task-flow notice is present.
+//   5. Closing/reopening the panel — and quitting and relaunching on the same
+//      data and profile — keeps showing no chooser; the installed checkpoint
+//      still records hybrid.
+//   6. Rebuilding again from the raw transcript (never from the previous
+//      projection) re-derives the same hybrid line at the latest finalized
+//      response.
 //   7. Undoing the rebuild removes the marker entirely and the next request
 //      carries the raw history again, with no projection notice at all.
-//   8. `/compact` is retired (ADR 0355): after a message_flow rebuild it
-//      rejects with CONTEXT_COMPACTION_RETIRED, issues no model request,
-//      writes no checkpoint, and the marker plus undo survive intact. The
-//      panel control keeps the reader's own per-session selection.
+//   8. `/compact` is retired (ADR 0355): after a hybrid rebuild it rejects
+//      with CONTEXT_COMPACTION_RETIRED, issues no model request, writes no
+//      checkpoint, and the marker plus undo survive intact.
 //
-// Every assertion drives a hidden window. The harness builds the child
+//// Every assertion drives a hidden window. The harness builds the child
 // environment with `e2eEnv()` (`PI_E2E=1`, no `PI_E2E_SHOW`), which is the exact
 // input to the production reveal gate, and asserts at every launch that this
 // run never opted into a visible window and that the renderer held no keyboard
@@ -77,6 +80,7 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -89,7 +93,6 @@ import {
 
 const SCENARIO = "E2E-REBUILD-message-flow-user-path";
 const TASK_FLOW = "task_flow";
-const MESSAGE_FLOW = "message_flow";
 const CONTEXT_RESTORE = "context_restore";
 const REBUILD_CHANNEL = "window.piDesktop.channels.invoke.agentRebuildContext";
 const UNDO_CHANNEL = "window.piDesktop.channels.invoke.agentUndoContextRebuild";
@@ -110,6 +113,7 @@ const PROGRESS_TEXT = "PROGRESS-TEXT: the first task segment is done.";
 /** The turn's selected final reply, which both projections keep. */
 const FINAL_ANSWER = "FINAL-ANSWER: the fixture task is complete and notes.txt was read.";
 const ORDINARY_RESULT = "ORDINARY-RESULT-BODY: the raw notes file contents.";
+const ORDINARY_TAIL_RESULT = "ORDINARY-TAIL-RESULT-BODY: post-cut notes contents.";
 const STALE_TODO = "STALE-TODO must not survive the rebuild";
 const COMMITTED_TODO = "Wire the rebuild channel";
 const TODO_PENDING = "Verify repeated markers";
@@ -120,7 +124,8 @@ const DELEGATION_ID = "mf-delegation-1";
 /** The raw Task argument: the delegation brief the projection must not replay. */
 const TASK_BRIEF = "Trace how the rebuild reads the transcript.";
 const calls = {
-  ordinary: "mf-call-read",
+  ordinary: "mf-call-read-head",
+  ordinaryTail: "mf-call-read-tail",
   staleTodo: "mf-call-todo-stale",
   todo: "mf-call-todo-committed",
   skill: "mf-call-skill",
@@ -129,18 +134,23 @@ const calls = {
 };
 /** Text the task-flow projection writes and the message-flow projection never does. */
 const ORDINARY_RECEIPT = `[historical tool record] callId=${calls.ordinary}`;
+const TAIL_ORDINARY_RECEIPT = `[historical tool record] callId=${calls.ordinaryTail}`;
 const TODO_RECEIPT = "[historical todo list]";
 const DELEGATION_RECEIPT = "[historical delegation record]";
 const NOTICE_OPEN = "[runtime context notice]";
 const TASK_NOTICE = "rebuilt deterministically as task flow";
 const MESSAGE_NOTICE = "rebuilt deterministically as message flow";
+const HYBRID_NOTICE = "rebuilt deterministically as one hybrid rebuild";
 
 /**
- * The fixture transcript both projections read: two user turns, an ordinary
- * tool pair, two checklist writes whose last one committed, a progress note
- * that was followed by more work, a loaded skill, a real asktool answer, one
- * completed delegation, and the turn's final reply. Everything is a persisted
- * row, so the runtime reads the same transcript a user session would.
+ * The fixture transcript the hybrid projection reads: two user turns; in the
+ * message-flow head, progress (stamped `non_final`) and an ordinary tool pair
+ * before a loaded skill, a real asktool answer, and the positively finalized
+ * reply (stamped `final` — the cut lands there inclusive); in the unanswered
+ * tail strictly after the cut, an ordinary tool pair, two checklist writes
+ * whose last one committed, and one completed delegation. Everything is a
+ * persisted row, so the runtime reads the same transcript a user session
+ * would.
  */
 /**
  * The token usage a real assistant turn reports. The composer's context ring —
@@ -150,9 +160,42 @@ const MESSAGE_NOTICE = "rebuilt deterministically as message flow";
  */
 const FIXTURE_USAGE = { inputTokens: 12_000, outputTokens: 400, totalTokens: 12_400 };
 
+/**
+ * The empty assistant fragment that issued a tool call. A real transcript
+ * persists that fragment as its own row ahead of the tool row, and restore
+ * attaches the call to it; without it the call would merge into whichever
+ * text assistant precedes it (progress before the cut, the finalized answer
+ * after it) and corrupt both.
+ */
+function carrier(id) {
+  return row(id, "assistant", "");
+}
+
 const fixtureRows = [
   row("mf-user-1", "user", EARLY_USER, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  // Progress, stamped non_final: never the cut, and dropped from the head.
+  row("mf-assistant-progress", "assistant", PROGRESS_TEXT, { createdAt: new Date(1_760_000_001_500).toISOString(), responseFinality: "non_final" }),
+  // Ordinary work BEFORE the cut: dropped whole by the head — no receipt.
+  carrier("mf-assistant-read"),
   toolRow("mf-row-read", "Read", calls.ordinary, { path: "notes.txt" }, { content: [{ type: "text", text: ORDINARY_RESULT }] }),
+  carrier("mf-assistant-skill"),
+  toolRow("mf-row-skill", "Skill", calls.skill, { name: "messageflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }, { type: "image", data: SKILL_IMAGE, mimeType: "image/png" }] }),
+  carrier("mf-assistant-ask"),
+  toolRow(
+    "mf-row-ask",
+    "asktool",
+    calls.ask,
+    { question: "Which branch should the fixture use?" },
+    { content: [{ type: "text", text: ASKTOOL_ANSWER }], details: { answers: [["main"]] } },
+  ),
+  // The positively finalized answer (`responseFinality: "final"` ⇄ meta
+  // `responseFinality` in host-core; read via `explicitFinality` in core):
+  // the hybrid cut lands HERE inclusive.
+  row("mf-assistant-final", "assistant", FINAL_ANSWER, { createdAt: new Date(1_760_000_002_900).toISOString(), usage: FIXTURE_USAGE, responseFinality: "final" }),
+  // ---- unanswered tail strictly after the cut: task-flow receipts ----
+  carrier("mf-assistant-read-tail"),
+  toolRow("mf-row-read-tail", "Read", calls.ordinaryTail, { path: "tail-notes.txt" }, { content: [{ type: "text", text: ORDINARY_TAIL_RESULT }] }),
+  carrier("mf-assistant-todo-stale"),
   toolRow(
     "mf-row-todo-stale",
     "TodoWrite",
@@ -160,6 +203,7 @@ const fixtureRows = [
     { todos: [{ content: STALE_TODO, status: "pending" }] },
     { details: { todos: [{ content: STALE_TODO, status: "pending" }] } },
   ),
+  carrier("mf-assistant-todo-committed"),
   toolRow(
     "mf-row-todo-committed",
     "TodoWrite",
@@ -179,17 +223,7 @@ const fixtureRows = [
       },
     },
   ),
-  // Progress, not a reply: the tool rows below keep this turn working, so the
-  // transcript's own rule classifies this text as process and drops it.
-  row("mf-assistant-progress", "assistant", PROGRESS_TEXT, { createdAt: new Date(1_760_000_002_000).toISOString() }),
-  toolRow("mf-row-skill", "Skill", calls.skill, { name: "messageflow-demo" }, { content: [{ type: "text", text: SKILL_BODY }, { type: "image", data: SKILL_IMAGE, mimeType: "image/png" }] }),
-  toolRow(
-    "mf-row-ask",
-    "asktool",
-    calls.ask,
-    { question: "Which branch should the fixture use?" },
-    { content: [{ type: "text", text: ASKTOOL_ANSWER }], details: { answers: [["main"]] } },
-  ),
+  carrier("mf-assistant-task"),
   toolRow(
     "mf-row-task",
     "Task",
@@ -197,7 +231,6 @@ const fixtureRows = [
     { agent: "explorer", description: "Trace the rebuild path", task: "Trace how the rebuild reads the transcript." },
     { details: { delegationId: DELEGATION_ID, agent: "explorer", status: "completed", startedAt: 1_000, completedAt: 42_000 } },
   ),
-  row("mf-assistant-final", "assistant", FINAL_ANSWER, { createdAt: new Date(1_760_000_002_900).toISOString(), usage: FIXTURE_USAGE }),
   row("mf-user-2", "user", SECOND_USER, { createdAt: new Date(1_760_000_003_000).toISOString() }),
 ];
 
@@ -235,11 +268,13 @@ function captureRequestEvidence(payload, label) {
         messageIndex,
         role: message.role ?? null,
         charOffset: at,
-        variant: excerpt.includes(MESSAGE_NOTICE)
-          ? "message_flow"
-          : excerpt.includes(TASK_NOTICE)
-            ? "task_flow"
-            : "unknown",
+        variant: excerpt.includes(HYBRID_NOTICE)
+          ? "hybrid"
+          : excerpt.includes(MESSAGE_NOTICE)
+            ? "message_flow"
+            : excerpt.includes(TASK_NOTICE)
+              ? "task_flow"
+              : "unknown",
         excerpt,
       });
       at = serialized.indexOf(NOTICE_OPEN, at + NOTICE_OPEN.length);
@@ -283,61 +318,79 @@ function assertNoHistoricalReceipts(text, label) {
   }
 }
 
-/** The task-flow contract: talking plus the folded execution process. */
-function assertTaskFlowProjection(payload, label) {
+/**
+ * Split one provider request at the one hybrid boundary notice. Returns the
+ * flattened wire text before the notice (the projected prefix: message-flow
+ * head, then the task-flow tail) and the whole text.
+ */
+function splitAtHybridNotice(payload, label) {
   const text = requestText(payload);
-  assert.ok(text.includes(EARLY_USER), `${label}: the earliest user turn survives verbatim`);
-  assert.ok(text.includes(SECOND_USER), `${label}: the later user turn survives verbatim`);
-  assert.ok(text.includes(PROGRESS_TEXT), `${label}: the progress note is kept as process`);
-  assert.ok(text.includes(FINAL_ANSWER), `${label}: the final reply survives verbatim`);
-  assert.ok(text.includes(ORDINARY_RECEIPT) && text.includes("tool=Read"), `${label}: the ordinary tool pair is folded into a historical record`);
-  assert.ok(!toolCallIds(payload).includes(calls.ordinary), `${label}: no raw ordinary tool call survives`);
-  assert.ok(text.includes(TODO_RECEIPT), `${label}: the committed checklist survives as a record`);
-  assert.ok(text.includes(COMMITTED_TODO), `${label}: the latest committed checklist item survives`);
-  assert.ok(text.includes(TODO_PENDING), `${label}: the committed checklist keeps its pending item`);
-  assert.ok(!text.includes(STALE_TODO), `${label}: the superseded checklist write does not survive`);
-  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the Skill call stays an executable pair`);
-  assert.ok(text.includes(SKILL_BODY), `${label}: the loaded skill document survives verbatim`);
-  assert.ok(!text.includes(SKILL_IMAGE), `${label}: the loaded skill's image bytes are dropped`);
-  assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool call stays an executable pair`);
-  assert.ok(text.includes(ASKTOOL_ANSWER), `${label}: the real asktool answer survives verbatim`);
-  assert.ok(text.includes(DELEGATION_RECEIPT), `${label}: the delegation becomes a historical record`);
-  assert.ok(text.includes(DELEGATION_ID), `${label}: the delegation record names the delegation`);
-  assert.ok(!toolCallIds(payload).includes(calls.task), `${label}: no raw delegation call survives`);
+  const at = text.indexOf(HYBRID_NOTICE);
+  assert.ok(at >= 0, `${label}: the request carries the hybrid boundary notice`);
+  assert.equal(count(text, HYBRID_NOTICE), 1, `${label}: exactly one hybrid boundary notice`);
   assert.equal(count(text, NOTICE_OPEN), 1, `${label}: exactly one boundary notice closes the projected history`);
-  assert.ok(text.includes(TASK_NOTICE), `${label}: the notice names the task-flow projection`);
-  assert.ok(!text.includes(MESSAGE_NOTICE), `${label}: no message-flow notice remains`);
+  assert.ok(!text.includes(TASK_NOTICE), `${label}: no legacy task-flow notice on a manual hybrid rebuild`);
+  assert.ok(!text.includes(MESSAGE_NOTICE), `${label}: no legacy message-flow notice on a manual hybrid rebuild`);
+  return { text, projected: text.slice(0, at) };
 }
 
-/** The message-flow contract: what was said, never what was done. */
-function assertMessageFlowProjection(payload, label) {
-  const text = requestText(payload);
-  assert.ok(text.includes(EARLY_USER), `${label}: the earliest user turn survives verbatim`);
-  assert.ok(text.includes(SECOND_USER), `${label}: the later user turn survives verbatim`);
-  assert.ok(text.includes(FINAL_ANSWER), `${label}: the turn's selected final reply survives verbatim`);
-  assert.ok(!text.includes(PROGRESS_TEXT), `${label}: the progress note is dropped as process`);
-  assert.ok(!text.includes(ORDINARY_RESULT), `${label}: the raw tool result body is dropped`);
-  assertNoHistoricalReceipts(text, label);
-  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the successful Skill call stays a real executable pair`);
-  assert.ok(text.includes(SKILL_BODY), `${label}: the successful Skill document survives verbatim`);
-  assert.ok(!text.includes(SKILL_IMAGE), `${label}: the Skill result's image bytes are dropped`);
-  assert.ok(!text.includes(COMMITTED_TODO), `${label}: the checklist payload is dropped`);
-  assert.ok(!text.includes(TODO_PENDING), `${label}: the checklist pending item is dropped`);
-  assert.ok(!text.includes(STALE_TODO), `${label}: no checklist write survives`);
-  // The live system prompt names the delegation this conversation can still
-  // resume; that runtime state is legitimate. What the projection must not
-  // replay is the historical footprint: the raw brief and the dropped record
-  // inside the conversation body.
-  assert.ok(!historyText(payload).includes(DELEGATION_ID), `${label}: the delegation record is dropped from the conversation history`);
-  assert.ok(!text.includes(TASK_BRIEF), `${label}: the raw delegation brief is dropped`);
-  for (const id of [calls.ordinary, calls.todo, calls.staleTodo, calls.task]) {
-    assert.ok(!toolCallIds(payload).includes(id), `${label}: no raw ${id} call survives`);
-  }
-  assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool question stays a real executable pair`);
-  assert.ok(text.includes(ASKTOOL_ANSWER), `${label}: the answer the user actually gave survives verbatim`);
-  assert.equal(count(text, NOTICE_OPEN), 1, `${label}: exactly one boundary notice closes the projected history`);
-  assert.ok(text.includes(MESSAGE_NOTICE), `${label}: the notice names the message-flow projection`);
-  assert.ok(!text.includes(TASK_NOTICE), `${label}: no task-flow notice remains`);
+/** The message-flow head facts any hybrid request must carry (cut inclusive). */
+function assertHybridHead(payload, label, { projected }) {
+  assert.ok(projected.includes(EARLY_USER), `${label}: the earliest user turn survives verbatim in the head`);
+  assert.ok(projected.includes(SECOND_USER), `${label}: the later user turn survives verbatim`);
+  assert.ok(projected.includes(FINAL_ANSWER), `${label}: the positively finalized reply survives inclusive in the head`);
+  assert.ok(!projected.includes(PROGRESS_TEXT), `${label}: the non_final progress note is dropped from the head`);
+  assert.ok(!projected.includes(ORDINARY_RESULT), `${label}: the pre-cut raw tool result body is dropped from the head`);
+  assert.ok(!projected.includes(ORDINARY_RECEIPT), `${label}: no receipt is synthesized for pre-cut work in the head`);
+  assert.ok(toolCallIds(payload).includes(calls.skill), `${label}: the successful Skill call stays a real executable pair in the head`);
+  assert.ok(projected.includes(SKILL_BODY), `${label}: the successful Skill document survives verbatim in the head`);
+  assert.ok(!projected.includes(SKILL_IMAGE), `${label}: the Skill result's image bytes are dropped`);
+  assert.ok(toolCallIds(payload).includes(calls.ask), `${label}: the asktool question stays a real executable pair in the head`);
+  assert.ok(projected.includes(ASKTOOL_ANSWER), `${label}: the answer the user actually gave survives verbatim in the head`);
+  assert.ok(!toolCallIds(payload).includes(calls.ordinary), `${label}: no raw pre-cut ordinary call survives`);
+}
+
+/**
+ * The full hybrid contract with an unanswered tail after the cut: head facts
+ * plus task-flow receipts scoped to the pre-notice projected prefix. Valid
+ * only while the seeded finalized answer is still the latest final response
+ * (the first rebuild, before any live turn finalizes a later answer).
+ */
+function assertHybridProjection(payload, label) {
+  const split = splitAtHybridNotice(payload, label);
+  const { projected } = split;
+  assertHybridHead(payload, label, split);
+  // Task-flow tail (strictly after the cut), scoped to the projected prefix:
+  assert.ok(projected.includes(TAIL_ORDINARY_RECEIPT) && projected.includes("tool=Read"), `${label}: the tail ordinary tool pair is folded into a historical record`);
+  assert.ok(!projected.includes(ORDINARY_TAIL_RESULT), `${label}: the tail receipt carries no raw tail result body`);
+  assert.ok(!toolCallIds(payload).includes(calls.ordinaryTail), `${label}: no raw tail ordinary call survives`);
+  assert.ok(projected.includes(TODO_RECEIPT), `${label}: the tail committed checklist survives as a record`);
+  assert.ok(projected.includes(COMMITTED_TODO), `${label}: the latest tail committed checklist item survives`);
+  assert.ok(projected.includes(TODO_PENDING), `${label}: the tail committed checklist keeps its pending item`);
+  assert.ok(!projected.includes(STALE_TODO), `${label}: the superseded tail checklist write does not survive`);
+  assert.ok(!toolCallIds(payload).includes(calls.todo) && !toolCallIds(payload).includes(calls.staleTodo), `${label}: no raw tail checklist call survives`);
+  assert.ok(projected.includes(DELEGATION_RECEIPT), `${label}: the tail delegation becomes a historical record`);
+  assert.ok(projected.includes(DELEGATION_ID), `${label}: the tail delegation record names the delegation`);
+  assert.ok(!projected.includes(TASK_BRIEF), `${label}: the raw delegation brief is not carried by the tail receipt`);
+  assert.ok(!toolCallIds(payload).includes(calls.task), `${label}: no raw tail delegation call survives`);
+}
+
+/**
+ * The hybrid contract after the cut has advanced to a later live finalized
+ * answer: the formerly-tail work is now message-flow history, so no receipt
+ * or checklist payload survives anywhere in the projected prefix.
+ */
+function assertHybridAdvancedProjection(payload, label) {
+  const split = splitAtHybridNotice(payload, label);
+  const { projected } = split;
+  assertHybridHead(payload, label, split);
+  assert.ok(projected.includes(FIXTURE_ANSWER), `${label}: the latest finalized (live) answer is the inclusive cut`);
+  assertNoHistoricalReceipts(projected, label);
+  assert.ok(!projected.includes(ORDINARY_TAIL_RESULT), `${label}: the former tail tool body is dropped once the cut advances past it`);
+  assert.ok(!projected.includes(COMMITTED_TODO), `${label}: the former tail checklist payload is dropped once the cut advances past it`);
+  assert.ok(!projected.includes(TODO_PENDING), `${label}: the former tail checklist pending item is dropped`);
+  assert.ok(!historyText(payload).includes(DELEGATION_ID), `${label}: the delegation record stays dropped from the conversation history`);
+  assert.ok(!projected.includes(TASK_BRIEF), `${label}: the raw delegation brief stays dropped`);
 }
 
 /** The inverse: the raw transcript is back, with no projection notice at all. */
@@ -347,6 +400,7 @@ function assertRawHistory(payload, label) {
   assert.ok(text.includes(SECOND_USER), `${label}: the later user turn is back verbatim`);
   assert.ok(text.includes(PROGRESS_TEXT), `${label}: the raw progress note is back`);
   assert.ok(text.includes(ORDINARY_RESULT), `${label}: the raw tool result body is back`);
+  assert.ok(text.includes(ORDINARY_TAIL_RESULT), `${label}: the raw tail tool result body is back`);
   assert.ok(text.includes(SKILL_BODY), `${label}: the raw skill document is back`);
   assert.ok(text.includes(COMMITTED_TODO), `${label}: the raw checklist payload is back`);
   assertNoHistoricalReceipts(text, label);
@@ -370,7 +424,7 @@ async function assertSingleMarker(driver, { checkpointId, mode, label }) {
   const rows = await driver.rebuildRows();
   assert.equal(rows.length, 1, `${label}: the transcript draws exactly one rebuild marker`);
   assert.equal(rows[0].checkpointId, checkpointId, `${label}: the marker is the installed checkpoint`);
-  assert.equal(rows[0].mode, mode, `${label}: the marker names the ${mode} projection`);
+  assert.equal(rows[0].mode, mode, `${label}: the marker names the ${mode} projection (hybrid rows carry no mode segment)`);
   return rows[0];
 }
 
@@ -390,18 +444,15 @@ async function assertNoMarker(driver, label) {
   return rows;
 }
 
-/** A percent the marker may print: a whole number inside (0, 100]. */
-function assertSavingsPercent(value, label) {
-  assert.notEqual(value, null, `${label}: the checkpoint recorded a savings percent`);
-  const percent = Number(value);
-  assert.ok(Number.isInteger(percent), `${label}: the savings percent is a whole number`);
-  assert.ok(percent > 0 && percent <= 100, `${label}: the savings percent is inside (0, 100] (${value})`);
-  return percent;
+/** Hybrid marker rows carry NO savings percent (plain generic rebuild label). */
+function assertNoSavings(value, label) {
+  assert.equal(value, null, `${label}: the hybrid marker carries no savings percent`);
+  return null;
 }
 
 /**
  * The large fixture exists only to give a real compaction something to
- * summarize after a message_flow rebuild: the runtime keeps a ~22k-token
+ * summarize after a hybrid rebuild: the runtime keeps a ~22k-token
  * retained tail, so the post-boundary turns must exceed it while staying under
  * the automatic-compaction threshold, making `/compact` the only compaction.
  */
@@ -481,17 +532,18 @@ async function main() {
 
   driver = await createDesktopDriver({ tree, paths, windowKey: "MESSAGEFLOW" });
   await driver.launch();
+  let messageRebuild;
   try {
     await openSession(driver, sessionId, "mode session");
     result.phases.hidden = { startup: driver.hiddenEvidence.startup, beforeRun: await driver.assertHiddenWindow("after session open") };
 
-    // ------------------------- A. the default projection of a fresh session
+    // ------------------- A. no chooser on a fresh session; hybrid default
     await driver.openContextInspector();
-    const initialPanel = await driver.contextModePanel();
-    assert.equal(initialPanel.mode, TASK_FLOW, "a session that was never rebuilt opens the panel on the task_flow default");
-    assert.deepEqual(initialPanel.checked, [true, false], "the task_flow option is the checked one");
+    const initialPanel = await driver.assertNoContextRebuildChooser("fresh-session panel");
+    assert.equal(initialPanel.mode, null, "with no chooser the panel reports no selected mode");
+    assert.deepEqual(initialPanel.checked, [], "no mode option is checked — there is no chooser");
     assert.equal(initialPanel.rebuildDisabled, false, "the rebuild action is available");
-    result.phases.panelDefault = { mode: initialPanel.mode, checked: initialPanel.checked, status: initialPanel.status };
+    result.phases.panelDefault = { chooserPresent: initialPanel.chooserPresent, segmentCount: initialPanel.segmentCount, mode: initialPanel.mode, checked: initialPanel.checked, status: initialPanel.status };
 
     const requestsBeforeDefault = requests.length;
     const eventsBeforeDefault = (await driver.compactionEvents()).length;
@@ -499,71 +551,73 @@ async function main() {
     const defaultRebuild = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeDefault,
       strategy: TASK_FLOW,
-      label: "rebuild with the default projection",
-      mode: TASK_FLOW,
+      label: "first manual rebuild (no mode on the wire)",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
     });
     const defaultDetail = await driver.sessionDetail(sessionId);
     assert.equal(defaultDetail.compaction?.id, defaultRebuild.mark.id, "the installed mark is the durable checkpoint");
-    assert.equal(defaultDetail.compaction?.details?.rebuildMode, TASK_FLOW, "the default rebuild records the task_flow projection");
+    assert.equal(defaultDetail.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the first rebuild explicitly records the hybrid projection (no fallback)");
+    assert.ok((defaultDetail.compaction?.summary ?? "").includes("[hybrid rebuild:"), "the first checkpoint carries the hybrid summary marker");
     assert.equal(requests.length, requestsBeforeDefault, "the rebuild issued no model request");
     await assertSingleMarker(driver, {
       checkpointId: defaultRebuild.mark.id,
-      mode: TASK_FLOW,
-      label: "default rebuild",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
+      label: "first hybrid rebuild",
     });
     result.phases.defaultRebuild = { mark: defaultRebuild.mark.id, mode: DEFAULT_MODE_OF(defaultRebuild) };
 
-    // --------------------- B. the default projection reaches the model
+    // --------------------- B. the hybrid projection reaches the model
     const defaultRequest = await promptAndRequest(
       driver,
       requests,
       "Continue the task-flow fixture task.",
-      "turn after the default rebuild",
+      "turn after the first hybrid rebuild",
     );
-    assertTaskFlowProjection(defaultRequest, "request after the default rebuild");
+    assertHybridProjection(defaultRequest, "request after the first hybrid rebuild");
     result.phases.defaultProjection = {
       messages: (defaultRequest.messages ?? []).length,
       toolCalls: toolCallIds(defaultRequest),
     };
 
-    // --------------- C. select message_flow in the panel and rebuild
+    // --------------- C. no chooser; a second hybrid rebuild from the panel
     await driver.openContextInspector();
-    const selected = await driver.selectContextRebuildMode(MESSAGE_FLOW);
-    assert.equal(selected.mode, MESSAGE_FLOW, "the panel reports the selected projection");
-    assert.deepEqual(selected.checked, [false, true], "the message_flow option is the checked one");
-    assert.equal(selected.rebuildDisabled, false, "choosing a projection does not disable the rebuild action");
+    const selected = await driver.assertNoContextRebuildChooser("panel before the second rebuild");
+    assert.equal(selected.mode, null, "the panel reports no selected mode — there is no chooser");
+    assert.deepEqual(selected.checked, [], "no mode option is checked before the second rebuild");
+    assert.equal(selected.rebuildDisabled, false, "the absent chooser does not disable the rebuild action");
 
     const requestsBeforeMessage = requests.length;
     const eventsBeforeMessage = (await driver.compactionEvents()).length;
     await driver.rebuildFromContextPanel();
-    const messageRebuild = await awaitCheckpoint(driver, {
+    messageRebuild = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeMessage,
       strategy: TASK_FLOW,
-      label: "message_flow rebuild from the panel",
-      mode: MESSAGE_FLOW,
+      label: "second hybrid rebuild from the panel",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
     });
     const messageDetail = await driver.sessionDetail(sessionId);
-    assert.equal(messageDetail.compaction?.id, messageRebuild.mark.id, "the message-flow mark is the durable checkpoint");
+    assert.equal(messageDetail.compaction?.id, messageRebuild.mark.id, "the second hybrid mark is the durable checkpoint");
     assert.equal(
       messageDetail.compaction?.details?.rebuildMode,
-      MESSAGE_FLOW,
-      "the checkpoint records details.rebuildMode = message_flow",
+      MANUAL_HYBRID_REBUILD_MODE,
+      "the checkpoint explicitly records details.rebuildMode = hybrid (no fallback)",
     );
+    assert.ok((messageDetail.compaction?.summary ?? "").includes("[hybrid rebuild:"), "the second checkpoint carries the hybrid summary marker");
     assert.equal(
       messageDetail.compaction?.details?.taskFlow?.skillCalls,
       1,
       "the checkpoint counts exactly one preserved Skill call",
     );
-    assert.equal(requests.length, requestsBeforeMessage, "the message-flow rebuild issued no model request");
+    assert.equal(requests.length, requestsBeforeMessage, "the second hybrid rebuild issued no model request");
     assert.notEqual(messageRebuild.mark.id, defaultRebuild.mark.id, "the second rebuild installed a new checkpoint");
 
-    // ------------------- D. the marker, its mode, and its percent
+    // ------------------- D. the marker and its mode (no savings percent)
     const marker = await assertSingleMarker(driver, {
       checkpointId: messageRebuild.mark.id,
-      mode: MESSAGE_FLOW,
-      label: "message_flow rebuild",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
+      label: "second hybrid rebuild",
     });
-    const savings = assertSavingsPercent(marker.savings, "message_flow marker");
+    const savings = assertNoSavings(marker.savings, "hybrid marker");
     const estimateBefore = await driver.contextEstimatePanel();
     const recordedAfter = messageDetail.compaction?.details?.contextUsage?.afterTokens;
     assert.equal(typeof recordedAfter, "number", "the checkpoint recorded its after-tokens estimate");
@@ -581,7 +635,7 @@ async function main() {
       estimateAfter: estimateBefore.after,
     };
 
-    // ----------------------- E. the message-flow contract on the wire
+    // ----------------------- E. the advanced-cut hybrid contract on the wire
     pendingEvidence = {
       checkpointId: messageDetail.compaction?.id ?? null,
       strategy: messageDetail.compaction?.details?.strategy ?? null,
@@ -594,14 +648,14 @@ async function main() {
       driver,
       requests,
       "Continue the message-flow fixture task.",
-      "turn after the message_flow rebuild",
+      "turn after the second hybrid rebuild",
     );
-    assertMessageFlowProjection(messageRequest, "request after the message_flow rebuild");
+    assertHybridAdvancedProjection(messageRequest, "request after the second hybrid rebuild");
     result.phases.messageProjection = {
       messages: (messageRequest.messages ?? []).length,
       toolCalls: toolCallIds(messageRequest),
-      // Where the delegation id legitimately remains: the live system prompt
-      // lists it as a resumable subagent session.
+      // Where the delegation id legitimately remains: only the live system
+      // prompt lists it as a resumable subagent session (history drops it).
       delegationIdInSystemPrompt: requestText({ messages: (messageRequest.messages ?? []).filter((message) => message.role === "system") }).includes(DELEGATION_ID),
       delegationIdInHistory: historyText(messageRequest).includes(DELEGATION_ID),
     };
@@ -609,10 +663,10 @@ async function main() {
     // ------------------------- F. the selection persists across a reopen
     await driver.closeContextInspector();
     await driver.openContextInspector();
-    const reopened = await driver.contextModePanel();
-    assert.equal(reopened.mode, MESSAGE_FLOW, "reopening the panel keeps the installed message_flow projection");
-    assert.deepEqual(reopened.checked, [false, true], "the reopened panel shows message_flow checked");
-    result.phases.reopen = { mode: reopened.mode, checked: reopened.checked };
+    const reopened = await driver.assertNoContextRebuildChooser("reopened panel");
+    assert.equal(reopened.mode, null, "reopening the panel still shows no chooser (installed mode is hybrid, not selectable)");
+    assert.deepEqual(reopened.checked, [], "no mode option is checked on reopen");
+    result.phases.reopen = { chooserPresent: reopened.chooserPresent, segmentCount: reopened.segmentCount, mode: reopened.mode, checked: reopened.checked };
     rendererExceptions.push(...driver.exceptions);
   } finally {
     await driver.stop();
@@ -627,16 +681,18 @@ async function main() {
     const restored = await driver.sessionDetail(sessionId);
     const newest = restored.compaction;
     assert.equal(newest?.details?.strategy, TASK_FLOW, "the newest checkpoint is still the rebuild");
-    assert.equal(newest?.details?.rebuildMode, MESSAGE_FLOW, "the installed projection survives the restart");
+    assert.equal(newest?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the installed hybrid projection survives the restart (no fallback)");
+    assert.ok((newest?.summary ?? "").includes("[hybrid rebuild:"), "the relaunched checkpoint still carries the hybrid summary marker");
     await driver.openContextInspector();
-    const afterRestartPanel = await driver.contextModePanel();
-    assert.equal(afterRestartPanel.mode, MESSAGE_FLOW, "the reopened panel still starts on the installed message_flow projection");
-    assert.deepEqual(afterRestartPanel.checked, [false, true], "message_flow is still the checked option after relaunch");
+    const afterRestartPanel = await driver.assertNoContextRebuildChooser("panel after relaunch");
+    assert.equal(afterRestartPanel.mode, null, "the reopened panel after relaunch still shows no chooser");
+    assert.deepEqual(afterRestartPanel.checked, [], "no mode option is checked after relaunch");
     const restoredMarker = await assertSingleMarker(driver, {
       checkpointId: newest.id,
-      mode: MESSAGE_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "after relaunch",
     });
+    assertNoSavings(restoredMarker.savings, "relaunched hybrid marker");
     result.phases.relaunch = {
       checkpoint: newest.id,
       mode: newest.details?.rebuildMode ?? null,
@@ -646,36 +702,38 @@ async function main() {
       hidden,
     };
 
-    // ---------------- H. switching back to task_flow recovers the process
-    const switched = await driver.selectContextRebuildMode(TASK_FLOW);
-    assert.equal(switched.mode, TASK_FLOW, "the panel switches back to task_flow");
-    assert.deepEqual(switched.checked, [true, false], "the task_flow option is checked again");
+    // ---------------- H. rebuilding again recovers from the raw transcript
+    const switched = await driver.assertNoContextRebuildChooser("panel before the raw-transcript recovery rebuild");
+    assert.equal(switched.mode, null, "there is no mode to switch back to — the panel has no chooser");
+    assert.deepEqual(switched.checked, [], "no mode option is checked before the recovery rebuild");
     const eventsBeforeTask = (await driver.compactionEvents()).length;
     const requestsBeforeTask = requests.length;
     await driver.rebuildFromContextPanel();
     const taskRebuild = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeTask,
       strategy: TASK_FLOW,
-      label: "task_flow rebuild after the message-flow one",
-      mode: TASK_FLOW,
+      label: "hybrid rebuild after the second hybrid one (raw-transcript recovery)",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
     });
-    assert.equal(requests.length, requestsBeforeTask, "the switch-back rebuild issued no model request");
+    assert.equal(requests.length, requestsBeforeTask, "the recovery rebuild issued no model request");
     const taskDetail = await driver.sessionDetail(sessionId);
-    assert.equal(taskDetail.compaction?.details?.rebuildMode, TASK_FLOW, "the checkpoint records the task_flow projection again");
+    assert.equal(taskDetail.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the recovery checkpoint explicitly records the hybrid projection again");
+    assert.notEqual(taskRebuild.mark.id, messageRebuild.mark.id, "the recovery rebuild installs a new checkpoint id");
     await assertSingleMarker(driver, {
       checkpointId: taskRebuild.mark.id,
-      mode: TASK_FLOW,
-      label: "switch-back rebuild",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
+      label: "raw-transcript recovery rebuild",
     });
     const taskRequest = await promptAndRequest(
       driver,
       requests,
       "Continue the switch-back fixture task.",
-      "turn after the switch-back rebuild",
+      "turn after the raw-transcript recovery rebuild",
     );
-    // The process is rebuilt from the raw transcript, not from the previous
-    // message-flow checkpoint: every folded record is present again.
-    assertTaskFlowProjection(taskRequest, "request after switching back to task_flow");
+    // Rebuilt from the raw transcript, not from the previous projection: the
+    // cut re-derives at the latest finalized (live) answer, so the formerly
+    // tail work stays message-flow history — no receipt is resurrected.
+    assertHybridAdvancedProjection(taskRequest, "request after the raw-transcript recovery rebuild");
     result.phases.switchBack = {
       mark: taskRebuild.mark.id,
       messages: (taskRequest.messages ?? []).length,
@@ -723,18 +781,18 @@ async function main() {
     const largeId = largeSession.sessionId;
     await openSession(driver, largeId, "compaction session");
     await driver.openContextInspector();
-    await driver.selectContextRebuildMode(MESSAGE_FLOW);
+    await driver.assertNoContextRebuildChooser("compaction-fixture panel");
     const eventsBeforeLarge = (await driver.compactionEvents()).length;
     await driver.rebuildFromContextPanel();
     const largeRebuild = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeLarge,
       strategy: TASK_FLOW,
-      label: "message_flow rebuild before the retired compact",
-      mode: MESSAGE_FLOW,
+      label: "hybrid rebuild before the retired compact",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
     });
     await assertSingleMarker(driver, {
       checkpointId: largeRebuild.mark.id,
-      mode: MESSAGE_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "compaction fixture rebuild",
     });
     for (const index of [1, 2, 3, 4]) {
@@ -759,11 +817,11 @@ async function main() {
     assert.match(compactError.message, /Rebuild context/, "the rejection names the rebuild remedy");
     assert.equal(requests.length, requestsBeforeCompact, "the retired compact issued no model request");
     const afterRetired = await driver.sessionDetail(largeId);
-    assert.equal(afterRetired.compaction?.id, largeRebuild.mark.id, "the refused compact wrote no checkpoint; the message_flow rebuild is still installed");
-    assert.equal(afterRetired.compaction?.details?.rebuildMode, MESSAGE_FLOW, "the installed checkpoint still records the message_flow projection");
+    assert.equal(afterRetired.compaction?.id, largeRebuild.mark.id, "the refused compact wrote no checkpoint; the hybrid rebuild is still installed");
+    assert.equal(afterRetired.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the installed checkpoint still records the hybrid projection");
     const rowsAfterRetired = await assertSingleMarker(driver, {
       checkpointId: largeRebuild.mark.id,
-      mode: MESSAGE_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "after the refused compact",
     });
     await driver.closeContextInspector();

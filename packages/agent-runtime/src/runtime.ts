@@ -399,6 +399,10 @@ import {
   visibleParentTextFromRow,
   visibleUserTextFromPrompt,
 } from "./parent-visible-history.js";
+import {
+  promotedFinalRow,
+  type FinalityCandidate,
+} from "./response-finality.js";
  import {
    applyModelSteer,
    isCodedSteerError,
@@ -1717,6 +1721,12 @@ export class DesktopAgentRuntime {
   private baseSystemPrompt: string;
   private appendSystemPrompt?: string;
   private currentAssistant?: UiMessage;
+  /**
+   * The last settled root assistant row of this run, held as the finality
+   * promotion candidate until tool activity retires it or the terminal
+   * boundary promotes it. Reset per run; never a persisted reference.
+   */
+  private finalityCandidate?: FinalityCandidate;
   /** Calls whose identity settled while their arguments were still streaming. */
   private readonly toolArgsPreparation = createToolArgsPreparation();
   /** Block-level thinking phase for the live assistant bubble. */
@@ -6734,7 +6744,15 @@ export class DesktopAgentRuntime {
     // Eligibility is decided on the row itself (settled, no child/synthetic
     // origin), independently of which part the selector picks.
     const candidate = event as unknown as { type?: unknown; message?: UiMessage };
+    // A `final` row is the metadata-only re-announcement of a row already
+    // fed to the selector below: it must not feed the turn parts twice, and
+    // it must not re-arm the promotion candidate it just discharged.
+    const isFinalPromotion =
+      candidate.type === "message_end" &&
+      candidate.message?.role === "assistant" &&
+      candidate.message.responseFinality === "final";
     if (
+      !isFinalPromotion &&
       candidate.type === "message_end" &&
       candidate.message?.role === "assistant" &&
       !parentRowHasDisqualifier(candidate.message)
@@ -6743,14 +6761,27 @@ export class DesktopAgentRuntime {
         candidate.message,
         visibleParentTextFromRow(candidate.message, "assistant"),
       );
+      // Held for the terminal boundary's finality promotion; the settle
+      // site records the provider stop reason beside it.
+      this.finalityCandidate = { row: candidate.message, activityAfter: false };
+    } else if (
+      !isFinalPromotion &&
+      candidate.type === "message_end" &&
+      candidate.message?.role === "assistant"
+    ) {
+      // A disqualified trailing row retires any earlier candidate: the run
+      // no longer ends on the row it settled.
+      this.finalityCandidate = undefined;
     } else if (
       candidate.type === "tool_start" ||
       candidate.type === "tool_end" ||
       candidate.type === "tool_prepare"
     ) {
       this.visibleParentHistory.noteActivity();
+      if (this.finalityCandidate) this.finalityCandidate.activityAfter = true;
     } else if (candidate.type === "agent_end") {
       this.visibleParentHistory.settleTurn();
+      this.finalityCandidate = undefined;
     }
     const contextInputId =
       contextInputIdOverride !== undefined
@@ -6979,6 +7010,7 @@ export class DesktopAgentRuntime {
     this.clearMutationRecovery("parent");
     this.pendingMutationTermination = undefined;
     this.turnHadError = false;
+    this.finalityCandidate = undefined;
   }
 
   private async retryPendingProviderFailure(): Promise<void> {
@@ -8143,9 +8175,17 @@ export class DesktopAgentRuntime {
     capture?: CompactionCapture,
   ): Promise<CheckpointPersistResult> {
     checkpoint = this.checkpointWithSystemJournal(checkpoint);
-    const compactedBudget = this.contextBudget(
-      this.liveSessionContext(checkpoint).messages,
-    );
+    // The candidate context is derived here for the budget, exactly as the
+    // pre-settlement code did — it prices what the append would install,
+    // and doubles as the fallback view if the post-append refresh below
+    // ever faults. It is NOT what gets installed on the normal path: the
+    // install re-derives from the live transcript after the append, so
+    // rows recorded while the durable write was in flight are included.
+    // Nothing shared is mutated for this derivation (no tentative boundary
+    // across the append await), so a fault here simply propagates as a
+    // genuine pre-commit failure with no state to restore.
+    const candidateMessages = this.liveSessionContext(checkpoint).messages;
+    const compactedBudget = this.contextBudget(candidateMessages);
     if (
       mustFitSafeBudget &&
       compactedBudget.tokens >= compactedBudget.hardLimit
@@ -8172,6 +8212,30 @@ export class DesktopAgentRuntime {
       afterTokens: compactedBudget.tokens,
       measurement: "estimate",
     });
+    // The success mark is likewise computed before the append, from the
+    // record about to be filed; a host stamp adopted below only recomputes
+    // it when coordinates actually arrive (see the install).
+    const candidateMark = contextCompactionMark(checkpoint);
+    // Ancillary post-commit faults are reported, never thrown: the
+    // diagnostic sink is a logging boundary, and its own failure must not
+    // become a second (failure) settlement for a checkpoint that already
+    // committed. Sanitized by construction — stage and safe code only,
+    // never the thrown text.
+    const reportInstallFault = (code: string): void => {
+      try {
+        this.onDiagnostic({
+          kind: "compaction_failure",
+          sessionId: this.sessionId,
+          turnId: this.turnId,
+          requestId: randomUUID(),
+          data: { stage: "install", code },
+        });
+      } catch {
+        // The diagnostic channel itself is unavailable; the committed
+        // checkpoint's outcome below is the truthful report either way.
+      }
+    };
+    let stampedAdopted = false;
     try {
       const appended = await this.host.call("session.appendCompaction", {
         sessionId: this.sessionId,
@@ -8179,11 +8243,18 @@ export class DesktopAgentRuntime {
       });
       // Host is stamp authority: build live state/mark from returned record
       // when it carries the stamp. Old host/plain {ok:true} => keep local.
+      // The stamp carries coordinates only, so the precomputed candidate
+      // stands as the fallback either way; the mark is recomputed only
+      // when a stamp was adopted, and the live refresh below reads the
+      // adopted record through the installed boundary.
       const returned = (appended as { compaction?: ContextCompactionRecord } | undefined)?.compaction;
       if (returned && typeof returned === "object" && returned.id === checkpoint.id) {
         checkpoint = returned;
+        stampedAdopted = true;
       }
     } catch (error) {
+      // A refused append is a genuine pre-commit failure: nothing was
+      // filed or installed, and the failure below is the only settlement.
       const message = error instanceof Error ? error.message : String(error);
       this.emitCompactionFailure(
         reason,
@@ -8194,36 +8265,69 @@ export class DesktopAgentRuntime {
       return "failed";
     }
 
-    // The boundary is installed with the position it was captured at, so the
-    // live transcript can find it even when it names the same row differently.
+    // The durable append above is the commit point. Installation follows
+    // the original order — boundary, active checkpoint, chain — and the
+    // live context is refreshed from the transcript, so rows recorded
+    // while the append was in flight are part of the installed view. That
+    // refresh is the one fallible step left after the commit: if it
+    // faults, the precomputed candidate is installed instead and the
+    // fault is reported through the sanitized diagnostic — still one
+    // success end, never a failure for a checkpoint that committed.
+    // Ancillary bookkeeping is isolated the same way so its faults cannot
+    // suppress that end, and the end itself is attempted exactly once
+    // with no retry: a throwing sink is reported, never re-emitted.
     if (checkpoint.source && capture?.boundaryOrdinal !== undefined) {
       this.durableBoundary = {
         throughMessageId: checkpoint.throughMessageId,
         ordinal: capture.boundaryOrdinal,
       };
     }
-
     this.activeCompaction = checkpoint;
     const existing = this.compactionChain.findIndex(
       (record) => record.id === checkpoint.id,
     );
     if (existing >= 0) this.compactionChain.splice(existing, 1);
     this.compactionChain.push(checkpoint);
-    this.agent.state.messages = this.liveSessionContext().messages;
-    for (const message of this.agent.state.messages) {
-      if (message.role === "system") this.systemJournal.remember(message, checkpoint.id);
+    let installedMessages = candidateMessages;
+    try {
+      installedMessages = this.liveSessionContext().messages;
+    } catch {
+      reportInstallFault("CONTEXT_CHECKPOINT_INSTALL_FAILED");
     }
-    this.emit({
-      type: "compaction_end",
-      reason,
-      ok: true,
-      ...(strategy ? { strategy } : {}),
-      tokensBefore: checkpoint.tokensBefore,
-      firstKeptMessageId: checkpoint.firstKeptMessageId,
-      willRetry,
-      ...(fallback ? { fallback } : {}),
-      mark: contextCompactionMark(checkpoint),
-    });
+    this.agent.state.messages = installedMessages;
+    try {
+      for (const message of installedMessages) {
+        if (message.role === "system") this.systemJournal.remember(message, checkpoint.id);
+      }
+    } catch {
+      reportInstallFault("CONTEXT_CHECKPOINT_JOURNAL_FAILED");
+    }
+    let mark = candidateMark;
+    if (stampedAdopted) {
+      try {
+        mark = contextCompactionMark(checkpoint);
+      } catch {
+        // The full precomputed mark already carries strategy, generation,
+        // and usage for this same checkpoint id; only the stamp's
+        // coordinates are absent. Report, and keep it whole.
+        reportInstallFault("CONTEXT_CHECKPOINT_MARK_FAILED");
+      }
+    }
+    try {
+      this.emit({
+        type: "compaction_end",
+        reason,
+        ok: true,
+        ...(strategy ? { strategy } : {}),
+        tokensBefore: checkpoint.tokensBefore,
+        firstKeptMessageId: checkpoint.firstKeptMessageId,
+        willRetry,
+        ...(fallback ? { fallback } : {}),
+        mark,
+      });
+    } catch {
+      reportInstallFault("CONTEXT_CHECKPOINT_INSTALL_FAILED");
+    }
     return "persisted";
   }
 
@@ -8358,6 +8462,9 @@ export class DesktopAgentRuntime {
             status: "streaming",
             modelId: this.provider.modelId,
             providerId: this.provider.id,
+            // Born non-final: a settled bubble alone never proves this was
+            // the response. Only the terminal boundary may promote it.
+            responseFinality: "non_final",
             ...(retryingAssistant?.modelStreamDurationMs !== undefined
               ? { modelStreamDurationMs: retryingAssistant.modelStreamDurationMs }
               : {}),
@@ -8815,6 +8922,13 @@ export class DesktopAgentRuntime {
             ...(hostedSearch ? { hostedSearch } : {}),
           };
           this.emit({ type: "message_end", message: this.currentAssistant });
+          // The promotion candidate recorded by the emit above keeps the
+          // provider stop reason beside the row: `length`/`toolUse`/error
+          // endings settle complete bubbles that must never promote.
+          if (this.finalityCandidate?.row.id === assistantId) {
+            this.finalityCandidate.stopReason =
+              typeof stopReason === "string" ? stopReason : undefined;
+          }
           this.activeProviderRetryAttempt = 0;
           this.streamStartedAt = undefined;
           // Settled with a frame nothing may replay: the row stays in the
@@ -8967,6 +9081,14 @@ export class DesktopAgentRuntime {
           boundaryDecision === "resolve-delegations"
         )
           break;
+        // Positive finality settlement, before any boundary capture: the
+        // queued-rebuild drain and the handoff below read the durable line
+        // through the host, which fences that read to durability — and the
+        // promotion frame precedes the capture request on the same ordered
+        // sidecar pipe, so the fence waits for this row's append first.
+        // Every gate above (continuation, suppression, delegation
+        // resolution) has already proven this `agent_end` is the real end.
+        this.promoteFinalAssistantResponse();
         // The terminal boundary runs the one boundary owner while the
         // session is still idle-safe: a queued manual operation drains
         // first — a request accepted mid-turn must not wait for an
@@ -9006,6 +9128,31 @@ export class DesktopAgentRuntime {
       default:
         break;
     }
+  }
+
+  /**
+   * Settle the run's last assistant row as its durable final response.
+   *
+   * Called only from the terminal `agent_end` arm, after the continuation
+   * decision and every run-end suppression (provider retry, silent rerun,
+   * progress rerun, delegation resolution) have passed — that arm is the
+   * one place a bare pi `agent_end` becomes proof the execution really
+   * ended. Promotion re-emits the candidate row byte-identical except
+   * `responseFinality: "final"` (same id, content, usage, timestamps), so
+   * the host applies it as the narrow same-row metadata transition it is;
+   * the local transcript frame promotes in place. Both happen before the
+   * boundary below drains a queued rebuild or captures a handoff, whose
+   * durable read is fenced by the host until this append lands.
+   */
+  private promoteFinalAssistantResponse(): void {
+    const candidate = this.finalityCandidate;
+    this.finalityCandidate = undefined;
+    if (!candidate) return;
+    if (this.runCancelled || this.turnHadError || this.pendingMutationTermination) return;
+    const promoted = promotedFinalRow(candidate);
+    if (!promoted) return;
+    this.emit({ type: "message_end", message: promoted });
+    this.transcript.promoteAssistantFinality(promoted.id);
   }
 
   /**
@@ -9062,6 +9209,7 @@ export class DesktopAgentRuntime {
         modelId: this.provider.modelId,
         providerId: this.provider.id,
         error,
+        responseFinality: "non_final",
         isError: true,
       };
       this.emit({ type: "message_start", message: this.currentAssistant });

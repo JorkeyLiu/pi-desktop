@@ -25,7 +25,11 @@ import {
   TASK_FLOW_RETAINED_TAIL_SHAPE,
   TASK_FLOW_SUMMARY_MARKER,
 } from "./task-flow-projection.js";
-import { TASK_FLOW_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import { HYBRID_FLOW_SUMMARY_MARKER } from "./message-flow-projection.js";
+import {
+  HYBRID_BOUNDARY_NOTICE,
+  TASK_FLOW_BOUNDARY_NOTICE,
+} from "./task-flow-rebuild.js";
 import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 import { replayRetainedTail } from "./compaction-tail.js";
 
@@ -87,6 +91,7 @@ function createRuntime(overrides: {
   compactions?: ContextCompactionRecord[];
   host?: { call: ReturnType<typeof vi.fn>; onNotification?: ReturnType<typeof vi.fn> };
   onEvent?: (envelope: unknown) => void;
+  onDiagnostic?: (diagnostic: unknown) => void;
   provider?: RuntimeProviderConfig;
   pluginTools?: PluginToolDef[];
 } = {}) {
@@ -109,6 +114,7 @@ function createRuntime(overrides: {
     compaction: overrides.compaction,
     compactions: overrides.compactions,
     projectPath: undefined,
+    onDiagnostic: overrides.onDiagnostic as never,
     workspaceRoot: undefined,
     scratchDir: undefined,
     pluginTools: overrides.pluginTools,
@@ -303,7 +309,7 @@ function eventsOf(onEvent: ReturnType<typeof vi.fn>) {
 /** Indexes of request messages that carry the fixed rebuild boundary notice. */
 function noticeIndexes(messages: readonly AgentMessage[]): number[] {
   return messages.flatMap((message, index) =>
-    JSON.stringify(message).includes(TASK_FLOW_BOUNDARY_NOTICE)
+    JSON.stringify(message).includes(HYBRID_BOUNDARY_NOTICE)
       ? [index]
       : [],
   );
@@ -354,7 +360,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const checkpoint = host.call.mock.calls.find(
       ([method]) => method === "session.appendCompaction",
     )?.[1].compaction;
-    expect(checkpoint.summary).toBe(TASK_FLOW_SUMMARY_MARKER);
+    expect(checkpoint.summary).toBe(HYBRID_FLOW_SUMMARY_MARKER);
     expect(checkpoint.details).toMatchObject({
       strategy: "task_flow",
       retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
@@ -392,7 +398,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(TASK_FLOW_BOUNDARY_NOTICE).toContain("normal, full conversation");
   });
 
-  it("tells the next request exactly once that its history is a task-flow rebuild", async () => {
+  it("tells the next request exactly once that its history is a hybrid rebuild", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const runtime = createRuntime({ host });
 
@@ -409,7 +415,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const notice = messages[noticeIndex]!;
     expect(notice.role).toBe("user");
     expect((notice as { content?: unknown }).content).toEqual([
-      { type: "text", text: TASK_FLOW_BOUNDARY_NOTICE },
+      { type: "text", text: HYBRID_BOUNDARY_NOTICE },
     ]);
     // It closes the projected history: the projection is complete before it.
     expect(
@@ -419,7 +425,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       "older task context",
     );
     // The summary marker the model must never read stays out of the request.
-    expect(JSON.stringify(messages)).not.toContain(TASK_FLOW_SUMMARY_MARKER);
+    expect(JSON.stringify(messages)).not.toContain(HYBRID_FLOW_SUMMARY_MARKER);
     // The persisted tail carries the same single notice, last.
     const tail = checkpoint.retainedTail as AgentMessage[];
     expect(noticeIndexes(tail)).toEqual([tail.length - 1]);
@@ -622,6 +628,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       (event) => event.type === "compaction_end",
     );
     expect(end.mark.contextUsage).toEqual(expected);
+    // The emitted mark is the full derivation from the filed checkpoint,
+    // not just its usage pair above.
+    expect(end.mark).toEqual(contextCompactionMark(checkpoint));
     expect(order).toEqual(["append", "compaction_end"]);
     await runtime.dispose();
   });
@@ -911,13 +920,13 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       } as unknown as AgentMessage,
       {
         role: "user",
-        content: [{ type: "text", text: TASK_FLOW_BOUNDARY_NOTICE }],
+        content: [{ type: "text", text: HYBRID_BOUNDARY_NOTICE }],
         timestamp: 3,
       } as AgentMessage,
     ];
     const compaction: ContextCompactionRecord = {
       id: "checkpoint-1",
-      summary: TASK_FLOW_SUMMARY_MARKER,
+      summary: HYBRID_FLOW_SUMMARY_MARKER,
       throughMessageId: "recent-user",
       tokensBefore: 120,
       retainedTail,
@@ -2023,7 +2032,7 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(calls).toHaveLength(2);
     for (const [, payload] of calls) {
       const checkpoint = payload.compaction;
-      expect(checkpoint.summary).toBe(TASK_FLOW_SUMMARY_MARKER);
+      expect(checkpoint.summary).toBe(HYBRID_FLOW_SUMMARY_MARKER);
       expect(
         JSON.stringify(checkpoint.retainedTail).includes("older task context"),
       ).toBe(true);
@@ -2443,11 +2452,158 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const checkpoint = appendedCheckpoints(host)[0]!;
     expect(checkpoint.throughMessageId).toBe("anchor-u3");
     const tailJson = JSON.stringify(checkpoint.retainedTail);
-    expect(tailJson).toContain("[historical tool record]");
+    // Hybrid: the tool work precedes the finalized "Log inspected" response,
+    // so it stays conversation (message-flow) rather than a task receipt.
+    expect(tailJson).not.toContain("[historical tool record]");
     expect(tailJson).toContain("Log inspected: all clear.");
     expect(tailJson).toContain("thanks, summarize");
     const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
     expect(messages.slice(noticeIndexes(messages)[0]! + 1)).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("does not let an anchor-truncated progress reply become the hybrid cut", async () => {
+    // Anchor at anchor-a2 ("Checking the log now."), progress text whose turn
+    // continues past the anchor with tool work and a real final. The slice
+    // ends inside that turn, so the progress text must not legacy-qualify as
+    // the cut: the cut stays at the earlier closed final (anchor-a1), the
+    // progress rides the task slice as text, and everything after the anchor
+    // stays raw behind the notice. The pure cut-index rule is covered in
+    // message-flow-projection.test.ts; this is the runtime user path.
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const runtime = createRuntime({ host, history: anchoredHistory() });
+
+    expect(await runtime.rebuildContext(undefined, "anchor-a2")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("anchor-a2");
+    const tail = checkpoint.retainedTail as AgentMessage[];
+    const tailJson = JSON.stringify(tail);
+    expect(tailJson).toContain("older answer");
+    expect(tailJson).toContain("Checking the log now.");
+    // Later rows are not in the persisted tail at all.
+    expect(tailJson).not.toContain("raw log body line");
+    expect(tailJson).not.toContain("Log inspected: all clear.");
+    expect(tailJson).not.toContain("thanks, summarize");
+    expect(tail.some((message) => message.role === "toolResult")).toBe(false);
+    expect(noticeIndexes(tail)).toEqual([tail.length - 1]);
+
+    // Installed view: projected prefix + notice + the raw suffix, verbatim.
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const noticeIndex = noticeIndexes(messages)[0]!;
+    const suffix = messages.slice(noticeIndex + 1);
+    const suffixJson = JSON.stringify(suffix);
+    expect(suffix.some((message) => message.role === "toolResult")).toBe(true);
+    expect(suffixJson).toContain("raw log body line");
+    expect(suffixJson).toContain("Log inspected: all clear.");
+    expect(suffixJson).toContain("thanks, summarize");
+    expect(suffixJson).not.toContain("[historical tool record]");
+    await runtime.dispose();
+  });
+
+  // Closed legacy final anchored, with a tool turn before it: if the final
+  // qualifies as the hybrid cut, the tool pair is message-flow history and
+  // disappears; if the truncated-tail flag wrongly fires, the whole prefix
+  // rebuilds as task flow and the tool work folds into a receipt.
+  const closedFinalHistory = (next: "user" | "system"): UiMessage[] => {
+    const rows: UiMessage[] = [
+      {
+        id: "closed-u1",
+        role: "user",
+        content: "inspect the log",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+      },
+      {
+        id: "closed-t1",
+        role: "tool",
+        content: "raw log body line",
+        toolResult: { content: [{ type: "text", text: "raw log body line" }] },
+        toolCallId: "call-closed",
+        toolName: "Read",
+        toolArgs: { path: "app.log" },
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      },
+      {
+        id: "closed-a1",
+        role: "assistant",
+        content: "short answer about the log",
+        createdAt: "2026-07-28T00:00:02Z",
+        status: "complete",
+      },
+    ];
+    if (next === "system") {
+      rows.push({
+        id: "closed-sys",
+        role: "system",
+        content: "",
+        createdAt: "2026-07-28T00:00:03Z",
+        status: "complete",
+        modelSystem: {
+          version: 1,
+          messageJson: JSON.stringify({
+            role: "system",
+            content: "system rules",
+            timestamp: 3,
+          }),
+          beforeMessageId: "closed-a1",
+        },
+      });
+    }
+    rows.push({
+      id: "closed-u2",
+      role: "user",
+      content: "continue the task",
+      createdAt: "2026-07-28T00:00:04Z",
+      status: "complete",
+    });
+    return rows;
+  };
+
+  it("lets an anchored closed legacy final qualify when the next row opens a new turn", async () => {
+    // Anchor at closed-a1 (legacy, no finality stamp); the next row is a user
+    // message, so its turn is closed and the final qualifies as the cut.
+    const history = closedFinalHistory("user");
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
+    const runtime = createRuntime({ host, history });
+
+    expect(await runtime.rebuildContext(undefined, "closed-a1")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("closed-a1");
+    const tailJson = JSON.stringify(checkpoint.retainedTail);
+    expect(tailJson).toContain("inspect the log");
+    expect(tailJson).toContain("short answer about the log");
+    expect(tailJson).not.toContain("[historical tool record]");
+    expect(tailJson).not.toContain("raw log body line");
+    expect(tailJson).not.toContain("continue the task");
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const suffixJson = JSON.stringify(messages.slice(noticeIndexes(messages)[0]! + 1));
+    expect(suffixJson).toContain("continue the task");
+    await runtime.dispose();
+  });
+
+  it("lets an anchored closed legacy final qualify when the next row is a system row", async () => {
+    // Same anchor, but a system row follows: segmentation closes the turn
+    // there, so the legacy final still qualifies as the cut.
+    const history = closedFinalHistory("system");
+    const host = { call: vi.fn(compactionSourceResponder({ messages: history })) };
+    const runtime = createRuntime({ host, history });
+
+    expect(await runtime.rebuildContext(undefined, "closed-a1")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("closed-a1");
+    const tailJson = JSON.stringify(checkpoint.retainedTail);
+    expect(tailJson).toContain("inspect the log");
+    expect(tailJson).toContain("short answer about the log");
+    expect(tailJson).not.toContain("[historical tool record]");
+    expect(tailJson).not.toContain("raw log body line");
+    expect(tailJson).not.toContain("continue the task");
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const suffixJson = JSON.stringify(messages.slice(noticeIndexes(messages)[0]! + 1));
+    expect(suffixJson).toContain("continue the task");
     await runtime.dispose();
   });
 
@@ -2602,6 +2758,320 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const suffixJson = JSON.stringify(messages.slice(noticeIndexes(messages)[0]! + 1));
     expect(suffixJson).toContain("older answer");
     expect(suffixJson).toContain("raw log body line");
+    await runtime.dispose();
+  });
+});
+
+describe("rebuild settlement at the durable boundary", () => {
+  it("a fault after the durable append reports the committed checkpoint once, with a sanitized diagnostic", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    const appended: ContextCompactionRecord[] = [];
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.appendCompaction") {
+          appended.push((params as { compaction: ContextCompactionRecord }).compaction);
+        }
+        return responder(method, params);
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const seen: unknown[] = [];
+    const onEvent = vi.fn((envelope: unknown) => {
+      const event = (envelope as { event: { type?: unknown; ok?: unknown } }).event;
+      seen.push(event);
+      if (event.type === "compaction_end" && event.ok === true) {
+        throw new Error("post-append sink fault with SECRET-DETAIL");
+      }
+    });
+    const diagnostics: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic as never),
+    });
+
+    await expect(runtime.rebuildContext()).resolves.toBe(true);
+
+    // The checkpoint committed durably exactly once; the success end is the
+    // only end — no failure follows it, and the reply reports installed.
+    expect(appended).toHaveLength(1);
+    const ends = seen.filter(
+      (event) => (event as { type?: unknown }).type === "compaction_end",
+    ) as Array<{ ok?: unknown; error?: { message?: unknown } }>;
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true });
+    expect(JSON.stringify(seen)).not.toContain("SECRET-DETAIL");
+    // The fault stays observable through the sanitized diagnostic channel:
+    // stage and safe code only, never the thrown text.
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({
+      kind: "compaction_failure",
+      data: { stage: "install", code: "CONTEXT_CHECKPOINT_INSTALL_FAILED" },
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain("SECRET-DETAIL");
+    expect((runtime as any).activeCompaction?.id).toBe(appended[0]!.id);
+    await runtime.dispose();
+  });
+
+  it("a host append refusal is a genuine failure: one failure end, nothing installed, no success claimed", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.appendCompaction") {
+          throw new Error("append refused by host");
+        }
+        return responder(method, params);
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const diagnostics: unknown[] = [];
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    await expect(runtime.rebuildContext()).resolves.toBe(false);
+
+    const events = eventsOf(onEvent);
+    const ends = events.filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      ok: false,
+      strategy: "task_flow",
+      error: { code: "CONTEXT_COMPACTION_FAILED", message: "append refused by host" },
+    });
+    expect(events.filter((event) => event.type === "compaction_start")).toHaveLength(1);
+    expect((runtime as any).activeCompaction).toBeUndefined();
+    expect(diagnostics).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("a capture fault settles with the safe stage wording and never the thrown text", async () => {
+    const host = {
+      call: vi.fn(async (method: string) => {
+        if (method === "session.getCompactionSource") {
+          throw new Error("capture fault with SECRET-DETAIL");
+        }
+        return undefined;
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    // Queue while busy so the drain requires the durable capture: an idle
+    // request would legitimately fall back to the live snapshot instead.
+    const agent = (runtime as any).agent;
+    agent.state.isStreaming = true;
+    await expect(runtime.rebuildContext()).resolves.toBe(true);
+    agent.state.isStreaming = false;
+    await (runtime as any).prepareNextTurn(nextTurn);
+
+    const events = eventsOf(onEvent);
+    const ends = events.filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      ok: false,
+      strategy: "task_flow",
+      error: {
+        code: "CONTEXT_COMPACTION_FAILED",
+        message: "Context rebuild has no durable transcript boundary for the latest compaction",
+      },
+    });
+    expect(JSON.stringify(events)).not.toContain("SECRET-DETAIL");
+    await runtime.dispose();
+  });
+  it("a live-context fault after the durable append still settles one success end with the checkpoint", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    const appended: ContextCompactionRecord[] = [];
+    let appends = 0;
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.appendCompaction") {
+          appended.push((params as { compaction: ContextCompactionRecord }).compaction);
+          appends += 1;
+        }
+        return responder(method, params);
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const diagnostics: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic as never),
+    });
+    // The installed context is derived once before the append for the budget
+    // (and preparation derives it earlier still), so a fault on a LATER
+    // derivation must not strand the committed checkpoint without its end.
+    const live = (runtime as any).liveSessionContext.bind(runtime);
+    let liveCalls = 0;
+    (runtime as any).liveSessionContext = (...args: unknown[]) => {
+      liveCalls += 1;
+      if (appends > 0) throw new Error("post-append live fault with SECRET-DETAIL");
+      return live(...args);
+    };
+    // Ancillary journaling is isolated the same way: its failure must not
+    // suppress the single success end.
+    const journal = (runtime as any).systemJournal;
+    journal.remember = () => {
+      throw new Error("journal fault with SECRET-DETAIL");
+    };
+
+    await expect(runtime.rebuildContext()).resolves.toBe(true);
+
+    expect(liveCalls).toBeGreaterThan(0);
+    expect(appended).toHaveLength(1);
+    const events = eventsOf(onEvent);
+    const ends = events.filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({
+      ok: true,
+      strategy: "task_flow",
+      mark: { id: appended[0]!.id },
+    });
+    expect(ends.every((event) => event.ok === true)).toBe(true);
+    expect(JSON.stringify(events)).not.toContain("SECRET-DETAIL");
+    // The checkpoint is minimally installed — the precomputed candidate —
+    // even though the later re-derivation and the journal both faulted.
+    expect((runtime as any).activeCompaction?.id).toBe(appended[0]!.id);
+    expect(JSON.stringify((runtime as any).agent.state.messages)).toContain("continue the task");
+    // Ancillary faults stay observable only through sanitized diagnostics:
+    // never the thrown text, and never a failure end.
+    expect(diagnostics.length).toBeGreaterThan(0);
+    expect(JSON.stringify(diagnostics)).not.toContain("SECRET-DETAIL");
+    for (const diagnostic of diagnostics) {
+      expect(diagnostic).toMatchObject({ kind: "compaction_failure" });
+    }
+    await runtime.dispose();
+  });
+
+  it("a throwing diagnostic sink never becomes a second failure after a committed checkpoint", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    const appended: ContextCompactionRecord[] = [];
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.appendCompaction") {
+          appended.push((params as { compaction: ContextCompactionRecord }).compaction);
+        }
+        return responder(method, params);
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const seen: unknown[] = [];
+    const onEvent = vi.fn((envelope: unknown) => {
+      const event = (envelope as { event: { type?: unknown; ok?: unknown } }).event;
+      seen.push(event);
+      if (event.type === "compaction_end" && event.ok === true) {
+        throw new Error("sink fault with SECRET-DETAIL");
+      }
+    });
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      onDiagnostic: () => {
+        throw new Error("diagnostic fault with SECRET-DETAIL");
+      },
+    });
+
+    await expect(runtime.rebuildContext()).resolves.toBe(true);
+
+    expect(appended).toHaveLength(1);
+    const ends = seen.filter(
+      (event) => (event as { type?: unknown }).type === "compaction_end",
+    ) as Array<{ ok?: unknown }>;
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true });
+    expect(ends.every((event) => event.ok !== false)).toBe(true);
+    expect(JSON.stringify(seen)).not.toContain("SECRET-DETAIL");
+    expect((runtime as any).activeCompaction?.id).toBe(appended[0]!.id);
+    await runtime.dispose();
+  });
+  it("rows appended during the durable write appear in the installed context", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    let releaseAppend: (() => void) | undefined;
+    const appendGate = new Promise<void>((resolve) => { releaseAppend = resolve; });
+    const appended: ContextCompactionRecord[] = [];
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        if (method === "session.appendCompaction") {
+          appended.push((params as { compaction: ContextCompactionRecord }).compaction);
+          await appendGate;
+          return responder(method, params);
+        }
+        return responder(method, params);
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const diagnostics: Array<{ kind: string; data: Record<string, unknown> }> = [];
+    const runtime = createRuntime({
+      host,
+      onEvent,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic as never),
+    });
+    const boundaryBefore = (runtime as any).durableBoundary;
+
+    const rebuilding = runtime.rebuildContext();
+    // Wait until the durable append is actually in flight, then record a row
+    // that arrives while it is pending. The install must refresh from the
+    // live transcript — a precomputed candidate would silently drop it.
+    for (let spins = 0; appended.length === 0 && spins < 1000; spins += 1) {
+      await Promise.resolve();
+    }
+    expect(appended).toHaveLength(1);
+    expect((runtime as any).durableBoundary).toBe(boundaryBefore);
+    (runtime as any).transcript.appendMessage("during-append", {
+      role: "user",
+      content: [{ type: "text", text: "arrived during append" }],
+      timestamp: 9_500,
+    } as AgentMessage);
+    releaseAppend!();
+    await expect(rebuilding).resolves.toBe(true);
+
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
+    // The rich mark keeps its full shape (strategy included), never a bare
+    // synthetic fallback.
+    expect(ends[0].mark).toMatchObject({ id: appended[0]!.id, strategy: "task_flow" });
+    expect(JSON.stringify((runtime as any).agent.state.messages)).toContain("arrived during append");
+    expect(diagnostics).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("a derivation fault before the append leaks no boundary and installs nothing", async () => {
+    const responder = compactionSourceResponder({ messages: history });
+    const host = {
+      call: vi.fn(async (method: string, params: Record<string, unknown>) =>
+        responder(method, params),
+      ),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+    const boundaryBefore = (runtime as any).durableBoundary;
+    // Fault only the persist-time candidate derivation (the real checkpoint
+    // argument) — preparation's measurement probe must pass through.
+    const live = (runtime as any).liveSessionContext.bind(runtime);
+    (runtime as any).liveSessionContext = (checkpoint?: { id?: string }) => {
+      if (checkpoint?.id && checkpoint.id !== "context-tail-probe") {
+        throw new Error("derivation fault with SECRET-DETAIL");
+      }
+      return live(checkpoint);
+    };
+
+    await expect(runtime.rebuildContext()).resolves.toBe(false);
+
+    expect((runtime as any).durableBoundary).toBe(boundaryBefore);
+    expect((runtime as any).activeCompaction).toBeUndefined();
+    expect(appendedCheckpoints(host)).toEqual([]);
+    const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: false, strategy: "task_flow" });
+    expect(JSON.stringify(eventsOf(onEvent))).not.toContain("SECRET-DETAIL");
     await runtime.dispose();
   });
 });

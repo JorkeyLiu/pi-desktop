@@ -17,11 +17,13 @@ class HostDouble implements RuntimeHostLink {
     modelId: "m1",
   };
   reads = 0;
+  getParams: Array<Record<string, unknown>> = [];
 
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (method === "settings.get") return {} as T;
     if (method === "session.get") {
       this.reads += 1;
+      this.getParams.push({ ...params });
       return { session: { ...this.session, id: params.id } } as T;
     }
     throw new Error(`unexpected host call ${method}`);
@@ -61,8 +63,11 @@ class SidecarDouble implements RuntimeSidecarLink {
   clearVendorAuthBindings(): void {}
 }
 
+const launchSessions: Array<Record<string, unknown>> = [];
+
 const launch: LaunchResolver = {
   async resolve(sessionId, session) {
+    launchSessions.push(session as Record<string, unknown>);
     return {
       providerId: String(session.providerId ?? "p1"),
       modelId: String(session.modelId ?? "m1"),
@@ -73,6 +78,7 @@ const launch: LaunchResolver = {
 };
 
 function build() {
+  launchSessions.length = 0;
   const host = new HostDouble();
   const sidecar = new SidecarDouble();
   const logs: Array<{ level: string; message: string }> = [];
@@ -134,14 +140,35 @@ describe("RuntimeService task-context rebuild", () => {
     // Admission is not installation: a single durable read identifies the
     // checkpoint the reconcile would compare, and no event is invented here.
     expect(host.reads).toBe(1);
+    // Admission needs only the session row the launch resolver reads plus
+    // the installed checkpoint: the transcript stays behind the host, so a
+    // long history never crosses into this process.
+    expect(host.getParams).toEqual([{ id: "s1", messageLimit: 1 }]);
+    expect(launchSessions).toHaveLength(1);
+    expect(String(launchSessions[0].providerId)).toBe("p1");
+    expect(String(launchSessions[0].modelId)).toBe("m1");
   });
 
-  it("reconciles an uncertain deadline only against a newly landed task-flow checkpoint", async () => {
+  it("bounds the deadline reconcile read the same way", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
+    sidecar.beforeCall = () => {
+      host.session = { ...host.session, compaction: checkpoint("c-new", "task_flow", "hybrid") };
+    };
+    await expect(service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
+    expect(host.getParams).toEqual([
+      { id: "s1", messageLimit: 1 },
+      { id: "s1", messageLimit: 1 },
+    ]);
+  });
+
+  it("reconciles an omitted-mode deadline against a newly landed hybrid checkpoint", async () => {
     const { host, sidecar, service, logs } = build();
     host.session = { ...host.session, compaction: checkpoint("c-old", "task_flow") };
     sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
     sidecar.beforeCall = () => {
-      host.session = { ...host.session, compaction: checkpoint("c-new", "task_flow") };
+      host.session = { ...host.session, compaction: checkpoint("c-new", "task_flow", "hybrid") };
     };
     await expect(service.rebuildContext("s1")).resolves.toEqual({ accepted: true });
     expect(logs).toContainEqual({
@@ -179,10 +206,10 @@ describe("RuntimeService task-context rebuild", () => {
     expect(dflt.sidecar.calls[0].params).toMatchObject({ rebuildMode: "task_flow" });
   });
 
-  it("never settles a message_flow deadline on an unrelated task_flow checkpoint", async () => {
+  it("never settles a new manual deadline on a historical task_flow checkpoint", async () => {
     const { host, sidecar, service } = build();
-    // The task-flow checkpoint already on disk predates this request; a
-    // message_flow rebuild cannot have produced it.
+    // The task-flow checkpoint already on disk predates this request; a new
+    // manual rebuild installs hybrid, so it cannot have produced it.
     host.session = { ...host.session, compaction: checkpoint("c-t1", "task_flow") };
     sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
     await expect(service.rebuildContext("s1", "message_flow")).rejects.toThrow(
@@ -190,12 +217,12 @@ describe("RuntimeService task-context rebuild", () => {
     );
   });
 
-  it("reconciles a message_flow deadline against a message_flow checkpoint", async () => {
+  it("reconciles an old caller mode deadline against the landed hybrid checkpoint", async () => {
     const { host, sidecar, service, logs } = build();
     host.session = { ...host.session, compaction: checkpoint("c-m1", "task_flow", "message_flow") };
     sidecar.error = new Error("sidecar RPC timeout: agent.rebuildContext");
     sidecar.beforeCall = () => {
-      host.session = { ...host.session, compaction: checkpoint("c-m2", "task_flow", "message_flow") };
+      host.session = { ...host.session, compaction: checkpoint("c-m2", "task_flow", "hybrid") };
     };
     await expect(service.rebuildContext("s1", "message_flow")).resolves.toEqual({ accepted: true });
     expect(logs).toContainEqual({
@@ -211,6 +238,22 @@ describe("RuntimeService task-context rebuild undo", () => {
     await expect(service.undoContextRebuild("s1")).resolves.toEqual({ accepted: true });
     expect(sidecar.calls.map((call) => call.method)).toEqual(["agent.undoContextRebuild"]);
     expect(host.reads).toBe(1);
+    expect(host.getParams).toEqual([{ id: "s1", messageLimit: 1 }]);
+    expect(launchSessions).toHaveLength(1);
+  });
+
+  it("bounds the undo deadline reconcile read the same way", async () => {
+    const { host, sidecar, service } = build();
+    host.session = { ...host.session, compaction: checkpoint("c-r2", "task_flow") };
+    sidecar.error = new Error("sidecar RPC timeout: agent.undoContextRebuild");
+    sidecar.beforeCall = () => {
+      host.session = { ...host.session, compaction: checkpoint("c-u1", "context_restore") };
+    };
+    await expect(service.undoContextRebuild("s1")).resolves.toEqual({ accepted: true });
+    expect(host.getParams).toEqual([
+      { id: "s1", messageLimit: 1 },
+      { id: "s1", messageLimit: 1 },
+    ]);
   });
 
   it("propagates the runtime's refusal instead of pretending the undo applied", async () => {

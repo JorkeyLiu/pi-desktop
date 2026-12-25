@@ -57,6 +57,7 @@ import {
 import { NATIVE_PI_SESSION_PREFIX } from "./native-pi-session-id.js";
 import { createToolArgsPreparation } from "./tool-args-preparation.js";
 import { projectReasoningForRequest } from "./pi-runtime-messages.js";
+import { promotedFinalRow, type FinalityCandidate } from "./response-finality.js";
 
 export { NATIVE_PI_SESSION_PREFIX };
 
@@ -171,6 +172,19 @@ function textContent(content: unknown): {
   };
 }
 
+/**
+ * Canonical native-session finality entries. The SDK offers append-only
+ * persistence (no update-entry API), so the birth stamp rides the appended
+ * assistant message itself and a promotion is a `custom` entry naming the
+ * sealed row; projections overlay the newest seal. Legacy rows carry
+ * neither and stay absent.
+ */
+const RESPONSE_FINALITY_ENTRY = "pi-desktop/response-finality";
+
+function recordedFinality(message: unknown): "non_final" | "final" | undefined {
+  const value = (message as { responseFinality?: unknown } | null | undefined)?.responseFinality;
+  return value === "non_final" || value === "final" ? value : undefined;
+}
 function uiMessage(entry: SessionMessageEntry): UiMessage | undefined {
   const message = entry.message as any;
   const content = textContent(message.content);
@@ -193,6 +207,9 @@ function uiMessage(entry: SessionMessageEntry): UiMessage | undefined {
       status: message.stopReason === "error" ? "error" : message.stopReason === "aborted" ? "aborted" : "complete",
       ...(typeof message.model === "string" ? { modelId: message.model } : {}),
       ...(typeof message.provider === "string" ? { providerId: message.provider } : {}),
+      ...(recordedFinality(message) !== undefined
+        ? { responseFinality: recordedFinality(message) }
+        : {}),
     };
   }
   if (message.role === "toolResult") {
@@ -213,11 +230,25 @@ function uiMessage(entry: SessionMessageEntry): UiMessage | undefined {
 }
 
 function visibleMessages(manager: SessionManager): UiMessage[] {
+  const branch = manager.getBranch();
+  // Promotion seals are append-only custom entries naming their row; the
+  // newest seal on the branch wins over the row's birth stamp.
+  const seals = new Map<string, "final">();
+  for (const entry of branch) {
+    if (entry.type !== "custom" || entry.customType !== RESPONSE_FINALITY_ENTRY) continue;
+    const data = entry.data as { messageId?: unknown; responseFinality?: unknown } | undefined;
+    if (typeof data?.messageId === "string" && data.responseFinality === "final") {
+      seals.set(data.messageId, "final");
+    }
+  }
   const messages: UiMessage[] = [];
-  for (const entry of manager.getBranch()) {
+  for (const entry of branch) {
     if (entry.type === "message") {
       const projected = uiMessage(entry);
-      if (projected) messages.push(projected);
+      if (projected) {
+        const seal = seals.get(projected.id);
+        messages.push(seal ? { ...projected, responseFinality: seal } : projected);
+      }
     } else if (entry.type === "custom_message" && entry.display) {
       const content = textContent(entry.content);
       messages.push({
@@ -477,6 +508,9 @@ class NativePiRuntime {
   private turnId?: string;
   private userMessageId?: string;
   private currentAssistant?: UiMessage;
+  // The last assistant row this run persisted, held for the settle-time
+  // finality promotion; tool activity after it retires it.
+  private finalityCandidate?: FinalityCandidate;
   /** Calls whose identity settled while their arguments were still streaming. */
   private readonly toolArgsPreparation = createToolArgsPreparation();
 
@@ -506,6 +540,7 @@ class NativePiRuntime {
     this.lease.assertUnchanged();
     this.turnId = turnId;
     this.userMessageId = userMessageId;
+    this.finalityCandidate = undefined;
     try {
       await this.session.prompt(content);
     } catch (error) {
@@ -515,6 +550,7 @@ class NativePiRuntime {
         this.emit({ type: "message_end", message: { ...this.currentAssistant, status: "error" } });
         this.currentAssistant = undefined;
       }
+      this.finalityCandidate = undefined;
       this.turnId = undefined;
       this.userMessageId = undefined;
       throw error;
@@ -532,6 +568,30 @@ class NativePiRuntime {
   private settle(): void {
     if (!this.turnId) return;
     const turnId = this.turnId;
+    // Positive finality settlement: the SDK prompt resolved settled, so
+    // re-emit the trailing assistant row byte-identical except
+    // `responseFinality: "final"` before the agent_end notification. The
+    // host applies it as the narrow same-row metadata transition.
+    const candidate = this.finalityCandidate;
+    this.finalityCandidate = undefined;
+    const promoted = candidate ? promotedFinalRow(candidate) : undefined;
+    if (promoted) {
+      // Seal the canonical SDK file first (append-only custom entry through
+      // the guarded manager), and only then notify: a notification whose
+      // seal never landed would claim a durability the file does not have.
+      // On failure the row stays non_final everywhere and settlement proceeds.
+      let sealed = false;
+      try {
+        this.session.sessionManager.appendCustomEntry(RESPONSE_FINALITY_ENTRY, {
+          messageId: promoted.id,
+          responseFinality: "final",
+        });
+        sealed = true;
+      } catch {
+        sealed = false;
+      }
+      if (sealed) this.emit({ type: "message_end", message: promoted });
+    }
     this.turnId = undefined;
     this.userMessageId = undefined;
     this.notify({ sessionId: this.id, turnId, ts: Date.now(), event: { type: "agent_end", messageIds: [] } });
@@ -596,6 +656,7 @@ class NativePiRuntime {
             : {}),
           createdAt: new Date().toISOString(),
           status: "streaming",
+          responseFinality: "non_final",
         };
         this.emit({ type: "message_start", message: this.currentAssistant });
       }
@@ -616,10 +677,12 @@ class NativePiRuntime {
     } else if (event.type === "turn_end") {
       this.emit({ type: "turn_end" });
     } else if (event.type === "tool_execution_start") {
+      if (this.finalityCandidate) this.finalityCandidate.activityAfter = true;
       this.emit({ type: "tool_start", toolCallId: event.toolCallId, toolName: event.toolName, args: event.args });
     } else if (event.type === "tool_execution_update") {
       this.emit({ type: "tool_update", toolCallId: event.toolCallId, partialResult: event.partialResult });
     } else if (event.type === "tool_execution_end") {
+      if (this.finalityCandidate) this.finalityCandidate.activityAfter = true;
       this.emit({ type: "tool_end", toolCallId: event.toolCallId, result: event.result, isError: event.isError });
     }
   }
@@ -630,16 +693,35 @@ class NativePiRuntime {
     const projected = uiMessage(entry);
     if (!projected) return;
     if (projected.role === "user" && this.userMessageId) {
+      this.finalityCandidate = undefined;
       this.emit({ type: "user_message_persisted", optimisticMessageId: this.userMessageId, message: projected });
       this.userMessageId = undefined;
-    } else if (projected.role === "assistant" && this.currentAssistant) {
-      // The durable SDK entry replaces the live provisional row; the renderer
-      // re-keys exactly that message id instead of guessing by role/status.
-      const replacesMessageId = this.currentAssistant.id;
-      this.currentAssistant = undefined;
-      this.emit({ type: "message_end", message: projected, replacesMessageId });
+    } else if (projected.role === "assistant") {
+      // First durable persistence of this assistant row. The append seam
+      // already stamped the SDK entry `non_final` (and `uiMessage` passes
+      // recorded values through); the fallback only covers appends that
+      // bypassed the seam. Historical rows are never remembered here, so
+      // legacy absence on read paths is unaffected.
+      const stamped: UiMessage = {
+        ...projected,
+        responseFinality: projected.responseFinality ?? "non_final",
+      };
+      const stopReason = (entry.message as { stopReason?: unknown }).stopReason;
+      this.finalityCandidate = {
+        row: stamped,
+        stopReason: typeof stopReason === "string" ? stopReason : undefined,
+        activityAfter: false,
+      };
+      if (this.currentAssistant) {
+        // The durable SDK entry replaces the live provisional row; the renderer
+        // re-keys exactly that message id instead of guessing by role/status.
+        const replacesMessageId = this.currentAssistant.id;
+        this.currentAssistant = undefined;
+        this.emit({ type: "message_end", message: stamped, replacesMessageId });
+      } else {
+        this.emit({ type: "message_end", message: stamped });
+      }
     } else {
-      if (projected.role === "assistant") this.currentAssistant = undefined;
       this.emit({ type: "message_end", message: projected });
     }
   }
@@ -1422,6 +1504,21 @@ export class NativePiSessionService {
     lease: NativePiSessionLease,
     onMessage: (message: object, entryId: string) => void,
   ): void {
+    // Birth stamp at the append seam, inside the guard: wrap `appendMessage`
+    // BEFORE the lease guard binds it, so the guarded append persists the
+    // stamped copy to the canonical SDK file. Only assistant messages the
+    // SDK did not already stamp are stamped; a message already carrying an
+    // explicit value passes through untouched.
+    const appendMessage = manager.appendMessage.bind(manager);
+    (manager as { appendMessage: SessionManager["appendMessage"] }).appendMessage = ((
+      message: Parameters<SessionManager["appendMessage"]>[0],
+    ) => {
+      const record = message as { role?: unknown; responseFinality?: unknown };
+      if (record?.role === "assistant" && recordedFinality(message) === undefined) {
+        return appendMessage({ ...(message as object), responseFinality: "non_final" as const } as unknown as typeof message);
+      }
+      return appendMessage(message);
+    }) as SessionManager["appendMessage"];
     guardNativePiSessionManager(manager, lease, onMessage);
   }
 }

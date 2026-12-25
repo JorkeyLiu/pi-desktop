@@ -22,10 +22,7 @@ import {
   toolResultFromUi,
 } from "./transcript-row-messages.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
-import {
-  MESSAGE_FLOW_BOUNDARY_NOTICE,
-  TASK_FLOW_BOUNDARY_NOTICE,
-} from "./task-flow-rebuild.js";
+import { HYBRID_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -187,7 +184,7 @@ function unfinishedTurn(status: "error" | "aborted"): UiMessage[] {
 }
 
 describe("live and restored history are one transcript", () => {
-  it("leaves an interrupted answer out of task flow on both sides", async () => {
+  it("keeps an interrupted answer's visible text as plain history on both sides", async () => {
     const liveHost = { call: vi.fn().mockResolvedValue(undefined) };
     const live = createRuntime([], liveHost);
     let liveTail: AgentMessage[];
@@ -210,14 +207,28 @@ describe("live and restored history are one transcript", () => {
       await reloaded.dispose();
     }
 
-    // Task flow carries no interrupted frame, so the live turn leaves the text
-    // out; the reloaded row is the same interruption and must read the same.
-    expect(JSON.stringify(liveTail)).not.toContain("half an answer");
-    expect(JSON.stringify(reloadedTail)).not.toContain("half an answer");
-    // One projection of one history: both tails hold the same rows.
-    expect(projectedRows(reloadedTail, TASK_FLOW_BOUNDARY_NOTICE)).toEqual(
-      projectedRows(liveTail, TASK_FLOW_BOUNDARY_NOTICE),
-    );
+    // The manual rebuild is the one hybrid: an aborted attempt never becomes
+    // the cut, and its visible text stays in the task suffix as plain history
+    // (failure fields stripped, stop reason normalized) on the live side and
+    // the reloaded side alike — error observability does not depend on which
+    // side of the cut, or which mode the caller asked for, rebuilt it.
+    expect(JSON.stringify(liveTail)).toContain("half an answer");
+    expect(JSON.stringify(reloadedTail)).toContain("half an answer");
+    for (const tail of [liveTail, reloadedTail]) {
+      expect(
+        (tail as Array<{ stopReason?: string }>).some(
+          (message) => message.stopReason === "aborted",
+        ),
+      ).toBe(false);
+    }
+    // One projection of one history: both tails hold the same visible rows.
+    const visible = (tail: AgentMessage[]) =>
+      projectedRows(tail, HYBRID_BOUNDARY_NOTICE).map((row) => ({
+        role: row.role,
+        content: JSON.stringify((row as { content?: unknown }).content),
+      }));
+    expect(visible(reloadedTail)).toEqual(visible(liveTail));
+    expect(visible(liveTail).map((row) => row.role)).toEqual(["user", "assistant"]);
   });
 
   it("keeps a reloaded interrupted attempt's visible text as plain history", async () => {
@@ -255,12 +266,12 @@ describe("live and restored history are one transcript", () => {
       expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
       const rows = projectedRows(
         appendedCheckpoints(host)[0]!.retainedTail as AgentMessage[],
-        MESSAGE_FLOW_BOUNDARY_NOTICE,
+        HYBRID_BOUNDARY_NOTICE,
       );
       const answer = rows.find((row) => row.role === "assistant");
       expect(JSON.stringify(answer)).toContain("half an answer");
-      // The message flow keeps what a reader saw, not how the attempt ended:
-      // the projection drops thinking, and the failure never travels.
+      // The hybrid task suffix keeps what a reader saw, not how the attempt
+      // ended: thinking is dropped, and the failure never travels.
       expect(JSON.stringify(answer)).not.toContain("considering the question");
       expect((answer as { content: unknown[] }).content).toEqual([
         { type: "text", text: "half an answer" },
@@ -301,10 +312,10 @@ describe("live and restored history are one transcript", () => {
       expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
       const rows = projectedRows(
         appendedCheckpoints(host)[0]!.retainedTail as AgentMessage[],
-        MESSAGE_FLOW_BOUNDARY_NOTICE,
+        HYBRID_BOUNDARY_NOTICE,
       );
       // An empty attempt is not history a reader could see, so neither the
-      // message flow nor the provider view has anything to carry.
+      // hybrid rebuild nor the provider view has anything to carry.
       expect(rows.map((row) => row.role)).toEqual(["user"]);
     } finally {
       await runtime.dispose();

@@ -4,7 +4,8 @@ import {
   ErrorCodes,
   MAX_HOST_STDIN_LINE_BYTES,
   PROTOCOL_VERSION,
-  readNdjsonLines,
+  NDJSON_HISTORY_ARRAY_PATHS,
+  readNdjsonValues,
   rpcTimeoutMs,
   stripProxyEnv,
 } from "@pi-desktop/shared";
@@ -85,7 +86,7 @@ export class HostProcess {
   private exitPromise: Promise<void>;
   private resolveExit!: () => void;
   private disposePromise?: Promise<void>;
-  private stdoutReader?: ReturnType<typeof readNdjsonLines>;
+  private stdoutReader?: ReturnType<typeof readNdjsonValues>;
   private lastStderr = "";
   private readonly diagnoseFailure?: HostProcessOptions["diagnoseFailure"];
   readonly binaryPath: string;
@@ -139,8 +140,14 @@ export class HostProcess {
       if (this.exitObserved) this.cleanupProcessListeners();
     });
 
-    this.stdoutReader = readNdjsonLines(this.child.stdout, (line) =>
-      this.onLine(line),
+    this.stdoutReader = readNdjsonValues(
+      this.child.stdout,
+      { arrayPaths: NDJSON_HISTORY_ARRAY_PATHS },
+      {
+        onValue: (value) => this.onLine(value),
+        onInvalid: (byteLength) =>
+          console.warn(`[RPC] Invalid host-process NDJSON frame (${byteLength} bytes)`),
+      },
     );
   }
 
@@ -220,17 +227,9 @@ export class HostProcess {
     return () => this.exitHandlers.delete(handler);
   }
 
-  private onLine(line: string) {
-    if (!line.trim()) return;
-    let msg: any;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      console.warn(
-        `[RPC] Invalid host-process NDJSON frame (${Buffer.byteLength(line, "utf8")} bytes)`,
-      );
-      return;
-    }
+  private onLine(value: unknown) {
+    const msg = value as any;
+    if (!msg || typeof msg !== "object") return;
     if (msg.id !== undefined && msg.id !== null) {
       const pending = this.pending.get(String(msg.id));
       if (pending) {

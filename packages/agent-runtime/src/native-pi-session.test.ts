@@ -853,8 +853,105 @@ describe("native fork children", () => {
       // The terminal event names the exact provisional row it replaces; no
       // renderer-side role/status heuristic is involved.
       expect((ended!.event as any).replacesMessageId).toBe(startedId);
-      expect(events.filter((envelope) => envelope.event.type === "message_end" && (envelope.event as any).message.id === durableId)).toHaveLength(1);
+      // Birth message_end, then the identical settle-time final promotion.
+      const durableEnds = events.filter((envelope) => envelope.event.type === "message_end" && (envelope.event as any).message.id === durableId);
+      expect(durableEnds).toHaveLength(2);
+      expect(durableEnds.map((e) => (e.event as any).message.responseFinality)).toEqual(["non_final", "final"]);
     } finally { service.disposeAll(); }
+  });
+
+  it("stamps the canonical SDK entry non_final at birth and seals it final at settle, surviving restart", async () => {
+    const f = await configuredFixture();
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(() => fauxStream());
+    const service = new NativePiSessionService(f);
+    const events: import("@pi-desktop/shared").AgentEventEnvelope[] = [];
+    let summaryId = "";
+    try {
+      const [summary] = await service.list();
+      summaryId = summary.id;
+      await service.prompt(summary.id, "finality prompt", (e) => events.push(e));
+      await expect.poll(() => service.status(summary.id).status.isRunning).toBe(false);
+      // Canonical file: assistant entry born explicit non_final, then an
+      // append-only seal entry naming it final.
+      const lines = readFileSync(f.file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+      const born = lines.filter((e) => e.type === "message" && e.message?.role === "assistant" && e.message?.content?.[0]?.text === "fixture reply");
+      expect(born).toHaveLength(1);
+      expect(born[0].message.responseFinality).toBe("non_final");
+      const seals = lines.filter((e) => e.type === "custom" && e.customType === "pi-desktop/response-finality");
+      expect(seals).toHaveLength(1);
+      expect(seals[0].data).toEqual({ messageId: born[0].id, responseFinality: "final" });
+      // Live notification: birth message_end, then identical final promotion.
+      const ends = events.filter((e) => e.event.type === "message_end" && (e.event as any).message.role === "assistant").map((e) => (e.event as any).message);
+      expect(ends).toHaveLength(2);
+      expect(ends[0]).toMatchObject({ id: born[0].id, responseFinality: "non_final" });
+      expect(ends[1]).toEqual({ ...ends[0], responseFinality: "final" });
+    } finally { service.disposeAll(); }
+    // Restart: a fresh service reads the canonical file — the sealed row is
+    // final, and legacy fixture rows (written before the stamp existed)
+    // stay absent rather than gaining a field.
+    const reopened = new NativePiSessionService(f);
+    try {
+      const [summary] = await reopened.list();
+      expect(summary.id).toBe(summaryId);
+      const messages = reopened.detail(summary.id)!.messages;
+      const sealed = messages.find((m) => m.content === "fixture reply");
+      expect(sealed?.responseFinality).toBe("final");
+      const legacy = messages.filter((m) => m.role === "assistant" && m.content === "active branch");
+      expect(legacy).toHaveLength(1);
+      expect("responseFinality" in legacy[0]).toBe(false);
+    } finally { reopened.disposeAll(); }
+  });
+
+  it("leaves an uncleanly interrupted run non_final in the canonical file after restart", async () => {
+    const f = await configuredFixture();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0;
+    vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(() => {
+      calls++;
+      if (calls === 1) {
+        const toolUse: AssistantMessage = {
+          ...response(),
+          stopReason: "toolUse",
+          content: [{ type: "toolCall", id: "crash-call", name: "bash", arguments: { command: "true" } }],
+        };
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => { stream.push({ type: "done", reason: "toolUse", message: toolUse }); stream.end(toolUse); });
+        return stream;
+      }
+      const stream = createAssistantMessageEventStream();
+      void gate.then(() => { const m = response(); stream.push({ type: "done", reason: "stop", message: m }); stream.end(m); });
+      return stream;
+    });
+    const service = new NativePiSessionService(f);
+    let summaryId = "";
+    try {
+      const [summary] = await service.list();
+      summaryId = summary.id;
+      const prompting = service.prompt(summary.id, "crash prompt", () => {});
+      prompting.catch(() => undefined);
+      // The toolUse assistant entry lands born non_final; the follow-up
+      // model call is gated, so dispose now — before any settle — is the
+      // unclean-crash shape.
+      await expect.poll(() => readFileSync(f.file, "utf8")).toContain("crash-call");
+      await expect.poll(() => calls).toBe(2);
+      service.disposeAll();
+      release();
+      const lines = readFileSync(f.file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+      expect(lines.some((e) => e.customType === "pi-desktop/response-finality")).toBe(false);
+      const born = lines.filter((e) => e.type === "message" && e.message?.role === "assistant" && JSON.stringify(e.message?.content ?? "").includes("crash-call"));
+      expect(born).toHaveLength(1);
+      expect(born[0].message.responseFinality).toBe("non_final");
+    } finally { release(); service.disposeAll(); }
+    const reopened = new NativePiSessionService(f);
+    try {
+      const [summary] = await reopened.list();
+      expect(summary.id).toBe(summaryId);
+      const messages = reopened.detail(summary.id)!.messages;
+      const assistants = messages.filter((m) => m.role === "assistant");
+      expect(assistants.some((m) => m.responseFinality === "non_final")).toBe(true);
+      expect(assistants.some((m) => m.responseFinality === "final")).toBe(false);
+    } finally { reopened.disposeAll(); }
   });
 
   it("returns the whole child transcript and leaves general detail paging alone", async () => {

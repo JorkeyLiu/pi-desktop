@@ -58,6 +58,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         thinking_signature: None,
         thinking_redacted: None,
         status: None,
+        response_finality: None,
         model_id: None,
         provider_id: None,
         usage: None,

@@ -13,7 +13,9 @@
 // checkpoint state when that read is empty.
 //
 // What this proves:
-//   1. A rebuild on a settled session installs a task_flow checkpoint.
+//   1. A rebuild on a settled session installs the one manual hybrid
+//      checkpoint (strategy family `task_flow`, `details.rebuildMode`
+//      explicitly `hybrid`; the manual call omits `mode` on the wire).
 //   2. Switching away and back with no new message keeps the active checkpoint
 //      in the *renderer's own windowed main-scope session/get*, not just in the
 //      host's unbounded read.
@@ -39,6 +41,7 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
   removeTaskflowWorkspace,
   requireRunnableTree,
   row,
@@ -169,12 +172,14 @@ async function main() {
     const rebuilt = await awaitCheckpoint(driver, {
       sinceIndex: eventsBeforeA,
       strategy: TASK_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "rebuild before the session switch",
     });
     assert.equal(requests.length, requestsBeforeA, "the rebuild issued no model request");
     await driver.waitForIdle(sessionId, "rebuild settled");
     const beforeSwitch = await driver.sessionDetail(sessionId);
     assert.equal(beforeSwitch.compaction?.id, rebuilt.mark.id, "the checkpoint is active before switching");
+    assert.equal(beforeSwitch.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "durable details explicitly record the hybrid projection (no fallback)");
     runResult.phases.rebuild = { mark: rebuilt.mark.id };
 
     // ------------------------ B. switch away and back, with no new message
@@ -214,6 +219,7 @@ async function main() {
     assert.equal(state.undoDisabled, false, "the undo action is enabled after switch");
     assert.equal(state.estimateAfter, expectedEstimate, "the checkpoint estimate is restored");
     assert.equal(state.estimateVisibleAfter, expectedEstimate, "the estimate row is restored");
+    assert.deepEqual(state.markerSavings, [null], "the hybrid divider row carries no savings estimate (plain generic rebuild label)");
     runResult.phases.renderer = state;
 
     // ------------------------------------- C. undo after the switch, then switch

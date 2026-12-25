@@ -4,6 +4,7 @@ import type { RuntimePort, TurnStartRequest, TurnSteerRequest } from "@pi-deskto
 import {
   CONTEXT_COMPACTION_RETIRED_MESSAGE,
   DEFAULT_CONTEXT_REBUILD_MODE,
+  MANUAL_CONTEXT_REBUILD_MODE,
   ErrorCodes,
   compactionRecordId,
   createAnnouncementAllocator,
@@ -38,6 +39,8 @@ export type RuntimeSidecarLink = {
   setProjectInstructionRoot(sessionId: string, projectPath?: string): void;
   clearProjectInstructionRoot(sessionId: string): void;
   clearVendorAuthBindings(sessionId: string): void;
+  /** Optional capture fence: awaited before durable-source reads forward. */
+  setCaptureFence?(fence: (() => Promise<void>) | null): void;
 };
 
 /**
@@ -206,6 +209,11 @@ export class RuntimeService implements RuntimePort {
 
   /** Observe a (re)started sidecar: its agent events feed the lifecycle. */
   attachSidecar(sidecar: RuntimeSidecarLink): void {
+    // Capture fence: the sidecar awaits this before forwarding a
+    // compaction-source read, draining queued persistence appends (the
+    // terminal finality promotion ahead of the capture request included)
+    // so the read observes the durable line those appends wrote.
+    sidecar.setCaptureFence?.(() => this.events.flushPersistence());
     const offEvents = sidecar.onNotification((method, params) => {
       if (this.options.getSidecar() !== sidecar) return;
       if (method !== "agent.event") return;
@@ -535,11 +543,14 @@ export class RuntimeService implements RuntimePort {
    * turn is never preempted. The answer reports admission only; the
    * compaction event is the signal that the checkpoint was installed.
    *
-   * `mode` names the projection the checkpoint installs; it is forwarded as
-   * `rebuildMode` because `mode` in the launch payload is the legacy Agent
-   * identity. The mode also decides which checkpoint a deadline reconciles
-   * against, so a request cannot be settled by another projection's record.
-   * `anchorMessageId`, when present, is forwarded beside it the same way.
+   * `mode` is forwarded as `rebuildMode` for source compatibility, but a
+   * new manual rebuild always installs the one manual projection
+   * (`MANUAL_CONTEXT_REBUILD_MODE`, forwarded `mode` notwithstanding) — so
+   * deadline reconciliation likewise keys on that installed projection,
+   * independent of any caller mode (or its absence). Historical records
+   * naming the old modes keep decoding as themselves; they simply never
+   * settle a new manual request. `anchorMessageId`, when present, is
+   * forwarded beside it the same way.
    */
   async rebuildContext(
     sessionId: string,
@@ -549,11 +560,14 @@ export class RuntimeService implements RuntimePort {
     const host = this.requireHost();
     const sidecar = this.requireSidecar();
     const settings = await host.call<Record<string, unknown>>("settings.get");
-    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId });
+    // Bounded admission: the launch needs only the session row and the
+    // installed checkpoint saturates a one-row tail, so the transcript
+    // itself never crosses into this process.
+    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId, messageLimit: 1 });
     if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
     const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
     sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
-    const startedWith = taskFlowCheckpointId(detail.session, mode);
+    const startedWith = taskFlowCheckpointId(detail.session, MANUAL_CONTEXT_REBUILD_MODE);
     try {
       const result = await sidecar.call<{ accepted?: boolean }>("agent.rebuildContext", {
         ...launch.sidecarParams,
@@ -564,13 +578,14 @@ export class RuntimeService implements RuntimePort {
     } catch (error) {
       if (!isRpcTimeoutError(error)) throw error;
       // Only an uncertain transport deadline reconciles, and only against a
-      // rebuild checkpoint of the requested mode: another checkpoint — or the
-      // same strategy installed for another projection — must not be read as
-      // evidence that a queued rebuild applied.
+      // newly landed checkpoint of the projection this request installs:
+      // another checkpoint — or a historical record of another projection —
+      // must not be read as evidence that a queued rebuild applied.
       const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
         id: sessionId,
+        messageLimit: 1,
       });
-      const landed = taskFlowCheckpointId(settled.session, mode);
+      const landed = taskFlowCheckpointId(settled.session, MANUAL_CONTEXT_REBUILD_MODE);
       if (landed === null || landed === startedWith) throw error;
       this.options.log("warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
         sessionId,
@@ -592,7 +607,8 @@ export class RuntimeService implements RuntimePort {
     const host = this.requireHost();
     const sidecar = this.requireSidecar();
     const settings = await host.call<Record<string, unknown>>("settings.get");
-    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId });
+    // Bounded admission, exactly as the rebuild above.
+    const detail = await host.call<{ session?: Record<string, unknown> | null }>("session.get", { id: sessionId, messageLimit: 1 });
     if (!detail.session) throw typedError("Session not found", ErrorCodes.NOT_FOUND);
     const launch = await this.options.launch.resolve(sessionId, detail.session, settings ?? {});
     sidecar.setProjectInstructionRoot(sessionId, launch.projectPath);
@@ -607,6 +623,7 @@ export class RuntimeService implements RuntimePort {
       // checkpoint exists, and another strategy's checkpoint proves nothing.
       const settled = await host.call<{ session?: Record<string, unknown> | null }>("session.get", {
         id: sessionId,
+        messageLimit: 1,
       });
       const landed = contextRestoreCheckpointId(settled.session);
       if (landed === null || landed === startedWith) throw error;

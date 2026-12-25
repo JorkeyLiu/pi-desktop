@@ -37,7 +37,8 @@ import type {
 } from "@pi-desktop/shared";
 import {
   contextLifecycle,
-  DEFAULT_CONTEXT_REBUILD_MODE,
+  MANUAL_CONTEXT_REBUILD_MODE,
+  rebuildWindowMode,
 } from "@pi-desktop/shared";
 import type { CompactionCapture, CompactionCaptureResult } from "./compaction-source.js";
 import {
@@ -58,6 +59,7 @@ import {
 
 export {
   CONTEXT_RESTORE_SUMMARY_MARKER,
+  HYBRID_BOUNDARY_NOTICE,
   MESSAGE_FLOW_BOUNDARY_NOTICE,
   MESSAGE_FLOW_MIXED_BOUNDARY_NOTICE,
   TASK_FLOW_BOUNDARY_NOTICE,
@@ -92,7 +94,9 @@ export type ContextCheckpointFailureReason =
   | "capture-failed"
   | "cancelled"
   | "oversized"
-  | "persist-failed";
+  | "persist-failed"
+  /** Preparation itself threw instead of returning a typed refusal. */
+  | "unexpected-failure";
 
 /** The actual outcome of one committed transaction, in durable-row terms. */
 export type ContextCheckpointTransactionOutcome =
@@ -337,7 +341,10 @@ export class ContextCheckpointLifecycle {
    */
   private freezeNow(mode: ContextRebuildMode): FrozenRebuildBoundary {
     const baseline = baselineFromChain(this.host.checkpoints());
-    const window = this.host.rawMessagesAfter(baseline?.throughMessageId, mode);
+    const window = this.host.rawMessagesAfter(
+      baseline?.throughMessageId,
+      rebuildWindowMode(mode),
+    );
     return freezeBusyRebuildBoundary({ mode, baseline, window });
   }
 
@@ -367,10 +374,13 @@ export class ContextCheckpointLifecycle {
     if (this.host.isDisposed()) return false;
     if (this.inFlight) return this.inFlight.operation === operation;
     const busy = this.host.isBusy();
+    // One deterministic manual rebuild: a caller-supplied mode (including
+    // the legacy values, or none) is accepted for source compatibility and
+    // ignored on this new request. Historical checkpoints keep the mode they
+    // recorded; only new manual requests install `hybrid`.
+    void mode;
     const requestedMode =
-      operation === "rebuild"
-        ? (mode ?? DEFAULT_CONTEXT_REBUILD_MODE)
-        : undefined;
+      operation === "rebuild" ? MANUAL_CONTEXT_REBUILD_MODE : undefined;
     // A busy unanchored rebuild freezes the maximum safe completed prefix
     // now, synchronously, before anything is awaited: the queued drain
     // later installs exactly that prefix and replays the rest raw. An
@@ -384,7 +394,7 @@ export class ContextCheckpointLifecycle {
       operation === "rebuild"
         ? {
             operation,
-            mode: requestedMode ?? DEFAULT_CONTEXT_REBUILD_MODE,
+            mode: requestedMode ?? MANUAL_CONTEXT_REBUILD_MODE,
             ...(anchorMessageId ? { anchorMessageId } : {}),
             ...(frozenBoundary ? { frozenBoundary } : {}),
           }
@@ -403,7 +413,7 @@ export class ContextCheckpointLifecycle {
       } else if (operation === "rebuild") {
         this.pending.frozenBoundary =
           frozenBoundary ??
-          this.freezeNow(requestedMode ?? DEFAULT_CONTEXT_REBUILD_MODE);
+          this.freezeNow(requestedMode ?? MANUAL_CONTEXT_REBUILD_MODE);
       }
       return true;
     }
@@ -499,7 +509,7 @@ export class ContextCheckpointLifecycle {
           ? { operation: "undo" }
           : {
               operation: "rebuild",
-              mode: request.mode ?? DEFAULT_CONTEXT_REBUILD_MODE,
+              mode: request.mode ?? MANUAL_CONTEXT_REBUILD_MODE,
               anchorMessageId: request.anchorMessageId,
               frozenBoundary: request.frozenBoundary,
             },
@@ -553,11 +563,22 @@ export class ContextCheckpointLifecycle {
     const liveBaseline = baselineFromChain(liveChain);
     const liveMode =
       plan.operation === "rebuild"
-        ? plan.mode
+        ? rebuildWindowMode(plan.mode)
         : plan.operation === "main-handoff"
           ? "message_flow"
           : undefined;
     const liveWindow = this.host.rawMessagesAfter(liveBaseline?.throughMessageId, liveMode);
+    // The replayable row ids of the same synchronous live read, for the idle
+    // view below: a hybrid cut must tell provider-refused rows (visible in
+    // the message-flow acquisition, absent here) from replayable ones even
+    // though their restored frames no longer carry a condemning stop reason.
+    const liveTaskIds =
+      plan.operation === "rebuild"
+        ? new Set(
+            this.host.rawMessagesAfter(liveBaseline?.throughMessageId, "task_flow")
+              .ids ?? [],
+          )
+        : undefined;
     const liveThrough = this.host.throughEntryId();
     const liveBeforeTokens =
       plan.operation === "undo" ? this.host.beforeTokens() : undefined;
@@ -620,9 +641,30 @@ export class ContextCheckpointLifecycle {
     }
     const liveIds = liveWindow.ids ?? [];
     const liveImageReferences = liveWindow.imageReferences ?? [];
-    let windowAfter: CheckpointTransactionView["windowAfter"] = () => liveWindow;
+    // The idle snapshot honors the requested window: a `task_flow` read of
+    // it keeps only replayable rows, so preparation's refused-row evidence
+    // agrees with the durable capture's view of the same rows.
+    const asWindow = (
+      window: typeof liveWindow,
+      mode: ContextRebuildMode | undefined,
+    ): typeof liveWindow => {
+      if (mode !== "task_flow" || !liveTaskIds || !window.ids) return window;
+      const messages: AgentMessage[] = [];
+      const ids: string[] = [];
+      const imageReferences: (readonly string[] | undefined)[] = [];
+      window.messages.forEach((message, index) => {
+        const id = window.ids?.[index];
+        if (!id || !liveTaskIds.has(id)) return;
+        messages.push(message);
+        ids.push(id);
+        imageReferences.push(window.imageReferences?.[index]);
+      });
+      return { ...window, messages, ids, imageReferences };
+    };
+    let windowAfter: CheckpointTransactionView["windowAfter"] = (_entryId, mode) =>
+      asWindow(liveWindow, mode);
     if (captured.ok && plan.operation === "rebuild") {
-      const overlayMode = plan.mode;
+      const overlayMode = rebuildWindowMode(plan.mode);
       const durableUsers = new Map<
         string,
         { message: AgentMessage; imageReferences?: readonly string[] }
@@ -637,7 +679,7 @@ export class ContextCheckpointLifecycle {
           imageReferences: durableWindow.imageReferences[index],
         });
       });
-      windowAfter = () => {
+      windowAfter = (_entryId, mode) => {
         const messages = liveWindow.messages.map((message, index) => {
           if (message.role !== "user") return message;
           return durableUsers.get(liveIds[index] ?? "")?.message ?? message;
@@ -647,7 +689,7 @@ export class ContextCheckpointLifecycle {
           const hit = durableUsers.get(liveIds[index] ?? "");
           return hit ? hit.imageReferences : refs;
         });
-        return { ...liveWindow, messages, imageReferences };
+        return asWindow({ ...liveWindow, messages, imageReferences }, mode);
       };
     }
     return {
@@ -677,6 +719,20 @@ export class ContextCheckpointLifecycle {
    * commit before anything is created or appended; a cancel that lands while
    * the host append itself is in flight cannot revoke the durable write, and
    * the outcome reports the installed checkpoint exactly as persisted.
+   *
+   * An unexpected exception in any stage settles the same terminal pair
+   * exactly once instead of escaping: resolution (the live reads and the
+   * capture) as `capture-failed`, preparation as `unexpected-failure`, and
+   * the commit (create, budget preview, durable write) as `persist-failed`.
+   * The failure message is always that stage's safe fallback wording — the
+   * thrown text is never reported to a surface, so no freeform (possibly
+   * sensitive) content from an unexpected fault reaches the renderer. A
+   * cancel that landed while the stage ran outranks the throw, and nothing
+   * past the durable commit can turn an installed checkpoint into a
+   * reported failure (the runtime owns that boundary: its post-append
+   * faults are reported through its sanitized diagnostic channel, not as
+   * a lifecycle failure). A main-handoff install keeps its soft contract:
+   * the typed outcome is returned and no manual event is emitted.
    */
   private async runTransaction(
     plan: ContextTransactionPlan,
@@ -712,34 +768,67 @@ export class ContextCheckpointLifecycle {
       return { kind: "failed", reason, message };
     };
 
-    const view = await this.resolveView(plan, sourceMode);
-    if (generation !== this.cancelGeneration || this.host.isDisposed()) {
+    // The one terminal settlement an unexpected throw receives, per stage.
+    // A cancel/dispose that landed while the stage ran outranks the throw:
+    // the operation was aborted, not failed. A throw after the durable
+    // commit is never caught here — the installed outcome already reported
+    // itself — so no failure can follow a successful install.
+    const isCancelled = (): boolean =>
+      generation !== this.cancelGeneration || this.host.isDisposed();
+    const captureFailMessage =
+      plan.operation === "undo"
+        ? "Context undo has no durable transcript boundary for the latest compaction"
+        : plan.operation === "rebuild"
+          ? "Context rebuild has no durable transcript boundary for the latest compaction"
+          : "Context operation has no durable transcript boundary for the latest compaction";
+    // The thrown value is deliberately not read: its text can carry
+    // freeform (possibly sensitive) content, and the failure a surface sees
+    // is the stage's safe fallback wording only.
+    const settleThrown = (
+      reason: ContextCheckpointFailureReason,
+      fallbackMessage: string,
+    ): ContextCheckpointTransactionOutcome => {
+      if (isCancelled()) return cancelled();
+      return fail(reason, fallbackMessage);
+    };
+
+    let view: CheckpointTransactionView;
+    try {
+      view = await this.resolveView(plan, sourceMode);
+    } catch {
+      return settleThrown("capture-failed", captureFailMessage);
+    }
+    if (isCancelled()) {
       return cancelled();
     }
     if (sourceMode === "durable-required" && !view.capture) {
-      const message =
-        plan.operation === "undo"
-          ? "Context undo has no durable transcript boundary for the latest compaction"
-          : plan.operation === "rebuild"
-            ? "Context rebuild has no durable transcript boundary for the latest compaction"
-            : "Context operation has no durable transcript boundary for the latest compaction";
-      return fail("capture-failed", message);
+      return fail("capture-failed", captureFailMessage);
     }
 
-    const preparation =
-      plan.operation === "undo"
-        ? prepareUndo(view)
-        : plan.operation === "rebuild"
-          ? prepareRebuild(view, plan.mode, plan.anchorMessageId, plan.frozenBoundary)
-          : prepareMainHandoff(view, plan.plan);
+    let preparation: ReturnType<typeof prepareUndo>;
+    try {
+      preparation =
+        plan.operation === "undo"
+          ? prepareUndo(view)
+          : plan.operation === "rebuild"
+            ? prepareRebuild(view, plan.mode, plan.anchorMessageId, plan.frozenBoundary)
+            : prepareMainHandoff(view, plan.plan);
+    } catch {
+      return settleThrown("unexpected-failure", "Context operation failed");
+    }
     if (!preparation.ok) {
       return fail(preparation.reason, preparation.message);
     }
-    if (generation !== this.cancelGeneration || this.host.isDisposed()) {
+    if (isCancelled()) {
       return cancelled();
     }
     const prepared = preparation.prepared;
-    const committed = await this.commitCheckpoint(prepared);
+    let committed: Awaited<ReturnType<typeof this.commitCheckpoint>>;
+    try {
+      committed = await this.commitCheckpoint(prepared);
+    } catch {
+      return settleThrown("persist-failed", "Context operation could not be persisted");
+    }
     if (committed.kind === "installed") {
       return {
         kind: "installed",

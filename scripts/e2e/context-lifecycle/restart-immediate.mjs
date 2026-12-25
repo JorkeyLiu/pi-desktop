@@ -201,8 +201,8 @@ export async function runRestartImmediate({ keep, modeArg }) {
         );
         await openSession(driver, sessionId, "restart-immediate session after renderer reload");
         await driver.openContextInspector();
-        const panel = await driver.contextModePanel();
-        assert.equal(panel.mode, "message_flow", "after reload the panel offers the durable checkpoint's projection");
+        const panel = await driver.assertNoContextRebuildChooser("restart-immediate panel after reload");
+        assert.equal(panel.mode, null, "after reload the panel offers no mode chooser (the durable self-handoff projection is not selectable)");
         assert.equal(panel.undoDisabled, false, "after reload undo is available from the durable chain (no live store state)");
         const rows = await driver.rebuildRows();
         assert.equal(rows.length, 1, "after reload exactly one rebuild row is drawn");

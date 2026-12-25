@@ -241,6 +241,7 @@ fn parse_message(
         thinking_signature: None,
         thinking_redacted: None,
         status: None,
+        response_finality: None,
         model_id,
         provider_id,
         usage: None,

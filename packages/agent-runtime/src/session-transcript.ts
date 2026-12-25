@@ -42,6 +42,7 @@ import { isRecord, timestampMs } from "./agent-messages.js";
 import { isUserOriginTaskRow } from "./delegation-history.js";
 import { restoreHostedSearchReplay } from "./hosted-search-replay.js";
 import type { MessageEntry } from "./pi-runtime-types.js";
+import { withResponseFinality } from "./response-finality.js";
 import { orderSystemRows } from "./system-transcript-journal.js";
 import {
   assistantRowMessage,
@@ -339,7 +340,10 @@ export class SessionTranscript {
   appendAssistant(id: string, frame: AgentMessage, row: UiMessage): void {
     if (!id) return;
     if (!isVisibleOnlyRow(row)) {
-      this.put({ id, message: frame, replayable: true });
+      // The settled row's durable finality rides its frame, so the live
+      // transcript and a restored launch carry the same field. A copy when
+      // the frame lacks it — pi's own message object is never mutated.
+      this.put({ id, message: withResponseFinality(frame, row), replayable: true });
       return;
     }
     const visible = visibleAssistantMessage(
@@ -354,6 +358,33 @@ export class SessionTranscript {
       return;
     }
     this.put({ id, message: visible, replayable: false });
+  }
+  /**
+   * Promote one recorded assistant frame to durable finality, in place.
+   *
+   * Metadata only: the record keeps its position, replayability, and frame
+   * content; the frame becomes a copy carrying `responseFinality: "final"`,
+   * mirroring the host's same-content `non_final` -> `final` transition on
+   * the persisted row. Runs before the terminal boundary's queued rebuild
+   * capture reads this transcript, so the capture and the durable line —
+   * fenced to durability by the host before it answers — name the same row.
+   * Returns false when the row is unknown, not an assistant, or already
+   * final; a missing record is never resurrected here.
+   */
+  promoteAssistantFinality(id: string): boolean {
+    const position = this.positions.get(id);
+    if (position === undefined) return false;
+    const record = this.records[position]!;
+    if (record.message.role !== "assistant") return false;
+    if ((record.message as { responseFinality?: unknown }).responseFinality === "final") {
+      return false;
+    }
+    this.records[position] = {
+      ...record,
+      message: withResponseFinality(record.message, { responseFinality: "final" }),
+    };
+    this.cachedEntries = undefined;
+    return true;
   }
   /**
    * Record the model-system row a request boundary just persisted.
