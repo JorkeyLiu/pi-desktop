@@ -3743,7 +3743,9 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   a new window. A prepend holds the fragment the reader was reading, including a
   Task brief or thinking-only row: the hook captures it before the read and
   applies the correction once the page's rows are mounted (layout phase, after
-  the disclosure hold and before follow), falling back to the content height the
+  the disclosure hold and before follow) — the scroller itself sets
+  `overflow-anchor: none`, so the browser applies no anchoring compensation of
+  its own on top of that hold — falling back to the content height the
   scroller gained when the browser skipped laying that fragment out, so rows
   growing above the reading line do not move the reader's place. If a tall brief
   itself remains stationary while older children mount after it, no second
@@ -3754,9 +3756,9 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
 - A delegate forward read belongs to the reader: its forward boundary holds
   only while the window has settled at the loaded rows' end and the reader reached it with their
   own scroll intent — a wheel or trackpad, a touch, a scrollbar drag, or a
-  native scrolling key. This pane grows rows above a released reader, the
-  browser compensates by moving the offset down, and the last compensation
-  lands near the bottom — a layout clamp that must not read as a reach, and a
+  native scrolling key. This pane grows rows above a released reader, and the
+  offset can land near the bottom as the slice travels — a layout clamp that
+  must not read as a reach, and a
   programmatic scroll write or clamp neither reads forward nor re-pins. The end
   of a loaded range is not the chain's newest row while later pages remain: a
   reader who reaches that exact bottom continues the window forward, and a

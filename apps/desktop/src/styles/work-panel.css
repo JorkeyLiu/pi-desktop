@@ -557,6 +557,12 @@ body:has(> .context-menu) .work-panel-header {
   flex: 1;
   overflow-x: hidden;
   overflow-y: auto;
+  /* Native scroll anchoring is off for this scroller: the mounted slice is
+     windowed behind measured spacers, and the browser's own compensation
+     would move the offset on top of the pane's reading hold (observed as an
+     11px shift of the held fragment when a forward page appended). The pane's
+     own hold owns the reading position across prepends and appends. */
+  overflow-anchor: none;
   scrollbar-gutter: stable;
   padding: 0 16px 32px;
 }
