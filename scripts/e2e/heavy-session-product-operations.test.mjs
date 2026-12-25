@@ -90,7 +90,6 @@ class FakeDriver {
     this.inspectorOpen = false;
     this.panelPresented = false;
     this.panelProbes = 0;
-    this.selectedMode = "task_flow";
     this.events = [];
     this.panelStatus = null;
     this.rebuildClicked = false;
@@ -184,13 +183,14 @@ class FakeDriver {
       this.panelStatus = "queued";
       this.events.push({ type: "compaction_start", strategy: "task_flow", reason: "manual", ok: true });
       if (!this.flags.rebuildNoEnd) {
-        const mark = { id: "rebuild-1", rebuildMode: "task_flow" };
+        const rebuildMode = this.flags.rebuildMode ?? "hybrid";
+        const mark = { id: "rebuild-1", rebuildMode, throughMessageId: "tail-1" };
         this.events.push({ type: "compaction_end", strategy: "task_flow", reason: "manual", ok: true, mark });
         const session = this.sessions.get(SEEDED);
         if (this.flags.rebuildRemintsIds) {
           session.messages = session.messages.map((m, i) => ({ ...m, id: `reminted-${i}` }));
         }
-        session.compaction = { id: "rebuild-1", details: { strategy: "task_flow" } };
+        session.compaction = { id: "rebuild-1", details: { strategy: "task_flow", rebuildMode, throughMessageId: "tail-1" } };
         this.rebuildDone = true;
         this.panelStatus = "done";
       }
@@ -295,8 +295,8 @@ class FakeDriver {
   async selectSession(id) {
     this.calls += 1;
     this.activeId = id;
-    // A session switch re-derives the panel (production comment,
-    // selectContextRebuildMode): presentation resets on navigation.
+    // A session switch re-derives the panel (production behavior):
+    // presentation resets on navigation.
     this.panelPresented = false;
     this.panelProbes = 0;
   }
@@ -305,8 +305,13 @@ class FakeDriver {
     this.calls += 1;
     return {
       open: this.inspectorOpen ? "true" : "false",
-      mode: this.selectedMode,
-      checked: [this.selectedMode === "task_flow", this.selectedMode === "message_flow"],
+      // Unified manual contract: no rebuild-mode chooser is rendered and
+      // no mode is selected; manual rebuild is the single hybrid action.
+      chooserPresent: false,
+      segmentCount: 0,
+      mode: null,
+      checked: [],
+      hint: null,
       rebuildDisabled: this.rebuildClicked && !this.rebuildDone,
       undoDisabled: !this.rebuildDone || this.undoDone,
       rebuilding: this.rebuildClicked && !this.rebuildDone,
@@ -314,7 +319,14 @@ class FakeDriver {
       status: this.panelStatus,
     };
   }
-  async selectContextRebuildMode(mode) { this.calls += 1; this.selectedMode = mode; return this.contextModePanel(); }
+  async assertNoContextRebuildChooser(label) {
+    this.calls += 1;
+    const panel = await this.contextModePanel();
+    assert.equal(panel.chooserPresent, false, `${label}: fake panel renders no rebuild-mode chooser`);
+    assert.equal(panel.segmentCount, 0, `${label}: fake panel renders no projection options`);
+    assert.equal(panel.mode, null, `${label}: fake panel reports no selected rebuild mode`);
+    return panel;
+  }
   async compactionEvents() { this.calls += 1; return [...this.events]; }
   async agentStatus(id) {
     this.calls += 1;
@@ -401,6 +413,7 @@ test("happy path: all four operations pass with durable invariants", async () =>
   assert.equal(messageDelete.layer, "host-ipc");
   assert.equal(messageDelete.invariants.rendererUserPath, false);
   assert.equal(rebuild.invariants.rebuildMarkId, "rebuild-1");
+  assert.equal(rebuild.invariants.rebuildMode, "hybrid", "manual panel rebuild strictly records the hybrid projection");
   assert.equal(rebuild.invariants.undoOf, "rebuild-1");
   assert.equal(rebuild.invariants.modelRequestsDuringRebuildUndo, 0);
   assert.equal(rebuild.invariants.rowIdsUnchangedByRebuild, true);
@@ -424,7 +437,7 @@ test("red: rebuild queued but never completed fails; undo not attempted; rest sk
   assert.equal(result.status, "FAIL");
   const rebuild = result.ops.find((o) => o.name === "rebuildUndo");
   assert.equal(rebuild.ok, false);
-  assert.match(rebuild.error, /timeout waiting for manual task_flow rebuild completed/);
+  assert.match(rebuild.error, /timeout waiting for manual hybrid rebuild completed/);
   assert.equal(driver.clicks.some(([x, y]) => x === COORDS.undo[0] && y === COORDS.undo[1]), false, "undo never clicked");
   for (const name of ["messageDelete", "deleteSession"]) {
     const op = result.ops.find((o) => o.name === name);
@@ -792,7 +805,8 @@ class SeedRebuildDriver {
     this.invokeCalls.push({ channelExpression, payload });
     const channel = String(channelExpression);
     if (channel.includes("sessionGet")) {
-      return { session: { id: payload?.id ?? SEEDED, compaction: this.compactionId ? { id: this.compactionId } : null, compactions: this.compactionId ? [{ id: this.compactionId }] : [] } };
+      const compaction = this.compactionId ? { id: this.compactionId, details: this.compactionDetails ?? null } : null;
+    return { session: { id: payload?.id ?? SEEDED, compaction, compactions: compaction ? [compaction] : [] } };
     }
     throw new Error(`unexpected channel in seed fake: ${channel}`);
   }
@@ -816,11 +830,15 @@ class SeedRebuildDriver {
             at: Date.now(),
           });
         } else if (!this.flags.rebuildNoEnd) {
+          const rebuildMode = this.flags.rebuildMode ?? "hybrid";
           this.events.push({
             type: "compaction_end", strategy: "task_flow", reason: "manual", ok: true,
-            mark: { id: "seed-rebuild-1", rebuildMode: "task_flow" }, error: null, at: Date.now(),
+            mark: { id: "seed-rebuild-1", rebuildMode, throughMessageId: "seed-tail", strategy: "task_flow" }, error: null, at: Date.now(),
           });
-          if (!this.flags.rebuildNotDurable) this.compactionId = "seed-rebuild-1";
+          if (!this.flags.rebuildNotDurable) {
+            this.compactionId = "seed-rebuild-1";
+            this.compactionDetails = { strategy: "task_flow", rebuildMode, throughMessageId: "seed-tail" };
+          }
         }
       }
     }
@@ -851,6 +869,10 @@ test("seed preamble: absent toolbar does not matter — slash /rebuild completes
   assert.notEqual(result.checkpoint.mark.id, "prior-1", "checkpoint identity is the new mark, never the prior one");
   assert.equal(result.compaction.id, "seed-rebuild-1", "durable active mark is the new checkpoint (bounded summary identity, no full detail retained)");
   assert.equal(result.durable, true);
+  assert.equal(result.checkpoint.mark.rebuildMode, "hybrid", "the installed seed checkpoint strictly records the hybrid projection");
+  assert.equal(result.checkpoint.mark.throughMessageId, "seed-tail", "the through boundary survives on the installed mark");
+  assert.equal(result.compaction.details.rebuildMode, "hybrid", "the durable active mark records the hybrid projection, not only the event");
+  assert.equal(result.trigger.mode, "hybrid", "the trigger records the single manual projection (the slash call itself sends no mode)");
   assert.deepEqual(driver.slashCommands, ["rebuild"], "triggered once via the public slash path");
   assert.deepEqual(driver.panelCalls, [], "the preamble never couples to the absent inspector toolbar");
   assert.deepEqual(driver.clicks, [], "no panel click is attempted");
@@ -888,6 +910,23 @@ test("seed preamble red: recorder checkpoint that is not the durable active mark
   const driver = new SeedRebuildDriver({ flags: { completeAfterPolls: 3, rebuildNotDurable: true } });
   await assert.rejects(runSeed(driver), /seed rebuild checkpoint not durable/);
   assert.deepEqual(driver.slashCommands, ["rebuild"]);
+});
+
+test("seed preamble red: a legacy task_flow-mode mark never satisfies the strict hybrid wait", async () => {
+  const driver = new SeedRebuildDriver({ flags: { completeAfterPolls: 3, rebuildMode: "task_flow" } });
+  await assert.rejects(runSeed(driver, { timeoutMs: 300 }), /timeout waiting for seed context rebuild installs/);
+  assert.deepEqual(driver.slashCommands, ["rebuild"], "the slash trigger fired; only the strict hybrid checkpoint proof refused the legacy mark");
+  assert.deepEqual(driver.panelCalls, []);
+});
+
+test("red: panel rebuild installing a legacy task_flow-mode mark fails the strict hybrid wait; undo not attempted", async () => {
+  const driver = new FakeDriver({ flags: { rebuildMode: "task_flow" } });
+  const result = await runAll(driver, { operations: ["rebuildUndo"] });
+  assert.equal(result.status, "FAIL");
+  const rebuild = result.ops.find((o) => o.name === "rebuildUndo");
+  assert.equal(rebuild.ok, false);
+  assert.match(rebuild.error, /timeout waiting for manual hybrid rebuild completed/);
+  assert.equal(driver.clicks.some(([x, y]) => x === COORDS.undo[0] && y === COORDS.undo[1]), false, "undo never clicked");
 });
 
 // ---------------------------------------------------------------------------

@@ -79,7 +79,7 @@ import { open } from "node:fs/promises";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { OPERATION_ORDER } from "./heavy-session-product-config.mjs";
-import { awaitCheckpoint } from "./taskflow-harness.mjs";
+import { awaitCheckpoint, MANUAL_HYBRID_REBUILD_MODE } from "./taskflow-harness.mjs";
 import { waitFor } from "./wait.mjs";
 import { createPagedTranscriptReader, createRowDigestFramer, digestsDuringVisit } from "./heavy-session-paged-read.mjs";
 import { createForkMetadataCollector, createStreamedForkComparator } from "./heavy-session-fork-compare.mjs";
@@ -708,8 +708,13 @@ async function finishRefusedUndo(ctx, op, workload, invariants, sub, error, idsD
 }
 
 /**
- * Trigger one manual task_flow rebuild through the real context-inspector
- * button and prove its checkpoint. This is the post-prompt operations
+ * Trigger one manual rebuild through the real context-inspector
+ * button and prove its checkpoint. Manual rebuild is the single hybrid
+ * projection (strategy stays "task_flow"; the installed mark records
+ * rebuildMode "hybrid"): there is no mode chooser to select, so the
+ * panel's chooser absence is asserted and the checkpoint wait strictly
+ * requires the hybrid mark — a legacy task_flow-mode mark never passes.
+ * This is the post-prompt operations
  * path only: the panel requires rendered usage, which exists after a
  * prompt. The seed preamble cannot use it (see runSeedContextRebuild).
  *
@@ -725,22 +730,20 @@ async function finishRefusedUndo(ctx, op, workload, invariants, sub, error, idsD
  * waiting out the deadline.
  *
  * Caller-owned steps stay with the caller: target-session ownership,
- * row-id invariance, and any post-rebuild reads. `modeSelectError`, when
- * returned, records that selecting task_flow failed and the reported
- * mode came from the panel read instead — the wait's mode check is the
- * authoritative projection proof either way.
+ * row-id invariance, and any post-rebuild reads. The returned
+ * trigger's `mode` is the single manual projection
+ * (MANUAL_HYBRID_REBUILD_MODE) and its `panel` slice records the
+ * asserted-absent chooser; the checkpoint wait's mode check is the
+ * authoritative projection proof.
  */
 async function triggerRebuildViaContextPanel(driver, { feedbackMs, timeoutMs, checkpoint, label }) {
   await driver.openContextInspector();
-  let mode = null;
-  let modeSelectError = null;
-  try {
-    const panel = await driver.selectContextRebuildMode("task_flow");
-    mode = panel?.mode ?? "task_flow";
-  } catch (error) {
-    modeSelectError = String(error?.message ?? error).slice(0, 200);
-    mode = (await driver.contextModePanel().catch(() => null))?.mode ?? null;
-  }
+  // Unified manual contract: no rebuild-mode chooser exists any more, so
+  // there is nothing to select. Prove the absence strictly (a chooser or
+  // a selected legacy mode fails here) instead of choosing task_flow;
+  // the click below sends no mode and the installed mark must record
+  // the hybrid projection.
+  const panel = await driver.assertNoContextRebuildChooser(label);
   const sinceIndex = (await driver.compactionEvents()).length;
   const rebuildRect = await waitSettledActionable(
     driver,
@@ -749,8 +752,8 @@ async function triggerRebuildViaContextPanel(driver, { feedbackMs, timeoutMs, ch
     "rebuild action settled and actionable",
   );
   const trigger = {
-    mode,
-    ...(modeSelectError ? { modeSelectError } : {}),
+    mode: MANUAL_HYBRID_REBUILD_MODE,
+    panel: { chooserPresent: panel?.chooserPresent ?? null, segmentCount: panel?.segmentCount ?? null, mode: panel?.mode ?? null },
     sinceIndex,
     settledRect: { cx: rebuildRect.cx, cy: rebuildRect.cy },
     actionAt: now(),
@@ -778,7 +781,7 @@ async function triggerRebuildViaContextPanel(driver, { feedbackMs, timeoutMs, ch
     strategy: "task_flow",
     label,
     timeoutMs,
-    mode: "task_flow",
+    mode: MANUAL_HYBRID_REBUILD_MODE,
   });
   return { trigger, checkpoint: rebuildCheckpoint };
 }
@@ -830,8 +833,11 @@ async function sessionSummaryRead(driver, sessionId) {
  * context-inspector panel above: before the first prompt the seed's
  * main rows carry no usage, so latestTurnContextInspector returns
  * undefined and the context toolbar is absent by design; the slash
- * path needs messages only. Then prove the installed checkpoint is
- * the durable active mark — from one bounded summary read, never a
+ * path needs messages only (the slash call sends no mode: manual
+ * rebuild is the single hybrid projection, strategy "task_flow" with
+ * the mark recording rebuildMode "hybrid"). Then prove the installed
+ * checkpoint is the durable active mark — hybrid on the durable
+ * record as well as the event — from one bounded summary read, never a
  * full-history transfer (the summary's compaction identity is the
  * whole proof; no message bytes are needed or retained). `requestedAt` is
  * recorded before the trigger and `ms` measures the total wait from
@@ -857,7 +863,7 @@ export async function runSeedContextRebuild({
     via: "slash-command",
     alias: "rebuild",
     commandId: "builtin.agent.rebuildContext",
-    mode: "task_flow",
+    mode: MANUAL_HYBRID_REBUILD_MODE,
     sinceIndex,
     requestedAt,
     actionAt: now(),
@@ -876,7 +882,7 @@ export async function runSeedContextRebuild({
       strategy: "task_flow",
       label: "seed context rebuild installs",
       timeoutMs,
-      mode: "task_flow",
+      mode: MANUAL_HYBRID_REBUILD_MODE,
     });
   } catch (error) {
     error.trigger = trigger;
@@ -887,6 +893,17 @@ export async function runSeedContextRebuild({
   if (!durable) {
     const error = new Error(
       `seed rebuild checkpoint not durable: event mark ${rebuildCheckpoint.mark.id} != persisted ${summary.compaction?.id ?? null}`,
+    );
+    error.trigger = trigger;
+    error.checkpoint = rebuildCheckpoint;
+    error.compactionId = summary.compaction?.id ?? null;
+    error.compactionRecords = summary.compactionRecords;
+    throw error;
+  }
+  const durableMode = summary.compaction?.details?.rebuildMode ?? summary.compaction?.rebuildMode ?? null;
+  if (durableMode !== MANUAL_HYBRID_REBUILD_MODE) {
+    const error = new Error(
+      `seed rebuild checkpoint not durable-hybrid: persisted mode ${durableMode} != ${MANUAL_HYBRID_REBUILD_MODE}`,
     );
     error.trigger = trigger;
     error.checkpoint = rebuildCheckpoint;
@@ -921,7 +938,7 @@ async function opRebuildUndo(ctx, op, workload, invariants) {
   const modelBefore = typeof ctx.modelRequestCount === "function" ? await ctx.modelRequestCount() : null;
 
   // --- rebuild (queued acceptance is NOT completion) ---
-  // Shared real-button trigger: open, select task_flow, settle, one
+  // Shared real-button trigger: open, prove no mode chooser, settle, one
   // real click, operation-specific feedback, checkpoint wait. The
   // phases and durable/row-id proofs below stay operation-owned.
   let rebuildResult;
@@ -930,12 +947,11 @@ async function opRebuildUndo(ctx, op, workload, invariants) {
       feedbackMs: ctx.plan.feedbackProbeMs,
       timeoutMs: ctx.plan.opDeadlineMs,
       checkpoint: ctx.checkpoint,
-      label: "manual task_flow rebuild completed",
+      label: "manual hybrid rebuild completed",
     });
   } catch (error) {
     if (error?.trigger) {
       sub.rebuild = error.trigger;
-      if (error.trigger.modeSelectError) sub.modeSelectError = error.trigger.modeSelectError;
       invariants.rebuildMode = error.trigger.mode;
       op.phases.actionAt = error.trigger.actionAt;
       if (error.trigger.feedbackAt) op.phases.feedbackAt = error.trigger.feedbackAt;
@@ -944,7 +960,6 @@ async function opRebuildUndo(ctx, op, workload, invariants) {
   }
   const { trigger, checkpoint: rebuildCheckpoint } = rebuildResult;
   sub.rebuild = trigger;
-  if (trigger.modeSelectError) sub.modeSelectError = trigger.modeSelectError;
   invariants.rebuildMode = trigger.mode;
   op.phases.actionAt = trigger.actionAt;
   op.phases.feedbackAt = trigger.feedbackAt;
@@ -953,6 +968,12 @@ async function opRebuildUndo(ctx, op, workload, invariants) {
   if (afterRebuildSummary.session?.compaction?.id !== rebuildMarkId) {
     throw new Error("rebuild-mark-not-durable");
   }
+  const rebuiltMode = afterRebuildSummary.session?.compaction?.details?.rebuildMode
+    ?? afterRebuildSummary.session?.compaction?.rebuildMode ?? null;
+  if (rebuiltMode !== MANUAL_HYBRID_REBUILD_MODE) {
+    throw new Error(`rebuild-mark-not-hybrid-durable: mode=${rebuiltMode}`);
+  }
+  invariants.rebuildModeDurable = rebuiltMode;
   const afterRebuild = await pagedIdDigest(ctx, ctx.sessionId, workload);
   if (afterRebuild.idsDigest !== idsDigestBeforeRebuild) {
     throw new Error("rebuild-rematerialized-row-ids");

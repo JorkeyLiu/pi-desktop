@@ -24167,6 +24167,21 @@ Contract, presets, clocks, budgets, and full baseline numbers:
   and retraction in `docs/performance/heavy-session-product-validation.md`.
   Build/host hashes frozen before and after the runs were identical; no
   production code was changed.
+  **Correction (hybrid manual-rebuild contract, 2026-12-25, diagnostic
+  HEAD `7da612a7a`):** a manual `/rebuild` on the seeded heavy session
+  installed its checkpoint in ~1.9s as strategy `task_flow` with
+  `rebuildMode: "hybrid"` (through = seed tail, durable record present),
+  but the heavy runner still waited for a `task_flow`-mode mark, so the
+  run burned the full 240s bound and failed on the timeout alone. The
+  seed preamble and the panel rebuild-undo operation now strictly
+  require the hybrid projection (`MANUAL_HYBRID_REBUILD_MODE` from the
+  taskflow harness, the unified integration contract): the panel path
+  asserts no mode chooser instead of selecting one, both checkpoint
+  waits require `rebuildMode: "hybrid"`, and the durable summary mark
+  must record hybrid as well — a legacy `task_flow`-mode mark never
+  satisfies any of them. The through boundary, durable-mark identity,
+  row-id invariance across rebuild/undo, and the 240s bound are
+  unchanged; no product code was changed for this scenario.
   **Historical-tabs fix (implemented and run, 2026-12-23):** root cause
   was the runner's tail-first walk over all 166 chains at 30s each with
   swallowed failures, on a title identity shared by a chain's three
