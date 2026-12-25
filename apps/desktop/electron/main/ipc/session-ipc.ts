@@ -36,7 +36,7 @@ import { readSessionCollaboration } from "../services/session-collaboration";
 import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
-import { historyScopeForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
+import { historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
 
 type RuntimeSession = {
   id?: string;
@@ -451,6 +451,8 @@ export function registerSessionIpc({
             announceOrder?: unknown;
             /** Reduced child payloads; only a bounded latest main read forwards it. */
             projectChildPayloads?: unknown;
+            /** Child-run-facts display projection; only a bounded latest main read forwards it. */
+            projectChildFacts?: unknown;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -466,6 +468,7 @@ export function registerSessionIpc({
           historyScope: _nativeScope,
           announceOrder: _nativeAnnounceOrder,
           projectChildPayloads: _nativeProjectChildPayloads,
+          projectChildFacts: _nativeProjectChildFacts,
           ...nativeRequest
         } = request;
         return sidecar.call("native.session.get", { id, ...nativeRequest });
@@ -518,6 +521,14 @@ export function registerSessionIpc({
           ...historyScope,
           ...projectChildPayloadsForwarding({
             projectChildPayloads: request.projectChildPayloads,
+            historyScope: historyScope.historyScope,
+            messageLimit: request.messageLimit,
+            messageBefore: request.messageBefore,
+            messageAround: request.messageAround,
+            announceOrder: request.announceOrder,
+          }, "host"),
+          ...projectChildFactsForwarding({
+            projectChildFacts: request.projectChildFacts,
             historyScope: historyScope.historyScope,
             messageLimit: request.messageLimit,
             messageBefore: request.messageBefore,

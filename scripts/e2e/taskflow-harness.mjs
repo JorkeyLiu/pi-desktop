@@ -22,6 +22,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./boot.mjs";
 import { e2eEnv } from "./visibility.mjs";
+import { seedSessionRows, verifySeededSession } from "./session-seed.mjs";
 import { Host, resolveHostBinary } from "./host.mjs";
 import { waitFor } from "./wait.mjs";
 
@@ -220,28 +221,40 @@ export async function seedSession({ hostBinary, ...paths }) {
     // `session.import` creates the row itself; a prior `session.create` would
     // make the import a no-op and the fixture transcript would never land.
     const sessionId = randomUUID();
-    const imported = await host.call("session.import", {
-      session: {
-        id: sessionId,
-        title,
-        messageCount: 0,
-        projectPath: projectDir,
-        modelId: "taskflow-fixture",
-        providerId: provider.id,
-        agentId: "agent",
-        mode: "agent",
-        thinkingLevel: "off",
-        permissionMode: "auto",
-        updatedAt: isoNow(4_000),
-        createdAt: isoNow(0),
-        scheduledRun: false,
-      },
-      messages: rows,
+    const session = {
+      id: sessionId,
+      title,
+      messageCount: 0,
+      projectPath: projectDir,
+      modelId: "taskflow-fixture",
+      providerId: provider.id,
+      agentId: "agent",
+      mode: "agent",
+      thinkingLevel: "off",
+      permissionMode: "auto",
+      updatedAt: isoNow(4_000),
+      createdAt: isoNow(0),
+      scheduledRun: false,
+    };
+    // Bounded seeding: a payload that fits the test budget keeps the exact
+    // original single `session.import` (same session object, same rows
+    // array). Only an over-budget payload splits by whole rows into a
+    // bounded import prefix + sequential appends. Verification below is
+    // bounded too: `messageLimit: 1` summary count, never a full read.
+    const seed = await seedSessionRows({
+      call: (method, params) => host.call(method, params),
+      sessionId,
+      session,
+      rows,
     });
-    assert.equal(imported.imported, true, "fixture transcript imported");
-    const detail = await host.call("session.get", { id: sessionId });
-    assert.equal(detail.session.messageCount, rows.length, "fixture rows persisted");
-    return { sessionId, providerId: provider.id };
+    const verified = await verifySeededSession({
+      call: (method, params) => host.call(method, params),
+      dataDir,
+      sessionId,
+      expectedRows: rows.length,
+    });
+    assert.equal(verified.messageCount, rows.length, "fixture rows persisted");
+    return { sessionId, providerId: provider.id, seed, verified };
   } finally {
     await host.stop();
   }
@@ -498,7 +511,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   }
   /** The runtime's own status for one session, through the real channel. */
   async function agentStatus(sessionId) {
-    return invoke("window.piDesktop.channels.invoke.agentGetStatus", sessionId);
+    return unwrapAgentStatus(await invoke("window.piDesktop.channels.invoke.agentGetStatus", sessionId));
   }
 
   /**
@@ -893,6 +906,17 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW" 
   };
 }
 
+/**
+ * Unwrap the public agentGetStatus result to the flat AgentStatus. The
+ * sidecar `agent.getStatus` returns `{status: AgentStatus}` verbatim
+ * (packages/agent-runtime/src/sidecar.ts) and the main handler forwards
+ * that object, so observers must read the inner status — the envelope
+ * itself never carries `isRunning`.
+ */
+export function unwrapAgentStatus(result) {
+  return result?.status ?? null;
+}
+
 /** Wire-level text of one provider request, flattened for marker assertions. */
 export function requestText(payload) {
   return JSON.stringify(payload.messages ?? []);
@@ -926,8 +950,34 @@ export async function awaitCheckpoint(
     event.ok === true &&
     Boolean(event.mark?.id) &&
     (mode === undefined || event.mark?.rebuildMode === mode);
+  // A terminal failure for this strategy (and mode, when the failed
+  // event carries a mark) ends the wait immediately: the operation
+  // will never install a checkpoint, so waiting out the deadline
+  // only disguises a fast, explicit refusal as slowness. The thrown
+  // error carries the event's code/message so callers that declare
+  // an expected specific refusal can match it exactly; every other
+  // caller fails fast instead of silently timing out.
+  const terminalFailure = (event) =>
+    event.type === "compaction_end" &&
+    event.ok === false &&
+    event.strategy === strategy &&
+    (mode === undefined || !event.mark?.rebuildMode || event.mark.rebuildMode === mode);
   await waitFor(
-    async () => (await driver.compactionEvents()).slice(sinceIndex).some(matches),
+    async () => {
+      const slice = (await driver.compactionEvents()).slice(sinceIndex);
+      const failed = slice.find(terminalFailure);
+      if (failed && !slice.some(matches)) {
+        const code = failed.error?.code ?? "unknown";
+        const message = failed.error?.message ?? "compaction failed without an error message";
+        const error = new Error(`${label}: compaction_end ok:false strategy=${strategy} code=${code} message=${message}`);
+        error.code = "CHECKPOINT_FAILED";
+        error.failureCode = code;
+        error.failureMessage = message;
+        error.failureEvent = failed;
+        throw error;
+      }
+      return slice.some(matches);
+    },
     timeoutMs,
     label,
   );

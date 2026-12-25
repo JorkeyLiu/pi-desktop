@@ -50,6 +50,19 @@ export type SessionHistoryReadOptions = {
    * it and keeps the full projection. See `projectChildPayloadsForRead`.
    */
   projectChildPayloads?: true;
+  /**
+   * Ask the local host to omit the cold delegate child rows that a bounded
+   * latest main page would otherwise carry inside its span, attaching the
+   * per-call facts those rows contribute (`ChildRunFacts`) to each retained
+   * structural `Task` row instead. Only the literal `true` on a bounded
+   * latest main read (no `messageBefore`/`messageAround`/`announceOrder`) is
+   * eligible; every other transport or shape drops it and keeps the legacy
+   * answer. The host signals an applied projection with
+   * `SessionDetail.mainDisplayProjection`; absence after an opted-in read
+   * means an older host answered with the legacy full span. See
+   * `projectChildFactsForRead`.
+   */
+  projectChildFacts?: true;
 };
 
 /**
@@ -196,6 +209,14 @@ export type SessionDetail = SessionSummary & {
    * announcement ranks instead of physical offsets. Its absence is the
    * legacy physical contract.
    */
+  /**
+   * Present (`"childRunFacts"`) only when this bounded latest main answer
+   * applied the `projectChildFacts` display projection: eligible cold child
+   * rows were omitted and their per-call facts ride on the retained `Task`
+   * rows as `childRunFacts`. Absent means the legacy full-span answer (an
+   * older host, an ineligible read, or no opt-in) and no bound is claimed.
+   */
+  mainDisplayProjection?: "childRunFacts";
   order?: "announce";
   /** Zero-based offset of the first message returned by a bounded history read. */
   messageStart?: number;
@@ -333,6 +354,32 @@ export type ContextCompactionStrategy =
  * values read as `task_flow`.
  */
 export type ContextRebuildMode = "task_flow" | "message_flow";
+
+/**
+ * The active checkpoint's identity, reduced to what manual rebuild/undo
+ * preflight and deadline reconciliation need: `id`, plus the `strategy` and
+ * `rebuildMode` lifted verbatim from its `details` when recorded there.
+ * Absent fields keep the existing normalization — no recorded strategy is
+ * not a rebuild family, and no recorded (or unknown) mode reads as the
+ * default projection. No summary text, retained tail, or source boundary
+ * crosses with this shape.
+ */
+export type SessionContextCheckpoint = {
+  id: string;
+  strategy?: string;
+  rebuildMode?: string;
+};
+
+/**
+ * The `session.getContextState` answer: the same decorated `SessionSummary`
+ * header `session.getSummary` serves, plus the projected active checkpoint
+ * (`session.get`'s `compaction`) or `null` when none is in force. Internal
+ * only; the transcript body never crosses with it.
+ */
+export type SessionContextState = {
+  session: SessionSummary | null;
+  checkpoint: SessionContextCheckpoint | null;
+};
 
 /**
  * Countable facts about a task-flow rebuild. Counts and a version only: the

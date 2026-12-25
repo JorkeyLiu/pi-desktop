@@ -13,6 +13,7 @@ import {
   planTopReach,
   reduceTranscriptWindow,
 } from "../src/lib/transcript-window.ts";
+import { snapshotSequenceOf } from "../src/lib/snapshot-collections.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
@@ -196,6 +197,34 @@ test("a windowed slice reports only the rows it mounts", () => {
   assert.ok(ids.length > 0);
   assert.ok(!ids.includes("u0"), "withheld rows must not be reported");
   assert.ok(ids.includes("a9"), "the newest row is always mounted");
+});
+
+test("an explicit range window materializes only its mounted rows", () => {
+  // Mirrors the bounded minimap path: historyEntries is the trailing range
+  // view, materialized once where rows mount, and only those rows (plus the
+  // tail entry the caller appends) may reach the minimap.
+  const messages = [];
+  for (let index = 0; index < 10; index += 1) {
+    messages.push(user(`u${index}`, `ask ${index}`));
+    messages.push(assistant(`a${index}`, `answer ${index}`));
+  }
+  const { entries } = buildTranscriptEntries(messages);
+  const allHistory = snapshotSequenceOf(entries);
+  const tailEntry = allHistory.at(-1);
+  const history = snapshotSequenceOf(entries.slice(0, -1));
+  const mounted = history.range(history.length - 4);
+
+  const boundedIds = transcriptEntryMessages([...mounted.toArray(), tailEntry]).map(
+    (message) => message.id,
+  );
+  const unboundedIds = transcriptEntryMessages(allHistory.toArray()).map(
+    (message) => message.id,
+  );
+
+  assert.ok(!boundedIds.includes("u0"), "withheld history must not reach the minimap");
+  assert.ok(boundedIds.includes("a9"), "the tail entry is included when bounded");
+  assert.ok(boundedIds.length > 0 && boundedIds.length < unboundedIds.length);
+  assert.deepEqual(boundedIds, unboundedIds.slice(-boundedIds.length));
 });
 
 /* ---------- renderer wiring ---------- */
@@ -389,9 +418,16 @@ test("the minimap keeps message dashes reachable and represents withheld history
   assert.match(transcript, /messages=\{minimapMessages\}/);
   assert.match(transcript, /hasEarlier=\{hasEarlierHistory\}/);
   assert.match(transcript, /onRevealEarlier=\{revealEarlierHistory\}/);
+  // Bounded: the minimap consumes only the mounted trailing range window
+  // (plus the tail entry), materialized explicitly — never cold visible
+  // history. Unbounded: the full visible sequence.
   assert.match(
     transcript,
-    /transcriptWindow\.bounded\s*\?\s*transcriptEntryMessages\(/,
+    /allHistoryEntries\.range\(allHistoryEntries\.length - transcriptWindow\.mounted\)/,
+  );
+  assert.match(
+    transcript,
+    /const minimapMessages[\s\S]*?transcriptWindow\.bounded[\s\S]*?transcriptEntryMessages\(\s*tailEntry\s*\? \[\.\.\.historyEntries\.toArray\(\), tailEntry\]\s*:\s*historyEntries\.toArray\(\),?\s*\)\s*:\s*visible\.toArray\(\),/,
   );
   assert.match(
     transcript,

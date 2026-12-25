@@ -1,11 +1,14 @@
 /**
- * The dock's incremental chain index against a full rebuild at every step of
- * one session's live transcript: streamed text, delegation rows, a replaced
+ * The canonical subagent index against a full rebuild at every step of one
+ * session's live transcript: streamed text, delegation rows, a replaced
  * middle row, a full history load and a session switch.
  *
- * Index identity is the observable "no rebuild happened" signal: the full
- * index is cached by array identity, so a reused object across two arrays can
- * only come from the incremental cursor.
+ * Every step goes through the real source registration entries, so the
+ * canonical `subagentTranscriptIndex` sees the same registered arrays the
+ * store hands it. Index identity is the observable "no rebuild happened"
+ * signal: reuse across two arrays can only come from the canonical snapshot
+ * store judging the registered diff inert. All public answers must equal an
+ * independent full rebuild (the canonical API over an unregistered copy).
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -84,8 +87,6 @@ function indexFacts(index, messages) {
     };
   }
   const entries = (map) => [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
-  // The dock's row tables must agree with a full rebuild too; an inert tail
-  // update reuses the whole index object, so its tables stay the same rows.
   const byDelegation = (map) =>
     [...map.entries()]
       .map(([id, rows]) => [id, rows.map((row) => row.id)])
@@ -102,7 +103,7 @@ function indexFacts(index, messages) {
   };
 }
 
-test("the incremental dock index matches a full rebuild across a live session", async () => {
+test("the canonical dock index matches a full rebuild across a live session", async () => {
   const server = await createServer({
     root,
     configFile: false,
@@ -112,8 +113,7 @@ test("the incremental dock index matches a full rebuild across a live session", 
     optimizeDeps: { noDiscovery: true, include: [] },
   });
   try {
-    const { createSubagentIndexCache, incrementalSubagentTranscriptIndex } =
-      await server.ssrLoadModule("/src/lib/subagent-index-incremental.ts");
+    const updates = await server.ssrLoadModule("/src/lib/session-transcript-updates.ts");
     const { subagentTranscriptIndex } = await server.ssrLoadModule(
       "/src/lib/subagent-index.ts",
     );
@@ -124,17 +124,46 @@ test("the incremental dock index matches a full rebuild across a live session", 
       "/src/lib/transcript-projection.ts",
     );
 
-    const cache = createSubagentIndexCache();
-    const otherCache = createSubagentIndexCache();
-    let heldIndex;
+    // Register each raw step through the real source entries, exactly as
+    // the store-driven paths do: replacements by position, appends when the
+    // prefix is untouched, a rewrite for anything else (removal, a wholly
+    // different row set).
+    let previous = undefined;
+    const registerStep = (messages) => {
+      if (!previous) {
+        updates.getSessionMessageSnapshot(messages);
+        previous = messages;
+        return messages;
+      }
+      let registered;
+      if (messages.length === previous.length) {
+        const indices = messages
+          .map((row, i) => (row !== previous[i] ? i : -1))
+          .filter((i) => i >= 0);
+        registered = indices.length
+          ? updates.registerSessionMessageReplacements(previous, messages, indices)
+          : previous;
+      } else if (
+        messages.length === previous.length + 1 &&
+        previous.every((row, i) => row === messages[i])
+      ) {
+        registered = updates.registerSessionMessageAppend(previous, messages);
+      } else {
+        registered = updates.registerSessionMessageRewrite(previous, messages);
+      }
+      previous = registered;
+      return registered;
+    };
 
-    const commit = (messages, { reuse } = {}) => {
-      const index = incrementalSubagentTranscriptIndex(messages, cache);
-      const full = subagentTranscriptIndex(messages);
+    let heldIndex;
+    const commit = (rawMessages, { reuse } = {}) => {
+      const messages = registerStep(rawMessages);
+      const index = subagentTranscriptIndex(messages);
+      const full = subagentTranscriptIndex(messages.slice());
       assert.deepEqual(
         indexFacts(index, messages),
         indexFacts(full, messages),
-        "incremental index must answer exactly as the full analysis",
+        "canonical index must answer exactly as a full rebuild",
       );
       const projection = getTranscriptProjection(messages);
       const args = {
@@ -149,18 +178,10 @@ test("the incremental dock index matches a full rebuild across a live session", 
         "dock rows and order must be independent of who built the index",
       );
       if (reuse === true) {
-        assert.equal(index, heldIndex, "a text-only delta must reuse the index");
+        assert.equal(index, heldIndex, "an inert change must reuse the canonical index");
       } else if (reuse === false) {
         assert.notEqual(index, heldIndex, "a delegation change must rebuild");
       }
-      // A second consumer with its own cursor never changes this answer.
-      assert.deepEqual(
-        indexFacts(
-          incrementalSubagentTranscriptIndex(messages, otherCache),
-          messages,
-        ),
-        indexFacts(full, messages),
-      );
       heldIndex = index;
       return index;
     };
@@ -213,16 +234,19 @@ test("the incremental dock index matches a full rebuild across a live session", 
     })];
     commit(messages, { reuse: false });
 
-    // A replaced middle row takes the full path even when its text is all that
-    // changed; the answer still matches a full rebuild.
+    // A replaced middle row whose text alone changed is provably inert
+    // under the registered diff — the canonical index reuses, and still
+    // answers exactly as a full rebuild.
     const replaced = messages.map((row, index) =>
       index === 1 ? { ...row, content: "Delegating (revised)." } : row);
-    commit(replaced, { reuse: false });
+    commit(replaced, { reuse: true });
 
-    // An unrelated row disappearing also rebuilds rather than guessing a prefix.
+    // An unrelated row disappearing is an unproven rewrite: full rebuild.
     commit(replaced.filter((_, index) => index !== 2), { reuse: false });
 
-    // A session switch and a full history load use entirely different rows.
+    // A session switch hands over entirely different rows; a shallow-copy
+    // reload of them carries identical facts row-for-row, so the canonical
+    // source diff proves it inert and reuses — answers stay exact either way.
     const switched = [
       user("ub1", "new session"),
       assistant("ab1", "New work."),
@@ -230,7 +254,7 @@ test("the incremental dock index matches a full rebuild across a live session", 
     ];
     commit(switched, { reuse: false });
     const reloaded = switched.map((row) => ({ ...row }));
-    commit(reloaded, { reuse: false });
+    commit(reloaded, { reuse: true });
   } finally {
     await server.close();
   }

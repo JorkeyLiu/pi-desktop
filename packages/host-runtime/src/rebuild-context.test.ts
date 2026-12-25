@@ -21,8 +21,24 @@ class HostDouble implements RuntimeHostLink {
   async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (method === "settings.get") return {} as T;
     if (method === "session.get") {
+      throw new Error("session.get forbidden: transcript body must not be fetched for rebuild/undo");
+    }
+    if (method === "session.getContextState") {
       this.reads += 1;
-      return { session: { ...this.session, id: params.id } } as T;
+      const { compaction, ...session } = this.session;
+      const details = (compaction as { details?: Record<string, unknown> } | undefined)?.details ?? {};
+      const raw = compaction as { id?: unknown } | undefined;
+      return {
+        session: { ...session, id: params.id },
+        checkpoint:
+          raw && typeof raw.id === "string"
+            ? {
+                id: raw.id,
+                ...(typeof details.strategy === "string" ? { strategy: details.strategy } : {}),
+                ...(typeof details.rebuildMode === "string" ? { rebuildMode: details.rebuildMode } : {}),
+              }
+            : null,
+      } as T;
     }
     throw new Error(`unexpected host call ${method}`);
   }
@@ -123,6 +139,28 @@ describe("task-flow checkpoint identity", () => {
     // A mode no writer declared is not promoted into one this build honors.
     expect(taskFlowCheckpointId({ compaction: checkpoint("c-5", "task_flow", "unknown") }, "task_flow")).toBe("c-5");
     expect(taskFlowCheckpointId({ compaction: checkpoint("c-5", "task_flow", "unknown") }, "message_flow")).toBeNull();
+  });
+
+  it("reads the narrow getContextState checkpoint with the same defaults", () => {
+    const narrow = (id: string, strategy?: string, rebuildMode?: string) => ({
+      checkpoint: {
+        id,
+        ...(strategy ? { strategy } : {}),
+        ...(rebuildMode ? { rebuildMode } : {}),
+      },
+    });
+    expect(taskFlowCheckpointId(narrow("c-1"))).toBeNull();
+    expect(taskFlowCheckpointId(narrow("c-2", "fresh_window"))).toBeNull();
+    expect(taskFlowCheckpointId(narrow("c-3", "task_flow"))).toBe("c-3");
+    expect(taskFlowCheckpointId(narrow("c-3", "task_flow"), "message_flow")).toBeNull();
+    expect(taskFlowCheckpointId(narrow("c-4", "task_flow", "message_flow"), "message_flow")).toBe("c-4");
+    expect(taskFlowCheckpointId(narrow("c-4", "task_flow", "message_flow"), "task_flow")).toBeNull();
+    expect(taskFlowCheckpointId(narrow("c-5", "task_flow", "unknown"))).toBe("c-5");
+    expect(taskFlowCheckpointId({ id: "c-3", strategy: "task_flow" })).toBe("c-3");
+    expect(taskFlowCheckpointId({ id: "s1" })).toBeNull();
+    expect(taskFlowCheckpointId({ session: { id: "s1" }, checkpoint: null })).toBeNull();
+    expect(contextRestoreCheckpointId(narrow("c-3", "task_flow"))).toBeNull();
+    expect(contextRestoreCheckpointId(narrow("c-6", "context_restore"))).toBe("c-6");
   });
 });
 

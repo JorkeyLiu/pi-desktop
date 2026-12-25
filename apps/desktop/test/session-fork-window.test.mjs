@@ -103,8 +103,9 @@ function harness(t, { activeId, panes, fork, canonical } = {}) {
     invalidateSessionList: () => {
       invalidations += 1;
     },
-    // A capped branch must read the canonical transcript before an edit or
-    // retry acts on it; any other fork must not hydrate the source at all.
+    // A capped branch must read the canonical transcript before a submit or
+    // retry acts on it (opening an editor takes the bounded target read
+    // instead); any other fork must not hydrate the source at all.
     loadFullSessionMessages: () =>
       canonical ? Promise.resolve(canonical) : assert.fail("a fork must not hydrate the source"),
   };
@@ -346,15 +347,27 @@ test("a short capped branch is canonical before an edit or retry can act on it",
   assert.equal(editHarness.get().messages[0].content, capped);
   assert.ok(editHarness.invalidations() > 0, "the fork invalidated in-flight list reads");
 
-  // The real edit entry replaces the display copy with the stored original
-  // before the editor can show the text.
+  // The real edit entry seeds the editor from the stored original through
+  // the bounded single-target read — not the harness's full canonical read,
+  // which stays reserved for submit/retry below — and publishes nothing into
+  // the live view: merely opening (and cancelling) the editor leaves the
+  // display copy and its marker untouched.
+  const boundedReads = [];
+  t.mock.method(api, "getSession", async (id, options) => {
+    boundedReads.push({ id, options });
+    return { session: { id, messages: [canonical[0]] } };
+  });
   const prepared = await editHarness.transcript.prepareUserMessageEdit("c1");
+  assert.deepEqual(boundedReads, [
+    { id: "child-of-A", options: { messageAround: "c1", messageLimit: 1 } },
+  ]);
   assert.equal(prepared?.content, original, "the editor opens on the stored original");
   assert.deepEqual(
     editHarness.get().sessionHistory["child-of-A"],
-    { messageStart: 0, hasMoreBefore: false },
-    "the canonical read clears the display-only marker",
+    { messageStart: 0, hasMoreBefore: false, contentLimited: true },
+    "opening the editor does not clear the display-only marker",
   );
+  assert.equal(editHarness.get().messages[0].content, capped, "the live view keeps the display copy");
 
   // The real retry path re-sends that same original, never the capped copy.
   const sent = [];

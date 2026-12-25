@@ -2,13 +2,13 @@ import {
   completeOneShot,
   type RuntimeProviderConfig,
 } from "@pi-desktop/agent-runtime";
-import type { SessionThinkingLevel, ThinkingLevel } from "@pi-desktop/shared";
+import type { SessionSummary, SessionThinkingLevel, ThinkingLevel } from "@pi-desktop/shared";
 import type { Context } from "@earendil-works/pi-ai";
 import type { createSessionLaunchRuntime } from "../runtime/session-launch";
 import { OAUTH_AUTH_KIND, type VendorOAuth } from "../oauth";
 type Launch = Awaited<ReturnType<ReturnType<typeof createSessionLaunchRuntime>["resolveAgentRuntimeLaunch"]>>;
 
-type CompletionSession = Record<string, unknown> | null | undefined;
+type CompletionSession = Partial<SessionSummary> | null | undefined;
 
 export type OneShotCompletionInput = {
   sessionId: string;
@@ -48,7 +48,7 @@ export function createOneShotCompletionService(dependencies: {
     }
     const settings = await host.call<unknown>("settings.get");
     const session = input.sessionId
-      ? (await host.call<{ session?: CompletionSession }>("session.get", { id: input.sessionId })).session
+      ? (await host.call<{ session?: SessionSummary | null }>("session.getSummary", { id: input.sessionId })).session
       : {};
     const launch = await dependencies.resolveAgentRuntimeLaunch(
       input.sessionId,

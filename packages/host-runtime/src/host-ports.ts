@@ -9,7 +9,7 @@ import type {
   SessionSummary,
 } from "@pi-desktop/agent-host";
 import { RacpError } from "@pi-desktop/agent-host";
-import { normalizeAgentId, type RacpItemSummary, type RacpPermissionMode, type UiMessage, type VoiceOrigin } from "@pi-desktop/shared";
+import { normalizeAgentId, type RacpItemSummary, type RacpPermissionMode, type SessionContextState, type UiMessage, type VoiceOrigin } from "@pi-desktop/shared";
 
 /** Rust host-core over stdio JSON-RPC, as the ports below need it. */
 export type HostRpc = {
@@ -94,6 +94,21 @@ export function toRacpItem(message: UiMessage): RacpItemSummary {
   };
 }
 
+
+/**
+ * The header + active-checkpoint read rebuild/undo preflight and deadline
+ * reconciliation need, over `session.getContextState`: the decorated
+ * session header for launch resolution and the narrow checkpoint identity,
+ * with no transcript body crossing. A missing session answers
+ * `{ session: null, checkpoint: null }`, exactly like the host RPC.
+ */
+export async function fetchSessionContextState(
+  host: HostRpc,
+  sessionId: string,
+): Promise<SessionContextState> {
+  const result = await host.call<Partial<SessionContextState>>("session.getContextState", { id: sessionId });
+  return { session: result?.session ?? null, checkpoint: result?.checkpoint ?? null };
+}
 /** Session metadata and transcript pages straight from host `session.get`. */
 export function createHostSessionPort(getHost: () => HostRpc | null): SessionPort {
   async function fetchSession(sessionId: string): Promise<HostSessionRecord | null> {

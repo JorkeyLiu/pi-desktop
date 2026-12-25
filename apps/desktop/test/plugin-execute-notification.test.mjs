@@ -102,7 +102,7 @@ function fixture({ activeTurn, sessionGate, tools, mcp } = {}) {
     onExit() {},
     async call(method, params) {
       calls.push({ method, params });
-      if (method === "session.get") {
+      if (method === "session.getSummary") {
         return sessionGate ? sessionGate(params) : { session: { mode: "agent" } };
       }
       return {};
@@ -331,7 +331,17 @@ test("an abort during the session read prevents the dispatch", async () => {
 
   f.notify("plugins.execute", payload);
   await waitFor(() =>
+    f.calls.some((call) => call.method === "session.getSummary"),
+  );
+  assert.equal(
+    f.calls.some((call) => call.method === "session.getSummary"),
+    true,
+    "the model-override read is the metadata-only summary read",
+  );
+  assert.equal(
     f.calls.some((call) => call.method === "session.get"),
+    false,
+    "the transcript body read must not be used for the override read",
   );
   f.aborted(payload.toolCallId);
   assert.equal(f.invocations.length, 0, "nothing may start while the read is in flight");

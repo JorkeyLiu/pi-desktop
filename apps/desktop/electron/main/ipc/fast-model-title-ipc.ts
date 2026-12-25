@@ -1,4 +1,4 @@
-import { IPC, type AppSettings } from "@pi-desktop/shared";
+import { IPC, type AppSettings, type SessionSummary } from "@pi-desktop/shared";
 import type { HostProcess } from "../host-process";
 import type { Logger } from "../logger";
 import { createAutomaticSessionTitleService, MAX_TITLE_PROMPT_CHARS } from "../services/automatic-session-title";
@@ -37,7 +37,7 @@ export function registerFastModelTitleIpc(input: {
     // reach local credentials; their own host may use the existing fallback path.
     const host = input.getHost();
     if (!host) return { updated: false };
-    const result = await host.call<{ session?: { source?: string } }>("session.get", { id: sessionId });
+    const result = await host.call<{ session?: SessionSummary }>("session.getSummary", { id: sessionId });
     if (!result.session || result.session.source === "remote" || result.session.source === "pi-native") return { updated: false };
     await generate({ sessionId, prompt, expectedTitle: fallbackTitle, source: result.session.source });
     return { updated: true };

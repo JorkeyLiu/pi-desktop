@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { UiMessage } from "@pi-desktop/shared";
 import {
@@ -18,7 +18,7 @@ import {
   type SubagentOutcome,
   type SubagentTiming,
 } from "../../../lib/subagent-topology";
-import { parseSubagentMetrics } from "../../../lib/subagent-metrics";
+import { parseSubagentMetrics, type SubagentMetrics } from "../../../lib/subagent-metrics";
 import {
   joinSubagentInfo,
   subagentMetricsParts,
@@ -44,6 +44,19 @@ import { SubagentStopButton } from "./SubagentStopButton";
  * prints the delegate's resolved model or reasoning level; its transcript
  * states those once. Until the call's arguments are final the card holds that
  * shape as a skeleton instead of printing a name it does not have yet.
+ *
+ * Two responsibilities meet here. `SubagentTaskCard` owns every subscription —
+ * the conversation's chain-metrics, chain-key and title maps, the session
+ * capability and the work-panel store — and derives the small model the
+ * presentation needs from them. `SubagentTaskCardView` is the pure
+ * presentation of that model, memoized on it: a sibling chain's metrics
+ * update publishes a new map but keeps this chain's value reference, so this
+ * card's model is unchanged and its heavy view does not re-present figures it
+ * already stated. Anything that really moves this card — its own message,
+ * its chain's figures, its outcome, the open panel, the running clock's
+ * displayed duration — reaches the model as a changed value and re-renders
+ * the view. Localized copy is resolved inside the view, so a language switch
+ * re-presents it even though the model is untouched.
  */
 export function SubagentTaskCard({
   message,
@@ -58,7 +71,7 @@ export function SubagentTaskCard({
   delegationTimings?: ReadonlyMap<string, SubagentTiming>;
   onUserInteraction?: () => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const openSubagentTab = useAppStore((state) => state.openSubagentTab);
   const activeWorkPanelTabId = useAppStore((state) => state.activeWorkPanelTabId);
@@ -72,7 +85,8 @@ export function SubagentTaskCard({
   );
   const chainKeys = useSubagentChainKeys();
   const conversationTitles = useSubagentTaskTitles();
-  const payload = toolResultPayload(message);
+  const chainMetrics = useSubagentChainMetrics();
+  const payload = useMemo(() => toolResultPayload(message), [message]);
   const rawDelegationId =
     payload && typeof payload === "object" && !Array.isArray(payload)
       ? (payload as { delegationId?: unknown }).delegationId
@@ -117,9 +131,6 @@ export function SubagentTaskCard({
   // and it offers no stop handle before there is one to stop.
   const creating = outcome === "running" && delegationIsCreating(message);
   const running = outcome === "running" && !creating;
-  const statusLabel = creating
-    ? t("chat.subagentCreating")
-    : t(`chat.subagentStatus.${outcome}`);
   const timing = delegationId
     ? delegationTimings?.get(delegationId)
     : undefined;
@@ -157,22 +168,16 @@ export function SubagentTaskCard({
   // transcript supplies: a `Task(resume …)` continuation is one child session,
   // so this card states the same turns, tool calls, spend and latest occupancy
   // its child tab header states instead of its own segment's share. A surface
-  // without the provider falls back to this call's own snapshot.
-  const chainMetrics = useSubagentChainMetrics();
-  const metrics =
-    (message.toolCallId ? chainMetrics?.get(message.toolCallId) : undefined) ??
-    parseSubagentMetrics(payload);
-  const language = i18n.language;
-  // All four figures are always stated — a reported zero as a zero, an
-  // unreported figure as the labelled dash — so the card holds the same line
-  // the dock row for the same child holds, and neither surface changes height
-  // as a child's report arrives.
-  const metricsParts = subagentMetricsParts(metrics, t, language);
-  const metricsLine = joinSubagentInfo(metricsParts);
-  const stateParts = subagentStateParts({
-    status: statusLabel,
-    duration,
-  });
+  // without the provider falls back to this call's own snapshot, parsed once
+  // per payload so an unchanged call keeps one fallback object.
+  const providerMetrics = message.toolCallId
+    ? chainMetrics?.get(message.toolCallId)
+    : undefined;
+  const fallbackMetrics = useMemo(
+    () => parseSubagentMetrics(payload),
+    [payload],
+  );
+  const metrics = providerMetrics ?? fallbackMetrics;
   // The panel is the child's, not the call's: a resume continuation carries a
   // new delegation id while the strip keeps the tab its chain already had, so
   // the card reports the panel open by chain identity rather than by the id it
@@ -189,12 +194,96 @@ export function SubagentTaskCard({
   // legacy run left child rows behind (reduced rows count via shape facts).
   const canOpen =
     localToolsAllowed &&
-    (Boolean(delegationId) || (delegate?.items.length ?? 0) > 0 || delegate?.hasChildRows === true);
+    (Boolean(delegationId) ||
+      (delegate?.items.length ?? 0) > 0 ||
+      delegate?.hasChildRows === true ||
+      message.childRunFacts?.hasRunFacts === true);
   const openPanel = useCallback(() => {
     if (!canOpen) return;
     onUserInteraction?.();
     openSubagentTab(panelSelectionId, title);
   }, [canOpen, onUserInteraction, openSubagentTab, panelSelectionId, title]);
+
+  return (
+    <SubagentTaskCardView
+      messageId={message.id}
+      outcome={outcome}
+      creating={creating}
+      running={running}
+      preparing={preparing}
+      pulsing={pulsing}
+      skeleton={skeleton}
+      panelOpen={panelOpen}
+      canOpen={canOpen}
+      onOpen={openPanel}
+      title={title}
+      role={role}
+      agentName={agentName}
+      delegationId={delegationId}
+      metrics={metrics}
+      duration={duration}
+    />
+  );
+}
+
+/**
+ * The card's pure presentation: every value it prints arrives as a prop, and
+ * the localized copy is resolved here so a language switch re-presents the
+ * card even when the model above it did not move. Memoized on the model —
+ * the props are primitives, one stable metrics reference and one stable open
+ * callback — so a sibling chain's update never re-executes this view, while
+ * any real change to this chain (figures, outcome, panel, duration) does.
+ */
+const SubagentTaskCardView = memo(function SubagentTaskCardView({
+  messageId,
+  outcome,
+  creating,
+  running,
+  preparing,
+  pulsing,
+  skeleton,
+  panelOpen,
+  canOpen,
+  onOpen,
+  title,
+  role,
+  agentName,
+  delegationId,
+  metrics,
+  duration,
+}: {
+  messageId: string;
+  outcome: SubagentOutcome;
+  creating: boolean;
+  running: boolean;
+  preparing: boolean;
+  pulsing: boolean;
+  skeleton: boolean;
+  panelOpen: boolean;
+  canOpen: boolean;
+  onOpen: () => void;
+  title: string;
+  role: string;
+  agentName: string;
+  delegationId: string | undefined;
+  metrics: SubagentMetrics | null;
+  duration: string;
+}) {
+  const { t, i18n } = useTranslation();
+  const statusLabel = creating
+    ? t("chat.subagentCreating")
+    : t(`chat.subagentStatus.${outcome}`);
+  const language = i18n.language;
+  // All four figures are always stated — a reported zero as a zero, an
+  // unreported figure as the labelled dash — so the card holds the same line
+  // the dock row for the same child holds, and neither surface changes height
+  // as a child's report arrives.
+  const metricsParts = subagentMetricsParts(metrics, t, language);
+  const metricsLine = joinSubagentInfo(metricsParts);
+  const stateParts = subagentStateParts({
+    status: statusLabel,
+    duration,
+  });
   // Before execution the card names the work only: no child state, no clock,
   // and no metric placeholders, so hovering adds no status copy either. A card
   // that has no name yet states the wait instead, never the fallback or a
@@ -208,7 +297,7 @@ export function SubagentTaskCard({
       className={`tool-row subagent-task${panelOpen ? " is-panel-open" : ""}${
         outcome === "running" ? " is-running" : ""
       }${creating ? " is-creating" : ""}${pulsing ? " is-preparing" : ""}`}
-      data-message-id={message.id}
+      data-message-id={messageId}
       data-outcome={outcome}
     >
       <button
@@ -218,7 +307,7 @@ export function SubagentTaskCard({
         aria-busy={skeleton ? true : undefined}
         aria-label={skeleton ? t("chat.subagentPreparing") : undefined}
         disabled={!canOpen}
-        onClick={openPanel}
+        onClick={onOpen}
       >
         {skeleton ? (
           <span className="subagent-task-skeleton-avatar" aria-hidden="true" />
@@ -341,4 +430,4 @@ export function SubagentTaskCard({
       ) : null}
     </div>
   );
-}
+});

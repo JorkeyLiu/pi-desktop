@@ -5,6 +5,7 @@ import {
   delegationHistoryScope,
   MAIN_HISTORY_SCOPE,
   normalizeSessionHistoryScope,
+  projectChildFactsForRead,
   projectChildPayloadsForRead,
   sameHistoryScope,
 } from "./session-history.js";
@@ -133,4 +134,71 @@ test("child-payload projection is ineligible on every other read shape", () => {
     projectChildPayloadsForRead({ ...eligible, messageBefore: undefined, messageAround: "", announceOrder: false }),
     true,
   );
+});
+
+test("child-run-facts projection shares the bounded latest main eligibility", () => {
+  const eligible = {
+    projectChildFacts: true,
+    historyScope: MAIN_HISTORY_SCOPE,
+    messageLimit: 100,
+  };
+  assert.equal(projectChildFactsForRead(eligible), true);
+  assert.equal(projectChildFactsForRead({ ...eligible, historyScope: { kind: "main" } }), true);
+  const ineligible: Record<string, unknown>[] = [
+    { ...eligible, projectChildFacts: undefined },
+    { ...eligible, projectChildFacts: false },
+    { ...eligible, projectChildFacts: "true" },
+    { ...eligible, historyScope: undefined },
+    { ...eligible, historyScope: delegationHistoryScope("d1") },
+    { ...eligible, messageLimit: undefined },
+    { ...eligible, messageLimit: 0 },
+    { ...eligible, messageLimit: 1.5 },
+    { ...eligible, messageBefore: 40 },
+    { ...eligible, messageAround: "msg-1" },
+    { ...eligible, announceOrder: true },
+  ];
+  for (const options of ineligible) {
+    assert.equal(projectChildFactsForRead(options), undefined, JSON.stringify(options));
+  }
+  assert.equal(
+    projectChildFactsForRead({ ...eligible, messageBefore: undefined, messageAround: "", announceOrder: false }),
+    true,
+  );
+});
+
+test("a child-run-facts detail carries the applied projection discriminant", () => {
+  const detail: SessionDetail = {
+    id: "s1",
+    title: "Facts",
+    agentId: "agent",
+    mode: "agent",
+    thinkingLevel: "off",
+    permissionMode: "inherit",
+    messageCount: 3,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    messages: [
+      message("task-1", {
+        role: "tool",
+        toolName: "Task",
+        toolCallId: "call-1",
+        childRunFacts: {
+          firstAgentName: "worker",
+          hasRunFacts: true,
+          hasAnswer: true,
+          latestUsage: {
+            inputTokens: 11,
+            outputTokens: 7,
+            totalTokens: 18,
+            operationId: "op-1",
+          },
+        },
+      }),
+    ],
+    mainDisplayProjection: "childRunFacts",
+  };
+  assert.equal(detail.mainDisplayProjection, "childRunFacts");
+  assert.equal(detail.messages[0]?.childRunFacts?.latestUsage?.operationId, "op-1");
+  const legacy: SessionDetail = { ...detail, mainDisplayProjection: undefined };
+  assert.equal(legacy.mainDisplayProjection, undefined);
 });

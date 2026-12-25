@@ -583,16 +583,19 @@ fn rpc_err(code: i64, message: impl Into<String>, error_code: &str) -> JsonRpcEr
 /// A row carrying `childPayloadSummary` is a redacted display projection
 /// of a bounded MAIN `session.get` page, not transcript truth: saving it
 /// back would overwrite the real child payloads with their withheld
-/// shape. Every RPC writer that accepts a `UiMessage` (or an array of
-/// them) rejects marked rows before anything is persisted.
+/// shape. A row carrying `childRunFacts` is the stronger omission
+/// projection (its cold children are not in the page at all), so it is
+/// fenced the same way — including when the marker was forged onto an
+/// ordinary row. Every RPC writer that accepts a `UiMessage` (or an array
+/// of them) rejects marked rows before anything is persisted.
 fn reject_child_payload_marked(messages: &[UiMessage]) -> Result<(), JsonRpcError> {
     if messages
         .iter()
-        .any(|message| message.child_payload_summary.is_some())
+        .any(|message| message.child_payload_summary.is_some() || message.child_run_facts.is_some())
     {
         return Err(rpc_err(
             1002,
-            "messages carrying childPayloadSummary are redacted display projections and cannot be saved",
+            "messages carrying childPayloadSummary or childRunFacts are display projections and cannot be saved",
             "INVALID_PARAMS",
         ));
     }
@@ -3007,6 +3010,20 @@ async fn handle_request(
                 && message_before.is_none()
                 && message_around.is_none()
                 && !announce_order;
+            // Opt-in child-run-facts omission, same bounded MAIN latest
+            // eligibility as the payload projection above. When honoured,
+            // eligible cold child rows are omitted and their facts ride on
+            // the retained Task rows; the response is marked with the
+            // `childRunFacts` discriminant only when something was omitted.
+            let project_child_facts = params
+                .get("projectChildFacts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && matches!(history_scope, Some(transcripts::scope::HistoryScope::Main))
+                && message_limit.is_some()
+                && message_before.is_none()
+                && message_around.is_none()
+                && !announce_order;
             let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
@@ -3020,9 +3037,20 @@ async fn handle_request(
                 None => sessions::get_session_with_options(&st.db, id, read_options),
             }
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
-            if project_child_payloads {
+            // Precedence: an eligible facts request is exclusive — payload
+            // redaction is skipped entirely even when the facts projection
+            // omits nothing, so both flags together equal facts-alone.
+            if project_child_payloads && !project_child_facts {
                 if let Some(detail) = session.as_mut() {
                     sessions::redact_child_payloads(&mut detail.messages);
+                }
+            }
+            if project_child_facts {
+                if let Some(detail) = session.as_mut() {
+                    if sessions::child_facts::apply_child_run_facts_projection(&mut detail.messages)
+                    {
+                        detail.main_display_projection = Some("childRunFacts".to_string());
+                    }
                 }
             }
             let session = remote_tools::decorate_session(
@@ -3031,6 +3059,59 @@ async fn handle_request(
                     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
             )?;
             Ok(json!({ "session": session }))
+        }
+        "session.getSummary" => {
+            // Metadata-only read for internal callers that need the session
+            // header (worktree/remote decorations included) without paying
+            // for — or depending on — the transcript body. Same `{ id }`
+            // contract and missing/invalid-id semantics as `session.get`;
+            // the value is the plain `SessionSummary` `session.get` embeds
+            // in its `SessionDetail`.
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let summary = sessions::session_summary(&st.db, id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            let session = match summary {
+                Some(summary) => remote_tools::session_value(&st.db, summary)?,
+                None => Value::Null,
+            };
+            Ok(json!({ "session": session }))
+        }
+        "session.getContextState" => {
+            // Internal header + active-checkpoint read for manual rebuild /
+            // undo preflight and deadline reconciliation, which must not
+            // transfer the transcript to Main or the runtime service. Same
+            // `{ id }` contract and missing/invalid-id semantics as
+            // `session.get`/`session.getSummary` (missing id →
+            // `INVALID_PARAMS`; unknown id → `{ session: null,
+            // checkpoint: null }`); the header is the decorated
+            // `SessionSummary` those reads serve, and `checkpoint` is the
+            // projected active checkpoint (`session.get`'s
+            // `SessionDetail.compaction`) reduced to
+            // `{ id, strategy?, rebuildMode? }` — no summary text, retained
+            // tail, source, messages, or checkpoint chain crosses. The host
+            // still scans and validates the history behind the projection;
+            // only the transfer and UI materialization are avoided.
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "id required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let state = sessions::session_context_state(&st.db, id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            let state = match state {
+                Some(mut state) => {
+                    let checkpoint = serde_json::to_value(state.checkpoint.take())
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                    let session = remote_tools::session_value(&st.db, state.session)?;
+                    json!({ "session": session, "checkpoint": checkpoint })
+                }
+                None => json!({ "session": null, "checkpoint": null }),
+            };
+            Ok(state)
         }
         "session.getCompactionSource" => {
             let session_id = params
@@ -11059,6 +11140,279 @@ mod tests {
                 rejected.data.unwrap()["errorCode"],
                 json!("INVALID_PARAMS"),
                 "{method} rejects marked rows"
+            );
+        }
+        let after = get(latest.clone()).await;
+        assert_eq!(
+            serde_json::to_vec(&after).unwrap(),
+            baseline_bytes,
+            "rejected saves left the transcript untouched"
+        );
+    }
+
+    /// `projectChildFacts: true` on the bounded MAIN latest page omits the
+    /// eligible cold child rows and attaches their per-call facts to the
+    /// retained Task row, marking the response `childRunFacts`. Coordinates,
+    /// cursors, compactions and the Task row itself are otherwise identical;
+    /// every other request shape (and absent or non-`true`) keeps the exact
+    /// legacy bytes, and the writers refuse a page carrying the facts.
+    #[tokio::test]
+    async fn session_get_project_child_facts_only_on_bounded_main_latest_page() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Facts".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ui = |value: Value| -> sessions::UiMessage { serde_json::from_value(value).unwrap() };
+        let ts = |index: usize| format!("2026-10-11T00:{:02}:{:02}.000Z", index / 60, index % 60);
+        let mut rows = vec![
+            ui(json!({
+                "id": "root-user", "role": "user", "content": "root",
+                "createdAt": ts(0)
+            })),
+            ui(json!({
+                "id": "task-msg", "role": "tool", "content": "",
+                "createdAt": ts(1), "toolName": "Task", "toolCallId": "call-1",
+                "toolResult": {"details": {
+                    "delegationId": "delegation-1", "status": "completed",
+                    "result": "task report"
+                }}
+            })),
+        ];
+        for index in 0..30 {
+            let mut child = json!({
+                "id": format!("child-{index}"), "role": "assistant",
+                "content": format!("child {index} {}", "c".repeat(2000)),
+                "thinking": "t".repeat(500),
+                "createdAt": ts(2 + index), "parentToolCallId": "call-1",
+                "agentName": "worker",
+            });
+            if index == 29 {
+                child["usage"] = json!({
+                    "inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                    "operationId": "op-last",
+                    "operations": [{"inputTokens": 11, "outputTokens": 7,
+                                     "totalTokens": 18, "operationId": "op-last"}],
+                });
+            }
+            rows.push(ui(child));
+        }
+        for index in 0..6 {
+            rows.push(ui(json!({
+                "id": format!("tool-child-{index}"), "role": "tool",
+                "content": "read ok", "createdAt": ts(40 + index),
+                "parentToolCallId": "call-1", "agentName": "worker",
+                "toolName": "Read", "toolCallId": format!("read-call-{index}"),
+                "toolArgs": {"path": format!("src/file-{index}.rs")},
+                "toolResult": {"content": "r".repeat(3000)},
+                "toolStatus": "success",
+            })));
+        }
+        rows.push(ui(json!({
+            "id": "tail-user", "role": "user", "content": "tail",
+            "createdAt": ts(50)
+        })));
+        for message in &rows {
+            sessions::append_message(&app_state.db, &session.id, message, None).unwrap();
+        }
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let get = |params: Value| {
+            let state = state.clone();
+            let tx = tx.clone();
+            async move {
+                handle_request(state, "session.get", params, tx)
+                    .await
+                    .unwrap()
+            }
+        };
+        let latest = json!({
+            "id": session.id,
+            "messageLimit": 100,
+            "contentLimit": 64 * 1024,
+            "historyScope": {"kind": "main"},
+        });
+        let baseline = get(latest.clone()).await;
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
+        let mut flagged_params = latest.clone();
+        flagged_params["projectChildFacts"] = json!(true);
+        let flagged = get(flagged_params.clone()).await;
+
+        let baseline_session = &baseline["session"];
+        let flagged_session = &flagged["session"];
+        assert_eq!(
+            flagged_session["mainDisplayProjection"],
+            json!("childRunFacts"),
+            "applied projection is marked"
+        );
+        assert!(
+            baseline_session.get("mainDisplayProjection").is_none(),
+            "legacy page carries no discriminant"
+        );
+        for key in [
+            "messageStart",
+            "messageEnd",
+            "hasMoreBefore",
+            "hasMoreAfter",
+            "historyScope",
+            "messageCount",
+        ] {
+            assert_eq!(
+                flagged_session[key], baseline_session[key],
+                "cursor {key} preserved"
+            );
+        }
+        let flagged_rows = flagged_session["messages"].as_array().unwrap();
+        let flagged_ids: Vec<&str> = flagged_rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            flagged_ids,
+            ["root-user", "task-msg", "tail-user"],
+            "only counted top-level rows remain"
+        );
+        let task = &flagged_rows[1];
+        let baseline_task = baseline_session["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "task-msg")
+            .unwrap()
+            .clone();
+        let mut task_without_facts = task.clone();
+        let facts = task_without_facts
+            .as_object_mut()
+            .unwrap()
+            .remove("childRunFacts")
+            .expect("Task carries folded facts");
+        assert_eq!(
+            task_without_facts, baseline_task,
+            "Task row unchanged besides facts"
+        );
+        assert_eq!(facts["firstAgentName"], json!("worker"));
+        assert_eq!(facts["hasRunFacts"], json!(true));
+        assert_eq!(facts["hasAnswer"], json!(true));
+        assert_eq!(facts["latestUsage"]["operationId"], json!("op-last"));
+        assert_eq!(
+            facts["latestUsage"]["operations"].as_array().map(Vec::len),
+            Some(1),
+            "operation ledger preserved verbatim"
+        );
+        assert!(
+            !serde_json::to_string(&flagged)
+                .unwrap()
+                .contains("childPayloadSummary"),
+            "omission projection never marks redaction"
+        );
+        // Both flags together: the facts mode is exclusive — the combined
+        // answer is byte-identical to facts-alone, with no redaction markers.
+        let mut combined_params = flagged_params.clone();
+        combined_params["projectChildPayloads"] = json!(true);
+        let combined = get(combined_params).await;
+        assert_eq!(
+            serde_json::to_vec(&combined).unwrap(),
+            serde_json::to_vec(&flagged).unwrap(),
+            "combined flags equal facts-alone"
+        );
+        assert!(
+            !serde_json::to_string(&combined)
+                .unwrap()
+                .contains("childPayloadSummary"),
+            "combined flags never redact"
+        );
+
+        // Every other combination is ineffective: flagged and unflagged
+        // answers are byte-identical.
+        let ineffective: Vec<(&str, Value)> = vec![
+            (
+                "delegation scope",
+                json!({"id": session.id, "messageLimit": 10,
+                       "historyScope": {"kind": "delegation", "id": "delegation-1"}}),
+            ),
+            (
+                "legacy physical",
+                json!({"id": session.id, "messageLimit": 10}),
+            ),
+            (
+                "main older page",
+                json!({"id": session.id, "messageLimit": 3, "messageBefore": 2,
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main announcement order",
+                json!({"id": session.id, "messageLimit": 10, "announceOrder": true,
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main around",
+                json!({"id": session.id, "messageLimit": 10, "messageAround": "child-3",
+                       "historyScope": {"kind": "main"}}),
+            ),
+            (
+                "main unbounded",
+                json!({"id": session.id, "historyScope": {"kind": "main"}}),
+            ),
+        ];
+        for (label, params) in &ineffective {
+            let unflagged = get(params.clone()).await;
+            let mut with_flag = params.clone();
+            with_flag["projectChildFacts"] = json!(true);
+            let opted = get(with_flag).await;
+            assert_eq!(
+                serde_json::to_vec(&opted).unwrap(),
+                serde_json::to_vec(&unflagged).unwrap(),
+                "{label} is unaffected by the opt-in"
+            );
+        }
+        for (label, flag) in [("false", json!(false)), ("string", json!("true"))] {
+            let mut params = latest.clone();
+            params["projectChildFacts"] = flag;
+            let response = get(params).await;
+            assert_eq!(
+                serde_json::to_vec(&response).unwrap(),
+                baseline_bytes,
+                "{label} flag keeps the legacy shape"
+            );
+        }
+
+        // A facts-carrying page cannot be saved back through the writers,
+        // and a forged facts marker on an ordinary row is fenced too.
+        let projected_messages = flagged["session"]["messages"].clone();
+        let mut forged = projected_messages.clone();
+        forged[0]["childRunFacts"] = json!({
+            "hasRunFacts": true, "hasAnswer": false
+        });
+        forged[1].as_object_mut().unwrap().remove("childRunFacts");
+        for (method, params) in [
+            (
+                "session.replaceMessages",
+                json!({"sessionId": session.id, "messages": projected_messages.clone()}),
+            ),
+            (
+                "session.appendMessage",
+                json!({"sessionId": session.id,
+                       "message": projected_messages[1].clone()}),
+            ),
+            (
+                "session.replaceMessages",
+                json!({"sessionId": session.id, "messages": forged}),
+            ),
+        ] {
+            let rejected = handle_request(state.clone(), method, params, tx.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                rejected.data.unwrap()["errorCode"],
+                json!("INVALID_PARAMS"),
+                "{method} rejects facts-carrying rows"
             );
         }
         let after = get(latest.clone()).await;

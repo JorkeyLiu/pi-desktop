@@ -74,7 +74,11 @@ export function useComposerImagePreview({
   const valid = request != null && request.sessionId === currentSessionId &&
     request.sessionId === sessionId && request.workspaceRoot === workspaceRoot &&
     visibleImages.some((image) => image.id === request.id);
-  useEffect(() => { if (!valid) setRequest(null); }, [valid]);
+  // Only an existing request can become invalid: enqueueing null when none
+  // is open is a no-op in isolation but loses a same-batch open() — React
+  // flushes this pending passive effect before that render, and the queued
+  // null would land after the new request in the same batch.
+  useEffect(() => { if (request && !valid) setRequest(null); }, [valid, request]);
 
   const open = useCallback((reference: ComposerFileReference) => {
     const store = useAppStore.getState();

@@ -143,6 +143,12 @@ try {
     `
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
+const fs = require("node:fs");
+const screenshotPath = process.env.PI_E2E_TRANSCRIPT_SCREENSHOT || "";
+async function captureScreenshot(win) {
+  if (!screenshotPath) return;
+  try { fs.writeFileSync(screenshotPath, (await win.capturePage()).toPNG()); } catch {}
+}
 app.setPath("userData", path.join(__dirname, "profile"));
 app.whenReady().then(async () => {
   const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
@@ -155,8 +161,10 @@ app.whenReady().then(async () => {
     result.contextOverflowRecovery = contextOverflowRecovery;
     result.ok = result.ok && contextOverflowRecovery.ok;
     console.log("TRANSCRIPT_RENDER_PROBE " + JSON.stringify(result));
+    await captureScreenshot(window);
     app.quit();
   } catch (error) {
+    await captureScreenshot(window);
     console.error("TRANSCRIPT_RENDER_PROBE " + JSON.stringify({ ok: false, error: error?.stack ?? String(error) }));
     app.exit(1);
   }

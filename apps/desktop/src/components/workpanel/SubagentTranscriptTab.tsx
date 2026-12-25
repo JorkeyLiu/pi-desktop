@@ -6,11 +6,7 @@ import {
   subagentOutcome,
   type SubagentOutcome,
 } from "../../lib/subagent-topology";
-import {
-  createSubagentIndexCache,
-  incrementalSubagentTranscriptIndex,
-  type SubagentIndexCache,
-} from "../../lib/subagent-index-incremental";
+import { subagentTranscriptIndex } from "../../lib/subagent-index";
 import {
   formatThroughputRate,
   throughputPerSecond,
@@ -76,6 +72,7 @@ import {
   executingAuthorityFromStatus,
   resolveDelegationOutcome,
 } from "../../lib/subagent-execution-view";
+import { formatCompactTokens, formatCount } from "../../lib/subagent-ui-metrics";
 import { useChatSessionCapability } from "../../hooks/use-chat-session-capability";
 
 /**
@@ -103,27 +100,6 @@ export function SubagentTranscriptTab({ delegationId }: { delegationId: string }
       <SubagentTranscriptSurface delegationId={delegationId} />
     </TranscriptDisclosureProvider>
   );
-}
-
-function formatCompactTokens(value: number, language: string): string {
-  try {
-    return new Intl.NumberFormat(language || undefined, {
-      notation: "compact",
-      maximumFractionDigits: 1,
-    }).format(value);
-  } catch {
-    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-    if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
-    return `${value}`;
-  }
-}
-
-function formatCount(value: number, language: string): string {
-  try {
-    return new Intl.NumberFormat(language || undefined).format(value);
-  } catch {
-    return `${value}`;
-  }
 }
 
 function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
@@ -388,15 +364,11 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
       delegationTimings.get(activeDelegationId)?.startedAt,
     [messages, activeDelegationId, delegationTimings],
   );
-  // The header totals come from the same incremental index path as the
-  // dock: `messages` is a fresh array per streamed frame, and an inert tail
+  // The header totals read the canonical index: `messages` is a fresh array
+  // per streamed frame, and an inert revision of the registered source
   // reuses the previous analysis instead of refolding the chain per token.
-  const metricsIndexCacheRef = useRef<SubagentIndexCache | null>(null);
-  metricsIndexCacheRef.current ??= createSubagentIndexCache();
   const chainMetrics = useMemo(
-    () =>
-      incrementalSubagentTranscriptIndex(messages, metricsIndexCacheRef.current!)
-        .metrics(activeDelegationId),
+    () => subagentTranscriptIndex(messages).metrics(activeDelegationId),
     [messages, activeDelegationId],
   );
   // One session average from the chain's canonical per-run client estimates:

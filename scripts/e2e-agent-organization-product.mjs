@@ -79,6 +79,7 @@ import {
   createAgentViaUi,
   deleteAgentViaUi,
   discoverNewSession,
+  domDiagnostic,
   dockObserve,
   dockObserveChain,
   dockWaitEmpty,
@@ -99,6 +100,7 @@ import {
   readSettingsProjectLabel,
   reopenAgentPrompt,
   saveScreenshot,
+  segmentFailuresError,
   selectSettingsProject,
   setAgentEnabled,
   setOrganizationParent,
@@ -107,6 +109,7 @@ import {
   subagentPanelPasteImage,
   subagentPanelText,
   subagentPanelType,
+  withStopSegmentDetail,
 } from "./e2e/agent-organization-ui.mjs";
 import { Host } from "./e2e/host.mjs";
 import {
@@ -242,17 +245,67 @@ async function sessionText(driver, sessionId) {
   return { detail, text };
 }
 
+// Set by main() once the driver/workspace exist. On a scenario failure the
+// runner captures a screenshot + bounded DOM into the artifacts dir BEFORE
+// any cleanup, then closes Settings (fail-fast isolation): a failure that
+// leaves the Settings secondary window open must not cascade scrim/inert
+// ContractGaps into every later scenario and mask the first failure.
+let failureCapture = null;
+
+async function captureFailureArtifacts(id) {
+  if (!failureCapture) return {};
+  const { driver, artifactsDir } = failureCapture;
+  if (!driver) return {};
+  const out = {};
+  try {
+    mkdirSync(artifactsDir, { recursive: true });
+    const shotPath = await saveScreenshot(driver, artifactsDir, `failure-${id}.png`).catch(() => null);
+    if (shotPath) out.screenshot = shotPath;
+    const dom = await domDiagnostic(driver).catch(() => null);
+    const extra = await driver.evaluate(`(() => ({
+      openMenuItems: Array.from(document.querySelectorAll(".agent-capability-menu button, [role='menuitem']")).slice(0, 12).map((el) => ({
+        text: (el.textContent ?? "").trim().slice(0, 80),
+        disabled: el.disabled === true,
+        rect: (() => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }; })(),
+      })),
+      orgIssues: document.querySelector("[data-testid='agent-org-issues']")?.textContent?.trim().slice(0, 300) ?? null,
+      orgSaveDisabled: document.querySelector("[data-testid='agent-org-save']")?.closest("button")?.disabled ?? null,
+      settingsScrim: Boolean(document.querySelector(".secondary-window-scrim")),
+      chatInert: document.querySelector(".app-chat-shell")?.inert === true,
+    }))()`).catch(() => null);
+    const domPath = join(artifactsDir, `failure-${id}.dom.json`);
+    writeFileSync(domPath, JSON.stringify({ diagnostic: dom, extra }, null, 2));
+    out.dom = domPath;
+  } catch { /* artifacts are diagnostic only; the recorded error stands */ }
+  return out;
+}
+
 async function runScenario(results, id, label, fn) {
   try {
     const detail = await fn();
     results.push({ id, label, ok: true, detail: detail ?? null });
     return true;
   } catch (error) {
+    const artifacts = await captureFailureArtifacts(id);
     const detail = {
       error: String(error?.stack ?? error).slice(0, 4000),
       ...(error instanceof ContractGap ? { surface: error.surface, contractGap: true } : {}),
+      ...(error?.segments ? { segments: error.segments } : {}),
+      ...artifacts,
     };
     results.push({ id, label, ok: false, detail });
+    // Fail-fast isolation: close Settings so its scrim/inert shell cannot
+    // mask later scenarios. Best-effort only; never replaces the failure.
+    // An open editor sheet is modal over Settings, so dismiss it with a
+    // real Escape press first (the sheet's own Escape owner closes it).
+    try {
+      const drv = failureCapture?.driver;
+      if (drv) {
+        const sheetOpen = await drv.evaluate(`Boolean(document.querySelector("[data-testid='agent-editor-sheet']"))`).catch(() => false);
+        if (sheetOpen) await drv.realKey("Escape").catch(() => null);
+        await closeSettings(drv);
+      }
+    } catch { /* recorded failure stands */ }
     return false;
   }
 }
@@ -352,6 +405,12 @@ async function main() {
     }
 
     driver = await createDesktopDriver({ tree, paths, windowKey: "ORGPROD" });
+    failureCapture = {
+      driver,
+      artifactsDir: process.env.PI_ORG_E2E_ARTIFACTS_DIR
+        ? join(process.env.PI_ORG_E2E_ARTIFACTS_DIR)
+        : join(paths?.tempRoot ?? ".", "artifacts"),
+    };
     const shot = async (name) => saveScreenshot(driver, paths.tempRoot, name).catch(() => null);
 
     // ---- SO: settings UI creation + organization + restart verification -----
@@ -600,6 +659,12 @@ async function main() {
       const s2 = await discoverNewSession(driver, before2);
       await fixture.waitForRequest((r) => r.model === MODEL_IDS.nexusPin && requestText(r).includes(M.s4Enabled), "S4 enabled first request", 60_000, idx2);
       await driver.waitForIdle(s2, "S4 enabled session idle");
+      // The root turn reports idle in the gap after its Task call launches
+      // the (background) Nexus -> Inspector chain, so idle alone does not
+      // prove the inspector request has been recorded yet. Condition-wait
+      // for that recorded request before snapshotting the model set.
+      await fixture.waitForRequest((r) => r.model === MODEL_IDS.inspectorPin, "S4 enabled inspector request", 60_000, idx2);
+      await driver.waitForIdle(s2, "S4 enabled session idle after inspector request");
       const enabledModels = fixture.modelsSince(idx2);
       assert.ok(enabledModels.includes(MODEL_IDS.nexusPin), "nexus reachable again after re-enable");
       assert.ok(enabledModels.includes(MODEL_IDS.inspectorPin), "inspector reachable again after re-enable");
@@ -1027,7 +1092,7 @@ async function main() {
             segments.push({ segment: name, status: "NOT RUN", reason: String(error.message), probe: error.probe ?? null });
           } else {
             const shotPath = await shot(`s8-${name.toLowerCase()}-failure.png`);
-            segments.push({ segment: name, status: "FAIL", error: String(error?.stack ?? error).slice(0, 1500), screenshot: shotPath });
+            segments.push({ segment: name, status: "FAIL", error: String(error?.stack ?? error).slice(0, 1500), screenshot: shotPath, ...(error?.stopSegmentDetail ?? {}), ...(error?.stopActionTrace ? { stopActionTrace: error.stopActionTrace } : {}) });
           }
         }
       };
@@ -1088,6 +1153,8 @@ async function main() {
         const sessionId = await discoverNewSession(driver, before);
         noteSession(sessionId);
         let surface = null;
+        let stopTrace = null;
+        let dockRowsAtStop = null;
         try {
           await fixture.waitForRequest(
             (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
@@ -1096,28 +1163,44 @@ async function main() {
           await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S8b chain hold open");
           await fixture.waitForRequest((r) => r.model === CHAIN_SIBLING.pin, "S8b sibling dispatched while leaf held", 90_000, idx);
           const dockRows = await readDockRows(driver);
+          dockRowsAtStop = dockRows;
           const dockProbe = await probeDockRowStop(driver, "Read the fixture note (chain leaf)");
-          if (dockProbe) {
-            await clickDockRowStop(driver, "Read the fixture note (chain leaf)");
-            surface = "dock-row";
-          } else {
-            await openSubagentTabByTitle(driver, "Read the fixture note (chain leaf)").catch(() => null);
-            const panelProbe = await probeSubagentPanelStop(driver);
-            if (!panelProbe) {
-              const shotPath = await shot("s8b-stop-absent.png");
-              throw notRunError("no per-leaf Stop control in dock row or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+          try {
+            if (dockProbe) {
+              stopTrace = await clickDockRowStop(driver, "Read the fixture note (chain leaf)", { stopActionTrace: true, expectedSessionId: sessionId });
+              surface = "dock-row";
+            } else {
+              await openSubagentTabByTitle(driver, "Read the fixture note (chain leaf)").catch(() => null);
+              const panelProbe = await probeSubagentPanelStop(driver);
+              if (!panelProbe) {
+                const shotPath = await shot("s8b-stop-absent.png");
+                throw notRunError("no per-leaf Stop control in dock row or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+              }
+              stopTrace = await clickSubagentPanelStop(driver, { stopActionTrace: true, expectedSessionId: sessionId });
+              surface = "panel-footer";
             }
-            await clickSubagentPanelStop(driver);
-            surface = "panel-footer";
+          } catch (error) {
+            // Classified stop-action failure: screenshot while the hold is
+            // still armed (the outer finally releases it), then rethrow so
+            // the segment fails fast with the trace instead of a blind
+            // root-request wait.
+            if (error?.stopActionTrace) error.stopActionTrace.failureScreenshot = await shot("s8b-stop-action-failure.png");
+            throw error;
           }
           // The stop must settle the held leaf without releasing the hold:
           // the root final names the stop while the sibling completed.
-          await fixture.waitForRequest(
-            (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
-            "S8b root request after leaf stop", 90_000, idx,
-          );
-          await driver.waitForIdle(sessionId, "S8b session idle");
-          await dockWaitEmpty(driver, 30_000);
+          // A timeout here must not drop the captured stop trace: attach
+          // the already-captured detail to the error and rethrow as-is.
+          try {
+            await fixture.waitForRequest(
+              (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
+              "S8b root request after leaf stop", 90_000, idx,
+            );
+            await driver.waitForIdle(sessionId, "S8b session idle");
+            await dockWaitEmpty(driver, 30_000);
+          } catch (error) {
+            throw withStopSegmentDetail(error, { sessionId, surface, dockRowsAtStop, stopTrace });
+          }
         } finally {
           releaseIfHeld();
         }
@@ -1127,7 +1210,7 @@ async function main() {
         assert.ok(text.includes(CHAIN_SIBLING.synth), "sibling synthesis reached the root delivery");
         const finalText = lastAssistantText(detail);
         assert.ok(!finalText.includes(CHAIN_LEAF_REPORT), "stopped leaf produces no completion report in the root final");
-        return { sessionId, surface };
+        return { sessionId, surface, stopTrace, dockRowsAtStop };
       });
 
       // c) Stop a coordinator branch (link-a): the whole subtree execution
@@ -1142,6 +1225,8 @@ async function main() {
         const sessionId = await discoverNewSession(driver, before);
         noteSession(sessionId);
         let surface = null;
+        let stopTrace = null;
+        let dockRowsAtStop = null;
         try {
           await fixture.waitForRequest(
             (r) => r.model === CHAIN.layers[4].pin && requestText(r).includes(CHAIN.layers[4].brief),
@@ -1149,26 +1234,38 @@ async function main() {
           );
           await waitFor(() => fixture.isHeld(CHAIN_HOLD_LABEL), 90_000, "S8c chain hold open");
           const dockRows = await readDockRows(driver);
+          dockRowsAtStop = dockRows;
           const dockProbe = await probeDockRowStop(driver, "Chain step org-link-a");
-          if (dockProbe) {
-            await clickDockRowStop(driver, "Chain step org-link-a");
-            surface = "dock-row";
-          } else {
-            await openSubagentTabByTitle(driver, "Chain step org-link-a").catch(() => null);
-            const panelProbe = await probeSubagentPanelStop(driver);
-            if (!panelProbe) {
-              const shotPath = await shot("s8c-stop-absent.png");
-              throw notRunError("no Stop control for the running coordinator branch in dock row (ancestor rows render none) or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+          try {
+            if (dockProbe) {
+              stopTrace = await clickDockRowStop(driver, "Chain step org-link-a", { stopActionTrace: true, expectedSessionId: sessionId });
+              surface = "dock-row";
+            } else {
+              await openSubagentTabByTitle(driver, "Chain step org-link-a").catch(() => null);
+              const panelProbe = await probeSubagentPanelStop(driver);
+              if (!panelProbe) {
+                const shotPath = await shot("s8c-stop-absent.png");
+                throw notRunError("no Stop control for the running coordinator branch in dock row (ancestor rows render none) or transcript panel footer", { dockRows, dockProbe, panelProbe, screenshot: shotPath });
+              }
+              stopTrace = await clickSubagentPanelStop(driver, { stopActionTrace: true, expectedSessionId: sessionId });
+              surface = "panel-footer";
             }
-            await clickSubagentPanelStop(driver);
-            surface = "panel-footer";
+          } catch (error) {
+            if (error?.stopActionTrace) error.stopActionTrace.failureScreenshot = await shot("s8c-stop-action-failure.png");
+            throw error;
           }
-          await fixture.waitForRequest(
-            (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
-            "S8c root request after branch stop", 90_000, idx,
-          );
-          await driver.waitForIdle(sessionId, "S8c session idle");
-          await dockWaitEmpty(driver, 30_000);
+          // Same survival rule as S8b: a root-wait timeout must keep the
+          // already-captured stop trace on the propagated error.
+          try {
+            await fixture.waitForRequest(
+              (r) => r.model === MODEL_IDS.mainPin && requestText(r).includes("ORG-CHAIN-STOPPED"),
+              "S8c root request after branch stop", 90_000, idx,
+            );
+            await driver.waitForIdle(sessionId, "S8c session idle");
+            await dockWaitEmpty(driver, 30_000);
+          } catch (error) {
+            throw withStopSegmentDetail(error, { sessionId, surface, dockRowsAtStop, stopTrace });
+          }
         } finally {
           releaseIfHeld();
         }
@@ -1183,12 +1280,14 @@ async function main() {
         await driver.waitForIdle(s2, "S8c next round idle");
         const { text: nextText } = await sessionText(driver, s2);
         assert.ok(nextText.includes(CHAIN_FINAL), "subsequent round completes after the branch stop");
-        return { sessionId, surface, nextSessionId: s2 };
+        return { sessionId, surface, stopTrace, dockRowsAtStop, nextSessionId: s2 };
       });
 
       const failures = segments.filter((s) => s.status === "FAIL");
       if (failures.length) {
-        throw new Error(`S8 segment failures: ${failures.map((s) => `${s.segment}: ${String(s.error).split("\n")[0]}`).join("; ")}`);
+        // Carry every segment record on the error so runScenario's RESULT
+        // detail keeps stopTrace/session/surface/dockRowsAtStop evidence.
+        throw segmentFailuresError(segments);
       }
       return { segments, notRunSegments: segments.filter((s) => s.status === "NOT RUN").map((s) => s.segment) };
     });

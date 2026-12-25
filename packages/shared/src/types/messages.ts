@@ -148,6 +148,48 @@ export type ChildPayloadSummary = {
 };
 
 /**
+ * Per-call child facts carried on a retained structural `Task` row when a
+ * bounded latest main display read opts into `projectChildFacts`: the facts
+ * the omitted cold child rows would have contributed, derived by the host
+ * from the same page rows (canonical rules: `delegateRowHasRunFacts` and the
+ * latest valid child assistant usage). Display-only — never a source for
+ * persisted writes or agent context. Absent on every ordinary read.
+ */
+export type ChildRunFacts = {
+  /** First attributed child row's agent name, in session order. */
+  firstAgentName?: string;
+  /** Whether any credited child row carries run facts (content/thinking/error/tool). */
+  hasRunFacts: boolean;
+  /** Whether any credited child assistant row carries an answer (content or error). */
+  hasAnswer: boolean;
+  /**
+   * Latest valid child assistant usage (occupancy > 0), with all operation
+   * identities preserved verbatim. Absent when no credited child assistant
+   * reported usable usage.
+   */
+  latestUsage?: MessageUsage;
+};
+
+/**
+ * Whether a row arrived as a child-run-facts display projection (a retained
+ * `Task` row whose cold children were omitted for a bounded main read). Such
+ * rows must never be persisted back or fed to model/mutation paths as
+ * complete history.
+ */
+export function isChildRunFactsMessage(
+  message: Pick<UiMessage, "childRunFacts">,
+): boolean {
+  const facts = message.childRunFacts;
+  return (
+    facts !== undefined &&
+    facts !== null &&
+    typeof facts === "object" &&
+    typeof facts.hasRunFacts === "boolean" &&
+    typeof facts.hasAnswer === "boolean"
+  );
+}
+
+/**
  * Whether a row arrived as a reduced child payload (display-only shape facts,
  * no usable content). Such rows must never be admitted to a standalone
  * delegate history, a persisted rewrite, or an agent-facing read.
@@ -320,6 +362,14 @@ export type UiMessage = {
    * every full/legacy projection.
    */
   childPayloadSummary?: ChildPayloadSummary;
+  /**
+   * Present only on a retained structural `Task` row of a bounded latest
+   * main read opted into with `projectChildFacts`: per-call facts derived
+   * from the cold child rows that read omitted. Display-only — never a
+   * source for standalone history, persisted writes, or agent context.
+   * Absent on every ordinary read.
+   */
+  childRunFacts?: ChildRunFacts;
   /**
    * Provider-hosted web search activity for this assistant turn, extracted
    * from the vendor stream by the pi-ai adapters. Present only when the

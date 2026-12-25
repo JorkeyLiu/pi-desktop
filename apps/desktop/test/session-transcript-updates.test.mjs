@@ -142,25 +142,33 @@ test("tool-call positions follow same-id rekeys, role/status changes and structu
     message("third", { role: "assistant", toolCallId: "a", toolStatus: "success" }),
   ];
   const original = getSessionToolMessagePositions(rows, "a");
-  assert.deepEqual(original, [0, 2]);
+  assert.deepEqual(original.toArray(), [0, 2]);
   const rekeyed = upsertLiveSessionMessage(rows, { ...rows[0], toolCallId: "b" });
-  assert.deepEqual(getSessionToolMessagePositions(rekeyed, "a"), [2]);
-  assert.deepEqual(getSessionToolMessagePositions(rekeyed, "b"), [0, 1]);
-  assert.deepEqual(original, [0, 2]);
-  assert.deepEqual(getSessionToolMessagePositions(rows, "b"), [1]);
-  assert.throws(() => original.push(9), TypeError, "callers cannot mutate a published position list");
+  assert.deepEqual(getSessionToolMessagePositions(rekeyed, "a").toArray(), [2]);
+  assert.deepEqual(getSessionToolMessagePositions(rekeyed, "b").toArray(), [0, 1]);
+  assert.deepEqual(original.toArray(), [0, 2]);
+  assert.deepEqual(getSessionToolMessagePositions(rows, "b").toArray(), [1]);
+  // The published answer is a query object, not a mutable array: there is
+  // no array surface to push into, and a materialized copy is independent.
+  assert.equal(Array.isArray(original), false);
+  assert.equal("push" in original, false);
+  assert.equal("length" in original, false);
+  assert.throws(() => original.push(9), TypeError);
+  const copy = original.toArray();
+  copy.push(9);
+  assert.deepEqual(original.toArray(), [0, 2], "mutating a materialized copy cannot touch the published answer");
 
   const changedRole = upsertLiveSessionMessage(rekeyed, { ...rekeyed[0], role: "user", toolStatus: "success" });
-  assert.deepEqual(getSessionToolMessagePositions(changedRole, "b"), [0, 1], "the event predicate is role independent");
+  assert.deepEqual(getSessionToolMessagePositions(changedRole, "b").toArray(), [0, 1], "the event predicate is role independent");
   const removedCall = upsertLiveSessionMessage(changedRole, { ...changedRole[0], toolCallId: undefined });
-  assert.deepEqual(getSessionToolMessagePositions(removedCall, "b"), [1]);
+  assert.deepEqual(getSessionToolMessagePositions(removedCall, "b").toArray(), [1]);
   const appended = upsertLiveSessionMessage(removedCall, message("last", { toolCallId: "b" }));
-  assert.deepEqual(getSessionToolMessagePositions(appended, "b"), [1, 3]);
-  assert.deepEqual(getSessionToolMessagePositions(removedCall, "b"), [1]);
+  assert.deepEqual(getSessionToolMessagePositions(appended, "b").toArray(), [1, 3]);
+  assert.deepEqual(getSessionToolMessagePositions(removedCall, "b").toArray(), [1]);
   const shortened = removeLiveSessionMessage(appended, "first");
-  assert.deepEqual(getSessionToolMessagePositions(shortened, "b"), [0, 2]);
+  assert.deepEqual(getSessionToolMessagePositions(shortened, "b").toArray(), [0, 2]);
   const unknown = [shortened[2], shortened[0]];
-  assert.deepEqual(getSessionToolMessagePositions(unknown, "b"), [0, 1]);
+  assert.deepEqual(getSessionToolMessagePositions(unknown, "b").toArray(), [0, 1]);
 });
 
 test("relevant rows reuse untouched blocks and stay correct across streamed frames", () => {

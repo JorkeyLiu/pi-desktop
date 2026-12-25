@@ -8,16 +8,19 @@ import {
   preserveAnnounceOrder,
   tagMessageAnnounceOrder,
   toolPreparationMatches,
+  isChildRunFactsMessage,
   isProjectedChildMessage,
 } from "@pi-desktop/shared";
 import {
   getSessionMessageSnapshot,
+  peekSessionMessageSnapshot,
   getSessionToolMessagePositions,
   registerSessionMessageAppend,
   registerSessionMessageInsert,
   registerSessionMessageReplacement,
   registerSessionMessageReplacements,
   registerSessionMessageRewrite,
+  snapshotHasProjectedChildRows,
 } from "./session-transcript-updates";
 
 type OptimisticFileReference = {
@@ -255,6 +258,20 @@ export function dedupeSessionMessages(messages: UiMessage[]): UiMessage[] {
   return next ? registerSessionMessageRewrite(messages, next) : messages;
 }
 
+
+/**
+ * Carry a retained `Task` row's credited child-run facts across a same-id,
+ * same-call reconstruction that arrived without them (live rebuilds, cache
+ * merges). Facts never cross to another row or call: identity and call id
+ * must both match. An explicit fresh full read does not route through here
+ * (`preserveFullChildRows` keeps its replace semantics).
+ */
+export function preserveChildRunFacts(next: UiMessage, previous: UiMessage): UiMessage {
+  if (next.childRunFacts !== undefined) return next;
+  if (previous.id !== next.id || previous.toolCallId !== next.toolCallId) return next;
+  if (!isChildRunFactsMessage(previous)) return next;
+  return { ...next, childRunFacts: previous.childRunFacts };
+}
 /**
  * Apply one live event message to a renderer-owned session snapshot without
  * rebuilding the whole transcript when the row is unchanged.
@@ -278,10 +295,10 @@ export function upsertLiveSessionMessage(
   }
   if (normalized[index] === message) return normalized;
   const next = normalized.slice();
-  next[index] = preservePlanHistory(
+  next[index] = preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(message, normalized[index]),
     normalized[index],
-  );
+  ), normalized[index]);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -306,13 +323,13 @@ export function applyPreparingTool(
   }
   if (!isUnexecutedTool(existing)) return normalized;
   const next = normalized.slice();
-  next[index] = preservePlanHistory(
+  next[index] = preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(
       { ...existing, ...prepared, createdAt: existing.createdAt || prepared.createdAt },
       existing,
     ),
     existing,
-  );
+  ), existing);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -334,12 +351,12 @@ export function completeLiveToolMessage(
   messages: UiMessage[],
   completed: UiMessage,
 ): UiMessage[] {
-  const indices = getSessionToolMessagePositions(messages, completed.toolCallId ?? "");
+  const indices = getSessionToolMessagePositions(messages, completed.toolCallId ?? "").toArray();
   if (indices.length > 0) {
     const next = messages.slice();
     for (const index of indices) {
       const message = messages[index];
-      next[index] = preserveAnnounceOrder(
+      next[index] = preserveChildRunFacts(preserveAnnounceOrder(
         {
           ...message,
           ...completed,
@@ -348,7 +365,7 @@ export function completeLiveToolMessage(
           createdAt: message.createdAt || completed.createdAt,
         },
         message,
-      );
+      ), message);
     }
     return registerSessionMessageReplacements(messages, next, indices);
   }
@@ -383,7 +400,7 @@ export function beginLiveToolExecution(
     return upsertLiveSessionMessage(normalized, executed);
   }
   const next = normalized.slice();
-  next[index] = preservePlanHistory(
+  next[index] = preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(
       {
         ...existing,
@@ -396,7 +413,7 @@ export function beginLiveToolExecution(
       existing,
     ),
     existing,
-  );
+  ), existing);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -470,7 +487,13 @@ export function preserveFullChildRows(
   existing: readonly UiMessage[] | undefined,
   incoming: UiMessage[],
 ): UiMessage[] {
-  if (!existing?.length || !incoming.some(isProjectedChildMessage)) return incoming;
+  // A registered incoming snapshot whose exact count proves no projected
+  // rows skips the whole-history scan; presence (or unknown provenance)
+  // keeps the conservative path below, which still scans.
+  const incomingHasProjected =
+    snapshotHasProjectedChildRows(peekSessionMessageSnapshot(incoming)) ??
+    incoming.some(isProjectedChildMessage);
+  if (!existing?.length || !incomingHasProjected) return incoming;
   const fullById = new Map<string, UiMessage>();
   for (const message of existing) {
     if (!isProjectedChildMessage(message)) fullById.set(message.id, message);
@@ -603,7 +626,8 @@ export function mergeLiveSessionMessages(
       live !== undefined &&
       !isProjectedChildMessage(live) &&
       (isInFlightMessage(live) || isProjectedChildMessage(durableMessage));
-    push(preservePlanHistory(preferLive ? live : durableMessage, live));
+    const mergedRow = preservePlanHistory(preferLive ? live : durableMessage, live);
+    push(live ? preserveChildRunFacts(preserveChildRunFacts(mergedRow, durableMessage), live) : mergedRow);
     // Live-only rows between two durable ids belong in the overlap. Trailing
     // rows after the last shared id wait until the durable page is complete
     // so a not-yet-cached user echo stays ahead of the streaming tail.

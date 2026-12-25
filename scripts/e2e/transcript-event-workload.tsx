@@ -347,8 +347,9 @@ async function invariants(host: HTMLElement, errors: unknown[], root: { unmount:
   seed(item, true);
   await settle();
   const text = () => host.textContent ?? "";
+  const tailSelector = `[data-message-id="${item.tailId}"]`;
   const tailRow = () => {
-    const row = host.querySelector<HTMLElement>(`[data-message-id="${item.tailId}"]`);
+    const row = host.querySelector<HTMLElement>(tailSelector);
     assert(row, "streaming assistant row mounted");
     return row;
   };
@@ -356,6 +357,19 @@ async function invariants(host: HTMLElement, errors: unknown[], root: { unmount:
   // Ordered, lossless text deltas.
   for (const chunk of [" alpha", " beta", " gamma"]) timedSend(delta(item, chunk));
   await settle();
+  // Correctness-phase sync only (this phase is not performance-sampled):
+  // the seeded tail is an empty streaming placeholder, so its row mounts
+  // only once the streamed text renders. Wait for that actual DOM state
+  // within an explicit deadline instead of assuming settle() frames are
+  // enough; a row that never renders still fails at the deadline below.
+  const renderedDeadlineMs = performance.now() + 5_000;
+  while (!host.querySelector<HTMLElement>(tailSelector)?.textContent?.includes("alpha beta gamma")) {
+    assert(
+      performance.now() <= renderedDeadlineMs,
+      `streaming assistant row mounted with streamed text within 5000ms deadline: tailId=${item.tailId}, mountedRows=${host.querySelectorAll(".message-row").length}`,
+    );
+    await frame();
+  }
   const tail = tailRow().textContent ?? "";
   assert(tail.includes("alpha beta gamma"), `rendered delta order: ${tail}`);
   const stored = useAppStore.getState().messages.find((message) => message.id === item.tailId);

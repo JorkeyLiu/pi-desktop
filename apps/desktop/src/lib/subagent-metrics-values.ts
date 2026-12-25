@@ -226,6 +226,76 @@ export function aggregateSubagentChainMetrics(
   };
 }
 
+/**
+ * Whether two metric values state the same figures, compared over their own
+ * keys whatever fields the value carries today or gains tomorrow: scalars by
+ * `Object.is`, arrays element by element, plain nested records (usage,
+ * throughput, a cost breakdown, a ledger operation) key by key. This is the
+ * completeness rule for reference sharing below — a field the type gains is
+ * compared automatically instead of being silently skipped by a hand-written
+ * field list, and no serialization or deep scan decides it.
+ */
+function sameMetricValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => sameMetricValue(item, right[index]))
+    );
+  }
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  if (leftKeys.length !== Object.keys(rightRecord).length) return false;
+  return leftKeys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(rightRecord, key) &&
+      sameMetricValue(leftRecord[key], rightRecord[key]),
+  );
+}
+
+/** Whether two folds state identical figures for one chain. */
+export function subagentMetricsEqual(
+  left: SubagentMetrics,
+  right: SubagentMetrics,
+): boolean {
+  return sameMetricValue(left, right);
+}
+
+/**
+ * Publish `next` while keeping the previous object for every chain whose
+ * figures did not move: a chain a sibling update never touched keeps its
+ * exact value reference, so a card keyed on that reference does not
+ * re-present figures it already stated. This is pure structural sharing over
+ * the latest canonical fold — `next` is never mutated, an equal entry keeps
+ * the older (equal) object, and when nothing moved the previous map itself
+ * is returned. A chain whose figures moved always carries the new fold's
+ * object, never a stale one.
+ */
+export function shareSubagentMetricsMap(
+  previous: ReadonlyMap<string, SubagentMetrics> | undefined,
+  next: ReadonlyMap<string, SubagentMetrics>,
+): ReadonlyMap<string, SubagentMetrics> {
+  if (!previous || previous === next) return next;
+  let changed = previous.size !== next.size;
+  const shared = new Map<string, SubagentMetrics>();
+  for (const [key, value] of next) {
+    const prior = previous.get(key);
+    if (prior !== undefined && subagentMetricsEqual(prior, value)) {
+      shared.set(key, prior);
+    } else {
+      shared.set(key, value);
+      changed = true;
+    }
+  }
+  return changed ? shared : previous;
+}
+
 export function hasUsageIdentity(usage: MessageUsage | undefined): boolean {
   if (!usage) return false;
   if (typeof usage.operationId === "string" && usage.operationId) return true;

@@ -117,7 +117,7 @@ test("paste IPC is a typed renderer-to-main bridge", () => {
   assert.match(api, /recordClipboardPaste: \(text: string\)/);
   assert.match(api, /IPC\.invoke\.clipboardRecordPaste/);
   assert.match(api, /IPC\.invoke\.composerImportFiles/);
-  assert.match(main, /host\.call\("session\.get", \{ id: sessionId \}\)/);
+  assert.match(main, /host\.call\("session\.getSummary", \{ id: sessionId \}\)/);
   assert.match(main, /saveComposerPasteFiles\(dataDir, sessionId, files\)/);
   assert.match(main, /recordPastedClipboardFiles\(files\)/);
   assert.match(main, /assertMainWindowSender\(event\)/);

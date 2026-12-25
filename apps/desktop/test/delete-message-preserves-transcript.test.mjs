@@ -1,7 +1,10 @@
 /**
  * Deleting a message is host-owned: the renderer sends the two ids only, removes
  * the visible turn optimistically, keeps the visible window metadata, and never
- * lets a late reply or failure overwrite newer rows or another session.
+ * lets a late reply or failure overwrite newer rows or another session. Explicit
+ * turn/after deletions correct the loaded window from the host's deleted ids —
+ * no guessed range, no full re-read. Revision deletions replace the branch
+ * host-side, so they still reload authoritatively and never filter locally.
  */
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -44,6 +47,8 @@ function harness({
   history = { s1: { ...window } },
   isRunning = false,
   fullMessages = null,
+  fullLoadError = null,
+  transcriptViews = {},
 } = {}) {
   const cache = new Map();
   const windows = new Map(Object.entries(history));
@@ -53,6 +58,7 @@ function harness({
     messages,
     retainedTranscripts: activeSessionId ? { [activeSessionId]: messages } : {},
     sessionHistory: { ...history },
+    transcriptViews,
     isRunning,
     error: null,
     errorCode: null,
@@ -65,6 +71,7 @@ function harness({
     },
     loadFullSessionMessages: async (id, cache = true) => {
       fullLoads.push({ id, cache });
+      if (fullLoadError) throw fullLoadError;
       return fullMessages;
     },
   };
@@ -325,9 +332,8 @@ const revised = [
   { ...assistant("a3") },
 ];
 
-test("scope after never previews a role-guessed cut, then reloads the authoritative transcript", async () => {
-  const authoritative = [user("u1"), assistant("a1")];
-  const h = harness({ fullMessages: authoritative });
+test("scope after never previews a role-guessed cut, then corrects the loaded window from the host ids", async () => {
+  const h = harness();
   let resolveDelete;
   const stub = stubDelete(
     () => new Promise((resolve) => { resolveDelete = resolve; }),
@@ -336,16 +342,19 @@ test("scope after never previews a role-guessed cut, then reloads the authoritat
     const pending = h.slice().deleteMessage("u2", "after");
     assert.deepEqual(ids(h.get().messages), ids(transcript), "no local range is guessed while the host decides");
     resolveDelete({
+      // "after" keeps the anchor turn whole on the host, so u2/t2/a2 survive
+      // even though a role-range guess from u2 would have dropped them; only
+      // the host's deleted ids decide which loaded rows go.
       ok: true, sessionId: "s1",
-      deletedIds: ["u2", "t2", "a2", "u3", "a3"], keptCount: 2, lastSeq: 2,
+      deletedIds: ["u3", "a3"], keptCount: 5, lastSeq: 5,
     });
     await pending;
     assert.deepEqual(stub.calls, [["s1", "u2", "after", undefined]]);
-    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }], "reload happens after the host operation");
-    assert.deepEqual(ids(h.get().messages), ["u1", "a1"]);
-    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1"]);
-    assert.deepEqual(h.windows.get("s1"), { messageStart: 0, hasMoreBefore: false });
-    assert.deepEqual(h.get().sessionHistory.s1, { messageStart: 0, hasMoreBefore: false });
+    assert.deepEqual(h.fullLoads, [], "turn/after deletion never re-reads the full session");
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u2", "t2", "a2"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u2", "t2", "a2"]);
+    assert.deepEqual(h.windows.get("s1"), window, "the pageable window metadata is preserved, not reset to a full read");
+    assert.deepEqual(h.get().sessionHistory.s1, window);
   } finally {
     stub.restore();
   }
@@ -371,9 +380,8 @@ test("a failed after deletion leaves local rows untouched and reports the host e
   }
 });
 
-test("explicit turn never previews a role-guessed cut and reloads authoritative results", async () => {
-  const authoritative = [user("u1"), assistant("a1"), user("u3"), assistant("a3")];
-  const h = harness({ fullMessages: authoritative });
+test("explicit turn never previews a role-guessed cut and corrects the loaded window from the host ids", async () => {
+  const h = harness();
   let resolveDelete;
   const stub = stubDelete(
     () => new Promise((resolve) => { resolveDelete = resolve; }),
@@ -382,14 +390,18 @@ test("explicit turn never previews a role-guessed cut and reloads authoritative 
     const pending = h.slice().deleteMessage("u2", "turn");
     assert.deepEqual(ids(h.get().messages), ids(transcript), "no role-range guess for an explicit turn");
     resolveDelete({
+      // The host owns an orphan tail after a2 that a role-range guess would
+      // keep: a3 goes too, because the host's ids say so.
       ok: true, sessionId: "s1",
-      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+      deletedIds: ["u2", "t2", "a2", "a3"], keptCount: 3, lastSeq: 3,
     });
     await pending;
     assert.deepEqual(stub.calls, [["s1", "u2", "turn", undefined]]);
-    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }]);
-    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3", "a3"]);
-    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3", "a3"]);
+    assert.deepEqual(h.fullLoads, [], "turn/after deletion never re-reads the full session");
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3"]);
+    assert.deepEqual(h.windows.get("s1"), window, "the pageable window metadata is preserved");
+    assert.deepEqual(h.get().sessionHistory.s1, window);
   } finally {
     stub.restore();
   }
@@ -558,9 +570,8 @@ test("a revision completion for a session left mid-flight caches for that sessio
   }
 });
 
-test("scope after completion for a session left mid-flight caches the reload only for that session", async () => {
-  const authoritative = [user("u1"), assistant("a1")];
-  const h = harness({ fullMessages: authoritative });
+test("scope after completion for a session left mid-flight caches the correction only for that session", async () => {
+  const h = harness();
   let resolveDelete;
   const stub = stubDelete(
     () => new Promise((resolve) => { resolveDelete = resolve; }),
@@ -570,11 +581,125 @@ test("scope after completion for a session left mid-flight caches the reload onl
     h.switchTo("s2", [user("s2-u1"), assistant("s2-a1")]);
     resolveDelete({
       ok: true, sessionId: "s1",
-      deletedIds: ["u2", "t2", "a2", "u3", "a3"], keptCount: 2, lastSeq: 2,
+      deletedIds: ["u3", "a3"], keptCount: 5, lastSeq: 5,
     });
     await pending;
+    assert.deepEqual(h.fullLoads, [], "a switched-away turn/after completion never re-reads the full session");
     assert.deepEqual(ids(h.get().messages), ["s2-u1", "s2-a1"]);
-    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1"]);
+    assert.deepEqual(ids(h.cache.get("s2")), ["s2-u1", "s2-a1"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u2", "t2", "a2"]);
+    assert.deepEqual(h.windows.get("s1"), window);
+    assert.deepEqual(h.get().sessionHistory.s1, window);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a no-op after deletion keeps the loaded rows, cache, and window untouched without a full read", async () => {
+  const h = harness();
+  const stub = stubDelete(async () => ({
+    ok: true, sessionId: "s1", deletedIds: [], keptCount: 7, lastSeq: 7,
+  }));
+  try {
+    await h.slice().deleteMessage("u3", "after");
+    assert.deepEqual(stub.calls, [["s1", "u3", "after", undefined]]);
+    assert.deepEqual(h.fullLoads, []);
+    assert.deepEqual(ids(h.get().messages), ids(transcript));
+    assert.deepEqual(ids(h.cache.get("s1")), ids(transcript));
+    assert.deepEqual(h.windows.get("s1"), window);
+    assert.equal(h.get().error, null);
+    assert.equal(h.get().errorCode, null);
+  } finally {
+    stub.restore();
+  }
+});
+
+test("turn/after keep a scoped pageable window's flags and reading view", async () => {
+  const scopedWindow = {
+    messageStart: 40,
+    hasMoreBefore: true,
+    scope: { kind: "main" },
+    contentLimited: true,
+    childPayloadProjected: true,
+  };
+  const readingView = {
+    messages: transcript,
+    messageStart: 40,
+    messageEnd: 47,
+    hasMoreBefore: true,
+    hasMoreAfter: false,
+    focus: null,
+    loading: null,
+  };
+  const h = harness({
+    history: { s1: { ...scopedWindow } },
+    transcriptViews: { s1: readingView },
+  });
+  const stub = stubDelete(async () => ({
+    ok: true, sessionId: "s1",
+    deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+  }));
+  try {
+    await h.slice().deleteMessage("u2", "turn");
+    assert.deepEqual(h.fullLoads, []);
+    assert.deepEqual(ids(h.get().messages), ["u1", "a1", "u3", "a3"]);
+    assert.deepEqual(ids(h.cache.get("s1")), ["u1", "a1", "u3", "a3"]);
+    assert.deepEqual(h.windows.get("s1"), scopedWindow, "scope and pageable flags survive the correction");
+    assert.deepEqual(h.get().sessionHistory.s1, scopedWindow);
+    assert.equal(h.get().transcriptViews.s1, readingView, "the separate reading view is not rewritten by a live deletion");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a revision reload failure leaves the previous rows untouched and surfaces the error instead of filtering", async () => {
+  const h = harness({
+    messages: revised,
+    fullLoadError: Object.assign(new Error("session detail unavailable"), { code: "UNAVAILABLE" }),
+  });
+  const stub = stubDelete(async () => ({
+    ok: true, sessionId: "s1",
+    deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+  }));
+  try {
+    await h.slice().deleteMessage("u2", "revision", 2);
+    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }], "revision deletion still reloads authoritatively");
+    assert.deepEqual(ids(h.get().messages), ids(revised), "no filtered branch is invented from the pre-delete rows");
+    assert.equal(h.get().messages[2].activeRevision, 2, "the previous revision fields stay as they were");
+    assert.equal(h.cache.get("s1"), undefined, "nothing was cached over the previous rows");
+    assert.deepEqual(h.windows.get("s1"), window);
+    assert.equal(h.get().error, "session detail unavailable");
+    assert.equal(h.get().errorCode, "UNAVAILABLE");
+  } finally {
+    stub.restore();
+  }
+});
+
+test("a revision completion for a session left mid-flight whose reload fails caches nothing and leaves the new session's rows intact", async () => {
+  const h = harness({
+    messages: revised,
+    fullLoadError: Object.assign(new Error("session detail unavailable"), { code: "UNAVAILABLE" }),
+  });
+  let resolveDelete;
+  const stub = stubDelete(
+    () => new Promise((resolve) => { resolveDelete = resolve; }),
+  );
+  try {
+    const pending = h.slice().deleteMessage("u2", "revision", 2);
+    h.switchTo("s2", [user("s2-u1"), assistant("s2-a1")]);
+    resolveDelete({
+      ok: true, sessionId: "s1",
+      deletedIds: ["u2", "t2", "a2"], keptCount: 4, lastSeq: 4,
+    });
+    await pending;
+    assert.deepEqual(h.fullLoads, [{ id: "s1", cache: false }]);
+    assert.deepEqual(ids(h.get().messages), ["s2-u1", "s2-a1"]);
+    assert.equal(h.cache.get("s1"), undefined, "the failed reload publishes no filtered branch for the left session");
+    assert.deepEqual(ids(h.cache.get("s2")), ["s2-u1", "s2-a1"]);
+    // Like a host-side delete failure landing after a switch, the reload
+    // failure is reported in the shared error state; only rows are protected.
+    assert.equal(h.get().error, "session detail unavailable");
+    assert.equal(h.get().errorCode, "UNAVAILABLE");
   } finally {
     stub.restore();
   }

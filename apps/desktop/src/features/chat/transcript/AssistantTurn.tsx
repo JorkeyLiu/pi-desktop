@@ -16,6 +16,7 @@ import {
   sameContextRebuildMetrics,
   sameContextRebuildStats,
 } from "../../../lib/context-rebuild";
+import type { SnapshotSequence } from "../../../lib/snapshot-collections";
 import {
   reuseReadonlyMap,
   type AssistantTurnEntry,
@@ -211,7 +212,7 @@ export function lastTurnMessageId(entry: Pick<AssistantTurnEntry, "parts">): str
 }
 
 type TranscriptHistoryProps = {
-  entries: TranscriptEntry[];
+  entries: SnapshotSequence<TranscriptEntry>;
   isRunning: boolean;
   liveDelegations?: ReadonlyMap<string, true>;
 };
@@ -228,7 +229,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
 }: TranscriptHistoryProps) {
   return (
     <>
-      {entries.map((entry) => (
+      {entries.toArray().map((entry) => (
         <TranscriptEntryView
           key={transcriptEntryKey(entry)}
           entry={entry}
@@ -251,9 +252,11 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   // Unchanged rows keep their object identity in the projection, so the
   // common case is a pointer compare per entry; only a genuinely replaced
   // entry pays for the deep comparison.
-  return previous.entries.every((entry, index) =>
-    entry === next.entries[index] || transcriptEntryEqual(entry, next.entries[index]),
-  );
+  return previous.entries.toArray().every((entry, index) => {
+    const nextEntry = next.entries.at(index);
+    return nextEntry !== undefined &&
+      (entry === nextEntry || transcriptEntryEqual(entry, nextEntry));
+  });
 });
 
 export const TranscriptTail = memo(function TranscriptTail({

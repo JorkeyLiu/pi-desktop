@@ -12,6 +12,7 @@ import {
   type FsChatRefResolveResult,
   type ProjectGroupRecord,
   type RemoteWorkspace,
+  type SessionSummary,
   type WorkspaceFilesRequest,
 } from "@pi-desktop/shared";
 import {
@@ -605,8 +606,8 @@ export function registerWorkspaceIpc({
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
-      const session = (await host.call("session.get", { id: sessionId })) as {
-        session?: unknown;
+      const session = (await host.call("session.getSummary", { id: sessionId })) as {
+        session?: SessionSummary | null;
       };
       if (!session.session) {
         throw Object.assign(new Error("session not found"), {
@@ -650,8 +651,8 @@ export function registerWorkspaceIpc({
           errorCode: ErrorCodes.INVALID_ARGUMENT,
         });
       }
-      const session = (await host.call("session.get", { id: sessionId })) as {
-        session?: unknown;
+      const session = (await host.call("session.getSummary", { id: sessionId })) as {
+        session?: SessionSummary | null;
       };
       if (!session.session) {
         throw Object.assign(new Error("session not found"), {
@@ -824,8 +825,8 @@ export function registerWorkspaceIpc({
     if (!owner) throw new Error("host unavailable");
     let root: string | undefined;
     if (sessionId) {
-      const { session } = await owner.call<{ session?: { projectPath?: string; worktree?: unknown } }>(
-        "session.get", { id: sessionId, messageLimit: 1 },
+      const { session } = await owner.call<{ session?: SessionSummary }>(
+        "session.getSummary", { id: sessionId },
       );
       // Chat references and source reads must see the same files as the
       // session's tools, not a same-named file in the parent checkout.

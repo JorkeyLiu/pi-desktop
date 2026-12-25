@@ -1,4 +1,4 @@
-import { ErrorCodes, IPC, type AgentEventEnvelope, type Risk } from "@pi-desktop/shared";
+import { ErrorCodes, IPC, type AgentEventEnvelope, type Risk, type SessionSummary } from "@pi-desktop/shared";
 import { assertLinuxGlibcSupported } from "../linux-glibc";
 import { HostProcess } from "../host-process";
 import type { Logger } from "../logger";
@@ -296,12 +296,8 @@ export function createHostRuntime({
               if (sessionMode === undefined && q.sessionId && runtimeState.host) {
                 try {
                   const detail = await runtimeState.host.call<{
-                    session?: {
-                      providerId?: string;
-                      modelId?: string;
-                      thinkingLevel?: string;
-                    };
-                  }>("session.get", { id: q.sessionId });
+                    session?: SessionSummary;
+                  }>("session.getSummary", { id: q.sessionId });
                   const session = detail?.session;
                   if (session?.providerId && session?.modelId) {
                     modelKey = `${session.providerId}/${session.modelId}`;

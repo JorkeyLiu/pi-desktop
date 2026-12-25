@@ -334,8 +334,11 @@ test("the delegate's effective thinking level still reaches the tab", () => {
 test("the report is printed once: in the body, or as the nested answer", () => {
   assert.match(
     transcriptSource,
-    /const nestedReport = delegate\?\.items\.some\(\(item\) => item\.kind === "answer"\)/,
+    /const nestedReport =[\s\S]*?delegate\?\.items\.some\(\(item\) => item\.kind === "answer"\)/,
   );
+  // A facts-projected segment hides the report through the canonical run
+  // property folded across the resume chain, not only its own row's facts.
+  assert.match(transcriptSource, /delegate\?\.hasAnswer === true/);
   assert.match(
     transcriptSource,
     /\.\.\.\(nestedReport \? \{ hideDelegateReport: true \} : \{\}\)/,

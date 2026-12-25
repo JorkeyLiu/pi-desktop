@@ -177,6 +177,7 @@ import {
   normalizeNetworkPolicy,
   normalizeSessionHistoryScope,
   projectChildPayloadsForRead,
+  projectChildFactsForRead,
   resolveFontScale,
   normalizeChatContentMaxWidth,
   validateNetworkPolicy,
@@ -406,6 +407,13 @@ function normalizeSessionDetailOrder(
 ): Pick<SessionDetail, "order"> {
   return detail.order === "announce" ? { order: "announce" } : {};
 }
+function normalizeSessionDetailProjection(
+  detail: Pick<SessionDetail, "mainDisplayProjection">,
+): Pick<SessionDetail, "mainDisplayProjection"> {
+  return detail.mainDisplayProjection === "childRunFacts"
+    ? { mainDisplayProjection: "childRunFacts" }
+    : {};
+}
 
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
   if (!detail) return null;
@@ -422,6 +430,7 @@ function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | n
     // keep its legacy behavior rather than filter it locally.
     ...normalizeSessionDetailScope(detail),
     ...normalizeSessionDetailOrder(detail),
+    ...normalizeSessionDetailProjection(detail),
   };
 }
 // One definition, owned by the shared package (renderer, IPC, and remote
@@ -436,6 +445,7 @@ export function normalizeSessionHistoryReadOptions(
     historyScope: _rawScope,
     announceOrder: _rawAnnounce,
     projectChildPayloads: _rawProjectChildPayloads,
+    projectChildFacts: _rawProjectChildFacts,
     ...rest
   } = options;
   return {
@@ -444,6 +454,9 @@ export function normalizeSessionHistoryReadOptions(
     ...(scope ? { historyScope: scope } : {}),
     ...(projectChildPayloadsForRead({ ...options, historyScope: scope })
       ? { projectChildPayloads: true as const }
+      : {}),
+    ...(projectChildFactsForRead({ ...options, historyScope: scope })
+      ? { projectChildFacts: true as const }
       : {}),
   };
 }

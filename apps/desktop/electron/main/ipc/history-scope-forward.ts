@@ -1,6 +1,7 @@
 import {
   normalizeSessionHistoryScope,
   projectChildPayloadsForRead,
+  projectChildFactsForRead,
   type SessionHistoryScope,
 } from "@pi-desktop/shared";
 
@@ -57,4 +58,25 @@ export function projectChildPayloadsForwarding(
 ): { projectChildPayloads?: true } {
   if (backend !== "host") return {};
   return projectChildPayloadsForRead(request) ? { projectChildPayloads: true } : {};
+}
+
+/**
+ * The child-run-facts display-projection opt-in a backend read may carry:
+ * the `projectChildPayloadsForwarding` rule over `projectChildFactsForRead`.
+ * Only the local host applies it, only on a bounded latest main read;
+ * native/remote and every other shape drop the field here.
+ */
+export function projectChildFactsForwarding(
+  request: {
+    projectChildFacts?: unknown;
+    historyScope?: unknown;
+    messageLimit?: unknown;
+    messageBefore?: unknown;
+    messageAround?: unknown;
+    announceOrder?: unknown;
+  },
+  backend: SessionHistoryBackend,
+): { projectChildFacts?: true } {
+  if (backend !== "host") return {};
+  return projectChildFactsForRead(request) ? { projectChildFacts: true } : {};
 }

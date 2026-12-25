@@ -977,8 +977,12 @@ test("a long resume chain resolves its roots without walking an ancestor per cal
   console.log(
     `SUBAGENT_CHAIN_ROOT_SCALE calls8=${eight.gets}/${eight.calls} calls200=${twoHundred.gets}/${twoHundred.calls} growth=${growth.toFixed(2)}`,
   );
+  // The bound is a constant per resume edge, not a walk: resolving each
+  // alias's reachable latest/title on the SCC condensation (so a query per
+  // alias is O(1)) adds a fixed number of probes per edge over the root fold
+  // alone. The growth bound below is the scale invariant that must not move.
   assert.ok(
-    perCall(twoHundred) <= 24,
+    perCall(twoHundred) <= 36,
     `a 200-call chain read ${twoHundred.gets} Map entries (${perCall(twoHundred).toFixed(1)} per call)`,
   );
   assert.ok(

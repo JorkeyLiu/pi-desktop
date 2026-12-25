@@ -26,6 +26,25 @@ export function sameChainFacts(previous: UiMessage, next: UiMessage): boolean {
 }
 
 /**
+ * Whether two rows carry the same credited child-run facts. Compared field
+ * by field (usage by reference, never serialized) so a facts-only change on
+ * a retained `Task` row is visible to every reuse judgement that reads run
+ * facts, while an unchanged facts object stays equal.
+ */
+export function sameChildRunFacts(previous: UiMessage, next: UiMessage): boolean {
+  const a = previous.childRunFacts;
+  const b = next.childRunFacts;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.firstAgentName === b.firstAgentName &&
+    a.hasRunFacts === b.hasRunFacts &&
+    a.hasAnswer === b.hasAnswer &&
+    a.latestUsage === b.latestUsage
+  );
+}
+
+/**
  * The `details.delegationId` the resume-link map is built from
  * (`delegationChainMaps`): a different extraction than
  * `delegationIdForMessage`, which also reads a top-level envelope field.

@@ -2362,6 +2362,13 @@ Single message render — either user (plaintext) or assistant (markdown streami
   draft when the loaded transcript is partial or display-limited. Never seed an
   editable draft from clipped display text. Failed reads keep the editor closed
   and show an error; stale reads after navigation or a new turn cannot open it.
+  That hydration seeds only the editor's local draft: merely opening the editor
+  must not load all history into the live view, and cancelling it leaves the
+  live transcript, its cache, the history window, any reading view, and the
+  retained pane untouched. Opening reads only the target row — one bounded,
+  uncapped single-target query, validated to that exact user row — and never
+  restores complete history merely to seed the draft. Submitting an edit or
+  retry still prepares canonical input through the publishing path, unchanged.
   Slash invocations still seed their original typed command.
   Edit belongs to the user turn: it swaps the prompt bubble for a focused
   composer-radius editor filled with `--ds-tile-deep` (the same 8% mix as a

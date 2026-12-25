@@ -7,7 +7,7 @@ import { register } from "node:module";
  * `agentContinueSubagent` share the emergency-stop gate — native-pi: and
  * remote: ids are refused by prefix before any host/sidecar call, an id
  * with no locally persisted row (where another host's session lands) fails
- * closed via `session.get`, and a locally persisted session forwards the
+ * closed via `session.getSummary`, and a locally persisted session forwards the
  * request (delegationId trimmed, expectedTurnId only when present) to the
  * matching sidecar method. The sidecar runtime owns liveness/idempotency;
  * main owns only these gates plus request shape validation. Main also
@@ -40,6 +40,7 @@ function harness({ sessions = new Map(), hostError = null, globalPermissionMode 
       call: async (method, input) => {
         hostCalls.push({ method, input });
         if (method === "settings.get") return { defaultPermissionMode: globalPermissionMode };
+        assert.equal(method, "session.getSummary");
         if (hostError) throw hostError;
         return { session: sessions.get(input.id) ?? null };
       },
@@ -70,7 +71,7 @@ function harness({ sessions = new Map(), hostError = null, globalPermissionMode 
   return { hostCalls, sidecarCalls, launchCalls, steer, cont };
 }
 
-const localSession = { id: "s1", title: "fixture", messageCount: 0, messages: [] };
+const localSession = { id: "s1", title: "fixture", messageCount: 0 };
 const baseReq = {
   sessionId: "s1",
   delegationId: " d1 ",
@@ -85,7 +86,7 @@ test("steer forwards a locally persisted session request to agent.steerSubagent"
   const result = await steer({ ...baseReq, expectedTurnId: "t1" });
   assert.deepEqual(result, { accepted: true, delegationId: "d1" });
   assert.deepEqual(hostCalls, [
-    { method: "session.get", input: { id: "s1" } },
+    { method: "session.getSummary", input: { id: "s1" } },
     { method: "settings.get", input: undefined },
   ]);
   // Steer only ever addresses a live runtime: it must never resolve a
@@ -116,7 +117,7 @@ test("continue forwards the full launch params without expectedTurnId when absen
   assert.deepEqual(launchCalls, [
     { sessionId: "s1", session: localSession, settings: { defaultPermissionMode: undefined } },
   ]);
-  assert.deepEqual(hostCalls.map((c) => c.method), ["session.get", "settings.get"]);
+  assert.deepEqual(hostCalls.map((c) => c.method), ["session.getSummary", "settings.get"]);
   assert.deepEqual(sidecarCalls, [
     {
       method: "agent.continueSubagent",
@@ -180,7 +181,7 @@ test("malformed requests are rejected before any host or sidecar call", async ()
   assert.deepEqual(sidecarCalls, []);
 });
 
-test("a host session.get failure propagates and never reaches the sidecar", async () => {
+test("a host session.getSummary failure propagates and never reaches the sidecar", async () => {
   const failure = new Error("host unavailable");
   const { sidecarCalls, steer } = harness({ hostError: failure });
   await assert.rejects(steer(baseReq), failure);
@@ -194,7 +195,7 @@ test("an explicit session permission mode is the forwarded ceiling even over an 
   });
   await cont(baseReq);
   assert.equal(sidecarCalls[0].input.sessionPermissionScope, "accept-edits");
-  assert.deepEqual(hostCalls.map((c) => c.method), ["session.get", "settings.get"]);
+  assert.deepEqual(hostCalls.map((c) => c.method), ["session.getSummary", "settings.get"]);
 });
 
 test("inherit resolves against the global default; empty global fails closed to ask", async () => {
@@ -236,7 +237,7 @@ test("explicit session modes win over the global default; invalid global fails c
   await explicitAuto.steer(baseReq);
   assert.equal(explicitAuto.sidecarCalls[0].input.sessionPermissionScope, "auto");
   // An explicit session mode never needs the global default.
-  assert.deepEqual(explicitAuto.hostCalls.map((c) => c.method), ["session.get"]);
+  assert.deepEqual(explicitAuto.hostCalls.map((c) => c.method), ["session.getSummary"]);
 
   const explicitAsk = harness({
     sessions: new Map([["s1", { ...localSession, permissionMode: "ask" }]]),

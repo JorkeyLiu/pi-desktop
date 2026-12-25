@@ -60,6 +60,24 @@ not pass through Rust host-core or the agent sidecar (D120 / ADR 0022).
 - plugin manager UI
 - command palette
 
+Renderer state and notification cadence are separate contracts. The renderer
+store is the single authority for renderer state: agent events are applied
+to it synchronously and in arrival order, derived projections and other
+business subscribers run during that same publication, and programmatic
+reads/subscriptions observe every intermediate state immediately. No event
+is queued, dropped, or delayed at the event layer to smooth rendering, and
+producer-side stream coalescing is unchanged (see
+`03-runtime/02-agent-runtime.md` §5c). Only the React hook subscription
+boundary coalesces: multiple raw publications (including reentrant derived
+updates) within one frame produce at most one React notification, carrying
+the latest state read back from the same store at delivery time, via
+`requestAnimationFrame` or the 16ms timer fallback when `rAF` is unavailable.
+A component mounting between publications reads the current state
+immediately. The UI subscription connects to the raw store only while React
+subscribers exist; the last unsubscribe cancels any pending frame and
+disconnects. This cadence boundary changes when React is notified, not what
+the state is or when business logic observes it.
+
 ### 3.3 Rust Host Core
 - workspace path enforcement
 - builtin tool execution

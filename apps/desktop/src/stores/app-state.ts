@@ -107,6 +107,14 @@ export type SessionHistoryWindow = {
    * re-read the full transcript before using any row here as input.
    */
   childPayloadProjected?: boolean;
+  /**
+   * True when this window's cold delegate child rows were omitted under
+   * `projectChildFacts` and their per-call facts ride on the retained `Task`
+   * rows (`childRunFacts`, display-only). Like `childPayloadProjected`, such
+   * a window is never a full transcript or a valid full action prefix:
+   * canonical actions must re-read the full transcript first.
+   */
+  childRunFactsProjected?: boolean;
 };
 
 export type NavigationOptions = {

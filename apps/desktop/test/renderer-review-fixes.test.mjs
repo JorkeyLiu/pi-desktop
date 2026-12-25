@@ -36,7 +36,8 @@ test("screenshot fixtures stay out of the production App bundle", () => {
   }
   // Fixture stubs refuse to load the rig unless the capture flag is set, and
   // every fixture in the rig re-checks it before touching state.
-  assert.match(rendererApi, /if \(!window\.__PI_CAPTURE__\) return undefined;/);
+  assert.match(rendererApi, /window\.__PI_CAPTURE__[\s\S]*if \(!gated\) return undefined;/);
+  assert.match(rendererApi, /name === "getRendererWorkingSet"[\s\S]*window\.__PI_WORKING_SET__ \|\| window\.__PI_CAPTURE__/);
   const guards = captureRig.match(/if \(!window\.__PI_CAPTURE__\) return/g) ?? [];
   const fixtures = captureRig.match(/^    (?:seed\w+|ensureVisualFixtures|openWorkPanel\w*|collapseWorkPanel): /gm) ?? [];
   assert.ok(fixtures.length >= 13, `expected the fixture methods, saw ${fixtures.length}`);

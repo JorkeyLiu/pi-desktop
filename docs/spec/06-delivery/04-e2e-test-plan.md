@@ -629,6 +629,50 @@ switch/send/queue driver awaits a runnable UI harness.
   session, clicks an outline dash while follow is pinned, and asserts the
   scroller's distance from the bottom once the exchange has settled.
 
+### E2E-CONVERSATION-upward-gesture-pauses-follow
+
+- **Preconditions:** One Desktop conversation long enough that the transcript
+  overflows its viewport, streaming so follow work is continuously queued,
+  opened at the bottom so follow mode is pinned.
+- **Steps:** While the stream is producing content, wheel upward in the
+  transcript (not inside a nested tool scroller or the subagent dock), then
+  keep streaming and resize the window.
+- **Expected:** The first upward wheel pauses auto-scroll at the gesture
+  itself: the viewport stays where the wheel left it, the jump-to-latest
+  control appears, and neither the stream's queued follow nor a resize
+  re-bottoms the view afterwards — including when the wheel's own scroll
+  event is delivered late. Scrolling back down to the tail or activating
+  jump-to-latest resumes follow. A wheel consumed by a nested scroller, and
+  the dock outside the transcript wrap, leave transcript follow untouched.
+- **Status:** Node-level coverage in `apps/desktop/test/transcript-scroll.test.mjs`
+  (direction attribution, synchronous takeover, late scroll delivery past the
+  gesture window, nested-owner and downward re-pin cases). Also automated as a
+  real Chromium regression in `scripts/e2e-transcript-scroll-race.mjs`: the
+  production `ChatTranscript` and hook run in an Electron page with
+  page-injected stream growth (not a provider run), real `mouseWheel` input,
+  and fixture-gated delivery that holds the hook's queued follow frame,
+  ResizeObserver follow and the wheel's scroll event past the race point —
+  the wheel and the scroller movement themselves are real. Verified at
+  Stage E: current source passes all 20 probe steps (exit 0), while the
+  baseline mode (`SCROLL_RACE_MODE=baseline`, which strips only the
+  synchronous takeover block in memory) fails the race steps — the flushed
+  follow re-bottoms the viewport and no jump-to-latest is offered — so the
+  check discriminates the pre-fix timing. The live run across a heavy
+  streaming session is run separately by the operator; this scenario does
+  not by itself prove any frame-time or stage-latency budget.
+  The chained-touch edge case of the same scenario is automated in
+  `scripts/e2e-transcript-touch-chain.mjs`: real Chromium touch input
+  (CDP `Input.dispatchTouchEvent`) drags on the production checklist
+  card's nested list — mid-list the card consumes the drag and the
+  transcript is untouched; at the list's top the drag chains to the
+  transcript, moves it up and releases follow with jump-to-latest
+  offered. Verified against the touch-direction fix: current source
+  passes all 8 probe steps (exit 0); baseline mode
+  (`TOUCH_CHAIN_MODE=baseline`, which forces the chained direction to
+  0 in memory) fails exactly the edge steps — the outer scroller stays
+  pinned and no jump-to-latest appears — while the mid-list steps pass
+  in both modes.
+
 ### E2E-TOOL-ROW-filename-hint-and-full-path-hover
 
 - **Preconditions:** Built desktop renderer and its own stylesheet; the fixture
@@ -8797,7 +8841,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Long-message regression**: Send a log longer than 65,536 characters as
   message text, reopen the saved chat, then Edit and resend with a short
   clarification. The editor and outgoing request must retain the final log
-  lines, without a display truncation marker. A failed full-history read must
+  lines, without a display truncation marker. Merely opening the editor (and
+  cancelling out of it) must not load all history into the live view: the
+  live transcript, cache, history window, reading view, and retained pane
+  stay as they were, while the editor still seeds the complete stored text
+  and attachments from a bounded single-target read of that row alone — never
+  by restoring complete history merely to seed the editor. A failed read must
   show an error without opening a clipped editor; switching chats while the
   read is pending, including A→B→A with the same retained message array, must
   not open a stale editor or publish stale history. A fresh Edit after returning
@@ -23273,3 +23322,650 @@ decision record is [ADR 0344](../../adr/0344-task-flow-context-rebuild.md).
   medians drift between runs (observed ~135–175ms spaced); the matched-pair
   difference, not either absolute, is the attribution evidence. Both arms
   PASS all exactness invariants.
+
+### E2E-heavy-session-baseline
+
+Phase-0 heavy-session integration benchmark (`scripts/e2e-heavy-session.mjs`).
+Contract, presets, clocks, budgets, and full baseline numbers:
+`docs/performance/heavy-session-validation.md`.
+
+- **Boundary semantics:** independent deterministic producer in an isolated
+  Electron main -> Electron IPC -> renderer harness -> production
+  `handleAgentEvent` + production store -> real `ChatTranscript` /
+  `SubagentDock` (real built CSS, fixed 1600x1000 viewport, temp profile).
+  This slice only. NOT full Runtime-to-Host E2E; runtime/host-core/SQLite/
+  provider stages, real paint time, cold open, delete path, and multi-hour
+  soak are NOT MEASURED here. DOM-visible is an rAF paint proxy (rAF is not
+  proof of paint); `capturePage` PNG evidences final state only.
+- **Preconditions:** provisioned checkout (no install), built renderer CSS
+  under `apps/desktop/out/renderer/assets/`, Electron binary resolvable via
+  `scripts/e2e/boot.mjs`. No running Desktop instance, no paid API, no
+  `verify:ui:*`. Artifacts go to `$PI_SCRATCH_DIR`.
+- **Steps:**
+  1. `pnpm test:e2e:heavy-session:check` — config/env/CSS validation.
+  2. `node scripts/e2e-heavy-session.mjs --mode quick --json <path>`
+  3. `node scripts/e2e-heavy-session.mjs --mode l3-text --json <path>`
+  4. `node scripts/e2e-heavy-session.mjs --mode l3-lifecycle --json <path>`
+  5. Optional gate: add `--assert-budgets` (provisional budgets card p95
+     250ms / terminal-final 500ms / drain 1s; exit 2 on exceedance).
+     Default measurement mode exits 0 on correctness pass and preserves
+     over-budget data. Correctness failure / lost message / timeout exits 1.
+- **Load honesty:** L3 presets measure 20,001 rows / 166 dispatches / 12
+  cached tabs but only ~22.2MB fixture JSON, so the measured label is
+  `L3-rows`, not full L3 (~300MB). Fixture JSON in each run's output carries
+  the proven label and actual byte shape.
+- **Acceptance:** correctness (no missing seq, tail hash/length, snapshot
+  turns, mounted last card, tail DOM token after bounded catch-up, dock
+  cleared, no renderer errors) evaluated separately from provisional
+  budgets; machine JSON embeds tested source (HEAD + dirty + per-file
+  sha256), base, environment, load, clocks, and both evaluations.
+- **Status (baseline, production unmodified):** quick PASS all budgets;
+  l3-text correctness PASS, card p95 2,557ms over the provisional 250ms
+  budget; l3-lifecycle correctness PASS, card p95 50,334ms / drain
+  40,798ms / terminal-final 40,940ms over all provisional budgets.
+  `light` preset NOT RUN in this slice.
+- **Tested source:** `91b01285247d45c2437f49a9854c227d2cb5253e`
+  (`jorkey/integration`); runner sha256
+  `939d84f1d6ff196f80272d56ba12ebd5068cb3ec94352c695acf334e27d9e18c`.
+- **Environment:** macOS darwin/arm64, Apple M1, 16GB RAM, Node v24.12.0,
+  Electron 43.6.0, CSS `index-Eel2_Uqi.css` (541,780 bytes).
+- **Result:** baseline captured 2026-09-01 run set under `$PI_SCRATCH_DIR`
+  (`heavy-quick-baseline.json`, `heavy-l3-text-baseline.json`,
+  `heavy-l3-lifecycle-baseline.json`); over-budget values preserved as
+  remediation targets, not asserted away.
+
+#### E2E-heavy-session-product (full-stack AppShell path)
+
+- **What:** `scripts/e2e-heavy-session-product.mjs` — the full-stack sibling
+  of the baseline above: loopback model fixture -> agent runtime -> Electron
+  main -> preload -> renderer store/DOM in the real built AppShell, with Rust
+  host/SQLite persisting a seeded history. Two reusable agent definitions are
+  created/selected only through real Settings/composer UI; root dispatches
+  real `Task` workers that stream paced text plus a real `Read` per round.
+  Contract and measurement honesty: `docs/performance/heavy-session-product-validation.md`.
+- **Steps:** `pnpm test:e2e:heavy-session-product:check` (no Electron),
+  `pnpm test:e2e:heavy-session-product:test` (unit/HTTP self-test), then
+  `node scripts/e2e-heavy-session-product.mjs --mode smoke --go` and
+  `--mode standard --go` (a full run without `--go` prints NOT RUN, exit 2).
+- **Status (2026-12-22, HEAD `91b01285247d45c2437f49a9854c227d2cb5253e` +
+  uncommitted perf changes; host `target/debug` sha256
+  `3315d27044e92195a891c084b3378a6f529753dc8cb2ecf2e6e75c30fe18e839`):**
+  smoke PASS (exit 0, 14.0s): root final exact, both workers' DONE/tokens/
+  note marker persisted, usage persisted == emitted (11,476), zero error
+  rows/exceptions; budgets — tabSwitch PASS (355ms), input PASS (36ms),
+  receiptToVisible INCONCLUSIVE (2,311ms over 4 coalesced samples, 4
+  eligible uncovered), drain FAIL (4,140ms vs 1,000ms provisional).
+  standard FAIL (exit 1, three attempts): the 20,001-row / 19.3MB-content
+  seed exceeds the model hard context limit, so the runtime sends no
+  request (`CONTEXT_TOO_LARGE`); the documented Rebuild-context recovery
+  queued via slash command and via the `agentRebuildContext` channel
+  installed no checkpoint within 240s (zero compaction events). No load
+  was lowered; raw failures preserved under `$PI_SCRATCH_DIR/heavy-product-go/`.
+  Adjudication of rebuild-on-imported-heavy-seed vs seed shape is pending;
+  no production code was changed for this scenario.
+  **Correction (fitted-seed slice, same HEAD/base, host sha above):** the
+  "no checkpoint / zero events" diagnosis is withdrawn — those runs never
+  installed a compaction recorder, so the observation was vacuous; no
+  product cause is claimed for them. The product seed is now independent
+  of the frontend benchmark fixture (20,001 rows: 1,600 main / 18,401 sub,
+  22,000,000 B JSON = L3-rows, explicitly not ~300MB; sub bytes 82.9%, tool
+  bytes 81.8%) with distribution/relationship contracts in the unit tests
+  (12/12 pass; the old fixture shape fails them: 19,503 main / 498 sub,
+  sub bytes 0.67%). Smoke on the fitted seed: correctness PASS at exit 0
+  (105.3s; exit 0 is measurement-mode, not budget PASS; usage 14,671 ==
+  14,671), coverage PARTIAL (historical tabs 1/2, chunks 4 exact of 8
+  eligible), budgets tabSwitch/input PASS, receiptToVisible
+  INCONCLUSIVE, drain FAIL provisional.
+  Standard FAIL (exit 1, single attempt, no rerun): stopped in the
+  historical-tabs phase at the 20-minute watchdog before any prompt, so
+  the Rebuild recovery was not exercised and remains unverified on this
+  path; recorder was installed and session-scoped diagnostics show zero
+  events pre-rebuild, idle status, no durable checkpoint, zero model
+  requests. Evidence under `$PI_SCRATCH_DIR/heavy-product-v2/`; contract
+  and retraction in `docs/performance/heavy-session-product-validation.md`.
+  Build/host hashes frozen before and after the runs were identical; no
+  production code was changed.
+  **Historical-tabs fix (implemented and run, 2026-12-23):** root cause
+  was the runner's tail-first walk over all 166 chains at 30s each with
+  swallowed failures, on a title identity shared by a chain's three
+  segments; the shared helper also verified only that *a* panel existed.
+  Selection is now the **last** `cachedTabs` chains by segment-0 call id
+  (`data-message-id`; first chains are certainly outside the trailing
+  mounted window), brought into the window when needed by the product's
+  own public paging — real CDP wheel on the transcript scroller to the
+  top band, escalating window-grow then older-page load, with progress
+  measured on head/count/scrollHeight and a stall trail on failure.
+  Real CDP clicks after hit-test/stable-rect checks; panel identity
+  primarily `is-panel-open` (panel title auxiliary only); fail-fast, no
+  substitution; 300s phase / 45s per target; `tabSwitch` budget
+  unchanged. Logic lives in
+  `scripts/e2e/heavy-session-product-historical.mjs`, boundary-tested
+  with a fake driver (19/19 self-tests, `--check` PASS both modes).
+  Single Electron attempts: smoke FAIL at first target Chain 2 (card
+  clickable, click landed, panel never mounted in 45s); standard
+  historical phase PASS 12/12 (Chain 154 navigated in 1 round/20 wheel
+  ticks; phase 2490ms, all `card-is-panel-open`) then FAIL at the seed
+  rebuild gate (`CONTEXT_COMPACTION_FAILED`, no checkpoint installed;
+  prompt/workers NOT RUN). No production or shared-helper code changed.
+  All earlier failures above are retained.
+  v4 amendment (single attempt per mode): the runner re-asserts the
+  existing shared `closeSettings` seam before the historical phase and
+  historical failures carry hit-element/settings-visibility/panel-timeline
+  diagnostics. Smoke again FAILed at Chain 2 — the click hit
+  `span.subagent-task-role` inside the card button (`hitOk`), settings
+  were never visible in 1491 polls (failure-DOM settings testids are the
+  retained mounted-but-hidden plate), and no panel mounted; smoke seed
+  is byte-identical under the new prose cap, so it is unrelated.
+  Standard seed main prose is now capped at 96,000B (measured 95,472B;
+  totals invariant at 20,001 rows / 22,000,000B, freed bytes moved to
+  main tool results) and the rebuild gate fails fast on
+  `compaction_end ok:false`. Standard v4: historical PASS 12/12,
+  rebuild accepted with `compaction_end ok:true` and the persisted
+  checkpoint id equal to the mark id `94ec40c2-…` (context
+  951,084 → 66,194 tokens), then the prompt phase never settled
+  (6,318 fixture requests, still `waiting-model`; `detail settled`
+  timeout) — correctness FAIL, budgets not evaluated. Earlier
+  failures retained above.
+  v5 amendment (public-wheel historical navigation): probe/snapshot are
+  pure reads; real wheel bursts position the card center into the
+  top..80% band (full height when bottom-pinned) before the
+  parked-mouse no-scroll proof and real press; boundary unit test with
+  a simulated follow-tail pin-back (20/20). Smoke v7 correctness PASS
+  2/2 (exit 0 is measurement-mode correctness, not a budget PASS).
+  Standard v7 FAIL at Chain155 (overlap test accepted a card center
+  under the composer overlay); v8 after the center-band fix: historical
+  12/12, rebuild accepted (checkpoint `61f56510-…`, 0 fixture requests),
+  prompt terminal-correct (12/12 DONE, usage 127902 == 127902,
+  0 exceptions/fixture failures) but correctness FAIL on
+  `errorRows = 1` over the whole Host detail — row identity not stored;
+  consistent with an expected capacity-rejection row (cap 10 < 12
+  workers), unproven. Awaiting a decision on error-row attribution
+  before any rerun. All earlier failures retained.
+  v6 amendment (acceptance contract, code+tests only): v8 calibers for
+  errorRows/drain/eligibility are invalidated in the validation doc
+  (v8 stays FAIL, not retroactively PASS). Error rows are persisted
+  with identity/scope and classified (one learn-once live Task
+  admission rejection with later same-worker success + DONE may pass;
+  seed/unknown errors fail); the drain gate is retired in favor of
+  settlePhaseMs (stage cost) and ungated streamReceiptCatchUpMs
+  (provider→renderer receipts, complete-sequence only); eligibility
+  follows real panel exposure intervals with raw recompute inputs
+  stored; any non-pass verdict preserves the temp profile. Task-card
+  timing is NOT MEASURED by this recorder. 25/25 unit tests; Electron
+  standard was pending parent release at that point.
+  v7 amendment (revised-contract standard, single attempt): correctness
+  PASS — historical 12/12, rebuild accepted (persisted checkpoint
+  `72f7531a-…`, 0 fixture requests), root final + 12/12 DONE/tokens/
+  notes, usage 127902 == 127902, exceptions/fixture failures 0. The one
+  error row is fully identified (live Task `hv-task-11`, HVW11,
+  canonical "10 delegations…" capacity text) and classified
+  expected-admission-rejection (learned once, later same-worker
+  success + DONE); unexpected 0. Budgets separate and not asserted:
+  receipt-to-visible p95 10860ms FAIL (coalesced; exact segments
+  6ms/43ms p95; sustained-panel coverage HVW01 only), tab-switch p95
+  526ms FAIL (n=3), input 61ms PASS; streamReceiptCatchUpMs 251ms
+  complete-sequence; settlePhaseMs stage cost only. Non-pass budgets
+  preserved the temp profile and raw receipts/intervals are stored.
+  PASS scope = this run's correctness/measurement gates only; ~300MB
+  full-byte and 60min soak remain undone. All earlier failures kept.
+  v8 amendment (recorder attribution correction): v9's 10860ms p95 is
+  INVALID (cumulative-length cross-round matching). analyzeChunks now
+  attributes by message identity (stream delta token = exact; content
+  first-appearance = coalesced upper bound; ancestor/other-worker
+  excluded; receipt-after-visible rejected; missing stays uncovered).
+  Offline v9 replay (separate artifact, v9 untouched): 19 eligible all
+  exact, p95 495ms. Standard v10 (single attempt, exit 1): attribution
+  confirmed live (228 exact, p95 498ms FAIL vs 250 small-n; tab-switch
+  487 PASS; input 87 PASS; catch-up 326 complete; historical 12/12;
+  rebuild checkpoint `42a0786d-…`), correctness FAIL solely on the
+  best-effort worker1PanelTerminal DOM observation while persisted
+  detail shows all terminal markers true. Not retried; profile kept.
+  v9 amendment (worker1 terminal path): diagnosis — DONE had arrived
+  while HVW01 was exposed; the old branch re-clicked open-by-title,
+  read once, and swallowed helper errors. Fix keeps the hard DOM gate:
+  public panel probe, open only if target not identified active,
+  public jump-latest click when applicable, 30s bounded poll of real
+  panel text, structured diagnostics always stored. Standard v11
+  (single attempt): correctness PASS (terminal poll 1, 55ms),
+  historical 12/12, rebuild `b3bc3c0f-…`, unexpected errors 0; budgets
+  receipt-to-visible 562ms FAIL, tab-switch PASS, input 107ms FAIL
+  (n=1). Header carries no worker title, so correct-resource evidence
+  is panel content. Earlier failures retained.
+
+#### E2E-heavy-session failure-path verification (closeout follow-up)
+
+- **What:** `scripts/heavy-session-failure-paths.test.mjs`
+  (`pnpm test:e2e:heavy-session:failure-paths`) verifies the runner's failure
+  paths through real entries, without re-running heavy baselines and without
+  mirroring the implementation: `--check` producer probe passes for
+  `--mode light` and malformed mix / unknown `--inject-fault` are rejected
+  non-zero pre-Electron; the real producer throws on malformed config and is
+  deterministic when valid; the budget evaluator + exit-code decision on
+  fixed JSON gives over-budget+`--assert-budgets` => 2, measurement => 0,
+  correctness failure => 1; Electron main fault injection
+  (`--inject-fault interval-throw|unhandled-rejection|hang-ready`, quick
+  mode only) each exits non-zero in seconds with structured
+  `HEAVY_SESSION_RESULT` failures, no Electron dialog, child/temp profile
+  reaped (ready-timeout path included). Child-without-result now writes
+  enriched structured JSON (exit code + output tail), never a bare
+  `no result line`.
+- **Result:** 8/8 pass (~7s); normal `--mode quick` regression still exit 0.
+- **Comparability:** runner-only failure-handling changes (new runner sha256
+  `95174c025e0e5b09a2821ffdb0e52cc809f2b5a245ebfed711024a78a0c27d33` vs the
+  baseline `939d84f1...`); producer/config/fixture/renderer hashes are
+  byte-identical to baseline, so baseline numbers remain comparable. Serial
+  post-remediation reruns record the new runner hash per-run.
+
+#### E2E-heavy-session audit follow-up F2/F3/F4 (append-only record)
+
+- **What:** harness-only fixes in `scripts/e2e-heavy-session.mjs`,
+  `scripts/e2e/heavy-session-producer.cjs`,
+  `scripts/e2e/heavy-session-renderer.tsx`, and
+  `scripts/heavy-session-failure-paths.test.mjs` (no production changes by
+  this round; no L3 rerun — serial post-P1 measurement is separate).
+  F2: every generated child-end (content/usage/parent/status) and every
+  generated snapshot including `hs-task` calls (final turns+toolCalls) is
+  verified against real production store state at finalize; new faults
+  `drop-child-end|corrupt-child-usage|drop-hs-snapshot` prove deliberate
+  loss/corruption exits non-zero. F3: DOM budget gate is fail-closed —
+  eligible denominator, observed/superseded-by-same-entity-first-later-
+  observation/uncovered accounting; incomplete coverage, zero eligible, or
+  missing stage ⇒ `inconclusive` (`pass/valueMs: null`) and exit 2 under
+  `--assert-budgets`; measurement mode preserves data with exit 0. F4:
+  provenance is generated from the esbuild metafile inputs of the actual
+  bundle (workspace files, node_modules excluded) plus explicit harness/CSS
+  entries as `sourceManifest`; build failure writes minimal structured JSON
+  (`stage: "build"`). Also: the 11 VitePress dead links in
+  `docs/performance/heavy-session-remediation.md` now use absolute GitHub
+  source URLs (line anchors preserved; no `ignoreDeadLinks` change);
+  `pnpm --filter @pi-desktop/docs build` passes, full `pnpm build:js` not
+  rerun by this round (concurrent production work by another implementer).
+- **Commands/results:** `node --test` failure-paths in segments — fast
+  (`--check`/producer/budget incl. F2 recording + fail-closed coverage),
+  F2 faults, original faults + F3 coverage reporting: all pass.
+  `node scripts/e2e-heavy-session.mjs --mode quick --json
+  $PI_SCRATCH_DIR/heavy-quick-f2f3.json`: exit 0 (measurement), childChecks
+  2/2, card gate inconclusive (eligible 198, uncovered 2, observed/effective
+  p95 29ms), `sourceManifest` 366 files. `--check --mode light`: exit 0.
+- **Comparability:** baseline JSONs retained untouched (sha256 re-verified:
+  quick `fcc758f2…`, l3-text `91326f9d…`, l3-lifecycle `a1c9a057…`; full
+  values in `docs/performance/heavy-session-validation.md`). Observation
+  algorithm changed, so new gate verdicts are **not directly comparable**
+  to baseline-era observed-only p95 verdicts; `emittedToDomVisibleMs`
+  remains the common-basis statistic, `emittedToEffectiveDomVisibleMs` is
+  the new gate basis. See that file's F2/F3/F4 section.
+
+#### E2E-heavy-session uncovered-snapshot root cause + `--overlay-head` comparable runs (append-only)
+
+- **Uncovered identification:** quick's 2 uncovered events are seq 33 and
+  seq 49, both `task-snapshot` on entity
+  `heavy-session-20260901-task-1-2`; light's 5 are the same kind on its
+  sole chain entity. New finalize diagnostic `pendingDomDiagnostics`
+  proves the row is mounted with correct identity
+  (`message.id === callId === rowId`) but renders chain-fold figures
+  (`Turns 116 · Tool calls 220`) that never equal the snapshot predicates
+  (`Turns 100/101`); production renders chain totals by design
+  (`SubagentTaskCard.tsx:161-164`). Store ingestion is proven exact.
+  Snapshot DOM proof by text predicate is therefore impossible for
+  chain-covered entities without recomputing the fold (oracle loss) or
+  unsound change attribution — gate stays fail-closed inconclusive, no
+  denominator shrink. Green path exists only snapshot-free (diagnostic
+  mix: 196/196 observed, gate pass, p95 30ms); shipped quick/light presets
+  (1% snapshots) cannot pass until a sound snapshot proof path is
+  designed (follow-up decision). Full suite 13/13 pass (40.6s pre-overlay
+  source; 6/6 fast segment rerun post-overlay); quick `--assert-budgets`
+  exits 2; light measurement exits 0 with same inconclusive gate.
+- **Comparable old-vs-new:** `--overlay-head` (harness-only esbuild onLoad)
+  bundles `subagent-history.ts` +
+  `subagent-history-runtime.ts` from `git show HEAD:91b01285…` into the
+  temporary scratch bundle; result JSON records `sourceOverlay` (per-file
+  sha256/bytes) + `bundleSha256`, and `sourceManifest` corrects those two
+  entries to overlay hashes. Quick pair verified: bundles differ
+  (`e60177b5…` new vs `d4c6dfd3…` old-head), manifests (366 files) differ
+  only in those two paths, both correctness OK, both gates inconclusive.
+  Serial multi-run/heavy comparison remains the separate pending go step.
+  Details: `docs/performance/heavy-session-validation.md`.
+- **Correction (chain-sum reference model):** the "cannot pass" disposition
+  above is superseded. The segment-vs-chain predicate mismatch was a harness
+  measurement bug, fixed harness-only: the fixture exports known per-chain
+  segment baselines + chain title; the producer keeps a test reference
+  model (latest reported turns per segment, seeded baselines, hs segments
+  unreported=0) and predicates become the displayed chain sum
+  (`Turns <grouped sum>`); envelope/store figures stay segment-level. The
+  model never imports the production fold or reads DOM output.
+  `lastTaskDom` uses the same contract (chain title + chain-sum Turns) with
+  the visibility check retained. Supersession entity for snapshots is the
+  chain root (sibling cards render the identical chain figure; later
+  same-chain observation = conservative bound); task-start predicates accept
+  own description or chain title; one uniform finalize sweep stamps
+  late-mounted rows at honest wall time. Denominators unchanged, gate still
+  fail-closed on any uncovered event. Post-fix smoke results (measurement
+  mode): quick eligible 198 / uncovered 0, p95 53ms; light 794 / 0, p95
+  82ms (earlier same-code run 636ms — single-run variance, not a verdict);
+  snapshot-heavy hs-mix 120 / 0 with 4 superseded-covered, p95 116ms;
+  overlay-head quick smoke still OK with distinct bundle hash. Failure
+  suite 14/14 (new chain-sum unit regression 7+8+100=`Turns 115`→116 with
+  envelope 100/101; coverage test now requires quick `domUncovered === 0`;
+  all 13 prior fault assertions unchanged). Pre-fix DOM p95 figures are not
+  comparable to post-fix figures; baseline JSONs untouched. No L3/heavy run
+  in this round; no production files changed by this harness fix.
+- **Paired OLD/NEW formal set, current group paired3 (heavy-session,
+  n=1/arm, not a release verdict):** frozen production source (HEAD
+  `91b012852`; 6 modified — Tab/history/index/ui-metrics/app-store/
+  runtime — hashes verified before/after; 1 newOnly untracked
+  `ui-notification-runtime.ts`, HEAD-absent/not-loaded in OLD),
+  same harness/seed (`20260901`, 80/s, 800 events, 10s), CSS
+  `0be62322…`: L3-rows text OLD (`--overlay-head`, bundle `1dc97039…`,
+  6 enumerated==6 covered, 5 loaded HEAD-overlaid, Tab NOT EXERCISED/
+  notLoaded) vs NEW (`84b51194…`); L3-rows lifecycle OLD vs NEW.
+  Fixture actual: 20,001 rows / 22,170,721 fixture JSON bytes /
+  19,297,084 content bytes / 166 dispatches / 12 cached tabs
+  (L3-rows, not full-byte ~300MB L3). Same-seed expected-final
+  identical OLD vs NEW (801 handled, terminal drained, childChecks
+  6/6 text, 173/173 lifecycle). Correctness OK all four; budgets
+  separate, failures preserved no retry: card-DOM fails all arms
+  (text 4711 vs 1555ms; lifecycle 51010 vs 9731 obs/9708 eff ms);
+  L3-life OLD fails terminal/drain too (41739/41553ms) while NEW
+  passes (427/137ms, queue 18/224ms vs OLD 650/39835ms). Separate
+  NEW lifecycle diagnostic profile saved raw, unanalysed, not mixed
+  (diag card 5085ms). Artifacts `$PI_SCRATCH_DIR/paired3/*.{json,png}`
+  (+ logs, raw profile); paired1/paired2/profile1 untouched, paired2
+  superseded (predated app-store/index-latest/helper). Details in
+  `docs/performance/heavy-session-validation.md`.
+- **Residual-CPU diagnostic profiles (evidence only):** env-gated CDP
+  sampling Profiler (5ms, renderer+main, default off) added to the harness
+  main template; one NEW-source L3-rows text and lifecycle diagnostic run
+  each (`$PI_SCRATCH_DIR/profile1/*-profile.json`, `analysis.json`).
+  Diagnostic timings not mixed with paired conclusions (same scale as
+  paired NEW). Self-time leaders both arms: `formatCompactTokens`/
+  `formatCount` (`subagent-ui-metrics.ts:174/:165`, per-call
+  `Intl.NumberFormat`) via `subagentMetricsParts` from dock rows/task
+  cards in sync React root work; then transcript-index/dock derivation
+  (`collectDockSubagents`, `orderedCallsOf`, `latestCallId`) and React
+  commit traversal; GC 2.6%/5.4%. Harness sampler ≤0.2% self; main
+  98–99.5% idle. Text DOM gap occurs with `smoothStreaming: false` in
+  harness (production default on) amid frame starvation (236 frames,
+  gap p95 120ms) — smooth gating does not explain it here; Blink
+  layout/paint split needs Tracing (not collected). Lifecycle queue
+  backlog tracks slow renderer handling, not test-sampling drag.
+  No production or measurement-algorithm change; no root-cause verdict.
+- **Overlay enumeration dynamic (harness only):** `--overlay-head`
+  classifies the production-source delta vs HEAD from one git source
+  (`apps/desktop/src` + `packages/<pkg>/src`, tests excluded): modified
+  tracked files are HEAD-overlaid (enumerated == covered; every loaded
+  modified source must be HEAD-overlaid); added/untracked files are
+  newOnly (`headSha256: null` + worktree hash, nothing forged) — lawful
+  as `newOnlyOldAbsentNotLoaded` when the old graph never loads them,
+  hard failure when it does; other statuses (D/R/...) unsupported/fail;
+  `crates/` delta recorded excluded. Post-build `overlayBundleCheck`
+  pass = no uncovered modified delta AND no loaded newOnly (not-loaded
+  modified paths like Tab reported separately, NOT EXERCISED here).
+  NEW builds put every metafile input + worktree hash in
+  `sourceManifest`. Pure classification/verify tests in
+  `scripts/heavy-session-failure-paths.test.mjs`; `--check` ok. No
+  Electron/heavy run yet (awaiting GO). Details in
+  `docs/performance/heavy-session-validation.md`.
+- **Current-only closure (append-only, 2026-09-27):** the prepared
+  single-file-overlay old/new pair above is NOT RUN and now
+  structurally incompatible (narrowed `ToolMessagePositions` interface:
+  the HEAD snapshot of `session-transcript-updates.ts` breaks the new
+  callers); `--overlay-head-file` is implemented and `--check`-verified
+  (5/5 focused tests) but is not an established comparison command and
+  must not be quoted as one. At operator direction a current-only short
+  measurement ran serialized, one attempt each, `--assert-budgets` on,
+  corrected mint-once producer (frozen oracle rebased at the
+  delegation-identity repair; fixture content unchanged, chain metadata
+  additive), seed `20260901`, 800 events / 10 s / 80 s⁻¹, L3-rows
+  (20,001 est. rows, 22,170,721 fixture JSON bytes): l3-text exit 0
+  (card p95 159 ms, terminal-UI 145 ms, drain 67 ms, frames p95
+  45.2 ms); l3-lifecycle exit 0 (card p95 182 ms with 2
+  superseded-covered, terminal-UI 107 ms, drain 9 ms, frames p95
+  60.3 ms). Both provisional budgets pass (250/500/1000 ms) while
+  frame gaps exceed the proposed 20 ms steady budget — both preserved
+  as data. Tested source: HEAD `91b01285…`, base `origin/main`
+  `e98d83a…`, 116 dirty entries; bundle `d9d8c92a…` identical in both
+  arms; runner `0417f667…`, producer `41e74498…`; before/after
+  snapshots identical. This is component performance only
+  (producer→renderer), not product functional evidence and not a
+  long soak: no long run under the corrected producer exists, and the
+  legacy-churn owner 15-minute run / 300MB product run are not
+  comparable substitutes. Product functional evidence is separate:
+  `E2E-AGENT-ORGANIZATION-product` PASS, 19 scenario results ok, with
+  `S8-DOCK-CONTROL` steer-leaf NOT RUN (UI contract gap; stop-leaf and
+  stop-branch PASS) and S9 draft-persistence not run — never summarize
+  as all-pass. Desktop suite 5,507 tests / 5,496 pass / 11 fail
+  (9 prior-baseline by anchored inspector report; 2 not established:
+  sibling self-handoff, short install timeout — unrelated, unedited).
+  `pnpm docs:check` retains one unrelated pre-existing failure
+  (ADR-0356 index). Details:
+  `docs/performance/heavy-session-validation.md` (current-only
+  section) and `docs/performance/heavy-session-remediation.md`
+  (closure addendum). Remaining O(N): `snapshot.blocks.slice()`
+  O(N/64) per structural edit and caller/projection array copies
+  O(N); no whole-pipeline constant-time claim; projection counters
+  report input lengths, not rows visited. Next stage needs a
+  projection/window-ownership judgment, not automatic hotspot work.
+- **Final-candidate closure (append-only, 2026-12-23):** the
+  snapshot-collections/projection increment closes with perf2→perf3
+  short measurements (n=1/arm, `--assert-budgets`, same corrected
+  workload, six harness hashes identical in both arms; candidate delta
+  only helper `308f8e25…` + projection `dcd74fbc…`): perf2 lifecycle
+  **FAIL preserved** (exit 2, card p95 555 ms, frames p95 199.8 ms);
+  perf3 l3-text exit 0 (card p95 178 ms, terminal-UI 122 ms, drain
+  23 ms, frames p95 48.5 ms) and l3-lifecycle exit 0 (card p95
+  172 ms, terminal-UI 192 ms, drain 110 ms, frames p95 56.7 ms), both
+  provisional budgets PASS, frames still above the proposed 20 ms
+  steady budget (actual, not pass). L3-rows ~22 MB / 20,001 rows /
+  166 dispatches / 12 cached tabs / 800 events, seed `20260901`;
+  n=1 directional only, no statistical assurance; no 300 MB, no long
+  soak, no full Runtime→Host claim. Tested source HEAD `2b30d91d…`
+  (dirty tree), scroll hook `ab953e51…`, identical 372-file manifests
+  both arms, source hashes before==after. The earlier "runtime
+  `e305c410…` not found" was a wrong-path search: that hash is
+  `packages/agent-runtime/src/runtime.ts` (412,714 B), absent from the
+  renderer manifest and not gating this slice. Latest validation
+  (`validation-v3-115534` under `$PI_SCRATCH_DIR`, supersedes the
+  5,507-test summary above): desktop suite 5,532 / 5,522 pass / 10
+  fail (1 scanner flaky passes isolated; 2 HEAD-baseline statically;
+  7 baseline candidates not proven); targeted 181/181; build,
+  typecheck, lint PASS; workload 11 ok; agent-organization product
+  PASS 19 (S8 all segments PASS; S9 draft-persistence not run);
+  heavy failure-paths 15, recorder 11, models 35, product model 54.
+  Bounded-traversal evidence (operation-count tests, no production
+  test hook): history range view RED 10,000-row visits → bounded
+  (`WINDOW * 4 + 128`); mixed prefix-replacement + tail-append RED
+  10,800 id reads → single bounded transition on existing immutable
+  blocks; treap path length is **expected** O(log n) under
+  deterministic priorities, not worst-case. Remaining O(N): source
+  block/array copies and turn-internal part/item copies — next
+  boundary, then a corrected-producer long run. P2/P3/P4 not done.
+  Details: `docs/performance/heavy-session-validation.md` ("Final
+  candidate short measurement (perf3)"),
+  `docs/performance/heavy-session-remediation.md` (2026-12-23 closure
+  addendum), and
+  `docs/performance/heavy-session-product-validation.md` (final
+  candidate validation note).
+
+### E2E-heavy-session-product-diagnostic — task-card freshness + working-set probe (run record)
+
+- **Preconditions:** Built desktop app (renderer index `a8c2774a…`, main
+  `94199205…`, host-core `c360eed0…`), isolated Electron profile/data, local
+  SSE model fixture, no provider/account/external network. Source HEAD
+  `2b30d91d806a2228031eed3e2f710e5ba0ccc18a`, base `origin/main` merge-base
+  `e98d83a05f7ed048a1d54611e169dca450b59579`; frozen harness hashes and full
+  results in `docs/performance/heavy-session-product-validation.md`.
+- **Steps:** Opt-in diagnostic pass of `scripts/e2e-heavy-session-product.mjs`
+  (`--card-diagnostic --card-budget-ms 250 --working-set-probe`): (A) short
+  smoke; (B) representative 120 s sustained profile (20,001 seed rows / 22 MB,
+  166 dispatches, 12 workers/tabs, 3 rounds × 6 chunks, 3,000 ms interval).
+  Task-card expectations are derived independently from actual runtime
+  `message_end` tool-result payloads joined on concrete delegation/message
+  identity (never from the production formatter); working-set rows come from
+  the gated scalar endpoint (`renderer-working-set/v1`, gate
+  `window.__PI_WORKING_SET__` set/cleared via CDP — not the capture flag).
+- **Expected:** Card Turns/Tool-calls transitions match the independent oracle
+  per segment (fresh/same-value/hidden/superseded/missing/ambiguous classified;
+  missing or ambiguous fail closed, never pass); tab probes are ready only on
+  header identity match (panel presence alone is not ready); working-set
+  samples report counts with `bytes.status = not-measured` and alias rows
+  never summed as unique.
+- **Coverage / result:** Stage A smoke PASS (card 6/6 fresh, receipt→DOM p95
+  31 ms vs 250 ms; working-set schema/identity verified). Stage B 120 s
+  evidence FAIL as reported, not rerun: tabSwitch p95 37,895 ms vs 500 ms
+  (late rotation opens stuck on the previous panel identity; early probes
+  identity-ready p95 1,586 ms), card inconclusive (16 fresh / 28
+  not-visible / 4 stale-uncovered of 48; two 3.2 s outliers vs typical
+  18–49 ms), receipt→visible inconclusive (1 uncovered), input pass;
+  correctness failed only on `worker1PanelTerminal`. Usage aggregated exactly
+  (522,824 = 522,824); context gauge not independently validated. A plain
+  legacy smoke without opt-ins PASSes (legacy defaults unchanged).
+- **Evidence boundary / NOT RUN:** 10-minute sustained soak NOT RUN (120 s /
+  1-turn evidence only); full 19-scenario ceremony NOT RUN; rebuild after the
+  harness-only matcher fix NOT RUN (built hashes unchanged); Host
+  queue/store/paint durations, context-gauge validity, and working-set total
+  bytes NOT MEASURED. Results under `$PI_SCRATCH_DIR/stageA|stageB` (run 3 =
+  frozen evidence); live user app untouched, harness processes cleaned up.
+- **Status:** Automated in `scripts/e2e-heavy-session-product.mjs` diagnostic
+  mode; focused harness suites 100/100 pass at final freeze (supersedes an
+  earlier 97/97 claim recorded against superseded hashes — withdrawn;
+  see the closeout correction in `docs/performance/heavy-session-product-validation.md`).
+
+- **Closeout correction (final):** Receipt→DOM card latency is recorded as an
+  upper bound only (`receiptToDomUpperBoundMs`, basis `upper-bound`); the
+  exact-latency gate is NOT EVALUABLE and fails closed inconclusive (a
+  `failed` card summary still fails). Stage B readings corrected without
+  altering artifacts: 16 fresh = expected figures observed at sample (not a
+  freshness guarantee); two ~3.2 s values are observed-after-gap upper bounds
+  (receipts before away+guard), not delayed-DOM evidence — with n=16 the
+  nearest-rank p95 equals the max by construction; 4 stale-uncovered = missing
+  progress evidence, not a proven product defect; late tab-open identity stall
+  (30 s, no click-handler ack) unresolved harness-vs-product.
+  `sustainedCoverage: "complete"` = host-poll/duration only, not sample
+  completeness (beginning+middle in window 0; one end-window miss). Working
+  set 13 samples: active 1,296→1,412, projection 10→12 / visible 100→117 /
+  history 9→11, subagent rows 1,307→185 (entries 12); aliases
+  (active=retained=cache rows=snapshot positions) never summed; bytes
+  NOT MEASURED under the accepted main-world CDP scalar gate. Final tests:
+  harness 100/100 + related desktop 72/72 = 172/172 (`node --test` per file,
+  log in scratch `closeout-tests-final.log`); `--check` smoke+sustained PASS;
+  one final opted smoke exercised upper-bound recording (gate inconclusive,
+  upper p95 25 ms). Manifest closeout: product source + built assets diffs 0
+  vs validation manifest (no rebuild); only 5 harness files differ. NOT RUN:
+  10-min soak, 19-scenario ceremony, rebuild. P3 not proved: needs real
+  loaded-live growth + target click ack first; no persistent collection.
+
+### Run record (heavy-session candidate receipts, 2026-12-23/24) — record only
+
+Append-only run record for the heavy-session product-validation suites.
+Full numbers, caveats, and separations:
+`docs/performance/heavy-session-product-validation.md` ("Current candidate
+receipts: finalHeavy2, finalHeavy4, scaling matrix, cap300"); matching
+addenda in `docs/performance/heavy-session-remediation.md` and
+`docs/performance/heavy-session-validation.md`. Prior FAIL records above
+(including Stage B) are preserved and not regraded by this record.
+
+- **Tested source:** dirty heavy-session worktree on branch
+  `jorkey/fix/heavy-session-20260927` at HEAD
+  `2b30d91d806a2228031eed3e2f710e5ba0ccc18a`; tested candidate diff
+  `d6585f0e14f96ada6454c89b59664161b1abd6d272c33b61ad818555020deda1`
+  (pre/post identical, 144 entries, in finalHeavy4 and cap300
+  `source-identity-pre.json` `match: true`). Host binary
+  `b899459289ea945ac850be607c01816716fea7115560ede4be052f45e7d0a393`;
+  renderer `f6cb80189a478…`; main bundle `94199205…`.
+- **Base:** `e98d83a05f7ed048a1d54611e169dca450b59579` (origin/main).
+- **E2E suites:** heavy-session product sustained (strict) at 22 MB
+  (finalHeavy2) and 300 MB (cap300); six-arm frontend scaling matrix
+  (`heavy-scaling-20261223234828`); finalHeavy4 ceremony gates and suites
+  — `build:js`, typecheck, lint; focused edit/image (112 cases),
+  agent-organization helpers (87), delivery receipt/acceptance (24);
+  rendered scroll-race, touch-chain, agent-organization (19 scenarios);
+  transcript E2E. Evidence under session scratch
+  (`$PI_SCRATCH_DIR/finalHeavy2-20261223225157`,
+  `$PI_SCRATCH_DIR/finalHeavy4-20261224003918`,
+  `$PI_SCRATCH_DIR/heavy-scaling-20261223234828`,
+  `$PI_SCRATCH_DIR/cap300-20261224004601/result.json`); this record was
+  added after the runs and does not change the tested source.
+- **Result:**
+  - finalHeavy2 (pre-fix diff `e7e72a61…`, not the candidate above):
+    22 MB sustained STRICT PASS (elapsed 1,025,821 ms; receipt→visible
+    p95 58/250, tab switch 371/500, input 35/100 ms; 4 turns). Sole
+    failure that run: agent-organization `SO-PROJECT-SWITCH` (18/19;
+    `settings-project-option` never clickable) — preserved, superseded as
+    current reading by finalHeavy4 below.
+  - finalHeavy4: gates PASS; focused suites 112/112, 87/87, receipt 24/24
+    (runtime receipt race fix); rendered scroll-race/touch-chain PASS;
+    agent-organization rendered PASS 19/19. Transcript E2E FAIL (exit 1)
+    only at the known stale overflow baseline
+    (`CONTEXT_TOO_LARGE 1077172 > 1000000`,
+    `context-overflow-recovery.cjs:123`, phase `invalid`; stale per
+    ADR 0355) — recorded red, not green. S8 stop traces indeterminate
+    (intercept-unavailable, `proven: false`).
+  - Scaling matrix: six arms, same bundle `d884ddc090df…`, pre/post input
+    hash identical, all exit 0; effective card p95 flat across rows
+    2,163/5,163/17,163 (text 139/141/147 ms; lifecycle 129/124/139 ms;
+    uncovered 0; n=1 per arm, frontend slice only).
+  - cap300: STRICT 300 MB/15 min PASS (elapsed 1,280,957 ms; seed
+    125,429 ms, load 3,054 ms; sustained actual 1,003,554 ms, 4 turns;
+    budgets 54/250, 425/500, 32/100 ms; working set active 1,296→2,060
+    vs 20,001 disk rows; frames p95 15.8 ms, max 3,293.7 ms).
+  - Inconclusive throughout: exact task-card latency (upper bound only),
+    real-bridge stop intercept, persistence latency NOT MEASURED. Flat
+    quantized heap is not leak proof. Fixes evidenced: runtime receipt
+    race, bounded edit read uncapped around one target (no live
+    mutation), image preview mount-clear, helper project-menu/toast
+    (fixed repro `ok: true` over 6 iterations).
+  - Separations: O(N) source-array and O(N/64) block copies remain in
+    source (scaling PASS is frontend-only); 300 MB is native disk bytes,
+    not renderer residency; uniform seed max 37/parent vs original max
+    939 records across the chain (not 939-deep nesting).
+- **Environment:** darwin-arm64; built Desktop + worktree host binary
+  (above); isolated temporary HOME/data/profile roots; loopback/scripted
+  fixtures only; no real provider, no running user app, no `verify:ui:*`.
+- **NOT RUN in this documentation sync:** rebuild/Electron reruns — this
+  subsection records already-executed receipts only; the transcript
+  suite's overflow-baseline failure and the inconclusive items above
+  remain open. This record does not mark the task ready to ship.
+
+### Run record (heavy-session skew contrast, 2026-12-24) — record only
+
+Append-only. Authoritative detail:
+`docs/performance/heavy-session-product-validation.md` ("Skew contrast:
+uniform vs skewed-chain seed"); cross-refs in
+`docs/performance/heavy-session-validation.md` and
+`docs/performance/heavy-session-remediation.md`. Prior FAIL records above
+are preserved.
+
+- **Tested source:** heavy-session worktree, HEAD
+  `2b30d91d806a2228031eed3e2f710e5ba0ccc18a`; run diff `32fb694e…`
+  (candidate `d6585f0e…` plus four harness files adding
+  `--seed-history-shape`, default `uniform` byte-golden; 119 harness
+  tests PASS). Product binaries identical to cap300: main `94199205…`,
+  renderer `f6cb8018…`, host `b8994592…`; no builder edits.
+- **Base:** `e98d83a05f7ed048a1d54611e169dca450b59579` (origin/main).
+- **E2E suites:** heavy-session product sustained, two arms on the same
+  300 MB / 20,001-row seed totals — `uniform` (max 111 child rows/chain,
+  3 × 37) and `skewed-chain` (last chain 939 child rows, 3 × 313; records
+  across a chain, not nesting). Evidence:
+  `$PI_SCRATCH_DIR/skewContrast-20261224011907/{uniform,skewed}/result.json`.
+- **Result:** Both arms correctness PASS, sustained coverage complete,
+  12/12 historical tabs opened (phase 5,074 vs 5,484 ms; last-chain open
+  276 vs 339 ms; maxLoaded 37 vs 314, maxMounted 35 vs 34). Display p95
+  58 vs 71 ms; input 29 vs 27 ms. Tab switch: uniform PASS (456 ms),
+  skewed FAIL (507 ms vs 500 ms budget, 14 aggregate samples — 7 ms
+  margin, event not locatable, no root-cause claim; skewed ran at
+  915 MiB free disk, context only). First-probe activeMessages 1,296 vs
+  2,089 account exactly as Host MAIN 100 counted top-level + 1,196 /
+  1,989 physical child-span expansion (delta 793 at load;
+  `crates/host-core/src/transcripts/scope.rs:297-316`,
+  `crates/host-core/src/sessions.rs:2608-2630`); the earlier "absent
+  load" inference is retracted. Card exact inconclusive both arms;
+  frame max 2.4 s / 2.65 s unexplained. Skewed failure profile preserved
+  at session scratch `tmp/pi-heavy-product-e2e-BhKuUW`.
+- **Environment:** darwin-arm64; same built Desktop + Host binaries as
+  cap300; isolated temporary HOME/data/profile roots; scripted fixture
+  only; no real provider, no running user app, no `verify:ui:*`.
+- **Pending (not decided, not implemented):** additive MAIN display view
+  vs retaining the MAIN contract — a public-contract decision requiring
+  user approval (no ADR claims it); search/edit/retry/revision/legacy
+  behaviour and old-Host compatibility must be preserved either way.
+  This record does not mark the task ready to ship.

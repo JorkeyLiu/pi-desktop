@@ -9,7 +9,7 @@ import { readComposerModule } from "./helpers/composer-source.mjs";
 
 const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
 
-const [transcript, messageRow, subagentRows, shared, viewer, viewerPan, viewerHook, composerPreview] =
+const [transcript, messageRow, subagentRows, shared, viewer, viewerPan, viewerHook, composerPreview, composerPreviewHook] =
   await Promise.all([
     readTranscriptSource(),
     readTranscriptModule("MessageRow.tsx"),
@@ -19,6 +19,7 @@ const [transcript, messageRow, subagentRows, shared, viewer, viewerPan, viewerHo
     read("../src/components/useImagePreviewPan.ts"),
     read("../src/features/chat/transcript/useMessageImageViewer.ts"),
     readComposerModule("ComposerImagePreview.tsx"),
+    read("../src/features/chat/composer/hooks/useComposerImagePreview.ts"),
   ]);
 
 test("one shared dialog serves the composer and sent messages", () => {
@@ -59,4 +60,12 @@ test("SVG transcript attachments get the image chip, hover, and viewer", () => {
     /kind === "image" \|\| \/\\\.\(avif\|bmp\|gif\|heic\|jpe\?g\|png\|svg\|tiff\?\|webp\)\$\/i\.test\(name\)/,
   );
   assert.match(messageRow, /isViewableImageAttachment\(attachment\.mimeType, attachment\.name\)/);
+});
+
+test("an invalid-request clear cannot clobber a same-batch preview open", () => {
+  // The mount-time passive effect runs with no request open; enqueueing null
+  // there would land after a same-batch open() in React's queue and cancel
+  // the preview before it ever renders. Only an existing request clears.
+  assert.match(composerPreviewHook, /if \(request && !valid\) setRequest\(null\)/);
+  assert.doesNotMatch(composerPreviewHook, /if \(!valid\) setRequest\(null\)/);
 });

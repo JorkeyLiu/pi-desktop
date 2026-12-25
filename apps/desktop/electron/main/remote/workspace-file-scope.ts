@@ -1,4 +1,4 @@
-import type { ProjectGroupRecord, RemoteWorkspace } from "@pi-desktop/shared";
+import type { ProjectGroupRecord, RemoteWorkspace, SessionSummary } from "@pi-desktop/shared";
 
 type FileHost = { call<T>(method: string, input?: unknown): Promise<T> };
 
@@ -8,7 +8,7 @@ export async function remoteWorkspaceForFiles(getHost: () => FileHost | null, se
   if (!owner) throw new Error("host unavailable");
   let path: string | undefined;
   if (sessionId) {
-    const { session } = await owner.call<{ session?: { projectPath?: string } }>("session.get", { id: sessionId, messageLimit: 1 });
+    const { session } = await owner.call<{ session?: SessionSummary }>("session.getSummary", { id: sessionId });
     if (!session) throw Object.assign(new Error("session not found"), { errorCode: "NOT_FOUND" });
     path = session.projectPath;
   } else {

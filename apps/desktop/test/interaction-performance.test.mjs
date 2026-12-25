@@ -97,14 +97,18 @@ test("stream rendering avoids duplicate frame state and coalesces following", ()
   assert.doesNotMatch(transcript, /setVisibleLen/);
   assert.match(transcript, /const scheduleFollowScroll = useCallback/);
   assert.match(transcript, /followFrameRef\.current !== 0/);
-  // The pane's own first commit is never deferred: its content has to be in the
-  // commit that reveals it, or the reveal shows one empty frame (ADR 0137).
+  // The projection has one clock: the UI notification publish that delivers
+  // messages/compactions. A second, deferred copy of the whole projection
+  // kept the live body on the previous snapshot after that publish, so the
+  // rendered entries read the current projection directly — first commit,
+  // reading window, and pane reveal included, with no special case left.
+  assert.match(transcript, /getTranscriptProjection\(messages, compactions\)/);
+  assert.doesNotMatch(transcript, /useDeferredValue\(projection\)/);
+  assert.doesNotMatch(transcript, /deferredProjection/);
   assert.match(
     transcript,
-    /const renderedProjection =\s*readingWindow \|\| firstCommit \|\| paneRevealed \? projection : deferredProjection/,
+    /const \{ entries, visible, history: allHistoryEntries \} = projection;/,
   );
-  assert.match(transcript, /getTranscriptProjection\(messages, compactions\)/);
-  assert.match(transcript, /useDeferredValue\(projection\)/);
   assert.doesNotMatch(transcript, /buildTranscriptEntries\(renderedMessages/);
   assert.match(transcript, /const TranscriptHistory = memo/);
   assert.match(transcript, /const TranscriptTail = memo/);
@@ -113,7 +117,7 @@ test("stream rendering avoids duplicate frame state and coalesces following", ()
   // runtime work-count tests cover its behavior, not only this wiring.
   assert.match(
     transcript,
-    /history: allHistoryEntries \} = renderedProjection/,
+    /history: allHistoryEntries \} = projection/,
   );
   assert.match(transcript, /<TranscriptHistory entries=\{historyEntries\}/);
   assert.match(transcript, /<TranscriptTail[\s\S]*?entry=\{tailEntry\}/);
@@ -199,10 +203,14 @@ test("layout clamps after send cannot release transcript follow as a gesture", (
   // themselves are unit-tested against `isScrollGestureInput`, so the
   // transcript only has to route real DOM events through it.
   assert.match(transcript, /readScrollInputContext\(/);
-  assert.match(
-    transcript,
-    /isScrollGestureInput\(event\.type as ScrollInputType, input\)/,
-  );
+  // Production hoists the cast into a local `type` (the `ScrollInputType`
+  // narrowing at the event boundary) and routes that local through the
+  // classifier after attribution; the classifier rules themselves are
+  // unit-tested directly against `isScrollGestureInput` in
+  // transcript-scroll/disclosure-anchor, so this pins the wiring, not a
+  // re-statement of the rules.
+  assert.match(transcript, /const type = event\.type as ScrollInputType;/);
+  assert.match(transcript, /if \(!isScrollGestureInput\(type, input\)\) \{/);
   assert.match(transcript, /el\.addEventListener\("wheel", markScrollGesture/);
   assert.match(transcript, /className="thread-wrap"\s+ref=\{wrapRef\}/);
   assert.match(transcript, /const gesturing = isRecentScrollGesture\(/);
@@ -270,7 +278,7 @@ test("pane paging callbacks and the history comparator keep streaming identities
   const assistantTurn = await read("../src/features/chat/transcript/AssistantTurn.tsx");
   assert.match(
     assistantTurn,
-    /entry === next\.entries\[index\] \|\| transcriptEntryEqual\(entry, next\.entries\[index\]\)/,
+    /entry === nextEntry \|\| transcriptEntryEqual\(entry, nextEntry\)/,
   );
 });
 
@@ -304,7 +312,7 @@ test("a pane bounds its own first commit instead of rebuilding it", () => {
   );
   assert.match(
     hydration,
-    /transcriptWindow\.bounded\s*\?\s*allHistoryEntries\.slice\(-transcriptWindow\.mounted\)/,
+    /transcriptWindow\.bounded\s*\?\s*allHistoryEntries\.range\(allHistoryEntries\.length - transcriptWindow\.mounted\)/,
   );
   // No layout effect may flip the gate; that is what caused the extra commits.
   // (A layout effect that only re-anchors scrolling after the expansion is fine;

@@ -18,18 +18,33 @@ import {
   type TranscriptEntry,
 } from "./assistant-turns";
 import { isUserOriginTaskMarker } from "./subagent-actions";
+import { sameChainFacts, sameChildRunFacts } from "./subagent-chain-facts";
 import {
   getSessionMessageSnapshot,
   SESSION_MESSAGE_BLOCK_SIZE,
 } from "./session-transcript-updates";
 import { isDelegationStartTool } from "./tool-display";
-import { positionOf } from "@pi-desktop/shared";
+import { isChildRunFactsMessage, positionOf } from "@pi-desktop/shared";
 import { messageContentFacts } from "./transcript-summary";
+import {
+  snapshotMapOf,
+  snapshotSequenceOf,
+  type SnapshotMap,
+  type SnapshotSequence,
+} from "./snapshot-collections";
 
+/**
+ * One immutable snapshot root per generation: `entries` and `visible` are
+ * persistent sequences (append/set path-copy O(log n) nodes, retained
+ * generations keep answering for themselves), and `history` is the O(1)
+ * range view `[0, length-1)` of the same `entries` root — never a copied
+ * array. Materialization (`toArray`) happens only at explicit cold/window
+ * boundaries in consumers and tests.
+ */
 export type TranscriptProjection = {
-  entries: TranscriptEntry[];
-  visible: UiMessage[];
-  history: TranscriptEntry[];
+  entries: SnapshotSequence<TranscriptEntry>;
+  visible: SnapshotSequence<UiMessage>;
+  history: SnapshotSequence<TranscriptEntry>;
 };
 
 type Location = {
@@ -59,12 +74,10 @@ type ProjectionState = {
   messages: UiMessage[];
   compactions: readonly ContextCompactionMark[];
   projection: TranscriptProjection;
-  locations: Map<string, Location[]>;
-  visiblePositions: Map<string, number>;
+  locations: SnapshotMap<readonly Location[]>;
+  visiblePositions: SnapshotMap<number>;
   /** Tool call ids historical delegate rows hang from; an appended tool row with one of these ids may carry delegate runs and must rebuild. */
-  parentCallIds: ReadonlySet<string>;
-  /** Tool call ids of historical tool rows; a delegate row naming one attaches to its card on arrival. */
-  announcedCallIds: ReadonlySet<string>;
+  parentCallIds: SnapshotMap<true>;
   /** Whether any visible row carries a coordinate; coord-placed marks switch placement rules when the first one arrives. */
   hasDefinedCoord: boolean;
   /**
@@ -73,11 +86,11 @@ type ProjectionState = {
    * whose card exists and whose chain head is stable are present; an appended
    * row naming an absent id falls back to the full builder.
    */
-  delegateTargets: ReadonlyMap<string, Location>;
+  delegateTargets: SnapshotMap<Location>;
   /** Each announced call id mapped to the latest call of its resume chain. */
-  latestByCall: ReadonlyMap<string, string>;
+  latestByCall: SnapshotMap<string>;
   /** Settled-acceptance facts per announced call id, for append gating. */
-  callFacts: ReadonlyMap<string, CallFacts | undefined>;
+  callFacts: SnapshotMap<CallFacts | undefined>;
 };
 
 const NO_COMPACTIONS: readonly ContextCompactionMark[] = [];
@@ -103,6 +116,13 @@ function shape(message: UiMessage): MessageShape {
   return value;
 }
 
+function samePosition(previous: UiMessage, next: UiMessage): boolean {
+  const before = positionOf(previous);
+  const after = positionOf(next);
+  if (!before || !after) return before === after;
+  return before.anchor === after.anchor && before.local === after.local;
+}
+
 function canReplace(previous: UiMessage, next: UiMessage): boolean {
   if (
     previous.id !== next.id || previous.role !== next.role ||
@@ -112,13 +132,22 @@ function canReplace(previous: UiMessage, next: UiMessage): boolean {
     previous.hostedSearch !== next.hostedSearch || Boolean(previous.modelSystem) !== Boolean(next.modelSystem)
   ) return false;
   // Delegation-start rows seed chain identity through args/result, status,
-  // and the content fallback inside delegationIdForMessage. Any change to
-  // those facts can flip the authoritative accepted verdict (a running
-  // resume settling to error rejects its edge), so never reuse the previous
-  // chain state for them — fall back to the full builder.
+  // and the content fallback inside delegationIdForMessage. A replacement
+  // may reuse the previous projection only when every fact those rules read
+  // is unchanged — the shared chain-facts predicate (identity, status,
+  // resume, both delegation-id extractions), the user-origin marker that
+  // hides the row, and the coordinates compaction placement reads. Any
+  // change to those facts can flip the authoritative accepted verdict (a
+  // running resume settling to error rejects its edge), so it falls back to
+  // the full builder. Progress text, usage and result counters that keep
+  // them are metadata: the row keeps its one activity slot and its card.
   if (isDelegationStartTool(previous.toolName) && (
-    previous.toolArgs !== next.toolArgs || previous.toolResult !== next.toolResult ||
-    previous.toolStatus !== next.toolStatus || previous.content !== next.content
+    !sameChainFacts(previous, next) ||
+    isUserOriginTaskMarker({ toolArgs: previous.toolArgs }) !==
+      isUserOriginTaskMarker({ toolArgs: next.toolArgs }) ||
+    effectiveTranscriptCoord(previous) !== effectiveTranscriptCoord(next) ||
+    !samePosition(previous, next) ||
+    !sameChildRunFacts(previous, next)
   )) return false;
   // Tool rows always occupy one activity slot, including their first output.
   // Parent user/system rows likewise do not split when their text changes.
@@ -131,13 +160,15 @@ function canReplace(previous: UiMessage, next: UiMessage): boolean {
 }
 
 function indexProjection(projection: TranscriptProjection) {
-  const locations = new Map<string, Location[]>();
+  // Cold build only: fill an unpublished native draft, then publish one
+  // immutable root. Hot updates keep using persistent `set` path copies.
+  const draftLocations = new Map<string, Location[]>();
   const add = (message: UiMessage, location: Location) => {
-    const existing = locations.get(message.id);
+    const existing = draftLocations.get(message.id);
     if (existing) existing.push(location);
-    else locations.set(message.id, [location]);
+    else draftLocations.set(message.id, [location]);
   };
-  projection.entries.forEach((entry, entryIndex) => {
+  projection.entries.toArray().forEach((entry, entryIndex) => {
     if (entry.kind === "message") add(entry.message, { entry: entryIndex });
     if (entry.kind !== "assistant-turn") return;
     entry.parts.forEach((part, partIndex) => {
@@ -154,8 +185,14 @@ function indexProjection(projection: TranscriptProjection) {
       });
     });
   });
-  const visiblePositions = new Map(projection.visible.map((message, index) => [message.id, index]));
-  return { locations, visiblePositions };
+  const draftVisible = new Map<string, number>();
+  projection.visible.toArray().forEach((message, index) => {
+    if (!draftVisible.has(message.id)) draftVisible.set(message.id, index);
+  });
+  return {
+    locations: snapshotMapOf(draftLocations),
+    visiblePositions: snapshotMapOf(draftVisible),
+  };
 }
 
 /**
@@ -165,57 +202,59 @@ function indexProjection(projection: TranscriptProjection) {
  * `chainLatestCalls` (the same `delegationChainMaps` walk the full builder
  * uses), never a second extraction. Both are rebuilt only on the full path
  * and extended only by appends that provably keep them valid, so a delegate
- * append never re-walks the history to rediscover them.
+ * append never re-walks the history to rediscover them. Repeated call ids
+ * overwrite, exactly as the plain Map did — latest card/chain head wins.
  */
 function delegateIndexOf(
   messages: readonly UiMessage[],
   projection: TranscriptProjection,
-): { delegateTargets: Map<string, Location>; latestByCall: Map<string, string> } {
-  const delegateTargets = new Map<string, Location>();
-  projection.entries.forEach((entry, entryIndex) => {
+): { delegateTargets: SnapshotMap<Location>; latestByCall: SnapshotMap<string> } {
+  const draftTargets = new Map<string, Location>();
+  projection.entries.toArray().forEach((entry, entryIndex) => {
     if (entry.kind !== "assistant-turn") return;
     entry.parts.forEach((part, partIndex) => {
       if (part.kind !== "activity") return;
       part.items.forEach((item, itemIndex) => {
         if (item.kind !== "tool" || !item.message.toolCallId) return;
-        delegateTargets.set(item.message.toolCallId, { entry: entryIndex, part: partIndex, item: itemIndex });
+        draftTargets.set(item.message.toolCallId, { entry: entryIndex, part: partIndex, item: itemIndex });
       });
     });
   });
   const latestCall = chainLatestCalls(messages);
-  const latestByCall = new Map<string, string>();
+  const draftLatest = new Map<string, string>();
   for (const message of messages) {
     if (message.role === "tool" && message.toolCallId) {
-      latestByCall.set(message.toolCallId, latestCall(message.toolCallId));
+      draftLatest.set(message.toolCallId, latestCall(message.toolCallId));
     }
   }
-  return { delegateTargets, latestByCall };
+  return {
+    delegateTargets: snapshotMapOf(draftTargets),
+    latestByCall: snapshotMapOf(draftLatest),
+  };
 }
 
-function parentCallIdsOf(messages: readonly UiMessage[]): ReadonlySet<string> {
-  const ids = new Set<string>();
+function parentCallIdsOf(messages: readonly UiMessage[]): SnapshotMap<true> {
+  const draft = new Map<string, true>();
   for (const message of messages) {
-    if (message.parentToolCallId) ids.add(message.parentToolCallId);
+    if (message.parentToolCallId) draft.set(message.parentToolCallId, true);
   }
-  return ids;
-}
-
-function announcedCallIdsOf(messages: readonly UiMessage[]): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const message of messages) {
-    if (message.role === "tool" && message.toolCallId) ids.add(message.toolCallId);
-  }
-  return ids;
+  return snapshotMapOf(draft);
 }
 
 function hasDefinedCoordOf(messages: readonly UiMessage[]): boolean {
   return messages.some((message) => isTranscriptRow(message) && effectiveTranscriptCoord(message) !== undefined);
 }
 
-/** Clone only changed paths; previously published render snapshots stay immutable. */
+/**
+ * Path-copy the changed turn/part/item slots over the previous snapshot
+ * sequences; cold entries are never copied. Previously published snapshots
+ * stay immutable because sequences and turn objects are replaced, not
+ * mutated (draft turn clones below are unpublished until referenced by the
+ * returned sequence).
+ */
 function replaceMessages(state: ProjectionState, changes: UiMessage[]): TranscriptProjection {
   const previous = state.projection;
-  const entries = previous.entries.slice();
+  let entries = previous.entries;
   let visible = previous.visible;
   let historyChanged = false;
   const turns = new Map<number, AssistantTurnEntry>();
@@ -223,15 +262,13 @@ function replaceMessages(state: ProjectionState, changes: UiMessage[]): Transcri
   const items = new Map<AssistantActivityItem, AssistantActivityItem>();
   for (const message of changes) {
     const visibleIndex = state.visiblePositions.get(message.id);
-    if (visibleIndex !== undefined) {
-      if (visible === previous.visible) visible = visible.slice();
-      visible[visibleIndex] = message;
-    }
+    if (visibleIndex !== undefined) visible = visible.set(visibleIndex, message);
     for (const location of state.locations.get(message.id) ?? []) {
-      const original = previous.entries[location.entry];
+      const original = previous.entries.at(location.entry);
+      if (!original) continue;
       historyChanged ||= location.entry < entries.length - 1;
       if (original.kind === "message") {
-        entries[location.entry] = { ...original, message };
+        entries = entries.set(location.entry, { ...original, message });
         continue;
       }
       if (original.kind !== "assistant-turn" || location.part === undefined) continue;
@@ -239,7 +276,7 @@ function replaceMessages(state: ProjectionState, changes: UiMessage[]): Transcri
       if (!turn) {
         turn = { ...original, parts: original.parts.slice() };
         turns.set(location.entry, turn);
-        entries[location.entry] = turn;
+        entries = entries.set(location.entry, turn);
       }
       const originalPart = original.parts[location.part];
       if (originalPart.kind === "message") {
@@ -274,48 +311,125 @@ function replaceMessages(state: ProjectionState, changes: UiMessage[]): Transcri
       }
     }
   }
-  const unchanged = !turns.size && entries.every((entry, index) => entry === previous.entries[index]);
+  const unchanged = !turns.size && entries === previous.entries;
   return {
     entries: unchanged ? previous.entries : entries,
     visible,
-    history: historyChanged ? entries.slice(0, -1) : previous.history,
+    history: historyChanged ? entries.range(0, entries.length - 1) : previous.history,
   };
 }
 
-function incremental(state: ProjectionState, messages: UiMessage[], source: ProjectionState["source"]): TranscriptProjection | undefined {
-  if (!source.unique || !state.source.unique || messages.length !== state.messages.length) return undefined;
+type TransitionResult = {
+  projection: TranscriptProjection;
+  locations: SnapshotMap<readonly Location[]>;
+  visiblePositions: SnapshotMap<number>;
+  parentCallIds: SnapshotMap<true>;
+  hasDefinedCoord: boolean;
+  delegateTargets: SnapshotMap<Location>;
+  latestByCall: SnapshotMap<string>;
+  callFacts: SnapshotMap<CallFacts | undefined>;
+};
+
+/**
+ * Apply everything one source snapshot changed over the previous projection
+ * in a single coherent pass: safe in-place replacements in the retained
+ * prefix, then the appended tail, grouped over the replaced base. The UI
+ * coalesces a frame's edits before anyone reads a projection (a tool row
+ * settling and its delegate's next row landing in the same publication),
+ * so a transition with both halves must not fall back to a full rebuild
+ * just because neither half fits a single-purpose shape.
+ *
+ * Prefix provenance comes from snapshot blocks, not a row scan: blocks are
+ * frozen slices retained by the registration helpers only when every row in
+ * them is unchanged (see session-transcript-updates), so an identical block
+ * at the same index proves those rows identical, and only blocks that
+ * differ are compared row by row. A changed row must pass `canReplace`;
+ * anything else — a prefix insertion or rewrite shifting rows, an unsafe
+ * shape change, a shrinking or duplicate-id source — returns undefined and
+ * the caller rebuilds. That keeps an arbitrary array that merely has a
+ * longer length from being trusted: its blocks are fresh, every prefix row
+ * is compared, and a shifted row fails the identity checks.
+ */
+function mixedTransition(
+  state: ProjectionState,
+  source: ProjectionState["source"],
+): TransitionResult | undefined {
+  if (!source.unique || !state.source.unique) return undefined;
+  const previousLength = state.messages.length;
+  if (source.positions.size < previousLength) return undefined;
   const changes: UiMessage[] = [];
-  for (let blockIndex = 0; blockIndex < source.blocks.length; blockIndex++) {
+  for (let blockIndex = 0; blockIndex < state.source.blocks.length; blockIndex++) {
     const block = source.blocks[blockIndex];
-    if (block === state.source.blocks[blockIndex]) continue;
-    for (let offset = 0; offset < block.length; offset++) {
+    const previousBlock = state.source.blocks[blockIndex];
+    if (!block) return undefined;
+    if (block === previousBlock) continue;
+    // Bound by the previous block: the new block may also carry appended
+    // tail rows, which are not replacements.
+    for (let offset = 0; offset < previousBlock.length; offset++) {
       const next = block[offset];
-      const previous = state.messages[blockIndex * SESSION_MESSAGE_BLOCK_SIZE + offset];
+      const previous = previousBlock[offset];
       if (previous === next) continue;
-      if (!previous || !canReplace(previous, next)) return undefined;
+      if (!next || !canReplace(previous, next)) return undefined;
       changes.push(next);
     }
   }
-  return changes.length ? replaceMessages(state, changes) : state.projection;
+  let effectiveState = state;
+  let callFacts = state.callFacts;
+  if (changes.length) {
+    // A replaced announcement row publishes its new object in the projection,
+    // so the append gate's call facts must point at that object too.
+    // canReplace kept every chain fact, so settled verdicts carry over; only
+    // the row reference moves. The map is copied only when an announced
+    // call changed.
+    for (const message of changes) {
+      if (message.role !== "tool" || !message.toolCallId || !callFacts.has(message.toolCallId)) continue;
+      callFacts = callFacts.set(message.toolCallId, { row: message, settled: isSettledSubagentCall(message) });
+    }
+    effectiveState = {
+      ...state,
+      projection: replaceMessages(state, changes),
+      callFacts,
+    };
+  }
+  if (source.positions.size === previousLength) {
+    return {
+      projection: effectiveState.projection,
+      locations: effectiveState.locations,
+      visiblePositions: effectiveState.visiblePositions,
+      parentCallIds: effectiveState.parentCallIds,
+      hasDefinedCoord: effectiveState.hasDefinedCoord,
+      delegateTargets: effectiveState.delegateTargets,
+      latestByCall: effectiveState.latestByCall,
+      callFacts: effectiveState.callFacts,
+    };
+  }
+  const appended: UiMessage[] = [];
+  const firstBlock = Math.floor(previousLength / SESSION_MESSAGE_BLOCK_SIZE);
+  for (let blockIndex = firstBlock; blockIndex < source.blocks.length; blockIndex++) {
+    const block = source.blocks[blockIndex];
+    const from = blockIndex === firstBlock ? previousLength - blockIndex * SESSION_MESSAGE_BLOCK_SIZE : 0;
+    for (let offset = from; offset < block.length; offset++) appended.push(block[offset]);
+  }
+  return appendTail(effectiveState, appended);
 }
 
-function callFactsOf(messages: readonly UiMessage[]): Map<string, CallFacts | undefined> {
-  const facts = new Map<string, CallFacts | undefined>();
+function callFactsOf(messages: readonly UiMessage[]): SnapshotMap<CallFacts | undefined> {
+  const draft = new Map<string, CallFacts | undefined>();
   for (const message of messages) {
     if (message.role === "tool" && message.toolCallId) {
-      facts.set(message.toolCallId, {
+      draft.set(message.toolCallId, {
         row: message,
         settled: isSettledSubagentCall(message),
       });
     }
   }
-  return facts;
+  return snapshotMapOf(draft);
 }
 
 /** Whether appending `row` can change any chain edge or acceptance verdict. */
 function canChangeChain(
   row: UiMessage,
-  facts: ReadonlyMap<string, CallFacts | undefined>,
+  facts: SnapshotMap<CallFacts | undefined>,
   appendedCallIds: ReadonlySet<string>,
 ): boolean {
   if (row.role !== "tool" || !isDelegationStartTool(row.toolName)) return false;
@@ -344,36 +458,24 @@ function isAppendableUserContinueMarker(row: UiMessage): boolean {
 
 /**
  * Group an in-order tail append over the previous projection instead of rebuilding
- * entries for the whole history. The rows before the append must be the exact same
- * row objects in the same order, and every appended row must be a plain parentless
- * row the full builder would group without consulting delegate runs or compaction
- * anchors; anything else returns undefined and the caller falls back to the full
- * builder. Grouping itself is the builder's own append step, seeded with a clone of
- * the turn the previous rows left open, so published snapshots and unaffected turns
- * keep their identity.
+ * entries for the whole history. The caller has already established the prefix
+ * provenance (see mixedTransition: retained blocks prove the prefix rows, and
+ * any replacements were applied to `state.projection` first, so delegate
+ * targets and call facts here read the replaced base). Every appended row must
+ * be one the full builder would group without consulting delegate runs or
+ * compaction anchors beyond the gates below; anything else returns undefined
+ * and the caller falls back to the full builder. Grouping itself is the
+ * builder's own append step, seeded with a clone of the turn the previous rows
+ * left open, so published snapshots and unaffected turns keep their identity.
+ * Only the appended tail is materialized as a draft array; cold entries enter
+ * the result through O(log n) sequence append/set, and every index advances by
+ * O(log n) persistent map updates — no full clones.
  */
-function appendEntries(
+function appendTail(
   state: ProjectionState,
-  messages: UiMessage[],
-  source: ProjectionState["source"],
-): {
-  projection: TranscriptProjection;
-  locations: Map<string, Location[]>;
-  visiblePositions: Map<string, number>;
-  parentCallIds: ReadonlySet<string>;
-  announcedCallIds: ReadonlySet<string>;
-  hasDefinedCoord: boolean;
-  delegateTargets: ReadonlyMap<string, Location>;
-  latestByCall: ReadonlyMap<string, string>;
-  callFacts: ReadonlyMap<string, CallFacts | undefined>;
-} | undefined {
-  if (!source.unique || !state.source.unique) return undefined;
-  const previousLength = state.messages.length;
-  if (messages.length <= previousLength) return undefined;
-  for (let index = 0; index < previousLength; index++) {
-    if (messages[index] !== state.messages[index]) return undefined;
-  }
-  const appended = messages.slice(previousLength);
+  appended: UiMessage[],
+): TransitionResult | undefined {
+  if (appended.length === 0) return undefined;
   // Delegate rows of an announced call (or a batch carrying both) can attach to a
   // historical or same-batch call card. An orphan child whose call has not been
   // announced attaches to nothing yet and is handled below without regrouping.
@@ -435,6 +537,15 @@ function appendEntries(
     if (state.compactions.some((mark) => mark.throughMessageId === row.id)) return undefined;
     if (row.parentToolCallId) {
       const parent = row.parentToolCallId;
+      // A nested facts-carrying `Task` also seeds its OWN run (chain-mapped
+      // in the full collector via `applyChildRunFacts`), which this tail
+      // cannot reach: the extension below only extends the outer run the
+      // row hangs from, and that run must never take the nested facts. Cold
+      // and structural, so it takes the explicit safe rebuild; its
+      // children's ordinary deltas then register without one (below).
+      if (isChildRunFactsMessage(row) && isDelegationStartTool(row.toolName)) {
+        return undefined;
+      }
       // Orphan delegate row: its call has not been announced, so the full
       // builder attaches it to nothing yet. It changes no grouping now; the
       // call's later arrival (or a same-batch call below) re-runs the builder.
@@ -444,7 +555,17 @@ function appendEntries(
       const head = state.latestByCall.get(parent);
       const facts = callFacts.get(parent);
       const headFacts = head ? callFacts.get(head) : undefined;
-      if (!head || !state.delegateTargets.has(head) || !facts?.settled || !headFacts?.settled) {
+      if (!head || !state.delegateTargets.has(head)) {
+        // The parent call is announced but its run has no visible card here
+        // — a nested delegation whose rows never surface in the main
+        // projection. The full builder attaches them to that unseen run, so
+        // they change no entry now: register-only (the tail state below
+        // records the call) instead of rebuilding per delta. An unsettled
+        // parent still rebuilds, since its first rows may accept it.
+        if (facts?.settled) continue;
+        return undefined;
+      }
+      if (!facts?.settled || !headFacts?.settled) {
         return undefined;
       }
       delegateAppended.push(row);
@@ -470,16 +591,14 @@ function appendEntries(
   const previous = state.projection;
   if (visibleAppended.length === 0 && delegateAppended.length === 0) {
     for (const row of appended) shape(row);
-    const parentCallIds = new Set(state.parentCallIds);
-    const announcedCallIds = new Set(state.announcedCallIds);
+    let parentCallIds = state.parentCallIds;
     for (const row of appended) {
-      if (row.parentToolCallId) parentCallIds.add(row.parentToolCallId);
-      if (row.role === "tool" && row.toolCallId) announcedCallIds.add(row.toolCallId);
+      if (row.parentToolCallId) parentCallIds = parentCallIds.set(row.parentToolCallId, true);
     }
-    const nextFacts = new Map(state.callFacts);
+    let nextFacts = callFacts;
     for (const row of appended) {
       if (row.role === "tool" && row.toolCallId) {
-        nextFacts.set(row.toolCallId, { row, settled: isSettledSubagentCall(row) });
+        nextFacts = nextFacts.set(row.toolCallId, { row, settled: isSettledSubagentCall(row) });
       }
     }
     return {
@@ -487,7 +606,6 @@ function appendEntries(
       locations: state.locations,
       visiblePositions: state.visiblePositions,
       parentCallIds,
-      announcedCallIds,
       hasDefinedCoord: state.hasDefinedCoord,
       delegateTargets: state.delegateTargets,
       latestByCall: state.latestByCall,
@@ -495,9 +613,8 @@ function appendEntries(
     };
   }
 
-  const entries = previous.entries.slice();
-  const previousEntryCount = entries.length;
-  const lastEntry = entries[entries.length - 1];
+  const previousEntryCount = previous.entries.length;
+  const lastEntry = previous.entries.at(-1);
   let seededTurn: AssistantTurnEntry | undefined;
   let seededPartCount = 0;
   let seededTurnCloned = false;
@@ -518,14 +635,23 @@ function appendEntries(
       }
       seededPartCount = lastEntry.parts.length;
       seededTurnCloned = true;
-      entries[entries.length - 1] = seededTurn;
     }
   }
+  // The appender groups only the appended tail into a draft array; the
+  // seeded (already-published) turn participates by reference/clone, exactly
+  // as when it was seeded into a full entries copy.
+  const draftTail: TranscriptEntry[] = [];
   if (visibleAppended.length > 0) {
-    const appender = createTranscriptAppender({ entries, turn: seededTurn });
+    const appender = createTranscriptAppender({ entries: draftTail, turn: seededTurn });
     for (const row of visibleAppended) appender.appendMessage(row);
   }
   for (const row of appended) shape(row);
+
+  let entries = previous.entries;
+  if (seededTurnCloned && seededTurn) {
+    entries = entries.set(previousEntryCount - 1, seededTurn);
+  }
+  for (const entry of draftTail) entries = entries.append(entry);
 
   // Extend delegate runs in place. Each appended delegate row contributes
   // exactly the items the full collector would add, appended to the run its
@@ -538,23 +664,24 @@ function appendEntries(
     const clonedItems = new Map<AssistantActivityItem, Extract<AssistantActivityItem, { kind: "tool" }>>();
     const clonedRuns = new Map<string, SubagentRun>();
     const publishedEntryAt = (index: number): AssistantTurnEntry | undefined => {
-      const entry = previous.entries[index];
+      const entry = previous.entries.at(index);
       return entry?.kind === "assistant-turn" ? entry : undefined;
     };
+    let nextEntries = entries;
     for (const row of delegateAppended) {
       const head = state.latestByCall.get(row.parentToolCallId!)!;
       const target = state.delegateTargets.get(head)!;
-      const currentEntry = entries[target.entry];
+      const currentEntry = nextEntries.at(target.entry);
       if (!currentEntry || currentEntry.kind !== "assistant-turn" || target.part === undefined || target.item === undefined) {
         return undefined;
       }
       let turn = clonedTurns.get(target.entry);
       if (!turn) {
-        turn = currentEntry === previous.entries[target.entry]
+        turn = currentEntry === previous.entries.at(target.entry)
           ? { ...currentEntry, parts: currentEntry.parts.slice() }
           : currentEntry;
         clonedTurns.set(target.entry, turn);
-        entries[target.entry] = turn;
+        nextEntries = nextEntries.set(target.entry, turn);
       }
       const sourcePart = turn.parts[target.part];
       if (!sourcePart || sourcePart.kind !== "activity") return undefined;
@@ -594,6 +721,10 @@ function appendEntries(
         }
         clonedRuns.set(head, run);
       }
+      // Only the child-row contribution lands here (items, agent name, run
+      // presence — the collector's child path). A nested row's own facts
+      // belong to its own run, never this outer one; the gate above rebuilds
+      // those rows instead of seeding them here.
       const runItems = delegateRunItems(row);
       for (const runItem of runItems) {
         delegateLocations.push({
@@ -605,6 +736,7 @@ function appendEntries(
       if (row.agentName && !run.agentName) run.agentName = row.agentName;
       if (!run.hasChildRows && delegateRowHasRunFacts(row)) run.hasChildRows = true;
     }
+    entries = nextEntries;
   }
 
   // Stamp activity ends only where grouping may have changed part pairs: the seeded
@@ -612,8 +744,8 @@ function appendEntries(
   // was built), and every turn this append created.
   const affectedFrom = seededTurnCloned ? previousEntryCount - 1 : previousEntryCount;
   for (let index = affectedFrom; index < entries.length; index++) {
-    const entry = entries[index];
-    if (entry.kind !== "assistant-turn") continue;
+    const entry = entries.at(index);
+    if (!entry || entry.kind !== "assistant-turn") continue;
     if (entry === seededTurn) {
       stampTranscriptActivityEnds([
         { ...entry, parts: entry.parts.slice(Math.max(0, seededPartCount - 1)) },
@@ -623,10 +755,11 @@ function appendEntries(
     }
   }
 
-  const locations = new Map(state.locations);
+  let locations = state.locations;
   const affectedIds = new Set<string>();
   for (let index = affectedFrom; index < entries.length; index++) {
-    const entry = entries[index];
+    const entry = entries.at(index);
+    if (!entry) continue;
     if (entry.kind === "message") {
       affectedIds.add(entry.message.id);
     } else if (entry.kind === "assistant-turn") {
@@ -647,14 +780,14 @@ function appendEntries(
   // Locations inside the seeded turn may have moved (trailing thinking splits into
   // its own part), so re-derive them from the new entries; ids are unique across
   // the messages, so no affected id also lives in an earlier entry.
-  for (const id of affectedIds) locations.delete(id);
+  for (const id of affectedIds) locations = locations.delete(id);
   const addLocation = (id: string, location: Location) => {
     const existing = locations.get(id);
-    if (existing) existing.push(location);
-    else locations.set(id, [location]);
+    locations = locations.set(id, existing ? [...existing, location] : [location]);
   };
   for (let index = affectedFrom; index < entries.length; index++) {
-    const entry = entries[index];
+    const entry = entries.at(index);
+    if (!entry) continue;
     if (entry.kind === "message") {
       addLocation(entry.message.id, { entry: index });
       continue;
@@ -676,45 +809,42 @@ function appendEntries(
 
   for (const { id, location } of delegateLocations) {
     const existing = locations.get(id);
-    if (existing) existing.push(location);
-    else locations.set(id, [location]);
+    locations = locations.set(id, existing ? [...existing, location] : [location]);
   }
 
-  const visiblePositions = new Map(state.visiblePositions);
+  let visiblePositions = state.visiblePositions;
   let visibleIndex = previous.visible.length;
   for (const row of visibleAppended) {
-    visiblePositions.set(row.id, visibleIndex);
-    visibleIndex++;
+    visiblePositions = visiblePositions.set(row.id, visibleIndex);
+    visibleIndex += 1;
   }
 
-  const parentCallIds = new Set(state.parentCallIds);
-  const announcedCallIds = new Set(state.announcedCallIds);
+  let parentCallIds = state.parentCallIds;
   for (const row of appended) {
-    if (row.parentToolCallId) parentCallIds.add(row.parentToolCallId);
-    if (row.role === "tool" && row.toolCallId) announcedCallIds.add(row.toolCallId);
+    if (row.parentToolCallId) parentCallIds = parentCallIds.set(row.parentToolCallId, true);
   }
-  const delegateTargets = new Map(state.delegateTargets);
-  const latestByCall = new Map(state.latestByCall);
+  let latestByCall = state.latestByCall;
   for (const row of appended) {
     if (row.role === "tool" && row.toolCallId && !row.parentToolCallId) {
-      latestByCall.set(row.toolCallId, row.toolCallId);
+      latestByCall = latestByCall.set(row.toolCallId, row.toolCallId);
     }
   }
   // New visible Task-tool items group through the appender without a run;
   // register their cards so later delegate appends can attach in place. A
   // Task row appended here carries no resume edge (the gate rejected those),
   // so it seeds its own head.
+  let delegateTargets = state.delegateTargets;
   if (visibleAppended.length > 0) {
     const from = seededTurnCloned ? previousEntryCount - 1 : previousEntryCount;
     for (let index = from; index < entries.length; index++) {
-      const entry = entries[index];
-      if (entry.kind !== "assistant-turn") continue;
+      const entry = entries.at(index);
+      if (!entry || entry.kind !== "assistant-turn") continue;
       entry.parts.forEach((part, partIndex) => {
         if (part.kind !== "activity") return;
         part.items.forEach((item, itemIndex) => {
           if (item.kind === "tool" && item.message.toolCallId &&
             visibleAppended.some((row) => row === item.message)) {
-            delegateTargets.set(item.message.toolCallId, { entry: index, part: partIndex, item: itemIndex });
+            delegateTargets = delegateTargets.set(item.message.toolCallId, { entry: index, part: partIndex, item: itemIndex });
           }
         });
       });
@@ -731,24 +861,25 @@ function appendEntries(
     : Number.POSITIVE_INFINITY;
   const history = entries.length === previousEntryCount && changedEntry >= entries.length - 1
     ? previous.history
-    : entries.slice(0, -1);
+    : entries.range(0, entries.length - 1);
 
-  const nextFacts = new Map(state.callFacts);
+  let nextFacts = callFacts;
   for (const row of appended) {
     if (row.role === "tool" && row.toolCallId) {
-      nextFacts.set(row.toolCallId, { row, settled: isSettledSubagentCall(row) });
+      nextFacts = nextFacts.set(row.toolCallId, { row, settled: isSettledSubagentCall(row) });
     }
   }
+  let visible = previous.visible;
+  for (const row of visibleAppended) visible = visible.append(row);
   return {
     projection: {
       entries,
-      visible: visibleAppended.length ? [...previous.visible, ...visibleAppended] : previous.visible,
+      visible,
       history,
     },
     locations,
     visiblePositions,
     parentCallIds,
-    announcedCallIds,
     hasDefinedCoord,
     delegateTargets,
     latestByCall,
@@ -760,8 +891,22 @@ function appendEntries(
  * The exact source snapshot owns reuse. Comparing immutable blocks also handles
  * skipped/deferred React renders without retaining a chain of prior updates.
  * Structural changes use the full builder; ordinary deltas never revisit old
- * content or grouping. Array/block reference copies remain linear shallow work.
+ * content or grouping. Entries/visible/history are persistent snapshot
+ * sequences and every index is a persistent snapshot map, so an ordinary
+ * replacement or tail append path-copies only O(log n) nodes of each.
  */
+/**
+ * The projection already built for this exact array + compactions slice,
+ * if any. Never builds, registers, or transitions: diagnostics that only
+ * count what render already paid for use this instead of
+ * `getTranscriptProjection` (which would build on a miss).
+ */
+export function peekTranscriptProjection(
+  messages: UiMessage[],
+  compactions: readonly ContextCompactionMark[] = NO_COMPACTIONS,
+): TranscriptProjection | undefined {
+  return snapshots.get(messages)?.get(compactions);
+}
 export function getTranscriptProjection(
   messages: UiMessage[],
   compactions: readonly ContextCompactionMark[] = NO_COMPACTIONS,
@@ -771,36 +916,29 @@ export function getTranscriptProjection(
   const source = getSessionMessageSnapshot(messages);
   const previous = owners.get(source.owner);
   const matching = previous?.compactions === compactions;
-  let projection = matching ? incremental(previous, messages, source) : undefined;
-  let locations = previous?.locations;
-  let visiblePositions = previous?.visiblePositions;
-  let parentCallIds: ReadonlySet<string> | undefined = previous?.parentCallIds;
-  let announcedCallIds: ReadonlySet<string> | undefined = previous?.announcedCallIds;
-  let hasDefinedCoord: boolean | undefined = previous?.hasDefinedCoord;
-  let delegateTargets: ReadonlyMap<string, Location> | undefined = previous?.delegateTargets;
-  let latestByCall: ReadonlyMap<string, string> | undefined = previous?.latestByCall;
-  let callFacts: ReadonlyMap<string, CallFacts | undefined> | undefined = previous?.callFacts;
-  if (!projection && matching) {
-    const appended = appendEntries(previous, messages, source);
-    if (appended) {
-      projection = appended.projection;
-      locations = appended.locations;
-      visiblePositions = appended.visiblePositions;
-      parentCallIds = appended.parentCallIds;
-      announcedCallIds = appended.announcedCallIds;
-      hasDefinedCoord = appended.hasDefinedCoord;
-      delegateTargets = appended.delegateTargets;
-      latestByCall = appended.latestByCall;
-      callFacts = appended.callFacts;
-    }
-  }
+  const transitioned = matching ? mixedTransition(previous, source) : undefined;
+  let projection = transitioned?.projection;
+  let locations = transitioned?.locations ?? previous?.locations;
+  let visiblePositions = transitioned?.visiblePositions ?? previous?.visiblePositions;
+  let parentCallIds: SnapshotMap<true> | undefined = transitioned?.parentCallIds ?? previous?.parentCallIds;
+  let hasDefinedCoord: boolean | undefined = transitioned?.hasDefinedCoord ?? previous?.hasDefinedCoord;
+  let delegateTargets: SnapshotMap<Location> | undefined = transitioned?.delegateTargets ?? previous?.delegateTargets;
+  let latestByCall: SnapshotMap<string> | undefined = transitioned?.latestByCall ?? previous?.latestByCall;
+  let callFacts: SnapshotMap<CallFacts | undefined> | undefined = transitioned?.callFacts ?? previous?.callFacts;
   if (!projection) {
     const built = buildTranscriptEntries(messages, compactions);
-    const entries = reuseTranscriptEntries(matching ? previous.projection.entries : undefined, built.entries);
-    projection = { entries, visible: built.visible, history: entries.slice(0, -1) };
+    const reused = reuseTranscriptEntries(
+      matching ? previous.projection.entries.toArray() : undefined,
+      built.entries,
+    );
+    const entries = snapshotSequenceOf(reused);
+    projection = {
+      entries,
+      visible: snapshotSequenceOf(built.visible),
+      history: entries.range(0, entries.length - 1),
+    };
     ({ locations, visiblePositions } = indexProjection(projection));
     parentCallIds = parentCallIdsOf(messages);
-    announcedCallIds = announcedCallIdsOf(messages);
     hasDefinedCoord = hasDefinedCoordOf(messages);
     ({ delegateTargets, latestByCall } = delegateIndexOf(messages, projection));
     callFacts = callFactsOf(messages);
@@ -813,7 +951,6 @@ export function getTranscriptProjection(
       source, messages, compactions, projection,
       locations: locations!, visiblePositions: visiblePositions!,
       parentCallIds: parentCallIds ?? parentCallIdsOf(messages),
-      announcedCallIds: announcedCallIds ?? announcedCallIdsOf(messages),
       hasDefinedCoord: hasDefinedCoord ?? hasDefinedCoordOf(messages),
       delegateTargets: delegateTargets ?? delegateIndexOf(messages, projection).delegateTargets,
       latestByCall: latestByCall ?? delegateIndexOf(messages, projection).latestByCall,

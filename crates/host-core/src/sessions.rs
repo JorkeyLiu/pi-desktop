@@ -12,6 +12,7 @@ use crate::transcripts::{
     self, CanonicalPosition, CompactionRecord, MessageRecord, RevisionRecord,
 };
 
+pub(crate) mod child_facts;
 mod fork_files;
 mod model_system;
 mod usage;
@@ -436,6 +437,14 @@ pub struct UiMessage {
     /// shape over the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_payload_summary: Option<ChildPayloadSummary>,
+    /// Set only on a retained structural `Task` row of an opted-in bounded
+    /// MAIN display read (see `child_facts`): the per-call facts derived
+    /// from the cold child rows that read omitted. Display-only, never
+    /// persisted — `ui_to_record` ignores it, and the RPC writers reject
+    /// rows carrying it instead of saving the projection back. Absent on
+    /// every ordinary read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_facts: Option<ChildRunFacts>,
 }
 
 /// Presence facts for a redacted child row, captured from the row's
@@ -448,6 +457,27 @@ pub struct UiMessage {
 pub struct ChildPayloadSummary {
     pub has_content: bool,
     pub has_thinking: bool,
+}
+
+/// Per-call facts folded onto a retained `Task` row when an opted-in bounded
+/// MAIN display read omits its cold child rows (see `child_facts`). The rules
+/// mirror the renderer's `delegateRowHasRunFacts` (run-facts presence), its
+/// run-answer item presence, and its latest valid child assistant usage
+/// (occupancy > 0, operation identities preserved verbatim).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildRunFacts {
+    /// First attributed child row's agent name, in session order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_agent_name: Option<String>,
+    /// Whether any credited child row carries run facts.
+    pub has_run_facts: bool,
+    /// Whether any credited child assistant row carries an answer.
+    pub has_answer: bool,
+    /// Latest valid child assistant usage; absent when none reported usable
+    /// usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_usage: Option<MessageUsage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,6 +537,12 @@ pub struct SessionDetail {
     /// announcement order. Omitted on the legacy physical path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<String>,
+    /// Applied display-projection echo: `"childRunFacts"` when this bounded
+    /// latest MAIN answer applied the `projectChildFacts` projection (see
+    /// `child_facts`). Omitted on every legacy answer, including an older
+    /// host's response to an opted-in read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_display_projection: Option<String>,
 }
 
 /// Where one context Task row's run begins in the physical transcript.
@@ -1004,6 +1040,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             context_anchor: record.context_anchor,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         }
     } else {
         let content = blocks
@@ -1058,6 +1095,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             context_anchor: record.context_anchor,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         }
     }
 }
@@ -2131,6 +2169,73 @@ pub fn session_summary(db: &Database, id: &str) -> Result<Option<SessionSummary>
     Ok(summary)
 }
 
+/// The narrow checkpoint identity `session.getContextState` exposes: enough
+/// for a caller to recognize a landed rebuild/undo (`id` + `strategy`, plus
+/// the `rebuildMode` projection for a rebuild) without the summary text,
+/// retained tail, source boundary, or any other field of the full record.
+/// `strategy`/`rebuildMode` are copied verbatim from `details` when they are
+/// strings there and omitted otherwise, so the caller's existing
+/// normalization (a missing or unknown mode reads as the default) keeps its
+/// exact meaning; the host imposes no second interpretation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCheckpoint {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_mode: Option<String>,
+}
+
+/// The `session.getContextState` answer's durable half: the session header
+/// (`session_summary`, decorated by the RPC layer exactly like
+/// `session.getSummary`) plus the active checkpoint identity.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextState {
+    pub session: SessionSummary,
+    pub checkpoint: Option<ContextCheckpoint>,
+}
+
+/// The header and the active checkpoint identity for rebuild/undo preflight
+/// and deadline reconciliation, without materializing the transcript.
+///
+/// The checkpoint is the last of the same `project_compactions` projection
+/// the uncapped `session.get` serves as `SessionDetail.compaction` — legacy
+/// records kept, source-bearing records only while their captured prefix and
+/// base still validate — so an invalid newest record exposes the valid one
+/// it superseded here exactly as it does there. The read still scans the
+/// history to validate that projection; it only avoids converting it to UI
+/// messages and serializing it across the RPC boundary. `Ok(None)` for an
+/// unknown session, matching `session_summary`/`session.get`.
+pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionContextState>> {
+    let Some(summary) = session_summary(db, id)? else {
+        return Ok(None);
+    };
+    let preimage = TranscriptPreimage::read(db, id)?;
+    let records = preimage.live_records(db, id)?;
+    let compactions = project_compactions(&records, &preimage.records, &preimage.compactions)?;
+    let checkpoint = compactions.last().cloned().map(|record| {
+        let detail = |key: &str| {
+            record
+                .details
+                .as_ref()
+                .and_then(|details| details.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        ContextCheckpoint {
+            id: record.id,
+            strategy: detail("strategy"),
+            rebuild_mode: detail("rebuildMode"),
+        }
+    });
+    Ok(Some(SessionContextState {
+        session: summary,
+        checkpoint,
+    }))
+}
+
 /// Load a session detail with an optional renderer-facing message window.
 /// The uncapped default is intentionally retained for the sidecar and for
 /// mutation paths that need the canonical transcript. Renderer callers should
@@ -2295,6 +2400,7 @@ pub fn get_session_with_options(
         history_context: Vec::new(),
         history_runs: Vec::new(),
         order: None,
+        main_display_projection: None,
     }))
 }
 
@@ -2824,6 +2930,7 @@ pub fn get_session_scoped(
         history_context,
         history_runs: parts.runs,
         order: parts.order,
+        main_display_projection: None,
     }))
 }
 
@@ -3090,6 +3197,7 @@ pub fn fork_session_through_with_window(
         history_context: Vec::new(),
         history_runs: Vec::new(),
         order: None,
+        main_display_projection: None,
     })))
 }
 /// Backwards-compatible configurator.  Omitting the thinking level preserves
@@ -4823,7 +4931,7 @@ pub fn delete_messages_scoped(
         return Err(anyhow!("NOT_FOUND: session not found"));
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
-    let messages = preimage.messages(db, session_id)?;
+    let mut messages = preimage.messages(db, session_id)?;
     let index = messages
         .iter()
         .position(|message| message.id == message_id)
@@ -4866,30 +4974,31 @@ pub fn delete_messages_scoped(
     match scope {
         "turn" => {
             let end = turn_range_end(&messages, index, &ownership);
-            let discarded = &messages[index..end];
-            guard_scoped_discard(db, session_id, &ownership, discarded)?;
-            let kept: Vec<UiMessage> = messages[..index]
+            guard_scoped_discard(db, session_id, &ownership, &messages[index..end])?;
+            let deleted_ids: Vec<String> = messages[index..end]
                 .iter()
-                .chain(messages[end..].iter())
-                .cloned()
+                .map(|message| message.id.clone())
                 .collect();
-            let retired = retired_family_roots(db, session_id, &kept, discarded)?;
+            // `messages` is already owned, so the survivors stay in place:
+            // draining the discarded range moves only those rows out instead
+            // of deep-cloning every kept message into a second Vec.
+            let discarded: Vec<UiMessage> = messages.drain(index..end).collect();
+            let retired = retired_family_roots(db, session_id, &messages, &discarded)?;
             guard_retired_families(db, session_id, &retired)?;
-            rewrite_transcript_from_retiring(db, session_id, &preimage, &kept, &[], &retired)?;
-            let kept_count = kept.len() as i64;
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &retired)?;
+            let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
                 session_id: session_id.to_string(),
-                deleted_ids: discarded.iter().map(|message| message.id.clone()).collect(),
+                deleted_ids,
                 kept_count,
                 last_seq: kept_count,
             })
         }
         "after" => {
             let turn_end = turn_range_end(&messages, index, &ownership);
-            let discarded = &messages[turn_end..];
-            guard_scoped_discard(db, session_id, &ownership, discarded)?;
-            if discarded.is_empty() {
+            guard_scoped_discard(db, session_id, &ownership, &messages[turn_end..])?;
+            if turn_end == messages.len() {
                 let kept_count = messages.len() as i64;
                 return Ok(DeleteMessagesResult {
                     ok: true,
@@ -4899,15 +5008,22 @@ pub fn delete_messages_scoped(
                     last_seq: kept_count,
                 });
             }
-            let kept = messages[..turn_end].to_vec();
-            let retired = retired_family_roots(db, session_id, &kept, discarded)?;
+            let deleted_ids: Vec<String> = messages[turn_end..]
+                .iter()
+                .map(|message| message.id.clone())
+                .collect();
+            let retired =
+                retired_family_roots(db, session_id, &messages[..turn_end], &messages[turn_end..])?;
             guard_retired_families(db, session_id, &retired)?;
-            rewrite_transcript_from_retiring(db, session_id, &preimage, &kept, &[], &retired)?;
-            let kept_count = kept.len() as i64;
+            // Same owned-Vec reuse as the turn scope: truncate in place
+            // instead of cloning the surviving prefix into a second Vec.
+            messages.truncate(turn_end);
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &retired)?;
+            let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
                 session_id: session_id.to_string(),
-                deleted_ids: discarded.iter().map(|message| message.id.clone()).collect(),
+                deleted_ids,
                 kept_count,
                 last_seq: kept_count,
             })
@@ -7143,6 +7259,7 @@ mod tests {
             canonical_coord: None,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         }
     }
 
@@ -9241,6 +9358,7 @@ mod tests {
             canonical_coord: None,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
         // Host recovery may replay the Electron persistence outbox; a message
@@ -10099,6 +10217,7 @@ mod tests {
             canonical_coord: None,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -10378,6 +10497,7 @@ mod tests {
             canonical_coord: None,
             canonical_position: None,
             child_payload_summary: None,
+            child_run_facts: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 

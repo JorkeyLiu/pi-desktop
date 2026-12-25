@@ -1,14 +1,11 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useAppStore } from "../../../../stores/app-store";
 import { getTranscriptProjection } from "../../../../lib/transcript-projection";
+import { subagentTranscriptIndex } from "../../../../lib/subagent-index";
 import {
   collectDockSubagents,
   type DockSubagent,
 } from "../subagent-dock-model";
-import {
-  createSubagentIndexCache,
-  incrementalSubagentTranscriptIndex,
-} from "../../../../lib/subagent-index-incremental";
 
 const EMPTY_EXPANSION: Record<string, boolean> = {};
 
@@ -22,7 +19,6 @@ const EMPTY_EXPANSION: Record<string, boolean> = {};
  */
 export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
   const messages = useAppStore((state) => state.messages);
-  const indexCache = useRef(createSubagentIndexCache());
   const running = useAppStore((state) => state.isRunning);
   // Live-truth delegation ids from the status restored on session open
   // (and refreshed by every status event). Present-but-empty means the
@@ -43,12 +39,10 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
     [messages, compactions],
   );
   // Streamed text changes the messages array without changing the chain
-  // analysis. The cursor keeps the last answer for those frames and rebuilds
-  // only when a delegation row actually changes.
-  const index = useMemo(
-    () => incrementalSubagentTranscriptIndex(messages, indexCache.current),
-    [messages],
-  );
+  // analysis. The canonical index reuses its previous immutable answer when
+  // the registered source diff cannot move a delegation fact, and rebuilds
+  // only when a delegation row actually changes — no local cursor here.
+  const index = useMemo(() => subagentTranscriptIndex(messages), [messages]);
   return useMemo(
     () =>
       collectDockSubagents({

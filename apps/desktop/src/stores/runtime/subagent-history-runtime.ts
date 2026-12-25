@@ -14,20 +14,39 @@ import {
   subagentHistoryHasRows,
   subagentHistoryHoldsWindowRow,
   subagentHistoryLiveIds,
-  subagentHistoryLiveTailRows,
   subagentHistoryScope,
   subagentHistoryTouchesLive,
   subagentHistoryLiveTaskState,
+  changedRowsKeepChain,
+  changedSnapshotRowPairs,
+  expandSubagentChangedRowIds,
+  isSettledLiveTaskRow,
+  subagentHistoryEntryNamesAny,
+  resumeTargetOf,
+  subagentHistoryLiveTailExceeds,
+  subagentHistoryRowsOutsidePages,
+  subagentLiveDeltaForEntry,
+  subagentLiveRowIds,
   type SubagentHistoryBuckets,
   type SubagentHistoryDirection,
   type SubagentHistoryEntry,
+  type SubagentLiveDelta,
 } from "../../lib/subagent-history";
+import { subagentChainCallIdsIn } from "../../lib/subagent-chain";
+import { subagentTranscriptIndex } from "../../lib/subagent-index";
+import { isSettledSubagentCall } from "../../lib/assistant-turns";
+import { delegationIdForMessage } from "../../lib/subagent-panel";
+import { isDelegationStartTool } from "../../lib/tool-display";
 import {
   createSubagentChainCache,
   type SubagentChainCache,
 } from "../../lib/subagent-index-incremental";
 import type { AppState } from "../app-state";
 import type { StoreAccess } from "../slices/types";
+import {
+  getSessionToolMessagePositions,
+  peekSessionMessageSnapshot,
+} from "../../lib/session-transcript-updates";
 
 /**
  * The independent delegate-history source.
@@ -83,6 +102,202 @@ export type SubagentHistoryRuntimeHooks = {
    */
   onSideStateRetired?: (sizes: SubagentHistorySideStateSizes) => void;
 };
+
+/**
+ * The targeted delta one publication contributes to an entry, or `null` when
+ * the changed rows cannot prove this entry's membership is unchanged.
+ *
+ * Membership starts from the canonical index over the entry's own held
+ * context — the `Task` records that identify the chain — never from a walk
+ * over unrelated history. Segments that exist only live widen it through
+ * the snapshot's tool positions: a changed `Task` row joins when the call
+ * it resumes (or names as its delegation) already belongs to this chain,
+ * transitively over the changed rows. A `Task` row whose parent belongs to
+ * the chain never joins this way — that is a nested delegation's own call.
+ * A changed row whose parent call cannot be resolved in the live array at
+ * all cannot be proven unrelated, so it falls back to the full path.
+ */
+function targetedLiveDelta(
+  entry: SubagentHistoryEntry,
+  pairs: readonly { previous: UiMessage | undefined; next: UiMessage }[],
+  changedIds: ReadonlySet<string>,
+  live: readonly UiMessage[],
+  previousLive: readonly UiMessage[],
+): SubagentLiveDelta | null {
+  const delegationId = entry.tabKey || entry.canonicalId;
+  const taskRowForCallId = (callId: string): UiMessage | undefined => {
+    const at = getSessionToolMessagePositions(live as UiMessage[], callId).first();
+    return at === undefined ? undefined : live[at];
+  };
+  const chain = subagentChainCallIdsIn([entry.context], delegationId);
+  // An entry that holds rows but whose context derives no chain cannot prove
+  // membership from its own held evidence: the live array may name earlier
+  // segments the context never carried (a page without `historyContext`),
+  // and a child under such a segment would otherwise classify against the
+  // empty chain as an empty — yet successful — delta. The full path
+  // resolves membership over the entry-plus-live evidence instead.
+  const contextChainEmpty = chain.size === 0;
+  const contextIdentities = new Set<string>();
+  const callByDelegationId = new Map<string, string>();
+  for (const row of entry.context) {
+    const delegation = delegationIdForMessage(row);
+    if (row.toolCallId) contextIdentities.add(row.toolCallId);
+    if (delegation) contextIdentities.add(delegation);
+    const resumed = resumeTargetOf(row);
+    if (resumed) contextIdentities.add(resumed);
+    if (row.toolCallId && delegation && !callByDelegationId.has(delegation)) {
+      callByDelegationId.set(delegation, row.toolCallId);
+    }
+  }
+  // Every changed `Task` row that could extend the chain, collected once:
+  // the changed rows themselves and the live rows the changed call ids
+  // resolve to through the snapshot's tool positions.
+  const candidateRows: UiMessage[] = [];
+  const seenCandidateRows = new Set<UiMessage>();
+  const consider = (row: UiMessage | undefined) => {
+    if (!row || seenCandidateRows.has(row)) return;
+    if (row.role !== "tool" || !isDelegationStartTool(row.toolName)) return;
+    seenCandidateRows.add(row);
+    candidateRows.push(row);
+  };
+  for (const { next } of pairs) consider(next);
+  for (const id of changedIds) consider(taskRowForCallId(id));
+  // A continuation may resume a segment that exists only in this
+  // publication, naming it by delegation id: resolve those names over the
+  // candidates too, exactly as the index resolves them over the whole
+  // live array. Context mappings keep priority, as before.
+  const wideCallByDelegationId = new Map(callByDelegationId);
+  for (const row of candidateRows) {
+    const delegation = delegationIdForMessage(row);
+    if (row.toolCallId && delegation && !wideCallByDelegationId.has(delegation)) {
+      wideCallByDelegationId.set(delegation, row.toolCallId);
+    }
+  }
+  const resumeKeysOf = (row: UiMessage): string[] => {
+    const resume = resumeTargetOf(row);
+    if (!resume) return [];
+    const resolved = wideCallByDelegationId.get(resume) ?? resume;
+    return resolved === resume ? [resume] : [resolved, resume];
+  };
+  const staticKeyJoins = (key: string): boolean =>
+    key === delegationId ||
+    key === entry.tabKey ||
+    key === entry.canonicalId ||
+    entry.aliases.includes(key) ||
+    contextIdentities.has(key);
+  const joinsChain = (row: UiMessage): boolean => {
+    if (row.role !== "tool" || !isDelegationStartTool(row.toolName)) return false;
+    if (row.toolCallId && chain.has(row.toolCallId)) return true;
+    if (delegationIdForMessage(row) === delegationId) return true;
+    for (const key of resumeKeysOf(row)) {
+      if (chain.has(key) || staticKeyJoins(key)) return true;
+    }
+    return false;
+  };
+  // Widen in one worklist pass over the candidates: each row is indexed
+  // once under the resume identities it names and dequeued once, when one
+  // of those identities joins the chain (or already names it). A bulk
+  // continuation chain therefore costs one visit per segment, however the
+  // segments are ordered in the publication.
+  const waitingByResume = new Map<string, UiMessage[]>();
+  const keysByRow = new Map<UiMessage, readonly string[]>();
+  for (const row of candidateRows) {
+    const keys = resumeKeysOf(row);
+    keysByRow.set(row, keys);
+    for (const key of keys) {
+      const waiting = waitingByResume.get(key);
+      if (waiting) waiting.push(row);
+      else waitingByResume.set(key, [row]);
+    }
+  }
+  const queue: UiMessage[] = [];
+  const queued = new Set<UiMessage>();
+  const enqueue = (row: UiMessage) => {
+    if (queued.has(row)) return;
+    queued.add(row);
+    queue.push(row);
+  };
+  const enqueueWaitingFor = (key: string) => {
+    for (const row of waitingByResume.get(key) ?? []) enqueue(row);
+  };
+  for (const row of candidateRows) {
+    if (row.toolCallId && chain.has(row.toolCallId)) continue;
+    if (delegationIdForMessage(row) === delegationId) {
+      enqueue(row);
+      continue;
+    }
+    for (const key of keysByRow.get(row) ?? []) {
+      if (chain.has(key) || staticKeyJoins(key)) {
+        enqueue(row);
+        break;
+      }
+    }
+  }
+  for (let head = 0; head < queue.length; head += 1) {
+    const row = queue[head];
+    const callId = row.toolCallId;
+    if (!callId || chain.has(callId) || !joinsChain(row)) continue;
+    chain.add(callId);
+    enqueueWaitingFor(callId);
+    const delegation = delegationIdForMessage(row);
+    if (delegation !== callId) enqueueWaitingFor(delegation);
+  }
+  if (contextChainEmpty && entry.messages.length > 0) return null;
+  // A changed `Task` row that resumes a call this derivation could not
+  // resolve into the chain cannot be proven unrelated either: its resume
+  // target may reach the chain through a segment that exists only live
+  // (named by delegation id, so no changed call id resolves to it). The
+  // full path resolves membership over the entry-plus-live evidence.
+  for (const row of candidateRows) {
+    if (!row.toolCallId || chain.has(row.toolCallId)) continue;
+    if (resumeTargetOf(row) !== undefined) return null;
+  }
+  // The settled set for the first-child case, judged by the one predicate
+  // the index owner derives it with, over the parents the pairs name.
+  const settledCallIds = new Set<string>();
+  for (const { next } of pairs) {
+    const parent = next.parentToolCallId;
+    if (!parent || settledCallIds.has(parent)) continue;
+    const previousAt = getSessionToolMessagePositions(previousLive as UiMessage[], parent).first();
+    const previousRow = previousAt === undefined ? undefined : previousLive[previousAt];
+    if (previousRow && isSettledSubagentCall(previousRow)) settledCallIds.add(parent);
+  }
+  if (!changedRowsKeepChain(pairs, chain, delegationId, settledCallIds)) return null;
+  for (const { next } of pairs) {
+    const parent = next.parentToolCallId;
+    if (parent && !chain.has(parent) && taskRowForCallId(parent) === undefined) return null;
+  }
+  return subagentLiveDeltaForEntry(pairs, chain);
+}
+
+/**
+ * Whether every dispatch this chain already held in the previous
+ * publication was settled there — the pending-durable convergence observed
+ * without re-walking the live array. The previous publication's canonical
+ * index names the chain's durable `Task` rows; a row still spawning under
+ * its own call id is found through the snapshot's tool positions. The one
+ * changed dispatch settles in the delta, so it is judged there instead.
+ */
+function previousDispatchesSettled(
+  entry: SubagentHistoryEntry,
+  previousLive: readonly UiMessage[],
+  settledCallIds: ReadonlySet<string>,
+): boolean {
+  const delegationId = entry.tabKey || entry.canonicalId;
+  const index = subagentTranscriptIndex(previousLive);
+  const rows: UiMessage[] = [...(index.taskRowsByDelegationId.get(delegationId) ?? [])];
+  for (const at of getSessionToolMessagePositions(previousLive as UiMessage[], delegationId)) {
+    const row = previousLive[at];
+    if (row.role === "tool" && isDelegationStartTool(row.toolName)) rows.push(row);
+  }
+  if (!rows.length) return false;
+  return rows.every(
+    (row) =>
+      !row.toolCallId ||
+      settledCallIds.has(row.toolCallId) ||
+      isSettledLiveTaskRow(row),
+  );
+}
 
 export function createSubagentHistoryRuntime(
   { get, set }: StoreAccess,
@@ -585,18 +800,110 @@ export function createSubagentHistoryRuntime(
     // activation, not a poll.
     const activated = ingestedSessionId !== sessionId;
     if (!activated && ingestedLive === live) return;
+    const previousLive = ingestedLive;
     ingestedSessionId = sessionId;
     ingestedLive = live;
     const bucket = get().subagentHistory[sessionId];
     if (!bucket) return;
-    const liveIds = live.length ? subagentHistoryLiveIds(live) : new Set<string>();
+    // Targeted routing: when both publications carry a registered snapshot of
+    // the same session lineage, the rows that actually changed name the only
+    // entries that can have new content, so presence in the live array alone
+    // no longer reprocesses every cached chain per frame. Anything the
+    // snapshots cannot prove — an activation, a missing or rebuilt snapshot,
+    // duplicate ids, or a window that shrank — keeps the conservative full
+    // presence routing below. An entry holding no rows, or naming no call,
+    // cannot be reached by key and is always routed once so it can prime.
+    let targetedEntries: ReadonlySet<SubagentHistoryEntry> | undefined;
+    let pairs:
+      | readonly { previous: UiMessage | undefined; next: UiMessage }[]
+      | undefined;
+    let changedIds: ReadonlySet<string> | undefined;
+    if (
+      !activated &&
+      previousLive &&
+      live.length >= previousLive.length &&
+      peekSessionMessageSnapshot(live)
+    ) {
+      const previousSnapshot = peekSessionMessageSnapshot(previousLive);
+      const nextSnapshot = peekSessionMessageSnapshot(live);
+      const candidatePairs =
+        previousSnapshot && nextSnapshot
+          ? changedSnapshotRowPairs(previousSnapshot, nextSnapshot)
+          : undefined;
+      if (candidatePairs) {
+        pairs = candidatePairs;
+        // Candidate ids come from the one lib authority, widened through the
+        // live Task relations so a segment that exists only live (opened
+        // before it is durable) still names its entry. The snapshot's tool
+        // positions resolve a call id to its live row without a chain pass.
+        const changedRows = pairs.map((pair) => pair.next);
+        const expanded = expandSubagentChangedRowIds(
+          changedRows.flatMap((row) => subagentLiveRowIds(row)),
+          (callId) => {
+            const at = getSessionToolMessagePositions(live as UiMessage[], callId).first();
+            return at === undefined ? undefined : live[at];
+          },
+        );
+        changedIds = expanded;
+        // Answer membership for the candidates only, from each entry's own
+        // explicit identities and held context — never by rebuilding every
+        // entry's whole identity set from its held rows. An entry with held
+        // rows but no context and no candidate name cannot prove the changed
+        // rows' parents are not among its held children, so it stays
+        // targeted and the delta widening judges it (falling back to the
+        // full path when unsure).
+        // A changed `Task` row whose resume target resolves neither to a
+        // live call nor to a delegation another changed row carries cannot
+        // be attributed from the changed rows alone — the segment it
+        // resumes may exist only live, outside every entry's held context.
+        // No entry is provably unrelated to such a publication, so every
+        // entry stays targeted and the delta derivation (falling back to
+        // the full path when the resume still cannot be resolved) judges
+        // ownership per chain.
+        const changedDelegations = new Set<string>();
+        for (const row of changedRows) {
+          if (row.role === "tool" && isDelegationStartTool(row.toolName)) {
+            changedDelegations.add(delegationIdForMessage(row));
+          }
+        }
+        const hasUnresolvedResume = changedRows.some((row) => {
+          if (row.role !== "tool" || !isDelegationStartTool(row.toolName)) return false;
+          const resume = resumeTargetOf(row);
+          if (!resume) return false;
+          if (changedDelegations.has(resume)) return false;
+          const at = getSessionToolMessagePositions(live as UiMessage[], resume).first();
+          return at === undefined;
+        });
+        const targeted = new Set<SubagentHistoryEntry>();
+        for (const entry of Object.values(bucket)) {
+          if (hasUnresolvedResume) {
+            targeted.add(entry);
+            continue;
+          }
+          if (!subagentHistoryHasRows(entry)) {
+            targeted.add(entry);
+            continue;
+          }
+          // No rows have been delivered to any entry yet: membership is
+          // judged from the entry's own fields and context alone.
+          const { named, hasCallKey } = subagentHistoryEntryNamesAny(entry, expanded);
+          if (named || !hasCallKey) targeted.add(entry);
+          else if (!entry.context.length && entry.messages.length) targeted.add(entry);
+        }
+        targetedEntries = targeted;
+      }
+    }
+    const liveIds =
+      !targetedEntries && live.length ? subagentHistoryLiveIds(live) : new Set<string>();
     let buckets: SubagentHistoryBuckets | undefined;
     const convergences: SubagentHistoryInput[] = [];
     for (const entry of Object.values(bucket)) {
       // Without a live row of its own, a chain still owes its durable page on an
       // activation or on a dispatch the tail no longer names; both are handled
       // below, so an unrelated publication keeps costing nothing.
-      const touches = live.length > 0 && subagentHistoryTouchesLive(entry, liveIds);
+      const touches = targetedEntries
+        ? targetedEntries.has(entry)
+        : live.length > 0 && subagentHistoryTouchesLive(entry, liveIds);
       const chainKey = keyOf({ sessionId, tabKey: entry.tabKey });
       let chainCache = chainCaches.get(chainKey);
       if (!chainCache) {
@@ -604,8 +911,17 @@ export function createSubagentHistoryRuntime(
         chainCaches.set(chainKey, chainCache);
       }
       let next = entry;
+      let targetedDelta: SubagentLiveDelta | null | undefined;
       if (touches) {
-        const applied = applySubagentLiveRows(entry, live, SUBAGENT_HISTORY_LIVE_TAIL_LIMIT, chainCache);
+        if (pairs && changedIds && previousLive) {
+          targetedDelta = targetedLiveDelta(entry, pairs, changedIds, live, previousLive);
+        }
+        const applied =
+          targetedDelta !== null && targetedDelta !== undefined
+            ? applySubagentLiveRows(entry, live, SUBAGENT_HISTORY_LIVE_TAIL_LIMIT, chainCache, {
+                delta: targetedDelta,
+              })
+            : applySubagentLiveRows(entry, live, SUBAGENT_HISTORY_LIVE_TAIL_LIMIT, chainCache);
         if (applied) {
           touched += 1;
           next = { ...applied, touched };
@@ -620,7 +936,25 @@ export function createSubagentHistoryRuntime(
       // states a miss — so a stream of live rows cannot become a stream of reads,
       // and a dispatch the tail can no longer name is not guessed at from rows.
       if (!next.refreshing && next.pendingDurable === true && next.scoped !== true) {
-        if (activated || subagentHistoryLiveTaskState(next, live, chainCache) === "settled") {
+        const targetedSettled =
+          targetedDelta != null &&
+          targetedDelta.context.some((row) => isSettledLiveTaskRow(row)) &&
+          previousLive != null &&
+          previousDispatchesSettled(
+            next,
+            previousLive,
+            new Set(
+              targetedDelta.context
+                .map((row) => row.toolCallId)
+                .filter((callId): callId is string => callId !== undefined),
+            ),
+          );
+        if (
+          activated ||
+          targetedSettled ||
+          (targetedDelta == null &&
+            subagentHistoryLiveTaskState(next, live, chainCache) === "settled")
+        ) {
           convergences.push({ sessionId, tabKey: entry.tabKey });
         }
       }
@@ -632,12 +966,17 @@ export function createSubagentHistoryRuntime(
       // ranges keep their own trim and never take this path. The in-flight
       // read dedupes through the existing generation machinery, and only an
       // ingest that actually routed rows can retrigger it.
+      const tailGrew =
+        targetedDelta != null
+          ? subagentHistoryRowsOutsidePages(next, targetedDelta.messages)
+          : targetedDelta !== undefined || next !== entry;
       if (
         touches &&
+        tailGrew &&
         entry.hasMoreAfter !== true &&
         next.hasMoreAfter !== true &&
         next.refreshing !== true &&
-        subagentHistoryLiveTailRows(next).length > SUBAGENT_HISTORY_LIVE_TAIL_LIMIT
+        subagentHistoryLiveTailExceeds(next, SUBAGENT_HISTORY_LIVE_TAIL_LIMIT)
       ) {
         convergences.push({ sessionId, tabKey: entry.tabKey });
       }

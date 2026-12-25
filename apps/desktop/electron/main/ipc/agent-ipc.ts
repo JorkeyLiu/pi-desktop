@@ -1,5 +1,5 @@
 import { expandMcpInvocation } from "../composer-mcp";
-import { CONTEXT_COMPACTION_RETIRED_MESSAGE, DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type VoiceOrigin } from "@pi-desktop/shared";
+import { CONTEXT_COMPACTION_RETIRED_MESSAGE, DEFAULT_CONTEXT_REBUILD_MODE, IPC, ErrorCodes, compactionRecordId, findSkillMentions, isGlobalPermissionMode, isRpcTimeoutError, resolveEffectivePermissionMode, type AgentEventEnvelope, type AgentPromptRequest, type AgentSteerRequest, type UiMessage, type AgentQueuePushRequest, type AgentStopRequest, type AgentStopSubagentsRequest, type AgentStopSubagentsResponse, type AgentSteerSubagentRequest, type AgentSteerSubagentResponse, type AgentContinueSubagentRequest, type AgentContinueSubagentResponse, type AgentPromptAttachment, type AskToolResolution, type AgentRebuildContextRequest, type MessageUsage, type PendingInteractiveRequests, type SessionSummary, type VoiceOrigin } from "@pi-desktop/shared";
 import type { FinishTurn } from "../runtime/plans";
 import { expandSlashInvocation, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import {
@@ -11,7 +11,7 @@ import {
   type PreparedPromptAttachment,
 } from "../prompt-attachments";
 import { resolveSessionReferences } from "../session-references";
-import { contextRestoreCheckpointId, resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
+import { contextRestoreCheckpointId, fetchSessionContextState, resolveSessionMessageInput, taskFlowCheckpointId } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -810,9 +810,7 @@ export function registerAgentIpc({
       });
     }
     const settings = await host.call<any>("settings.get");
-    const detail = await host.call<{ session?: any }>("session.get", {
-      id: req.sessionId,
-    });
+    const detail = await fetchSessionContextState(host, req.sessionId);
     if (!detail.session) {
       throw Object.assign(new Error("Session not found"), {
         errorCode: ErrorCodes.NOT_FOUND,
@@ -826,7 +824,7 @@ export function registerAgentIpc({
       settings,
     );
     sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-    const startedWith = taskFlowCheckpointId(detail.session, mode);
+    const startedWith = taskFlowCheckpointId(detail, mode);
     let result: { accepted?: boolean };
     try {
       result = await sidecar.call("agent.rebuildContext", {
@@ -841,10 +839,8 @@ export function registerAgentIpc({
       // long before its checkpoint exists, so a matching id — never the
       // acknowledgement, and never another projection's record — is the
       // evidence that the queued rebuild applied.
-      const settled = await host.call<{ session?: unknown }>("session.get", {
-        id: req.sessionId,
-      });
-      const landed = taskFlowCheckpointId(settled.session, mode);
+      const settled = await fetchSessionContextState(host, req.sessionId);
+      const landed = taskFlowCheckpointId(settled, mode);
       if (landed === null || landed === startedWith) throw error;
       logger.app("session", "warn", "task-context rebuild outlived its transport deadline; the checkpoint landed", {
         sessionId: req.sessionId,
@@ -866,9 +862,7 @@ export function registerAgentIpc({
     // the runtime restores the previous projection at its own safe boundary
     // instead of preempting an active turn. `accepted` is admission only.
     const settings = await host.call<any>("settings.get");
-    const detail = await host.call<{ session?: any }>("session.get", {
-      id: req.sessionId,
-    });
+    const detail = await fetchSessionContextState(host, req.sessionId);
     if (!detail.session) {
       throw Object.assign(new Error("Session not found"), {
         errorCode: ErrorCodes.NOT_FOUND,
@@ -882,7 +876,7 @@ export function registerAgentIpc({
       settings,
     );
     sidecar.setProjectInstructionRoot(req.sessionId, launch.workspaceRoot ?? launch.projectPath);
-    const startedWith = contextRestoreCheckpointId(detail.session);
+    const startedWith = contextRestoreCheckpointId(detail);
     let result: { accepted?: boolean };
     try {
       result = await sidecar.call("agent.undoContextRebuild", launch.sidecarParams);
@@ -892,10 +886,8 @@ export function registerAgentIpc({
       // the undo's own checkpoint: the request is admitted long before its
       // checkpoint exists, so a matching `context_restore` id — never the
       // acknowledgement — is the evidence that the queued undo applied.
-      const settled = await host.call<{ session?: unknown }>("session.get", {
-        id: req.sessionId,
-      });
-      const landed = contextRestoreCheckpointId(settled.session);
+      const settled = await fetchSessionContextState(host, req.sessionId);
+      const landed = contextRestoreCheckpointId(settled);
       if (landed === null || landed === startedWith) throw error;
       logger.app("session", "warn", "task-context rebuild undo outlived its transport deadline; the checkpoint landed", {
         sessionId: req.sessionId,
@@ -963,8 +955,8 @@ export function registerAgentIpc({
     }
     rejectNativeAgentOperation(req.sessionId);
     // Main-process local-session gate, not just the renderer's remote guard.
-    // The host's `session.get` shape is `{ session: SessionDetail }` and
-    // SessionDetail carries no source field, so this gate does not judge by
+    // The host's `session.getSummary` shape is `{ session: SessionSummary }`
+    // and SessionSummary carries no source field, so this gate does not judge by
     // source: local sessions are exactly the ones persisted in this host.
     // Native-Pi ids are rejected by prefix above, remote ids carry the
     // `remote:` prefix (refused here and by the renderer guard) and remote
@@ -977,7 +969,7 @@ export function registerAgentIpc({
       });
     }
     if (!host) throw new Error("host unavailable");
-    const detail = await host.call<{ session?: { id: string } | null }>("session.get", {
+    const detail = await host.call<{ session?: SessionSummary | null }>("session.getSummary", {
       id: req.sessionId,
     });
     if (!detail?.session) {
@@ -1043,7 +1035,7 @@ export function registerAgentIpc({
   };
   const requireLocalPersistedSession = async (sessionId: string) => {
     if (!host) throw new Error("host unavailable");
-    const detail = await host.call<{ session?: { id: string; projectPath?: string; permissionMode?: unknown } | null }>("session.get", {
+    const detail = await host.call<{ session?: SessionSummary | null }>("session.getSummary", {
       id: sessionId,
     });
     if (!detail?.session) {

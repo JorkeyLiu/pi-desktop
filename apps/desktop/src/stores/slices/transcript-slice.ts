@@ -23,7 +23,7 @@ import {
 import { settleStoppedAssistantMetrics } from "../../lib/context-usage";
 import type { AppState, SessionHistoryWindow } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
-import { prepareTranscriptAction } from "../runtime/transcript-action";
+import { loadUserMessageForEdit, prepareTranscriptAction } from "../runtime/transcript-action";
 import type { StoreAccess } from "./types";
 import { createRebuildSlice } from "./rebuild-slice";
 
@@ -149,11 +149,20 @@ export function createTranscriptSlice({
 
     prepareUserMessageEdit: async (messageId, signal) => {
       if (!canEdit()) return null;
-      const prepared = await prepareTranscriptAction({ get, set }, runtime, messageId, signal);
-      const state = get();
-      if (!prepared || state.activeSessionId !== prepared.activeSessionId || state.isRunning) return null;
-      const message = state.messages.find((candidate) => candidate.id === messageId);
-      return message?.role === "user" && !message.sessionMessage ? message : null;
+      // Opening the editor only seeds its local draft: read just the target
+      // row (one bounded uncapped query, never the session-detail caches)
+      // and publish nothing into the live transcript, its cache, or the
+      // history window. Cancelling drops that seed locally. Submitting an
+      // edit still full-hydrates through the publishing preparation.
+      return loadUserMessageForEdit(
+        { get },
+        (sessionId, targetId) => api.getSession(sessionId, {
+          messageAround: targetId,
+          messageLimit: 1,
+        }).then(({ session }) => session?.messages ?? null),
+        messageId,
+        signal,
+      );
     },
 
     editUserMessage: async (messageId, content, attachments) => {
@@ -340,7 +349,7 @@ export function createTranscriptSlice({
       const sessionId = state.activeSessionId;
       if (!sessionId) return;
       const windowFlags = state.sessionHistory[sessionId];
-      if (windowFlags?.hasMoreBefore || windowFlags?.contentLimited || windowFlags?.childPayloadProjected) {
+      if (windowFlags?.hasMoreBefore || windowFlags?.contentLimited || windowFlags?.childPayloadProjected || windowFlags?.childRunFactsProjected) {
         const fullMessages = await runtime.loadFullSessionMessages(sessionId);
         if (!fullMessages || get().activeSessionId !== sessionId) return;
         set((current) =>
@@ -499,20 +508,50 @@ export function createTranscriptSlice({
           errorCode: (error as { code?: string })?.code ?? null,
         }));
       };
-      // Explicit scopes are reconciled from the authoritative transcript after
-      // the host operation, never from a locally guessed role range: a partial
-      // window cannot know the full cut, and survivors' revision fields are the
-      // host's to restamp. The fallback filters only host-returned deleted ids
-      // when that reload cannot be read back.
-      const reloadAuthoritative = async (
-        isCurrent: (current: AppState) => boolean,
+      // The one survivor correction for every deletion that only removes
+      // rows (legacy, explicit turn, explicit after): the host's deleted ids
+      // are authoritative, so filtering the captured rows by them removes
+      // exactly the live rows the host removed — including rows a role-range
+      // guess would have kept or dropped — while the survivors stay the
+      // identical row objects the window already held. Cache and history
+      // window keep the loaded window's own metadata: a partial, scoped, or
+      // content-limited window stays pageable in its original scope instead
+      // of being silently promoted to a full read. Nothing is guessed from
+      // roles here; the cut comes from the host result alone.
+      const applyAuthoritativeSurvivors = (
         deletedIds: string[],
+        isCurrent: (current: AppState) => boolean,
+      ) => {
+        const deleted = new Set(deletedIds);
+        const corrected = previous.filter((message) => !deleted.has(message.id));
+        runtime.cacheSessionTranscript(sessionId, corrected, previousWindow);
+        set((current) => {
+          const publishable = current.activeSessionId === sessionId && isCurrent(current);
+          return {
+            messages: publishable ? corrected : current.messages,
+            ...(publishable
+              ? { error: null, errorCode: null, errorRetriable: null }
+              : {}),
+          };
+        });
+      };
+      // Revision deletion is the exception: the host retires the named
+      // variant's branch and activates an adjacent survivor branch in its
+      // place, restamping ids and revision fields. Filtering the captured
+      // rows would invent a truncated branch that never existed on the host,
+      // so the canonical transcript must be re-read and published whole. If
+      // that read fails, the previous rows stay untouched and the failure is
+      // reported — the durable transcript is already correct, and reopening
+      // the session re-reads it; showing a locally filtered branch would lie.
+      const reloadAuthoritativeRevision = async (
+        isCurrent: (current: AppState) => boolean,
       ) => {
         let authoritative: UiMessage[] | null = null;
+        let reloadError: unknown = null;
         try {
           authoritative = await runtime.loadFullSessionMessages(sessionId, false);
-        } catch {
-          authoritative = null;
+        } catch (error) {
+          reloadError = error;
         }
         if (!isCurrent(get())) return;
         if (authoritative) {
@@ -530,25 +569,19 @@ export function createTranscriptSlice({
           }));
           return;
         }
-        const deleted = new Set(deletedIds);
-        const filtered = previous.filter((message) => !deleted.has(message.id));
-        runtime.cacheSessionTranscript(sessionId, filtered, previousWindow);
-        set((current) => ({
-          messages:
-            current.activeSessionId === sessionId && isCurrent(current)
-              ? filtered
-              : current.messages,
-          error: null,
-          errorCode: null,
-          errorRetriable: null,
-        }));
+        reportFailure(
+          reloadError ?? new Error(i18n.t("chat.deleteRevisionReloadFailed")),
+        );
       };
 
       if (scope !== undefined) {
         // No preview for an explicit scope: which rows it owns (stored
         // variants, hidden child steering rows, an orphan tail) is the host's
         // selection, and guessing from roles here could show a cut the host
-        // never makes. Nothing changes locally until the authoritative reload.
+        // never makes. Nothing changes locally until the host answers.
+        // Turn/after then apply that answer to the loaded window (the host
+        // only removes rows there, so survivors are unchanged); revision
+        // replaces the branch, so it re-reads the canonical transcript.
         const baselineIsCurrent = isCurrentFor(previous);
         try {
           const result = await api.deleteSessionMessages(
@@ -558,7 +591,11 @@ export function createTranscriptSlice({
             expectedRevision,
           );
           if (!baselineIsCurrent(get())) return;
-          await reloadAuthoritative(baselineIsCurrent, result.deletedIds);
+          if (scope === "revision") {
+            await reloadAuthoritativeRevision(baselineIsCurrent);
+          } else {
+            applyAuthoritativeSurvivors(result.deletedIds, baselineIsCurrent);
+          }
         } catch (error) {
           reportFailure(error);
         }
@@ -566,9 +603,9 @@ export function createTranscriptSlice({
       }
 
       // Legacy omitted scope: the visible window is enough for the optimistic
-      // turn preview, which the authoritative deleted ids correct when the
-      // host replies. The authoritative selection happens in host-core, which
-      // already owns the full transcript; no uncapped read or transcript
+      // turn preview, which the same authoritative survivor correction then
+      // fixes when the host replies. The selection happens in host-core,
+      // which already owns the full transcript; no uncapped read or transcript
       // upload is needed.
       let end = index + 1;
       if (target.role === "user") {
@@ -595,15 +632,7 @@ export function createTranscriptSlice({
           expectedRevision,
         );
         if (!optimisticIsCurrent(get())) return;
-        const deleted = new Set(result.deletedIds);
-        const corrected = previous.filter((message) => !deleted.has(message.id));
-        runtime.cacheSessionTranscript(sessionId, corrected, previousWindow);
-        set((current) => ({
-          messages:
-            current.activeSessionId === sessionId && optimisticIsCurrent(current)
-              ? corrected
-              : current.messages,
-        }));
+        applyAuthoritativeSurvivors(result.deletedIds, optimisticIsCurrent);
       } catch (error) {
         reportFailure(error, previous, optimisticIsCurrent);
       }

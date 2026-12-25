@@ -721,3 +721,23 @@ test("a nested leaf renders indented under its settled Nexus ancestor, counted o
     await server.close();
   }
 });
+
+test("dock rows carry the stable row key matching their delegation identity", async () => {
+  const { server, useAppStore, render } = await setup();
+  try {
+    seed(useAppStore, {
+      messages: [
+        { id: "u1", role: "user", content: "go", createdAt: AT },
+        { id: "a1", role: "assistant", content: "Coordinating.", createdAt: AT },
+        { ...task("t1", "d-nexus", "Coordinate the audit", "nexus"), toolResult: { details: { delegationId: "d-nexus", agent: "nexus", status: "completed", startedAt: Date.parse(AT) - 60_000, completedAt: Date.parse(AT) - 30_000 } } },
+        { id: "a2", role: "assistant", content: "Leaf delegated.", createdAt: AT },
+        { ...task("t2", "d-leaf", "Scan the cache module", "explorer"), toolResult: { details: { delegationId: "d-leaf", agent: "explorer", status: "running", parentDelegationId: "d-nexus", startedAt: Date.parse(AT) - 5_000 } } },
+      ],
+    });
+    const html = render();
+    assert.match(html, /data-dock-row-key="delegation:d-nexus"/);
+    assert.match(html, /data-dock-row-key="delegation:d-leaf"/);
+  } finally {
+    await server.close();
+  }
+});

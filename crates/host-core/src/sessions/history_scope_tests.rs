@@ -2378,3 +2378,432 @@ fn redacting_a_scoped_main_page_preserves_its_facts() {
     assert!(nested_child.child_payload_summary.is_none());
     assert_eq!(nested_child.content, "nested child");
 }
+
+/// The child-run-facts projection: eligible cold children of an unambiguous
+/// retained Task are omitted and their canonical facts land on the Task row;
+/// structural Task rows stay at every depth, resumed lines stay attached to
+/// their own call, handle-less legacy Tasks resolve by call id alone, and
+/// ambiguous / unresolved / unsupported rows stay full.
+#[test]
+fn child_run_facts_projection_omits_eligible_children_and_attaches_facts() {
+    let usage_axis = |input: i64, output: i64, total: i64, op: &str| {
+        json!({"inputTokens": input, "outputTokens": output, "totalTokens": total,
+               "operationId": op,
+               "operations": [{"inputTokens": input, "outputTokens": output,
+                                 "totalTokens": total, "operationId": op}]})
+    };
+    let mut messages = vec![
+        user_message("top-user", "root prompt", &timestamp(0)),
+        // Handle-less legacy Task: no delegationId in its result, so the
+        // payload redaction would skip it — the facts projection resolves
+        // it by call id alone.
+        ui(json!({
+            "id": "task-legacy-msg", "role": "tool", "content": "",
+            "createdAt": timestamp(1), "toolName": "Task",
+            "toolCallId": "call-legacy",
+            "toolResult": {"details": {"status": "completed", "result": "legacy report"}},
+        })),
+        ui(json!({
+            "id": "legacy-child-answer", "role": "assistant",
+            "content": "legacy answer", "thinking": "legacy reasoning",
+            "createdAt": timestamp(2), "parentToolCallId": "call-legacy",
+            "agentName": "worker",
+            "usage": usage_axis(11, 7, 18, "op-legacy"),
+        })),
+        ui(json!({
+            "id": "legacy-child-tool", "role": "tool", "content": "read ok",
+            "createdAt": timestamp(3), "parentToolCallId": "call-legacy",
+            "agentName": "worker", "toolName": "Read",
+            "toolCallId": "legacy-read-call",
+            "toolArgs": {"path": "src/main.rs"},
+            "toolResult": {"content": "file body"}, "toolStatus": "success",
+        })),
+        ui(json!({
+            "id": "legacy-child-steer", "role": "user", "content": "steer",
+            "createdAt": timestamp(4), "parentToolCallId": "call-legacy",
+        })),
+        ui(json!({
+            "id": "legacy-child-zero", "role": "assistant", "content": "",
+            "createdAt": timestamp(5), "parentToolCallId": "call-legacy",
+            "usage": usage_axis(0, 0, 0, "op-zero"),
+        })),
+        // Modern Task with a nested Task whose own child stays.
+        task_message(
+            "task-1-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(6),
+            None,
+            None,
+        ),
+        ui(json!({
+            "id": "child-thinking-only", "role": "assistant", "content": "",
+            "thinking": "only thinking",
+            "createdAt": timestamp(7), "parentToolCallId": "call-1",
+            "agentName": "scout",
+            "usage": usage_axis(5, 3, 8, "op-thinking"),
+        })),
+        ui(json!({
+            "id": "child-no-usage", "role": "assistant",
+            "content": "answer without usage",
+            "createdAt": timestamp(8), "parentToolCallId": "call-1",
+            "agentName": "scout",
+        })),
+        task_message(
+            "nested-task-msg",
+            "call-nested",
+            "delegation-nested",
+            "running",
+            &timestamp(9),
+            None,
+            Some("call-1"),
+        ),
+        child_message(
+            "nested-child",
+            "nested child",
+            &timestamp(10),
+            "call-nested",
+        ),
+        // Aliased structural child keeps its identity details.
+        ui(json!({
+            "id": "child-alias-task", "role": "tool", "content": "running",
+            "createdAt": timestamp(11), "parentToolCallId": "call-1",
+            "toolName": "functions.Task", "toolCallId": "call-alias",
+            "toolResult": {"details": {
+                "delegationId": "delegation-alias", "status": "running",
+                "result": "nested report"
+            }},
+        })),
+        child_message("alias-child", "alias child", &timestamp(12), "call-alias"),
+        // A resume run of the same chain: its own call, its own facts.
+        task_message(
+            "task-resume-msg",
+            "call-resume",
+            "delegation-1",
+            "completed",
+            &timestamp(13),
+            Some("delegation-1"),
+            None,
+        ),
+        ui(json!({
+            "id": "resume-child", "role": "assistant", "content": "resumed answer",
+            "createdAt": timestamp(14), "parentToolCallId": "call-resume",
+            "agentName": "worker",
+            "usage": usage_axis(20, 4, 24, "op-resume"),
+        })),
+        // Unsupported shapes stay full: attachment, streaming, nestedParent.
+        ui(json!({
+            "id": "child-attachment", "role": "assistant", "content": "with file",
+            "createdAt": timestamp(15), "parentToolCallId": "call-1",
+            "attachments": [{"kind": "image", "name": "a.png", "ref": "pasted/a.png"}],
+        })),
+        ui(json!({
+            "id": "child-streaming", "role": "assistant", "content": "partial",
+            "createdAt": timestamp(16), "parentToolCallId": "call-1",
+            "status": "streaming",
+        })),
+        ui(json!({
+            "id": "child-nested-parent", "role": "assistant", "content": "deep",
+            "createdAt": timestamp(17), "parentToolCallId": "call-1",
+            "nestedParentToolCallId": "call-nested",
+        })),
+        // Unresolved parent: stays.
+        child_message("orphan-child", "orphan", &timestamp(18), "call-missing"),
+        // Duplicated Task call id: ambiguous,Task + child stay.
+        task_message(
+            "task-dup-a",
+            "call-dup",
+            "delegation-dup-a",
+            "completed",
+            &timestamp(19),
+            None,
+            None,
+        ),
+        task_message(
+            "task-dup-b",
+            "call-dup",
+            "delegation-dup-b",
+            "completed",
+            &timestamp(20),
+            None,
+            None,
+        ),
+        child_message("dup-child", "dup child", &timestamp(21), "call-dup"),
+        // A Task with no children on the page carries no facts field.
+        task_message(
+            "task-empty-msg",
+            "call-empty",
+            "delegation-empty",
+            "running",
+            &timestamp(22),
+            None,
+            None,
+        ),
+        user_message("tail-user", "tail", &timestamp(23)),
+    ];
+    let legacy_task_before = serde_json::to_value(&messages[1]).unwrap();
+    let resume_task_before =
+        serde_json::to_value(messages.iter().find(|m| m.id == "task-resume-msg").unwrap()).unwrap();
+
+    assert!(child_facts::apply_child_run_facts_projection(&mut messages));
+
+    let remaining: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(
+        remaining,
+        [
+            "top-user",
+            "task-legacy-msg",
+            "task-1-msg",
+            "nested-task-msg",
+            "child-alias-task",
+            "task-resume-msg",
+            "child-attachment",
+            "child-streaming",
+            "child-nested-parent",
+            "orphan-child",
+            "task-dup-a",
+            "task-dup-b",
+            "dup-child",
+            "task-empty-msg",
+            "tail-user",
+        ],
+        "only eligible cold children are omitted, order preserved"
+    );
+    let by_id = |id: &str| messages.iter().find(|m| m.id == id).unwrap();
+
+    // Handle-less legacy Task: facts attached, row otherwise unchanged.
+    let legacy_facts = by_id("task-legacy-msg").child_run_facts.as_ref().unwrap();
+    assert_eq!(legacy_facts.first_agent_name.as_deref(), Some("worker"));
+    assert!(legacy_facts.has_run_facts);
+    assert!(legacy_facts.has_answer);
+    let legacy_usage = legacy_facts.latest_usage.as_ref().unwrap();
+    assert_eq!(
+        legacy_usage.accounting.get("operationId"),
+        Some(&json!("op-legacy"))
+    );
+    assert_eq!(
+        legacy_usage
+            .accounting
+            .get("operations")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "operation ledger preserved verbatim"
+    );
+    let mut legacy_after = serde_json::to_value(by_id("task-legacy-msg")).unwrap();
+    legacy_after
+        .as_object_mut()
+        .unwrap()
+        .remove("childRunFacts");
+    assert_eq!(
+        legacy_after, legacy_task_before,
+        "Task row unchanged besides facts"
+    );
+
+    // Modern Task: thinking-only child contributes run facts but no answer;
+    // the answer child has no usage, so latestUsage is the thinking child's.
+    let facts1 = by_id("task-1-msg").child_run_facts.as_ref().unwrap();
+    assert_eq!(facts1.first_agent_name.as_deref(), Some("scout"));
+    assert!(facts1.has_run_facts);
+    assert!(facts1.has_answer);
+    assert_eq!(
+        facts1
+            .latest_usage
+            .as_ref()
+            .and_then(|u| u.accounting.get("operationId")),
+        Some(&json!("op-thinking"))
+    );
+
+    // Resume run facts stay on the resume call, not the root.
+    let resume_facts = by_id("task-resume-msg").child_run_facts.as_ref().unwrap();
+    assert!(resume_facts.has_answer);
+    assert_eq!(
+        resume_facts
+            .latest_usage
+            .as_ref()
+            .and_then(|u| u.accounting.get("operationId")),
+        Some(&json!("op-resume"))
+    );
+    let mut resume_after = serde_json::to_value(by_id("task-resume-msg")).unwrap();
+    resume_after
+        .as_object_mut()
+        .unwrap()
+        .remove("childRunFacts");
+    assert_eq!(
+        resume_after, resume_task_before,
+        "resume Task unchanged besides facts"
+    );
+
+    // Nested structural Tasks carry their own omitted children's facts.
+    let nested_facts = by_id("nested-task-msg").child_run_facts.as_ref().unwrap();
+    assert!(nested_facts.has_run_facts);
+    assert!(nested_facts.has_answer);
+    assert!(nested_facts.first_agent_name.is_none());
+    let alias_facts = by_id("child-alias-task").child_run_facts.as_ref().unwrap();
+    assert!(alias_facts.has_answer);
+    assert_eq!(
+        serde_json::to_value(by_id("child-alias-task")).unwrap()["toolResult"]["details"]
+            ["delegationId"],
+        json!("delegation-alias"),
+        "aliased structural Task keeps its identity details"
+    );
+
+    // Structural and unsupported rows carry no facts and stayed full.
+    for id in [
+        "task-dup-a",
+        "task-dup-b",
+        "task-empty-msg",
+        "top-user",
+        "tail-user",
+    ] {
+        assert!(by_id(id).child_run_facts.is_none(), "{id} carries no facts");
+    }
+    assert_eq!(by_id("orphan-child").content, "orphan");
+    assert_eq!(by_id("dup-child").content, "dup child");
+    assert!(by_id("child-attachment").attachments.is_some());
+
+    // Ordinary reads never serialize the field.
+    let wire = serde_json::to_value(by_id("task-empty-msg")).unwrap();
+    assert!(wire.get("childRunFacts").is_none());
+}
+
+/// A page with no eligible child row is left untouched and reports no
+/// omission, so no discriminant is marked.
+#[test]
+fn child_run_facts_projection_without_eligible_rows_is_a_noop() {
+    let mut messages = vec![
+        user_message("top-user", "root", &timestamp(0)),
+        task_message(
+            "task-empty-msg",
+            "call-empty",
+            "delegation-empty",
+            "running",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_message("orphan-child", "orphan", &timestamp(2), "call-missing"),
+    ];
+    let before = serde_json::to_value(&messages).unwrap();
+    assert!(!child_facts::apply_child_run_facts_projection(
+        &mut messages
+    ));
+    assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+}
+
+/// Occupancy-table parity for the usage validity rule: zero-occupancy and
+/// cache-only usages classify exactly as the renderer does.
+#[test]
+fn child_run_facts_usage_validity_matches_renderer_occupancy() {
+    let usage = |input: i64, output: i64, cache_read: Option<i64>, total: i64| {
+        let mut value = json!({"inputTokens": input, "outputTokens": output,
+                               "totalTokens": total, "operationId": "op"});
+        if let Some(cache_read) = cache_read {
+            value["cacheReadTokens"] = json!(cache_read);
+        }
+        value
+    };
+    let mut messages = vec![
+        task_message(
+            "task-1-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(0),
+            None,
+            None,
+        ),
+        ui(json!({
+            "id": "child-cache-only", "role": "assistant", "content": "",
+            "createdAt": timestamp(1), "parentToolCallId": "call-1",
+            "usage": usage(0, 0, Some(9), 0),
+        })),
+        ui(json!({
+            "id": "child-total-only", "role": "assistant", "content": "",
+            "createdAt": timestamp(2), "parentToolCallId": "call-1",
+            "usage": usage(0, 0, None, 42),
+        })),
+        ui(json!({
+            "id": "child-zero", "role": "assistant", "content": "",
+            "createdAt": timestamp(3), "parentToolCallId": "call-1",
+            "usage": usage(0, 0, None, 0),
+        })),
+    ];
+    assert!(child_facts::apply_child_run_facts_projection(&mut messages));
+    let facts = messages[0].child_run_facts.as_ref().unwrap();
+    assert_eq!(
+        facts.latest_usage.as_ref().map(|u| u.total_tokens),
+        Some(42),
+        "latest valid usage is the total-only report; zero-occupancy never wins"
+    );
+    assert!(
+        !facts.has_run_facts,
+        "empty content/thinking rows carry no run facts"
+    );
+    assert!(!facts.has_answer);
+}
+
+/// Scale parity: a 100-row page whose single Task span carries 100, 1,000 or
+/// 10,000 children keeps exactly the 100 counted rows, and the folded facts
+/// are identical at every scale (latest usage wins from the last child).
+#[test]
+fn child_run_facts_projection_bounds_the_page_at_every_child_scale() {
+    for child_count in [100usize, 1_000, 10_000] {
+        let mut messages = vec![user_message("top-0", "root", &timestamp(0))];
+        messages.push(task_message(
+            "task-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ));
+        for index in 0..child_count {
+            let mut child = json!({
+                "id": format!("child-{index}"), "role": "assistant",
+                "content": "answer", "createdAt": timestamp(2),
+                "parentToolCallId": "call-1", "agentName": "worker",
+            });
+            if index == child_count - 1 {
+                child["usage"] = json!({
+                    "inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                    "operationId": "op-last",
+                });
+            }
+            messages.push(ui(child));
+        }
+        for index in 1..98 {
+            messages.push(user_message(
+                &format!("top-{index}"),
+                "filler",
+                &timestamp(3),
+            ));
+        }
+        messages.push(user_message("top-99", "tail", &timestamp(4)));
+        assert_eq!(messages.len(), 100 + child_count, "fixture shape");
+
+        assert!(child_facts::apply_child_run_facts_projection(&mut messages));
+        assert_eq!(
+            messages.len(),
+            100,
+            "{child_count} children: only the counted rows remain"
+        );
+        assert_eq!(messages[0].id, "top-0");
+        assert_eq!(messages[1].id, "task-msg");
+        assert_eq!(messages[99].id, "top-99");
+        let facts = messages[1].child_run_facts.as_ref().unwrap();
+        assert_eq!(facts.first_agent_name.as_deref(), Some("worker"));
+        assert!(facts.has_run_facts);
+        assert!(facts.has_answer);
+        assert_eq!(
+            facts
+                .latest_usage
+                .as_ref()
+                .and_then(|u| u.accounting.get("operationId")),
+            Some(&json!("op-last")),
+            "{child_count} children: latest valid usage is scale-invariant"
+        );
+    }
+}

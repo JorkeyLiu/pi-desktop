@@ -1,9 +1,33 @@
 import { describe, expect, it } from "vitest";
 import { BUILTIN_DEFAULT_AGENT_ID } from "@pi-desktop/shared";
 
-import { createHostQueueStore, createHostSessionPort, fromHostQueueEntry, toSessionSummary } from "./host-ports.js";
+import { createHostQueueStore, createHostSessionPort, fetchSessionContextState, fromHostQueueEntry, toSessionSummary } from "./host-ports.js";
 
 describe("host ports", () => {
+  it("fetches context state over getContextState without a transcript read", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const host = {
+      async call<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "session.get") throw new Error("session.get forbidden");
+        return {
+          session: { id: "s1" },
+          checkpoint: { id: "c1", strategy: "task_flow", rebuildMode: "message_flow" },
+        } as T;
+      },
+    };
+    await expect(fetchSessionContextState(host, "s1")).resolves.toEqual({
+      session: { id: "s1" },
+      checkpoint: { id: "c1", strategy: "task_flow", rebuildMode: "message_flow" },
+    });
+    expect(calls).toEqual([{ method: "session.getContextState", params: { id: "s1" } }]);
+    const missing = await fetchSessionContextState(
+      { async call<T>() { return { session: null, checkpoint: null } as T; } },
+      "nope",
+    );
+    expect(missing).toEqual({ session: null, checkpoint: null });
+  });
+
   it("maps a host session record to the Agent Host summary without leaking the absolute path", () => {
     const summary = toSessionSummary({
       id: "s1",

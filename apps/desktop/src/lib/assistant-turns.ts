@@ -1,4 +1,5 @@
 import type {
+  ChildRunFacts,
   ContextCompactionMark,
   HostedSearchRound,
   MessageUsage,
@@ -7,6 +8,7 @@ import type {
 import {
   addUsage,
   hostedSearchRounds,
+  isChildRunFactsMessage,
   isProjectedChildMessage,
   positionOf,
 } from "@pi-desktop/shared";
@@ -58,6 +60,14 @@ export type SubagentRun = {
    * Task card's open affordance for handle-less legacy runs on this.
    */
   hasChildRows?: boolean;
+  /**
+   * Whether the run's credited rows include an answer. Full rows already
+   * carry it as an `answer` item; this is the channel a facts-carrying
+   * segment contributes on a projected read, folded onto the chain's
+   * latest call in session order — the canonical facts the report-hiding
+   * reader consults instead of re-reading one row's facts.
+   */
+  hasAnswer?: boolean;
 };
 
 export type AssistantTurnPart =
@@ -181,21 +191,52 @@ export function delegateRowHasRunFacts(message: UiMessage): boolean {
   return summary.hasContent || summary.hasThinking || Boolean(message.error);
 }
 
+/**
+ * Fold one facts-carrying `Task` row's credited child facts into its run:
+ * the first agent name in session order, run presence, and answer presence
+ * its omitted cold children would have contributed — without inventing
+ * inline items. The one facts reader every builder seam shares (the full
+ * collector and the incremental tail append), so the rules never fork.
+ */
+export function applyChildRunFacts(run: SubagentRun, facts: ChildRunFacts): void {
+  if (facts.firstAgentName && !run.agentName) run.agentName = facts.firstAgentName;
+  if (!run.hasChildRows && facts.hasRunFacts) run.hasChildRows = true;
+  if (facts.hasAnswer) run.hasAnswer = true;
+}
+
 /** Delegate rows grouped by the `Task` call that produced them, chains merged. */
 function collectSubagentRuns(
   messages: readonly UiMessage[],
 ): Map<string, SubagentRun> {
   const latestCall = chainLatestCalls(messages);
   const runs = new Map<string, SubagentRun>();
-  for (const message of messages) {
-    const parent = message.parentToolCallId;
-    if (!parent) continue;
-    const key = latestCall(parent);
+  const runFor = (parentCallId: string): SubagentRun => {
+    const key = latestCall(parentCallId);
     let run = runs.get(key);
     if (!run) {
       run = { items: [] };
       runs.set(key, run);
     }
+    return run;
+  };
+  for (const message of messages) {
+    // A facts-carrying `Task` row contributes the run presence, first agent
+    // name and answer presence its omitted cold children would have, without
+    // inventing inline items. Processed in session order alongside child
+    // rows, so a resume chain reads the first name across all its calls.
+    // A facts row that is itself a nested child (parentToolCallId set) is
+    // credited both to its own call's run (below) and, as an ordinary tool
+    // run item, to the outer run via the child-row path.
+    if (
+      isChildRunFactsMessage(message) &&
+      message.toolCallId &&
+      isDelegationStartTool(message.toolName)
+    ) {
+      applyChildRunFacts(runFor(message.toolCallId), message.childRunFacts!);
+    }
+    const parent = message.parentToolCallId;
+    if (!parent) continue;
+    const run = runFor(parent);
     if (message.agentName && !run.agentName) run.agentName = message.agentName;
     for (const item of delegateRunItems(message)) run.items.push(item);
     if (!run.hasChildRows && delegateRowHasRunFacts(message)) run.hasChildRows = true;
@@ -266,12 +307,14 @@ export function isAcceptedSubagentCall(message: UiMessage, hasChildRun: boolean)
   if (delegationIdForMessage(message) !== callId) return true;
   if (message.toolStatus === "running" || message.toolStatus === "preparing") return true;
   if (hasChildRun) return true;
+  // A facts-carrying row is the child-presence evidence on a projected read:
+  // its cold children were omitted, so their facts are the run that ran.
+  if (isChildRunFactsMessage(message) && message.childRunFacts!.hasRunFacts) return true;
   // A call that reports no failure is still pending or is a legacy row without
   // a recorded handle: only a failed start with no run behind it is excluded.
   return message.toolStatus !== "error" && message.toolStatus !== "denied";
 }
 /**
- * The delegation-chain structure of one transcript (ADR 0279).
  * The delegation-chain structure of one transcript (ADR 0279).
  *
  * `callByDelegationId` maps each Task result's `delegationId` to the call that
@@ -290,6 +333,9 @@ export function delegationChainMaps(messages: readonly UiMessage[]): {
   const resumed: { prior: string; next: string; message: UiMessage }[] = [];
   for (const message of messages) {
     if (message.parentToolCallId) childParents.add(message.parentToolCallId);
+    if (isChildRunFactsMessage(message) && message.childRunFacts!.hasRunFacts && message.toolCallId) {
+      childParents.add(message.toolCallId);
+    }
     if (message.role !== "tool" || !isDelegationStartTool(message.toolName)) {
       continue;
     }
@@ -652,6 +698,7 @@ export function subagentRunsEqual(
   if (
     previous.agentName !== next.agentName ||
     previous.hasChildRows !== next.hasChildRows ||
+    previous.hasAnswer !== next.hasAnswer ||
     previous.items.length !== next.items.length
   ) {
     return false;
@@ -696,6 +743,7 @@ function reuseActivityItem(
     const delegate =
       previous.delegate.agentName === next.delegate.agentName &&
       previous.delegate.hasChildRows === next.delegate.hasChildRows &&
+      previous.delegate.hasAnswer === next.delegate.hasAnswer &&
       previous.delegate.items.length === items.length &&
       items.every((item, index) => item === previous.delegate!.items[index])
         ? previous.delegate

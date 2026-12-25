@@ -179,7 +179,7 @@ function SubagentDockRow({
   // work but neither action can target it yet.
   const actionable = Boolean(agent.delegationId);
   return (
-    <div className="subagent-dock-row" role="listitem" title={detail} data-depth={agent.depth} data-kind={agent.kind}>
+    <div className="subagent-dock-row" role="listitem" title={detail} data-depth={agent.depth} data-kind={agent.kind} data-dock-row-key={agent.key}>
       {hasChildren && onToggleBranch ? (
         <Button
           type="button"

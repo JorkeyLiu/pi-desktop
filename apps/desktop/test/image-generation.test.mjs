@@ -48,7 +48,7 @@ test("configure, batch generate, edit a result, replace binding, clear; files su
         };
       if (method === "providers.getSecret") return { value: "fixture-key" };
       if (method === "session.getScratchPath") return { path: join(dataDir, "scratch", "session") };
-      if (method === "session.get") return { session: {} };
+      if (method === "session.getSummary") return { session: {} };
       throw new Error(method);
     },
   };
@@ -185,7 +185,7 @@ test("a signed-in Codex account generates and edits through its own image routes
           },
         };
       if (method === "session.getScratchPath") return { path: join(dataDir, "scratch", "session") };
-      if (method === "session.get") return { session: {} };
+      if (method === "session.getSummary") return { session: {} };
       throw new Error(method);
     },
   };

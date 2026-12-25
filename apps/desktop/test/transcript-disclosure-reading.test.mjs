@@ -157,11 +157,12 @@ test("follow records the position the scroller actually reached", () => {
 test("scroll input is attributed to the scroller that can consume it", () => {
   assert.match(
     transcript,
-    /const input = readScrollInputContext\(\s*event,\s*scrollRef\.current,\s*contentRef\.current,\s*\);/,
+    /const input = readScrollInputContext\(\s*event,\s*scrollRef\.current,\s*contentRef\.current,/,
   );
+  assert.match(transcript, /touchDeltaY !== undefined \? \{ touchDeltaY \} : undefined,/);
   assert.match(
     transcript,
-    /if \(!isScrollGestureInput\(event\.type as ScrollInputType, input\)\) return;/,
+    /if \(!isScrollGestureInput\(type, input\)\) \{/,
   );
   // A press on a control, a keystroke in a field and a nested scroller's input
   // are read from the DOM, not guessed from the event type.

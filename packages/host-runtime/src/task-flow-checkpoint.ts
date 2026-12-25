@@ -23,16 +23,44 @@ export const CONTEXT_RESTORE_STRATEGY = "context_restore" as const;
  * strategy rides inside the checkpoint's opaque `details`, which host-core
  * persists verbatim, so no record schema changes for the distinction.
  */
+/**
+ * The narrow checkpoint `session.getContextState` serves, either on its own
+ * or as the `checkpoint` field of that answer: `{ id, strategy?,
+ * rebuildMode? }` lifted from the record's `details`, with no summary or
+ * retained tail. A direct candidate must carry `strategy` or `rebuildMode`
+ * so a plain session header (which also has an `id`) is never mistaken for
+ * a checkpoint.
+ */
+function narrowCheckpoint(
+  value: unknown,
+): { id: string; details: Record<string, unknown> } | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const viaField = "checkpoint" in record;
+  const inner = viaField ? record.checkpoint : record;
+  if (typeof inner !== "object" || inner === null) return null;
+  const candidate = inner as Record<string, unknown>;
+  if (typeof candidate.id !== "string" || !candidate.id) return null;
+  if (!viaField && !("strategy" in candidate) && !("rebuildMode" in candidate)) return null;
+  return {
+    id: candidate.id,
+    details: { strategy: candidate.strategy, rebuildMode: candidate.rebuildMode },
+  };
+}
+
 function checkpointForStrategy(
   session: unknown,
   strategy: string,
 ): { id: string; details: Record<string, unknown> } | null {
   const recordId = compactionRecordId(session);
-  if (!recordId) return null;
-  const details = (session as { compaction?: { details?: unknown } }).compaction?.details;
-  if (typeof details !== "object" || details === null) return null;
-  const record = details as Record<string, unknown>;
-  return record.strategy === strategy ? { id: recordId, details: record } : null;
+  if (recordId) {
+    const details = (session as { compaction?: { details?: unknown } }).compaction?.details;
+    if (typeof details !== "object" || details === null) return null;
+    const record = details as Record<string, unknown>;
+    return record.strategy === strategy ? { id: recordId, details: record } : null;
+  }
+  const narrow = narrowCheckpoint(session);
+  return narrow?.details.strategy === strategy ? narrow : null;
 }
 
 /**

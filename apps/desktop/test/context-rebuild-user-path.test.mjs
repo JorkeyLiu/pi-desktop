@@ -36,6 +36,7 @@ import "../../apps/desktop/src/styles/ui-kit.css";
 import { ContextUsageInspector } from "../../apps/desktop/src/components/ContextUsageInspector";
 import { TranscriptHistory } from "../../apps/desktop/src/features/chat/transcript/AssistantTurn";
 import { buildTranscriptEntries } from "../../apps/desktop/src/lib/assistant-turns";
+import { snapshotSequenceOf } from "../../apps/desktop/src/lib/snapshot-collections";
 import { latestTurnContextInspector } from "../../apps/desktop/src/lib/latest-turn-context";
 import { runPaletteCommand } from "../../apps/desktop/src/lib/commands";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
@@ -88,6 +89,22 @@ async function settle() {
   await frame();
   await frame();
   await frame();
+}
+// Bounded condition wait: polls the predicate once per rendered frame and
+// only proceeds when the real DOM state satisfies it — never after a fixed
+// number of frames. The deadline uses performance.now() so a frozen or
+// mocked Date clock cannot stall or short-circuit the wait. On timeout the
+// caller-supplied description reports the expected target and the actual UI.
+async function waitForCondition(predicate, describeTimeout, timeoutMs) {
+  const budgetMs = typeof timeoutMs === "number" ? timeoutMs : 10000;
+  const deadline = performance.now() + budgetMs;
+  for (;;) {
+    let ready = false;
+    try { ready = predicate() === true; } catch { ready = false; }
+    if (ready) return;
+    if (performance.now() >= deadline) throw new Error(describeTimeout());
+    await frame();
+  }
 }
 function check(condition, message) {
   if (!condition) throw new Error(message);
@@ -214,6 +231,42 @@ const inspectorRoot = () => document.querySelector(".context-inspector");
 const ringValue = () => document.querySelector(".context-inspector-ring-value").textContent;
 const windowPercent = () => document.querySelector(".context-inspector-window-percent").textContent;
 const providerValues = () => document.querySelector(".context-inspector-summary-values[data-provider-measured]");
+// Operable-ready for a checkpoint the fixture just installed straight into
+// the store: the transcript rebuild row for that checkpoint has rendered,
+// the inspector's undo control is actually enabled (its accessible title is
+// the can-undo one), and the inspector publishes that checkpoint's estimate.
+// All three are real committed DOM, so the wait ends exactly when a user
+// could act — whenever the frame-coalesced React subscription next renders.
+async function waitForUndoableRebuild(checkpointId, afterTokens) {
+  const ready = () => {
+    const rows = rebuildRows();
+    const undo = undoBtn();
+    const root = inspectorRoot();
+    return rows.length === 1
+      && rows[0].getAttribute("data-checkpoint-id") === checkpointId
+      && !!undo && undo.disabled === false
+      && undo.getAttribute("title") === i18n.t("chat.contextUndoActionTitle")
+      && !!root && root.getAttribute("data-estimate") === "true"
+      && Number(root.getAttribute("data-estimate-after")) === afterTokens;
+  };
+  const describe = () => {
+    const rows = rebuildRows();
+    const undo = undoBtn();
+    const root = inspectorRoot();
+    const chain = (useAppStore.getState().sessionCompactions.s1 || []).map(function (mark) {
+      return [mark.id, mark.strategy, mark.contextUsage && mark.contextUsage.afterTokens];
+    });
+    return "undoable rebuild never became operable: expected row checkpoint="
+      + checkpointId + " with undo enabled and estimate-after=" + afterTokens
+      + "; actual rows=" + JSON.stringify(rows.map(function (row) { return row.getAttribute("data-checkpoint-id"); }))
+      + " undoDisabled=" + (undo ? String(undo.disabled) : "missing")
+      + " undoTitle=" + (undo ? undo.getAttribute("title") : "missing")
+      + " inspectorEstimate=" + (root && root.getAttribute("data-estimate"))
+      + " inspectorEstimateAfter=" + (root && root.getAttribute("data-estimate-after"))
+      + " rawChain=" + JSON.stringify(chain);
+  };
+  await waitForCondition(ready, describe);
+}
 
 // One shared reading of what the leading figures must say for an installed
 // estimate: the panel is labelled as an estimate, the trigger ring and the
@@ -312,7 +365,7 @@ function renderTranscript() {
   );
   flushSync(function () {
     transcriptRoot.render(React.createElement(TranscriptHistory, {
-      entries: projected.entries, isRunning: false,
+      entries: snapshotSequenceOf(projected.entries), isRunning: false,
     }));
   });
 }
@@ -678,6 +731,10 @@ const probe = {
       pendingContextRebuilds: {},
     });
     renderTranscript();
+    // The inspector reads the store through the frame-coalesced React
+    // subscription: wait until its committed DOM is the operable state for
+    // cpB (row rendered, undo enabled, estimate published), not a frame count.
+    await waitForUndoableRebuild("cpB", 72000);
     const chain = useAppStore.getState().sessionCompactions.s1;
     check(chain.length === 3, "the store must keep the whole checkpoint chain");
     const rows = rebuildRows();
@@ -724,6 +781,9 @@ const probe = {
       pendingContextRebuilds: {},
     });
     renderTranscript();
+    // Same committed-DOM ready condition as multipleRebuilds: the restored
+    // checkpoint's row rendered and the inspector's undo is operable.
+    await waitForUndoableRebuild("cp-restored", 72000);
     check(rebuildRows().length === 1, "a restored checkpoint must render its line");
     expectStaticMarker(28);
     expectEstimate(72000);

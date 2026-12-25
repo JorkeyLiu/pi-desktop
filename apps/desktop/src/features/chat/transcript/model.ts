@@ -8,6 +8,9 @@ export function delegateAgentName(
   delegate?: SubagentRun,
 ): string {
   if (delegate?.agentName) return delegate.agentName;
+  // A projected row credited the first child name in session order; it names
+  // the run that actually executed, ahead of the merely requested role.
+  if (message.childRunFacts?.firstAgentName) return message.childRunFacts.firstAgentName;
   const args = message.toolArgs;
   if (args && typeof args === "object" && !Array.isArray(args)) {
     const requested = (args as { agent?: unknown }).agent;

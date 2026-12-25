@@ -26,7 +26,9 @@ function dependencies(overrides = {}) {
       getHost: () => ({
         call: async (method, input) => {
           calls.push(["host", method, input]);
-          return method === "settings.get" ? { settings: true } : { session: { id: "session" } };
+          if (method === "settings.get") return { settings: true };
+          assert.equal(method, "session.getSummary");
+          return { session: { id: "session" } };
         },
       }),
       resolveAgentRuntimeLaunch: async (...args) => {
@@ -55,7 +57,7 @@ test("one-shot service resolves selected model credentials and routes OAuth auth
     signal,
   });
   assert.equal(calls[0][1], "settings.get");
-  assert.equal(calls[1][1], "session.get");
+  assert.equal(calls[1][1], "session.getSummary");
   assert.deepEqual(calls[2].slice(1, 4), ["session", { id: "session" }, { settings: true }]);
   const [provider, , , options] = calls[3].slice(1);
   assert.deepEqual(provider.resolveAuth(), { token: "auth:provider" });

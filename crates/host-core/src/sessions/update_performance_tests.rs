@@ -88,6 +88,7 @@ fn message(id: &str, role: &str, content: &str, ts: &str) -> UiMessage {
         canonical_coord: None,
         canonical_position: None,
         child_payload_summary: None,
+        child_run_facts: None,
     }
 }
 

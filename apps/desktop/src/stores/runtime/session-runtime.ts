@@ -13,6 +13,8 @@ import {
   sortMessagesByAnnouncementOrder,
   toolPreparationScope,
   isProjectedChildMessage,
+  isChildRunFactsMessage,
+  projectChildFactsForRead,
   projectChildPayloadsForRead,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
@@ -30,7 +32,13 @@ import {
   tagProjectedMessageAnnouncement,
   upsertLiveSessionMessage,
 } from "../../lib/session-transcript";
-import { getSessionMessageSnapshot, getSessionToolMessagePositions } from "../../lib/session-transcript-updates";
+import {
+  getSessionMessageSnapshot,
+  getSessionToolMessagePositions,
+  peekSessionMessageSnapshot,
+  snapshotHasProjectedChildRows,
+  snapshotHasChildRunFactsRows,
+} from "../../lib/session-transcript-updates";
 import {
   mergeOlderTranscriptWindow,
   sessionReadIsScoped,
@@ -152,6 +160,15 @@ export type SessionRuntime = {
   invalidateSessionList: () => void;
   nextPlanSyncGeneration: (sessionId: string) => number;
   planSyncGeneration: (sessionId: string) => number;
+  /**
+   * Aggregate counts of the transcript cache (entries, retained rows,
+   * and whether `sessionId` is cached). Read-only: the cached arrays
+   * themselves never leave the runtime. `rows` sums array lengths over
+   * at most SESSION_TRANSCRIPT_CACHE_LIMIT entries.
+   */
+  cacheScalars: (
+    sessionId?: string | null,
+  ) => { entries: number; rows: number; includesSession: boolean | null };
 };
 
 type ToolStart = NonNullable<ReturnType<SessionRuntime["getToolStart"]>>;
@@ -237,14 +254,22 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       // The stored marker describes the array actually cached: preservation
       // may have replaced every reduced row with its full counterpart (or
       // left a mixed array whose reduced rows have no full counterpart).
-      if (normalized.some(isProjectedChildMessage)) {
-        sessionHistoryCache.set(id, { ...window, childPayloadProjected: true });
-      } else if (window.childPayloadProjected) {
-        const { childPayloadProjected: _staleProjected, ...rest } = window;
-        sessionHistoryCache.set(id, rest);
-      } else {
-        sessionHistoryCache.set(id, window);
-      }
+      const normalizedHasProjected =
+        snapshotHasProjectedChildRows(peekSessionMessageSnapshot(normalized)) ??
+        normalized.some(isProjectedChildMessage);
+      const normalizedHasFacts =
+        snapshotHasChildRunFactsRows(peekSessionMessageSnapshot(normalized)) ??
+        normalized.some(isChildRunFactsMessage);
+      // The host discriminator is honoured only when facts rows actually
+      // landed: an older host that ignored the opt-in answers full rows and
+      // the window stays a plain full window (legacy mode, no false bound).
+      const factsProjected = normalizedHasFacts && window.childRunFactsProjected !== false;
+      const nextWindow: SessionHistoryWindow = { ...window };
+      if (normalizedHasProjected) nextWindow.childPayloadProjected = true;
+      else delete nextWindow.childPayloadProjected;
+      if (factsProjected) nextWindow.childRunFactsProjected = true;
+      else delete nextWindow.childRunFactsProjected;
+      sessionHistoryCache.set(id, nextWindow);
     }
     while (sessionTranscriptCache.size > SESSION_TRANSCRIPT_CACHE_LIMIT) {
       const oldestId = sessionTranscriptCache.keys().next().value;
@@ -265,13 +290,18 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       historyScope?: SessionHistoryScope;
       announceOrder?: boolean;
       projectChildPayloads?: true;
+      projectChildFacts?: true;
     },
   ) {
     // The reduced-child opt-in is clamped here, at the one runtime boundary:
     // only an actual local-engine session that is not running at request
     // time, on an eligible bounded latest main read, may carry it. A session
     // that starts running between a caller's check and this read loses the
-    // opt-in instead of receiving reduced rows under live output.
+    // opt-in instead of receiving reduced rows under live output. The
+    // child-run-facts opt-in clamps identically; an older host ignores it
+    // and answers the legacy full span, and the window is only marked
+    // facts-projected when the response actually carries facts rows (the
+    // `mainDisplayProjection` discriminator), never on the request alone.
     const stateAtRequest = get();
     const summary = stateAtRequest.sessions.find((session) => session.id === id);
     const localEngine =
@@ -279,19 +309,24 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       !id.startsWith("remote:") &&
       summary?.source !== "remote" &&
       summary?.source !== "pi-native";
-    const { projectChildPayloads: _rawProjectChildPayloads, ...baseOptions } = options ?? {};
+    const {
+      projectChildPayloads: _rawProjectChildPayloads,
+      projectChildFacts: _rawProjectChildFacts,
+      ...baseOptions
+    } = options ?? {};
+    const idleLocal = localEngine && stateAtRequest.runningSessions[id] !== true;
     const projectChildPayloads: true | undefined =
-      localEngine &&
-      stateAtRequest.runningSessions[id] !== true &&
-      projectChildPayloadsForRead(options ?? {}) === true
-        ? true
-        : undefined;
-    const effectiveOptions = projectChildPayloads
-      ? { ...baseOptions, projectChildPayloads: true as const }
-      : baseOptions;
+      idleLocal && projectChildPayloadsForRead(options ?? {}) === true ? true : undefined;
+    const projectChildFacts: true | undefined =
+      idleLocal && projectChildFactsForRead(options ?? {}) === true ? true : undefined;
+    const effectiveOptions = {
+      ...baseOptions,
+      ...(projectChildPayloads ? { projectChildPayloads: true as const } : {}),
+      ...(projectChildFacts ? { projectChildFacts: true as const } : {}),
+    };
     // In-flight identity includes the projection shape: a full read and a
     // reduced read for the same session must never join each other's promise.
-    const loadKey = `${id}|${projectChildPayloads ? "projected" : "full"}`;
+    const loadKey = `${id}|${projectChildFacts ? "facts" : projectChildPayloads ? "projected" : "full"}`;
     const active = sessionDetailLoads.get(loadKey);
     if (active && options?.messageBefore === undefined) return active;
     const request = api.getSession(id, effectiveOptions).then(async (detail) => {
@@ -322,6 +357,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
             contentLimited: options?.contentLimit !== undefined,
             ...(messages.some(isProjectedChildMessage)
               ? { childPayloadProjected: true }
+              : {}),
+            ...(detail.session.mainDisplayProjection === "childRunFacts"
+              ? { childRunFactsProjected: true }
               : {}),
             ...(detail.session.historyScope
               ? { scope: detail.session.historyScope }
@@ -657,6 +695,15 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       return next;
     },
     planSyncGeneration: (sessionId) => planSyncGenerations.get(sessionId) ?? 0,
+    cacheScalars: (sessionId) => {
+      let rows = 0;
+      for (const messages of sessionTranscriptCache.values()) rows += messages.length;
+      return {
+        entries: sessionTranscriptCache.size,
+        rows,
+        includesSession: sessionId ? sessionTranscriptCache.has(sessionId) : null,
+      };
+    },
   };
 }
 

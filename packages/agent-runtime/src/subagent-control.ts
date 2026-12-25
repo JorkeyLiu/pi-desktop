@@ -671,10 +671,11 @@ export function finalizeWaitResult(options: {
     /** Ids answered from persisted history rather than a live record. */
     recoveredDelegationIds?: string[];
     /**
-     * The delegations this exact result body carried a block for, in body
+    /** The delegations this exact result body carried a block for, in body
      * order: a settled report, a finished-without-a-report placeholder, a live
-     * heartbeat, or a read of persisted history. It is the same set the
-     * delivery receipt marks, and it is not the roster the call was issued
+     * heartbeat, or a read of persisted history. The delivery receipt marks
+     * only the subset already settled when this body was assembled, and this
+     * set is not the roster the call was issued
      * with — a body that deferred a report past the batch budget does not name
      * it. A reader that needs delivered results intersects this with the
      * settled entries of `delegations`; nothing here redefines delivery.
@@ -745,7 +746,19 @@ export function finalizeWaitResult(options: {
     receipt: {
       text: assembled.text,
       records: options.targets,
-      includedDelegationIds: assembled.includedDelegationIds,
+      // Only reports settled when this batch was assembled may be consumed
+      // by accepting it: a delegate still running here rides along as a
+      // heartbeat block, and if it settles before acceptance its real
+      // report has still never reached the parent, so it stays pending.
+      includedDelegationIds: new Set(
+        options.snapshots
+          .filter(
+            (snapshot) =>
+              snapshot.status !== "running" &&
+              assembled.includedDelegationIds.has(snapshot.delegationId),
+          )
+          .map((snapshot) => snapshot.delegationId),
+      ),
     },
   };
 }

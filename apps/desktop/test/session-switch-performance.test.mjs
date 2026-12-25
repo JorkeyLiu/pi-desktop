@@ -70,10 +70,19 @@ test("session reads use a bounded tail and load older pages on demand", () => {
 test("session reads are coalesced, bounded, and never globally serialized", () => {
   assert.match(store, /const SESSION_TRANSCRIPT_CACHE_LIMIT = 20/);
   assert.match(store, /const sessionDetailLoads = new Map/);
-  // Coalescing key is the session id plus the read's projection shape, so a
-  // full read and a reduced read never join each other's in-flight promise;
-  // an in-flight tail read for the same key is returned as-is.
-  assert.match(store, /const loadKey = `\$\{id\}\|\$\{projectChildPayloads \? "projected" : "full"\}`;/);
+  // Both reduced-child opt-ins clamp identically at the runtime boundary:
+  // only an idle local-engine session at request time may carry either,
+  // and each then passes its shared bounded-latest-main eligibility gate.
+  assert.match(store, /const idleLocal = localEngine && stateAtRequest\.runningSessions\[id\] !== true;/);
+  assert.match(store, /idleLocal && projectChildPayloadsForRead\(options \?\? \{\}\) === true \? true : undefined;/);
+  assert.match(store, /idleLocal && projectChildFactsForRead\(options \?\? \{\}\) === true \? true : undefined;/);
+  // Coalescing key is the session id plus the read's projection shape, so
+  // a facts read, a projected-payloads read, and a full read for the same
+  // session are three distinct in-flight entries and never join each
+  // other's promise (facts win when both reduced opt-ins are clamped on,
+  // projected next, full otherwise); an in-flight tail read for the same
+  // key is returned as-is.
+  assert.match(store, /const loadKey = `\$\{id\}\|\$\{projectChildFacts \? "facts" : projectChildPayloads \? "projected" : "full"\}`;/);
   assert.match(store, /const active = sessionDetailLoads\.get\(loadKey\);/);
   assert.match(store, /if \(active && options\?\.messageBefore === undefined\) return active;/);
   assert.match(sessionSlice, /const detailPromise = runtime\.loadSessionDetail\(id, \{/);
@@ -198,10 +207,14 @@ test("reopening a running session never lets durable detail erase its live tail"
   // The detail reader itself must preserve a live cache: otherwise its promise
   // can erase the partial row before selectSession reaches its final commit.
   assert.match(store, /liveSessionTranscripts\.has\(id\) \|\| state\.runningSessions\[id\]/);
-  // A warm pane must not reveal one deferred frame from before the stream was
-  // captured; its first visible render uses the selected live snapshot.
-  assert.match(transcript, /const paneRevealed = paneVisible && !wasPaneVisibleRef\.current/);
-  assert.match(transcript, /firstCommit \|\| paneRevealed \? projection : deferredProjection/);
+  // A warm pane reveal renders the current projection directly: there is no
+  // deferred copy of it, so no frame from before the stream was captured can
+  // be revealed, and no reveal special case is needed for skipping it.
+  assert.doesNotMatch(transcript, /deferredProjection/);
+  assert.match(
+    transcript,
+    /const \{ entries, visible, history: allHistoryEntries \} = projection;/,
+  );
 });
 
 test("reopening an idle session keeps a completed live tail until the durable page has it (D324)", () => {

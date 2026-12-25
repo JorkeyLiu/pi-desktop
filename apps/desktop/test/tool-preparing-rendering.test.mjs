@@ -57,6 +57,7 @@ async function transcriptSsr(t) {
     "/src/features/chat/transcript/AssistantTurn.tsx",
   );
   const { buildTranscriptEntries } = await server.ssrLoadModule("/src/lib/assistant-turns.ts");
+  const { snapshotSequenceOf } = await server.ssrLoadModule("/src/lib/snapshot-collections.ts");
   const { SlotSessionProvider } = await server.ssrLoadModule(
     "/src/plugins/renderer-slots/use-slots.tsx",
   );
@@ -69,7 +70,7 @@ async function transcriptSsr(t) {
         createElement(
           SlotSessionProvider,
           { sessionId: "fixture" },
-          createElement(TranscriptHistory, { entries, isRunning: true }),
+          createElement(TranscriptHistory, { entries: snapshotSequenceOf(entries), isRunning: true }),
         ),
       ),
     );

@@ -5,7 +5,7 @@ import {
   type DeliveryBatch,
 } from "./delivery-receipt.js";
 import type { ProgramDeliveryRecord } from "./delegation-coordinator.js";
-
+import { finalizeWaitResult } from "./subagent-control.js";
 type Record = ProgramDeliveryRecord & { reportDelivered?: boolean };
 
 function settlingRecord(
@@ -221,5 +221,48 @@ describe("TaskWait result receipts", () => {
     ).toEqual([]);
     expect(auto.reportDelivered).toBeUndefined();
     expect(waited.reportDelivered).toBeUndefined();
+  });
+
+  it("does not consume a delegate that settles after its running heartbeat batch was assembled", () => {
+    const leaf = { delegationId: "leaf", status: "running" } as Record;
+    const sib = { delegationId: "sib", status: "completed" } as Record;
+    const snapshot = (delegationId: string, status: string, report: string) => ({
+      delegationId,
+      agent: "explorer",
+      status,
+      startedAt: 0,
+      toolCalls: 0,
+      turns: 0,
+      report,
+    });
+    const finalized = finalizeWaitResult({
+      targets: [leaf, sib] as unknown as Parameters<
+        typeof finalizeWaitResult
+      >[0]["targets"],
+      snapshots: [
+        snapshot("leaf", "running", "still running"),
+        snapshot("sib", "completed", "sib report"),
+      ],
+      interrupted: false,
+      timedOut: false,
+      deadlineSeconds: null,
+      wakeDelegationIds: [],
+      mode: "all",
+      unknownIds: [],
+    });
+    const receipts = new DeliveryReceipts();
+    receipts.expectWaitResult("wait-1", finalized.receipt);
+    // The leaf settles (stopped) after assembly but before the parent
+    // accepts this batch: the batch text carried only its heartbeat, so
+    // acceptance must not consume its still-undelivered abort report.
+    leaf.status = "stopped";
+    const marked = receipts.accept({
+      role: "toolResult",
+      toolCallId: "wait-1",
+      content: textBlocks(finalized.content[0].text),
+    });
+    expect(marked).toEqual(["sib"]);
+    expect(sib.reportDelivered).toBe(true);
+    expect(leaf.reportDelivered).toBeUndefined();
   });
 });

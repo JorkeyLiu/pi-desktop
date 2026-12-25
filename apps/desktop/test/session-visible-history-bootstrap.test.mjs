@@ -19,6 +19,7 @@ const { api } = await import("../src/lib/api.ts");
 const { getTranscriptProjection } = await import(
   "../src/lib/transcript-projection.ts"
 );
+const seqArray = (sequence) => (Array.isArray(sequence) ? sequence : sequence.toArray());
 const { mergeOlderTranscriptWindow } = await import(
   "../src/lib/session-transcript-read.ts"
 );
@@ -173,11 +174,11 @@ test("a child-only tail keeps reading backwards until a renderable turn arrives"
     "older reads stay bounded",
   );
   assert.ok(
-    projection.visible.some((message) => message.id === "u-start"),
+    seqArray(projection.visible).some((message) => message.id === "u-start"),
     "the older user turn is the visible history the pane opens on",
   );
   assert.ok(
-    projection.entries.every(
+    seqArray(projection.entries).every(
       (entry) => entry.kind !== "message" || !entry.message.parentToolCallId,
     ),
     "delegate rows stay under their Task card instead of becoming rows",

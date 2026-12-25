@@ -3,9 +3,10 @@ import {
   consumesVerticalScroll,
   SCROLL_OWNER_ATTRIBUTE,
   SCROLL_OWNER_CHAINED,
-  wheelGestureDirection,
+  scrollGestureDirection,
+  type ScrollGestureDirection,
   type ScrollInputContext,
-} from "./transcript-scroll";
+} from "./transcript-scroll.ts";
 
 /** Elements that own a press: clicking one is an ordinary click. */
 const CONTROL_SELECTOR = [
@@ -29,6 +30,29 @@ const EDITABLE_SELECTOR =
   "input, textarea, select, [contenteditable]:not([contenteditable='false'])";
 
 /**
+ * The direction a chained owner must be asked with, through the one
+ * `scrollGestureDirection` table every input type shares: a wheel names its
+ * delta, a scrolling key its step, and a touchmove the candidate travel the
+ * hook measured from its tracked point. Anything else (a touchstart, a
+ * pointer press) has no direction yet and answers 0.
+ */
+function chainedGestureDirection(
+  event: Event,
+  candidate?: { touchDeltaY?: number },
+): ScrollGestureDirection {
+  switch (event.type) {
+    case "wheel":
+      return scrollGestureDirection({ type: "wheel", wheelDeltaY: (event as WheelEvent).deltaY });
+    case "touchmove":
+      return scrollGestureDirection({ type: "touchmove", touchDeltaY: candidate?.touchDeltaY });
+    case "keydown":
+      return scrollGestureDirection({ type: "keydown", key: (event as KeyboardEvent).key });
+    default:
+      return 0;
+  }
+}
+
+/**
  * Reads what one DOM input event means for `owner`, a marked scroll container
  * (D302 nested scrollers included).
  *
@@ -44,6 +68,9 @@ export function readScrollInputContext(
   event: Event,
   owner: Element | null,
   content: Element | null,
+  // Finger travel since the tracked touch point, named by the hook before
+  // attribution so a chained owner's edge decides with the real direction.
+  candidate?: { touchDeltaY?: number },
 ): ScrollInputContext {
   const target = event.target;
   const nearestOwner =
@@ -53,7 +80,7 @@ export function readScrollInputContext(
   const nested =
     nearestOwner !== null && nearestOwner !== owner
       ? nearestOwner.getAttribute(SCROLL_OWNER_ATTRIBUTE) === SCROLL_OWNER_CHAINED
-        ? chainedOwnerConsumesGesture(nearestOwner, wheelGestureDirection(event))
+        ? chainedOwnerConsumesGesture(nearestOwner, chainedGestureDirection(event, candidate))
         : consumesVerticalScroll(nearestOwner)
       : false;
   const context: ScrollInputContext = { nestedOwner: nested };
@@ -64,7 +91,7 @@ export function readScrollInputContext(
       target.closest(EDITABLE_SELECTOR) !== null;
     return context;
   }
-  if (event.type === "pointerdown") {
+  if (event.type === "pointerdown" || event.type === "pointermove") {
     const inside =
       owner !== null &&
       (target === owner || target === content || owner.contains(target as Node));

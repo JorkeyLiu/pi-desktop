@@ -375,8 +375,10 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   // installation, and another mode's record proves nothing.
   assert.match(rebuild, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
   assert.match(rebuild, /const mode = req\.mode \?\? DEFAULT_CONTEXT_REBUILD_MODE/);
-  assert.match(rebuild, /taskFlowCheckpointId\(detail\.session, mode\)/);
-  assert.match(rebuild, /taskFlowCheckpointId\(settled\.session, mode\)/);
+  assert.match(rebuild, /taskFlowCheckpointId\(detail, mode\)/);
+  assert.match(rebuild, /fetchSessionContextState\(host, req\.sessionId\)/);
+  assert.doesNotMatch(rebuild, /"session\.get"/);
+  assert.match(rebuild, /taskFlowCheckpointId\(settled, mode\)/);
   assert.match(rebuild, /rebuildMode: mode/);
   assert.match(rebuild, /landed === null \|\| landed === startedWith/);
   assert.match(taskFlowCheckpoint, /TASK_FLOW_STRATEGY = "task_flow"/);
@@ -389,8 +391,8 @@ test("task-context rebuild is queued on every transport and never mistaken for a
   // the requested mode and reconciles against that mode's checkpoint.
   assert.match(runtimeService, /async rebuildContext\(\s*sessionId: string,\s*mode: ContextRebuildMode = DEFAULT_CONTEXT_REBUILD_MODE,\s*anchorMessageId\?: string,?\s*\)/);
   assert.match(runtimeService, /sidecar\.call<\{ accepted\?: boolean \}>\("agent\.rebuildContext"/);
-  assert.match(runtimeService, /taskFlowCheckpointId\(detail\.session, mode\)/);
-  assert.match(runtimeService, /taskFlowCheckpointId\(settled\.session, mode\)/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(detail, mode\)/);
+  assert.match(runtimeService, /taskFlowCheckpointId\(settled, mode\)/);
   assert.doesNotMatch(
     runtimeService.slice(
       runtimeService.indexOf("async rebuildContext("),
@@ -432,8 +434,8 @@ test("task-context rebuild undo is the same queued contract on every transport",
   // inverse checkpoint: no earlier rebuild is replayed and no stack crosses
   // the transport, so a refused undo is repeated as `accepted: false`.
   assert.match(undo, /if \(!isRpcTimeoutError\(error\)\) throw error;/);
-  assert.match(undo, /contextRestoreCheckpointId\(detail\.session\)/);
-  assert.match(undo, /contextRestoreCheckpointId\(settled\.session\)/);
+  assert.match(undo, /contextRestoreCheckpointId\(detail\)/);
+  assert.match(undo, /contextRestoreCheckpointId\(settled\)/);
   assert.match(undo, /landed === null \|\| landed === startedWith/);
   assert.match(undo, /accepted: result\?\.accepted !== false/);
   assert.match(taskFlowCheckpoint, /CONTEXT_RESTORE_STRATEGY = "context_restore"/);

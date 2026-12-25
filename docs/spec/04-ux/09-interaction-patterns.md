@@ -1705,7 +1705,10 @@ Project drag/drop follows these patterns:
 - Default: auto-scroll to bottom on new content during stream while pinned
 - The first upward scroll **gesture** (wheel / trackpad / touch / scrollbar /
   keyboard) pauses auto-scroll and shows the "↓ Scroll to bottom" button;
-  queued stream or resize follow work must not reverse that movement
+  the pause takes effect at the gesture itself, before its scroll event is
+  delivered, and queued stream or resize follow work must not reverse that
+  movement — a scroll event delivered after the gesture window has expired
+  is still the gesture's own movement, never layout noise that re-pins
 - Programmatic follow scrolling and layout-driven clamps never release follow:
   a scroll event with no preceding user input (for example a scrollTop clamp
   when the composer collapses after send or an indicator row unmounts) is

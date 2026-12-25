@@ -19,6 +19,7 @@ test("a steering response keeps the earlier delegation card live until parent se
     const { TranscriptHistory } = await vite.ssrLoadModule("/src/features/chat/transcript/AssistantTurn.tsx");
     const { buildTranscriptEntries } = await vite.ssrLoadModule("/src/lib/assistant-turns.ts");
     const { collectLiveDelegationEntries } = await vite.ssrLoadModule("/src/lib/live-delegation-entries.ts");
+    const { snapshotSequenceOf } = await vite.ssrLoadModule("/src/lib/snapshot-collections.ts");
     const { SlotSessionProvider } = await vite.ssrLoadModule("/src/plugins/renderer-slots/use-slots.tsx");
     const i18n = createInstance();
     await i18n.init({ lng: "en", resources: { en: { translation: catalogs.en } } });
@@ -40,7 +41,7 @@ test("a steering response keeps the earlier delegation card live until parent se
     const history = entries.slice(0, -1);
     const render = (liveDelegations) => renderToStaticMarkup(createElement(I18nextProvider, { i18n },
       createElement(SlotSessionProvider, { sessionId: "fixture" },
-        createElement(TranscriptHistory, { entries: history, isRunning: true, liveDelegations }))));
+        createElement(TranscriptHistory, { entries: snapshotSequenceOf(history), isRunning: true, liveDelegations }))));
     const live = render(collectLiveDelegationEntries(history, entries.at(-1), true));
     // The steering message does not settle the earlier delegation: its card
     // still reads as the running child.
@@ -64,7 +65,7 @@ test("a steering response keeps the earlier delegation card live until parent se
     const completeHistory = completeEntries.slice(0, -1);
     const completedHtml = renderToStaticMarkup(createElement(I18nextProvider, { i18n },
       createElement(SlotSessionProvider, { sessionId: "fixture" },
-        createElement(TranscriptHistory, { entries: completeHistory, isRunning: true,
+        createElement(TranscriptHistory, { entries: snapshotSequenceOf(completeHistory), isRunning: true,
           liveDelegations: collectLiveDelegationEntries(completeHistory, completeEntries.at(-1), true) }))));
     assert.match(completedHtml, /data-outcome="completed"/);
     assert.match(completedHtml, /class="subagent-task-status"[^>]*>Completed</);

@@ -5,6 +5,7 @@ import {
   type TranscriptEntry,
 } from "../../../lib/assistant-turns";
 import { collectLiveDelegationEntries } from "../../../lib/live-delegation-entries";
+import type { SnapshotSequence } from "../../../lib/snapshot-collections";
 import {
   subagentTranscriptIndex,
   type SubagentTranscriptIndex,
@@ -161,7 +162,7 @@ export function collectDockSubagents({
 }: {
   /** Full session messages: titles resolve across a whole resume chain. */
   messages: readonly UiMessage[];
-  history: readonly TranscriptEntry[];
+  history: SnapshotSequence<TranscriptEntry>;
   tail: TranscriptEntry | undefined;
   running: boolean;
   /**
@@ -239,7 +240,7 @@ export function collectDockSubagents({
   const noTimings = new Map<string, never>();
   const isUserRow = (message: UiMessage) => index.userOriginRows.has(message.id);
   for (let entryIndex = 0; entryIndex <= history.length; entryIndex += 1) {
-    const entry = entryIndex === history.length ? tail : history[entryIndex];
+    const entry = entryIndex === history.length ? tail : history.at(entryIndex);
     if (!entry || entry.kind !== "assistant-turn") continue;
     const turnLive = live.has(entry.id);
     // Settled turns are only considered for user-origin/executing rows,

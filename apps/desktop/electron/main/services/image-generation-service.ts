@@ -11,6 +11,7 @@ import {
   parseImageGenerationBinding,
   type AppSettings,
   type ProviderPublic,
+  type SessionSummary,
 } from "@pi-desktop/shared";
 import type { HostProcess } from "../host-process";
 import type { LocalToolHandler } from "../agent-sidecar";
@@ -97,7 +98,7 @@ export function createImageGenerationTool(options: {
     if (!within(realRoot, realDir))
       return failure("INVALID_ARGUMENT", "Invalid image output directory.");
     signal.throwIfAborted();
-    const { session } = await host.call<{ session?: { projectPath?: string } }>("session.get", {
+    const { session } = await host.call<{ session?: SessionSummary }>("session.getSummary", {
       id: sessionId,
     });
     if (!session) return failure("SESSION_NOT_FOUND", "The image session no longer exists.");

@@ -445,6 +445,39 @@ to later refresh and inference; the vendor picker does not collect them.
   project are returned unprojected and unmarked. Projection shapes only
   this answer: persisted rows, physical coordinates and cursors, and model
   context are unchanged, and no protocol version bump is involved.
+  `session.get` also accepts `projectChildFacts: true`, the stronger
+  display opt-in under the same bounded latest `main` eligibility (literal
+  `true`, `historyScope` `{ kind: "main" }`, positive `messageLimit`, and no
+  `messageBefore`, `messageAround`, or `announceOrder`; every other shape is
+  ineffective and keeps the legacy answer exactly). When honoured, the Host
+  omits each eligible cold child row whose parent resolves unambiguously to a
+  retained structural delegation-start `Task` row (bare-name rule at any
+  depth; no structured delegation id required, so a handle-less legacy call
+  resolves by call id alone), folding the canonical per-call facts onto that
+  `Task` row as `childRunFacts: { firstAgentName?, hasRunFacts, hasAnswer,
+  latestUsage? }` — first attributed agent name, run-facts presence, run
+  answer presence, and the latest valid child assistant usage (occupancy
+  > 0) with every operation identity preserved. The answer is marked
+  `mainDisplayProjection: "childRunFacts"` only when at least one row was
+  actually omitted. When both opt-ins are sent on an eligible read, the facts
+  mode is exclusive: payload redaction never runs, and the combined answer
+  equals facts-alone. Structural `Task` rows stay at every depth with their
+  actually omitted; structural `Task` rows stay at every depth with their
+  identities, parents and payloads untouched, so the retained count is the
+  counted top-level rows plus any structural `Task` rows inside the span —
+  never a claim of at most the page limit when nested delegations are
+  unbounded. Rows that do not resolve unambiguously (unknown or duplicated
+  parent call, `nestedParentToolCallId` lineage, already-reduced rows, and
+  unsupported shapes such as attachments or still-streaming rows) stay full
+  and unmarked; facts are derived only from rows already inside the page's
+  span, never aggregated from off-page children. Physical coordinates,
+  cursors and compaction records are identical to the non-opted-in page.
+  `childRunFacts` is a display-only fence: the RPC writers reject any row
+  carrying it (including a forged marker on an ordinary row), and
+  `ui_to_record` never persists it. Stage one bounds the wire and renderer
+  working set only; the Host may still parse the full span while deriving
+  facts. An older Host ignores the unknown field and answers the legacy
+  full span, which the renderer detects by the absent discriminant.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed
@@ -456,6 +489,38 @@ to later refresh and inference; the vendor picker does not collect them.
   session fails the read.
   Electron main calls it only when creating or opening a local session and
   tolerates an older host without the method. No protocol version bump.
+- `session.getSummary` — internal metadata-only read for Electron Main
+  callers that need the session header without the transcript body:
+  `{ id }` answers `{ session: SessionSummary | null }` with the identical
+  missing/invalid-id semantics as `session.get` (missing id →
+  `INVALID_PARAMS`; unknown id → `{ session: null }`). The summary is the
+  same database row `session.get` embeds in its `SessionDetail`, including
+  the worktree badge and the project-path-derived `remoteWorkspace`
+  decoration; `messageCount` remains the `last_seq` allocator value, not a
+  logical message length. It never reads the transcript file, layout,
+  snapshots, or compaction source, so it stays available when the
+  transcript body is missing or being rewritten. Additive; no protocol
+  version bump.
+- `session.getContextState` — internal header plus active-checkpoint read
+  for manual context rebuild/undo preflight and transport-deadline
+  reconciliation, which must not transfer the transcript to Electron Main
+  or the runtime service: `{ id }` answers `{ session: SessionSummary |
+  null, checkpoint: { id, strategy?, rebuildMode? } | null }` with the
+  identical missing/invalid-id semantics as `session.get` (missing id →
+  `INVALID_PARAMS`; unknown id → `{ session: null, checkpoint: null }`).
+  The header is the decorated `SessionSummary` `session.getSummary`
+  serves (worktree badge and `remoteWorkspace` included). `checkpoint` is
+  the last checkpoint of the same projection `session.get` serves as its
+  `compaction` — legacy records kept, source-bearing records only while
+  their captured prefix and base still validate, so an invalid newest
+  record exposes the valid one it superseded — reduced to its `id` and the
+  `strategy`/`rebuildMode` recorded in its `details` (copied verbatim when
+  strings, omitted otherwise; callers keep the existing normalization).
+  No messages, checkpoint chain, summary text, retained tail, or source
+  crosses. The host still scans and validates the history behind the
+  projection; only the transfer and UI materialization are avoided.
+  `session.getSummary` itself never reads the transcript and gains no
+  compaction field. Additive; no protocol version bump.
 - `session.getCompactionSource` — sidecar-only read of the durable input the
   next model-context checkpoint is derived from. It returns `{ messages,
   compactions, source }`: `messages` is the persisted logical transcript in

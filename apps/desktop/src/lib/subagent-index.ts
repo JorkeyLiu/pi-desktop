@@ -4,6 +4,7 @@ import type {
   GenerationThroughputTotals,
   UiMessage,
 } from "@pi-desktop/shared";
+import { isChildRunFactsMessage } from "@pi-desktop/shared";
 import { contextOccupancyTokens } from "./context-usage";
 import { delegationLifecycleKind, isDelegationStartTool } from "./tool-display";
 import { delegationIdForMessage } from "./subagent-panel";
@@ -28,6 +29,7 @@ import {
   resumeTarget,
   subagentResumeLinks,
 } from "./subagent-task-call";
+import { createSubagentIndexSnapshotStore } from "./subagent-index-snapshot";
 /**
  * One conversation's delegation chains, resolved once.
  *
@@ -43,10 +45,11 @@ import {
  * that resolution: chain membership, the chain's original description, its
  * folded figures, the chain key each identity maps to, and the title/figures
  * maps the providers hand down. It is pure with respect to the messages array —
- * the only state it keeps is the index itself, held by a `WeakMap` keyed by the
- * array the caller passed, so it is rebuilt only when the store hands over a new
- * snapshot and is collected with that snapshot. There is no clock, no
- * invalidation and no persisted copy of a derived figure.
+ * the only state it keeps is the resolved index, held by the snapshot store
+ * keyed by the caller's array and, for a registered source, by that source's
+ * owner — an inert later revision of the same owner reuses the same immutable
+ * index instead of re-resolving. There is no clock and no persisted copy of a
+ * derived figure.
  *
  * The resolution rules are the ones the surfaces already had, unchanged:
  *
@@ -83,6 +86,19 @@ type CallRow = {
   segment: boolean;
   /** The row itself, for the description it was dispatched with. */
   message: UiMessage;
+};
+
+/**
+ * The two aggregates a chain query asks about any alias: the latest
+ * delegation call in its reachable set and that set's earliest description.
+ * Both are min/max over the reachable set, so they combine over successors
+ * and are resolved once per strongly connected component at build time.
+ */
+type ReachableFacts = {
+  /** The last delegation call reachable from here, in session order. */
+  latestCall: CallRow | null;
+  /** The earliest description among the calls reachable from here. */
+  titleEntry: { order: number; title: string } | null;
 };
 
 const EMPTY_CHAIN: ReadonlySet<string> = new Set();
@@ -137,22 +153,23 @@ export type SubagentTranscriptIndex = {
 /**
  * The analysis of one messages array.
  *
- * The cache is keyed by the array itself: a store snapshot is immutable, so the
- * same array can only mean the same conversation. A new array — a streamed
- * token, a settled row — is a new analysis, and the old one becomes garbage as
- * soon as nothing renders from it.
+ * The snapshot store (see `subagent-index-snapshot.ts`) is the one owner of
+ * reuse: an array answers from its own entry, and a later array of the same
+ * source owner reuses the previously built index object only when its
+ * block-by-block diff against that owner's latest snapshot cannot move a
+ * delegation fact — otherwise the analysis runs over that owner's derived
+ * relevant-row view (the rows this analysis can read a fact from, in order),
+ * which answers exactly as the whole-array analysis does. An unregistered
+ * array runs the plain whole-array analysis. There is no per-consumer
+ * cursor and no second inert rule.
  */
-const indexes = new WeakMap<readonly UiMessage[], SubagentTranscriptIndex>();
+const indexSnapshots = createSubagentIndexSnapshotStore();
 
-/** The conversation's chain analysis, built once per messages snapshot. */
+/** The conversation's chain analysis for one source revision. */
 export function subagentTranscriptIndex(
   messages: readonly UiMessage[],
 ): SubagentTranscriptIndex {
-  const cached = indexes.get(messages);
-  if (cached) return cached;
-  const built = build(messages);
-  indexes.set(messages, built);
-  return built;
+  return indexSnapshots.resolve(messages, build);
 }
 
 function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
@@ -178,6 +195,8 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const lifecycle = new Map<string, SubagentMetrics>();
   /** Latest valid child assistant report per parent call id. */
   const childUsage = new Map<string, { occupancy: number; usage: MessageUsage }>();
+  /** Latest valid child usage frozen onto each projected `Task` row, per call. */
+  const factsChildUsage = new Map<string, { occupancy: number; usage: MessageUsage }>();
 
   // The child rows arrive after the call they belong to, so a call's acceptance
   // is judged after the pass; the stashed rows keep session order, so the
@@ -188,6 +207,9 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     const message = messages[order];
     const callId = message.toolCallId;
     if (message.parentToolCallId) childParents.add(message.parentToolCallId);
+    if (isChildRunFactsMessage(message) && message.childRunFacts!.hasRunFacts && callId) {
+      childParents.add(callId);
+    }
     if (callId) {
       const dispatchTitle = delegateTaskTitle(message);
       if (dispatchTitle && !firstTitle.has(callId)) {
@@ -210,6 +232,13 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
       continue;
     }
     if (!callId) continue;
+    // Frozen per-call facts usage: only used when no live valid child
+    // assistant row for this call exists (live replaces, never unions).
+    if (isChildRunFactsMessage(message) && message.childRunFacts!.latestUsage) {
+      const usage = message.childRunFacts!.latestUsage!;
+      const occupancy = contextOccupancyTokens(usage);
+      if (occupancy > 0) factsChildUsage.set(callId, { occupancy, usage });
+    }
     const row: CallRow = {
       callId,
       delegationId: delegationIdForMessage(message),
@@ -249,23 +278,202 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     }
   }
 
-  const chains = new Map<string, ReadonlySet<string>>();
-  const latestCalls = new Map<string, string | null>();
+  // Every alias a `Task` call answers to — its delegation id and its call id —
+  // mapped once to the seed calls a query for it starts from, in session order.
+  // This is the seed scan the chain walk used to repeat per alias, done once.
+  const seedsByAlias = new Map<string, string[]>();
+  /** The first delegation call's identity per call id, for `latestDelegationId`. */
+  const firstDelegationIdByCallId = new Map<string, string>();
+  for (const call of delegationCalls) {
+    if (!firstDelegationIdByCallId.has(call.callId)) {
+      firstDelegationIdByCallId.set(call.callId, call.delegationId);
+    }
+    for (const alias of [call.delegationId, call.callId]) {
+      const seeds = seedsByAlias.get(alias);
+      if (seeds) {
+        if (!seeds.includes(call.callId)) seeds.push(call.callId);
+      } else {
+        seedsByAlias.set(alias, [call.callId]);
+      }
+    }
+  }
+
+  // The resume graph as directed reachability: forward edges from every
+  // accepted resume, plus the kept resume-link edges walked backward. A chain
+  // is what a seed reaches — a fork sibling no kept edge walks back from is
+  // not in its reach, so membership is not an undirected component. The walk
+  // itself stays per alias (its reachable set is the answer), but everything
+  // the walk's callers used to re-derive from the whole transcript is resolved
+  // once here: the seed scan above, the segment rows per call id below, and —
+  // for the two aggregates a query can ask about any alias, the latest
+  // delegation call and the earliest description — their values over every
+  // node's reachable set, computed on the strongly connected condensation
+  // (min/max over a reachable set combine over successors, so one post-order
+  // pass over the condensation settles every alias in O(1)).
+  const successorsByNode = new Map<string, string[]>();
+  for (const [prior, nexts] of forward) successorsByNode.set(prior, [...nexts]);
+  for (const [next, priors] of backward) {
+    const succ = successorsByNode.get(next);
+    if (succ) succ.push(...priors); else successorsByNode.set(next, [...priors]);
+  }
+  const predecessorsByNode = new Map<string, string[]>();
+  for (const [from, succs] of successorsByNode) {
+    for (const to of succs) {
+      const pred = predecessorsByNode.get(to);
+      if (pred) pred.push(from); else predecessorsByNode.set(to, [from]);
+    }
+  }
+  const graphNodes: string[] = [];
+  const seenGraphNode = new Set<string>();
+  const addGraphNode = (id: string) => {
+    if (!seenGraphNode.has(id)) { seenGraphNode.add(id); graphNodes.push(id); }
+  };
+  for (const call of delegationCalls) addGraphNode(call.callId);
+  for (const [node, succs] of successorsByNode) { addGraphNode(node); for (const s of succs) addGraphNode(s); }
+  /** The last delegation call per call id (duplicate rows keep the last). */
+  const lastDelegationCallByCallId = new Map<string, CallRow>();
+  for (const call of delegationCalls) lastDelegationCallByCallId.set(call.callId, call);
+  /** Segment rows per call id, in session order, for the metrics fold. */
+  const segmentRowsByCallId = new Map<string, CallRow[]>();
+  for (const call of calls) {
+    if (!call.segment) continue;
+    const rows = segmentRowsByCallId.get(call.callId);
+    if (rows) rows.push(call); else segmentRowsByCallId.set(call.callId, [call]);
+  }
+
+  // Kosaraju, iteratively: finishing order on the graph, then components on
+  // the reversed graph. No recursion — a long resume chain is the deep case.
+  const finished: string[] = [];
+  const visitedNode = new Set<string>();
+  for (const start of graphNodes) {
+    if (visitedNode.has(start)) continue;
+    visitedNode.add(start);
+    const stack: { node: string; succs: readonly string[]; index: number }[] = [
+      { node: start, succs: successorsByNode.get(start) ?? EMPTY_LIST, index: 0 },
+    ];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame.index < frame.succs.length) {
+        const next = frame.succs[frame.index];
+        frame.index += 1;
+        if (!visitedNode.has(next)) {
+          visitedNode.add(next);
+          stack.push({ node: next, succs: successorsByNode.get(next) ?? EMPTY_LIST, index: 0 });
+        }
+      } else {
+        finished.push(frame.node);
+        stack.pop();
+      }
+    }
+  }
+  const sccOfNode = new Map<string, number>();
+  const sccMembers: string[][] = [];
+  for (let i = finished.length - 1; i >= 0; i -= 1) {
+    const start = finished[i];
+    if (sccOfNode.has(start)) continue;
+    const id = sccMembers.length;
+    const members: string[] = [];
+    sccOfNode.set(start, id);
+    const stack = [start];
+    while (stack.length > 0) {
+      const node = stack.pop() as string;
+      members.push(node);
+      for (const pred of predecessorsByNode.get(node) ?? EMPTY_LIST) {
+        if (!sccOfNode.has(pred)) { sccOfNode.set(pred, id); stack.push(pred); }
+      }
+    }
+    sccMembers.push(members);
+  }
+  // Reachable aggregates per component: each component's own latest call and
+  // earliest description, then successors' aggregates folded in post-order
+  // over the condensation DAG.
+  const reachableFacts: ReachableFacts[] = sccMembers.map(() => ({
+    latestCall: null, titleEntry: null,
+  }));
+  sccMembers.forEach((members, id) => {
+    const facts = reachableFacts[id];
+    for (const node of members) {
+      const row = lastDelegationCallByCallId.get(node);
+      if (row && (!facts.latestCall || row.order > facts.latestCall.order)) facts.latestCall = row;
+      const named = firstTitle.get(node);
+      if (named && (!facts.titleEntry || named.order < facts.titleEntry.order)) facts.titleEntry = named;
+    }
+  });
+  const sccSuccessors: number[][] = sccMembers.map((members, id) => {
+    const succ = new Set<number>();
+    for (const node of members) {
+      for (const next of successorsByNode.get(node) ?? EMPTY_LIST) {
+        const target = sccOfNode.get(next);
+        if (target !== undefined && target !== id) succ.add(target);
+      }
+    }
+    return [...succ];
+  });
+  const foldedScc = new Set<number>();
+  for (let start = 0; start < sccMembers.length; start += 1) {
+    if (foldedScc.has(start)) continue;
+    const stack: { id: number; index: number }[] = [{ id: start, index: 0 }];
+    const onStack = new Set<number>([start]);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const succs = sccSuccessors[frame.id];
+      if (frame.index < succs.length) {
+        const next = succs[frame.index];
+        frame.index += 1;
+        if (!foldedScc.has(next) && !onStack.has(next)) {
+          onStack.add(next);
+          stack.push({ id: next, index: 0 });
+        }
+      } else {
+        stack.pop();
+        onStack.delete(frame.id);
+        const facts = reachableFacts[frame.id];
+        for (const next of succs) {
+          const succFacts = reachableFacts[next];
+          if (succFacts.latestCall && (!facts.latestCall || succFacts.latestCall.order > facts.latestCall.order)) {
+            facts.latestCall = succFacts.latestCall;
+          }
+          if (succFacts.titleEntry && (!facts.titleEntry || succFacts.titleEntry.order < facts.titleEntry.order)) {
+            facts.titleEntry = succFacts.titleEntry;
+          }
+        }
+        foldedScc.add(frame.id);
+      }
+    }
+  }
+
+  /** The reachable aggregates for every seed of `target` combined, or null. */
+  const factsForAlias = (target: string): ReachableFacts | null => {
+    const seeds = seedsByAlias.get(target);
+    if (!seeds) return null;
+    let latestCall: CallRow | null = null;
+    let titleEntry: { order: number; title: string } | null = null;
+    for (const seed of seeds) {
+      const id = sccOfNode.get(seed);
+      if (id === undefined) continue;
+      const facts = reachableFacts[id];
+      if (facts.latestCall && (!latestCall || facts.latestCall.order > latestCall.order)) latestCall = facts.latestCall;
+      if (facts.titleEntry && (!titleEntry || facts.titleEntry.order < titleEntry.order)) titleEntry = facts.titleEntry;
+    }
+    return { latestCall, titleEntry };
+  };
+
+  /** Folded figures per alias, as before. */
   const foldedMetrics = new Map<string, SubagentMetrics | null>();
+  /** Reachable chains per alias, walked once per alias as before. */
+  const chains = new Map<string, ReadonlySet<string>>();
 
   const chainCallIds = (delegationId: string): ReadonlySet<string> => {
     const target = delegationId.trim();
     if (!target) return EMPTY_CHAIN;
     const cached = chains.get(target);
     if (cached) return cached;
-    const seeds: string[] = [];
-    for (const call of delegationCalls) {
-      if (call.delegationId === target || call.callId === target) seeds.push(call.callId);
-    }
-    const chain = new Set(seeds);
+    const seeds = seedsByAlias.get(target);
+    if (!seeds) return EMPTY_CHAIN;
+    const chain = new Set<string>(seeds);
     const queue = [...seeds];
-    while (queue.length > 0) {
-      const current = queue.shift() as string;
+    for (let head = 0; head < queue.length; head += 1) {
+      const current = queue[head];
       for (const id of forward.get(current) ?? EMPTY_LIST) {
         if (chain.has(id)) continue;
         chain.add(id);
@@ -279,6 +487,54 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     }
     chains.set(target, chain);
     return chain;
+  };
+
+  /**
+   * Fallback rows per call id, built once on first need: the rows the fold
+   * reads when no segment row is recognised (a namespaced `Task` variant),
+   * keyed exactly as the old per-query tool-row scan collected them.
+   */
+  let fallbackByCallId: Map<string, CallRow[]> | null = null;
+  const fallbackRowsByCallId = (): Map<string, CallRow[]> => {
+    if (!fallbackByCallId) {
+      const byCallId = new Map<string, CallRow[]>();
+      for (let order = 0; order < toolRows.length; order += 1) {
+        const message = toolRows[order];
+        const callId = message.toolCallId;
+        if (!callId) continue;
+        const row: CallRow = {
+          callId,
+          delegationId: delegationIdForMessage(message),
+          order,
+          snapshot: parseSubagentMetrics(toolResultPayload(message)),
+          segment: isTaskSegmentTool(message),
+          message,
+        };
+        const rows = byCallId.get(callId);
+        if (rows) rows.push(row); else byCallId.set(callId, [row]);
+      }
+      fallbackByCallId = byCallId;
+    }
+    return fallbackByCallId;
+  };
+
+  /**
+   * The chain's own calls in session order: its segment rows gathered per
+   * member call id, or the fallback rows when it has none.
+   */
+  const orderedRowsForChain = (chain: ReadonlySet<string>): CallRow[] => {
+    const rows: CallRow[] = [];
+    for (const id of chain) {
+      const segments = segmentRowsByCallId.get(id);
+      if (segments) rows.push(...segments);
+    }
+    if (rows.length > 0) return rows.sort((a, b) => a.order - b.order);
+    const fallbackByCallIdBuilt = fallbackRowsByCallId();
+    for (const id of chain) {
+      const fallback = fallbackByCallIdBuilt.get(id);
+      if (fallback) rows.push(...fallback);
+    }
+    return rows.sort((a, b) => a.order - b.order);
   };
 
   /**
@@ -304,7 +560,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
       }
       const totals = row.snapshot?.throughput ?? lifecycleParsed?.throughput;
       if (totals) totalsByDelegation.set(row.delegationId, totals);
-      const child = childUsage.get(row.callId);
+      const child = childUsage.get(row.callId) ?? factsChildUsage.get(row.callId);
       if (child) childSpend = addUsage(childSpend, child.usage);
       const occupancy =
         row.snapshot?.contextTokens ?? lifecycleParsed?.contextTokens ?? child?.occupancy;
@@ -348,30 +604,6 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     };
   };
 
-  /**
-   * The chain's own calls in session order. A namespaced `Task` variant is a
-   * chain member the segment predicate does not recognise; its rows still carry
-   * the call id the chain names, so they are the fallback set.
-   */
-  const orderedCallsOf = (chain: ReadonlySet<string>): CallRow[] => {
-    const segments = calls.filter((call) => chain.has(call.callId) && call.segment);
-    if (segments.length > 0) return segments;
-    const fallback: CallRow[] = [];
-    for (let order = 0; order < toolRows.length; order += 1) {
-      const message = toolRows[order];
-      const callId = message.toolCallId;
-      if (!callId || !chain.has(callId)) continue;
-      fallback.push({
-        callId,
-        delegationId: delegationIdForMessage(message),
-        order,
-        snapshot: parseSubagentMetrics(toolResultPayload(message)),
-        segment: isTaskSegmentTool(message),
-        message,
-      });
-    }
-    return fallback;
-  };
 
   const metricsOf = (delegationId: string): SubagentMetrics | null => {
     const target = delegationId.trim();
@@ -379,7 +611,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     const cached = foldedMetrics.get(target);
     if (cached !== undefined) return cached;
     const chain = chainCallIds(target);
-    const result = chain.size === 0 ? null : foldChain(orderedCallsOf(chain));
+    const result = chain.size === 0 ? null : foldChain(orderedRowsForChain(chain));
     foldedMetrics.set(target, result);
     return result;
   };
@@ -387,28 +619,13 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const latestCallId = (delegationId: string): string | null => {
     const target = delegationId.trim();
     if (!target) return null;
-    const cached = latestCalls.get(target);
-    if (cached !== undefined) return cached;
-    const chain = chainCallIds(target);
-    let latest: CallRow | undefined;
-    for (const call of delegationCalls) {
-      if (chain.has(call.callId)) latest = call;
-    }
-    const value = latest ? latest.callId : null;
-    latestCalls.set(target, value);
-    return value;
+    return factsForAlias(target)?.latestCall?.callId ?? null;
   };
 
   const title = (delegationId: string): string => {
-    const chain = chainCallIds(delegationId);
-    if (chain.size === 0) return "";
-    let earliest: { order: number; title: string } | undefined;
-    for (const id of chain) {
-      const named = firstTitle.get(id);
-      if (!named) continue;
-      if (!earliest || named.order < earliest.order) earliest = named;
-    }
-    return earliest?.title ?? "";
+    const target = delegationId.trim();
+    if (!target) return "";
+    return factsForAlias(target)?.titleEntry?.title ?? "";
   };
 
   const { titles, chainKeys, agents } = batchMaps(delegationCalls, resumeLink);
@@ -433,10 +650,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     latestDelegationId: (delegationId: string): string => {
       const latest = latestCallId(delegationId);
       if (!latest) return delegationId.trim() ? delegationId.trim() : delegationId;
-      for (const call of delegationCalls) {
-        if (call.callId === latest) return call.delegationId;
-      }
-      return latest;
+      return firstDelegationIdByCallId.get(latest) ?? latest;
     },
     title,
     metrics: metricsOf,

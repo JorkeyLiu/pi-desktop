@@ -4,10 +4,16 @@
  *
  * Only the navigation/toast shims are installed unconditionally. The
  * screenshot fixtures (seed* methods, `api.*` monkey-patches) live in
- * `capture-rig.ts` and are `import()`ed the first time one of them is called
- * with `window.__PI_CAPTURE__` set, so production bundles never evaluate them.
- * Once the rig has loaded, its methods replace the lazy stubs on the same
- * object, so later capture calls stay synchronous as before.
+ * `capture-rig.ts`, which ships in the bundle behind a lazy `import()`:
+ * it is evaluated only when a fixture method (or the read-only
+ * working-set reader) is first called with its gate flag set by a
+ * trusted test main world (`window.__PI_CAPTURE__` for fixtures,
+ * `window.__PI_WORKING_SET__` for the content-free scalars). Until then
+ * the surface is inert and the stubs refuse. Once the rig has loaded,
+ * its methods replace the lazy stubs on the same object, so later
+ * capture calls stay synchronous as before. The runtime flags are not
+ * a build or environment gate: they are an opt-in for the trusted
+ * harness, in the same main world that already drives `__PI_DESKTOP__`.
  */
 import { useAppStore, type AppState, type ToastOptions } from "../stores/app-store";
 import type { CaptureRig, CaptureRigMethods } from "./capture-rig";
@@ -36,6 +42,12 @@ declare global {
     __PI_DESKTOP__?: RendererApi;
     /** Set by the capture suite before it calls any fixture method. */
     __PI_CAPTURE__?: unknown;
+    /**
+     * Set by the heavy-session product harness before it polls the
+     * read-only working-set scalars. Distinct from `__PI_CAPTURE__` so
+     * measuring the real product path never enables the fake fixtures.
+     */
+    __PI_WORKING_SET__?: unknown;
   }
 }
 
@@ -49,14 +61,15 @@ const CAPTURE_RIG_METHODS = [
   "seedReviewChanges",
   "seedRunRows",
   "seedDelegationRows",
+  "seedChildRunFactsRows",
   "seedPlugins",
   "seedExtensions",
   "seedPluginThemes",
   "seedNotifications",
   "seedSidebarStatuses",
   "ensureVisualFixtures",
+  "getRendererWorkingSet",
 ] as const satisfies readonly CaptureRigMethod[];
-
 export function installRendererApi(): () => void {
   let rigLoad: Promise<CaptureRig> | null = null;
   let rig: CaptureRig | null = null;
@@ -84,7 +97,13 @@ export function installRendererApi(): () => void {
     CAPTURE_RIG_METHODS.map((name) => [
       name,
       async (...args: unknown[]) => {
-        if (!window.__PI_CAPTURE__) return undefined;
+        // The working-set reader is read-only scalars; its own flag opens
+        // it without enabling the capture fixtures above.
+        const gated =
+          name === "getRendererWorkingSet"
+            ? window.__PI_WORKING_SET__ || window.__PI_CAPTURE__
+            : window.__PI_CAPTURE__;
+        if (!gated) return undefined;
         const loaded = await loadRig();
         const method = loaded[name] as (...params: unknown[]) => unknown;
         return method(...args);

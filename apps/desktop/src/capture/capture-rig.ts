@@ -1,8 +1,16 @@
 /**
  * Capture-rig fixtures for the screenshot suite (electron/main, driven by
- * `PI_DESKTOP_CAPTURE=1`). Nothing here ships on the production code path:
- * `renderer-api.ts` only `import()`s this module the first time a fixture
- * method is called while `window.__PI_CAPTURE__` is set.
+ * `PI_DESKTOP_CAPTURE=1`), plus the read-only working-set scalar reader.
+ * This module ships in the bundle behind the lazy gate in
+ * `renderer-api.ts`: it is evaluated only when a rig method is first
+ * called while its flag is set by the trusted test main world
+ * (`window.__PI_CAPTURE__` for fixtures, `window.__PI_WORKING_SET__`
+ * for the scalars), and stays inert until then. The flags are a
+ * runtime opt-in for that trusted harness, not a build/environment
+ * gate, and not a boundary against code already running in this main
+ * world — the same trust the existing capture API assumes. Fixture
+ * methods additionally require `__PI_CAPTURE__`, so loading the rig
+ * for the scalar reader alone never enables them.
  *
  * Every method still checks `__PI_CAPTURE__` itself because several seed
  * fixtures are destructive (they replace transcript, sessions, or
@@ -17,9 +25,19 @@ import type {
   UserSkillRecord,
   AgentDefinition,
 } from "@pi-desktop/shared";
-import { useAppStore } from "../stores/app-store";
+import { createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { useAppStore, sessionTranscriptCacheScalars } from "../stores/app-store";
+import { readRendererWorkingSet, type RendererWorkingSet } from "./working-set";
 import { api } from "../lib/api";
 import { browserPluginTab, toolWorkPanelTab } from "../lib/work-panel-tabs";
+import { ToolRow } from "../features/chat/transcript/ToolRow";
+import { TranscriptDisclosureProvider } from "../features/chat/transcript/disclosure";
+import { SlotSessionProvider } from "../plugins/renderer-slots/use-slots";
+import { SubagentTitleProvider } from "../lib/subagent-title-provider";
+import { SubagentChainKeyProvider } from "../lib/subagent-chain-provider";
+import { SubagentChainMetricsProvider } from "../lib/subagent-metrics-provider";
+import { buildTranscriptEntries } from "../lib/assistant-turns";
 
 export type CaptureRigMethods = {
   openWorkPanelArtifact: (
@@ -34,6 +52,7 @@ export type CaptureRigMethods = {
   seedReviewChanges: (count?: number) => void;
   seedRunRows: (count?: number) => void;
   seedDelegationRows: (count?: number) => void;
+  seedChildRunFactsRows: (count?: number) => void;
   seedPlugins: (count?: number) => void;
   seedExtensions: (count?: number) => void;
   seedPluginThemes: (count?: number) => void;
@@ -45,6 +64,9 @@ export type CaptureRigMethods = {
     failed: string;
   } | null;
   ensureVisualFixtures: () => Promise<void>;
+  getRendererWorkingSet: (
+    expectedSessionId?: string,
+  ) => RendererWorkingSet | null;
 };
 
 export type CaptureRig = CaptureRigMethods & {
@@ -63,6 +85,18 @@ export function installCaptureRig(): CaptureRig {
   const originalAgentCatalog = api.agentCatalog;
   const originalListAgents = api.listAgents;
   const originalListProjects = api.listProjects;
+  const originalGetSession = api.getSession;
+  // The child-run-facts capture subtree and its teardown, owned by
+  // `seedChildRunFactsRows` below: the scene unmounts it before any later
+  // capture scene runs, and `dispose` unmounts whatever frame is left.
+  let factsHost: HTMLElement | null = null;
+  let factsRoot: Root | null = null;
+  const unmountChildRunFacts = () => {
+    factsRoot?.unmount();
+    factsRoot = null;
+    factsHost?.remove();
+    factsHost = null;
+  };
   const methods: CaptureRigMethods = {
     openWorkPanelArtifact: (
       kind: "review" | "browser" | "file",
@@ -438,6 +472,267 @@ export function installCaptureRig(): CaptureRig {
         delegation(2, "explorer", "map the shared protocol", "running", 0),
       ];
       useAppStore.setState({ messages: messages as any });
+    },
+    seedChildRunFactsRows: (count = 1) => {
+      // Capture-only child-run-facts fixture. The production transcript
+      // never mounts a top-level `Task` as an inline tool row (it is a
+      // card), so this fixture mounts the production `ToolRow` itself —
+      // the default variant, fed the delegate the real
+      // `buildTranscriptEntries` collector built over a resume pair —
+      // inside the same provider stack `ChatTranscript` wraps it in. The
+      // latest segment carries `childRunFacts` with `hasAnswer: false`
+      // while its earlier segment credited the answer, so the canonical
+      // collector run suppresses the duplicated report. The one kept
+      // structural child row is the mixed run's retained inline row.
+      // Scoped history is paged explicitly through the stubbed
+      // `api.getSession` below — the one real external seam — and must
+      // not be fetched while the row is collapsed. Count 0 unmounts the
+      // subtree, restores the transcript and the real `api.getSession`.
+      if (!window.__PI_CAPTURE__) return;
+      (api as any).getSession = originalGetSession;
+      unmountChildRunFacts();
+      if (count <= 0) {
+        useAppStore.setState({ messages: [], subagentHistory: {} });
+        return;
+      }
+      const base = Date.parse("2026-08-14T09:00:00Z");
+      const at = (offset: number) => new Date(base + offset).toISOString();
+      const factsSessionId = "capture-facts-session";
+      const firstCallId = "capture-facts-call-1";
+      const latestCallId = "capture-facts-call-2";
+      const delegationId = "capture-facts-delegation";
+      const reportText = "FACTS-REPORT: the facts path is mapped.";
+      // One cold child row per physical position, in session order. The
+      // root `Task` records travel as `historyContext`, never as page
+      // rows, exactly as the host's scoped read answers.
+      const childRow = (id: string, offset: number, extra: object) => ({
+        id,
+        role: "assistant" as const,
+        content: "",
+        createdAt: at(offset),
+        parentToolCallId: latestCallId,
+        agentName: "explorer",
+        ...extra,
+      });
+      const scopedRows = [
+        childRow("capture-facts-live-read", 5_000, {
+          role: "tool" as const,
+          toolName: "Read",
+          toolCallId: "capture-facts-live-read-call",
+          toolStatus: "success" as const,
+          toolArgs: { file_path: "src/capture/capture-rig.ts" },
+        }),
+        childRow("capture-facts-child-1", 10_000, { content: "FACTS-OLDER step one: opened the projection" }),
+        childRow("capture-facts-child-2", 15_000, {
+          role: "tool" as const,
+          toolName: "Read",
+          toolCallId: "capture-facts-read-2",
+          toolStatus: "success" as const,
+          toolArgs: { file_path: "src/lib/transcript-projection.ts" },
+        }),
+        childRow("capture-facts-child-3", 20_000, { content: "FACTS-MID step three: seeded the run from facts" }),
+        childRow("capture-facts-child-4", 25_000, {
+          role: "tool" as const,
+          toolName: "Read",
+          toolCallId: "capture-facts-read-4",
+          toolStatus: "success" as const,
+          toolArgs: { file_path: "src/lib/assistant-turns.ts" },
+        }),
+        childRow("capture-facts-child-5", 30_000, { content: "FACTS-NEWER step five: found the seam" }),
+        childRow("capture-facts-child-6", 35_000, { content: reportText }),
+      ];
+      const windowStart = 100;
+      const cursorOf = (index: number) => windowStart + index;
+      const taskRecord = (
+        id: string,
+        callId: string,
+        ownDelegationId: string,
+        resume: string | undefined,
+        facts: object,
+        report: string,
+      ) => ({
+        id,
+        role: "tool" as const,
+        content: "",
+        createdAt: at(0),
+        toolName: "Task",
+        toolCallId: callId,
+        toolStatus: "success" as const,
+        toolArgs: {
+          agent: "explorer",
+          description: "map the facts path",
+          task: "map the facts path",
+          ...(resume ? { resume } : {}),
+        },
+        toolResult: {
+          content: [{ type: "text", text: report }],
+          details: {
+            delegationId: ownDelegationId,
+            status: "completed" as const,
+            startedAt: base,
+            completedAt: base + 90_000,
+            turns: 2,
+            toolCalls: 4,
+          },
+        },
+        childRunFacts: facts,
+      });
+      const firstTask = taskRecord(
+        "capture-facts-task-1",
+        firstCallId,
+        delegationId,
+        undefined,
+        { firstAgentName: "explorer", hasRunFacts: true, hasAnswer: true },
+        reportText,
+      );
+      const latestTask = taskRecord(
+        "capture-facts-task-2",
+        latestCallId,
+        "capture-facts-delegation-2",
+        delegationId,
+        { firstAgentName: "explorer", hasRunFacts: true, hasAnswer: false },
+        reportText,
+      );
+      const retainedRead = {
+        id: "capture-facts-live-read",
+        role: "tool" as const,
+        content: "",
+        createdAt: at(5_000),
+        toolName: "Read",
+        toolCallId: "capture-facts-live-read-call",
+        toolStatus: "success" as const,
+        toolArgs: { file_path: "src/capture/capture-rig.ts" },
+        parentToolCallId: latestCallId,
+        agentName: "explorer",
+      };
+      // Mirror the host's physical paging: `messageBefore` ends a page
+      // at that cursor (the runtime's newer read asks from beyond the
+      // held end, and the tail page answers), and the window's own
+      // bounds state which ends remain pageable. The initial page is
+      // the content-capped newest page: rows newer than the cap remain,
+      // so both ends page.
+      const pageFor = (options: any) => {
+        const before = options?.messageBefore as number | undefined;
+        if (before !== undefined && before > cursorOf(scopedRows.length)) {
+          return {
+            messages: scopedRows.slice(4),
+            messageStart: cursorOf(4),
+            messageEnd: before,
+            hasMoreBefore: true,
+            hasMoreAfter: false,
+          };
+        }
+        if (before !== undefined) {
+          const pageEnd = Math.min(scopedRows.length, Math.max(0, before - windowStart));
+          const start = Math.max(0, pageEnd - 3);
+          return {
+            messages: scopedRows.slice(start, pageEnd),
+            messageStart: cursorOf(start),
+            messageEnd: cursorOf(pageEnd),
+            hasMoreBefore: start > 0,
+            hasMoreAfter: pageEnd < scopedRows.length,
+          };
+        }
+        const start = 3;
+        return {
+          messages: scopedRows.slice(start),
+          messageStart: cursorOf(start),
+          messageEnd: cursorOf(scopedRows.length),
+          hasMoreBefore: start > 0,
+          hasMoreAfter: true,
+        };
+      };
+      (api as any).getSession = async (id: string, options?: any) => {
+        const calls = ((window as any).__PI_CAPTURE_GET_CALLS__ ??= [] as unknown[]);
+        calls.push({ id, options: options ?? null });
+        const hold = (window as any).__PI_CAPTURE_GET_HOLD__ as Promise<void> | undefined;
+        if (hold) await hold;
+        const page = pageFor(options);
+        return {
+          session: {
+            id,
+            messages: page.messages,
+            messageStart: page.messageStart,
+            messageEnd: page.messageEnd,
+            hasMoreBefore: page.hasMoreBefore,
+            hasMoreAfter: page.hasMoreAfter,
+            historyScope: { kind: "delegation", id: delegationId },
+            historyContext: [firstTask, latestTask],
+          },
+        };
+      };
+      (window as any).__PI_CAPTURE_GET_CALLS__ = [];
+      (window as any).__PI_CAPTURE_GET_HOLD__ = undefined;
+      const messages = [
+        {
+          id: "capture-facts-user",
+          role: "user" as const,
+          content: "map the facts path",
+          createdAt: at(-30_000),
+          status: "complete" as const,
+        },
+        firstTask,
+        latestTask,
+        retainedRead,
+        {
+          id: "capture-facts-answer",
+          role: "assistant" as const,
+          content: "the facts path is mapped",
+          createdAt: at(60_000),
+          status: "complete" as const,
+        },
+      ];
+      useAppStore.setState({
+        messages: messages as any,
+        activeSessionId: factsSessionId,
+        subagentHistory: {},
+      });
+      // The delegate run is whatever the canonical collector built over
+      // this conversation — the same object `buildTranscriptEntries`
+      // attaches to the latest segment's activity item in production.
+      const { entries } = buildTranscriptEntries(messages as any);
+      let delegate: unknown;
+      for (const entry of entries) {
+        if (entry.kind !== "assistant-turn") continue;
+        for (const part of entry.parts) {
+          if (part.kind !== "activity") continue;
+          for (const item of part.items) {
+            if (item.kind === "tool" && item.message.id === latestTask.id) {
+              delegate = item.delegate;
+            }
+          }
+        }
+      }
+      if (!delegate) {
+        throw new Error("capture-facts: collector built no delegate run for the latest segment");
+      }
+      // Mount the production row in the provider stack the real
+      // transcript wraps it in, in a frame the scene can find and the
+      // rig can tear down. Nothing is mocked but `api.getSession`.
+      factsHost = document.createElement("div");
+      factsHost.id = "capture-child-run-facts";
+      document.body.appendChild(factsHost);
+      const row = createElement(TranscriptDisclosureProvider, {
+        sessionId: factsSessionId,
+        children: createElement(SubagentTitleProvider, {
+          messages: messages as any,
+          children: createElement(SubagentChainMetricsProvider, {
+            messages: messages as any,
+            children: createElement(SubagentChainKeyProvider, {
+              messages: messages as any,
+              children: createElement(SlotSessionProvider, {
+                sessionId: factsSessionId,
+                children: createElement(ToolRow, {
+                  message: latestTask as any,
+                  delegate: delegate as any,
+                }),
+              }),
+            }),
+          }),
+        }),
+      });
+      factsRoot = createRoot(factsHost);
+      factsRoot.render(row);
     },
     seedPlugins: (count = 4) => {
       // Capture-only plugins fixture (plugins index scenes); count 0 clears.
@@ -969,6 +1264,21 @@ export function installCaptureRig(): CaptureRig {
         failed: failed.id,
       };
     },
+    getRendererWorkingSet: (expectedSessionId?: string) => {
+      // Read-only diagnostics: never seeds, patches `api.*`, or mutates
+      // the store. Returns content-free scalars only (see working-set.ts).
+      if (!window.__PI_CAPTURE__ && !window.__PI_WORKING_SET__) return null;
+      const state = useAppStore.getState();
+      const scalars = sessionTranscriptCacheScalars(state.activeSessionId ?? null);
+      return readRendererWorkingSet(state, {
+        expectedSessionId,
+        cacheCounts: {
+          entries: scalars.entries,
+          rows: scalars.rows,
+          includesActiveSession: scalars.includesSession,
+        },
+      });
+    },
     ensureVisualFixtures: async () => {
       // Destructive fixture seeding is capture-rig only; the rig sets
       // __PI_CAPTURE__ before invoking (see electron/main capture suite).
@@ -1052,6 +1362,7 @@ export function installCaptureRig(): CaptureRig {
   return {
     ...methods,
     dispose: () => {
+      unmountChildRunFacts();
       useAppStore.setState({
         refreshNotifications: originalRefreshNotifications,
       });
@@ -1063,6 +1374,7 @@ export function installCaptureRig(): CaptureRig {
       api.agentCatalog = originalAgentCatalog;
       api.listAgents = originalListAgents;
       api.listProjects = originalListProjects;
+      api.getSession = originalGetSession;
     },
   };
 }

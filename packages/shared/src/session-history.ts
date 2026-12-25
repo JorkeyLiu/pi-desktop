@@ -51,16 +51,45 @@ export function sameHistoryScope(
 }
 
 /**
+/**
+ * The one eligibility rule for a bounded latest main display read, shared by
+ * every child-projection opt-in below: a `main` scope, a positive integer
+ * `messageLimit`, and none of `messageBefore`, `messageAround`, or
+ * `announceOrder`.
+ */
+function isBoundedLatestMainRead(options: {
+  historyScope?: unknown;
+  messageLimit?: unknown;
+  messageBefore?: unknown;
+  messageAround?: unknown;
+  announceOrder?: unknown;
+}): boolean {
+  if (normalizeSessionHistoryScope(options.historyScope)?.kind !== "main") return false;
+  if (
+    typeof options.messageLimit !== "number" ||
+    !Number.isInteger(options.messageLimit) ||
+    options.messageLimit <= 0
+  ) return false;
+  if (options.messageBefore !== undefined && options.messageBefore !== null) return false;
+  if (
+    options.messageAround !== undefined &&
+    options.messageAround !== null &&
+    options.messageAround !== ""
+  ) return false;
+  if (options.announceOrder === true) return false;
+  return true;
+}
+
+/**
  * The one eligibility rule for the reduced-child-payload opt-in, shared by
  * the renderer API surface, the runtime clamp, and Electron IPC forwarding.
  *
- * Only a bounded latest main read may carry it: the literal `true`, a `main`
- * scope, a positive integer `messageLimit`, and none of `messageBefore`,
- * `messageAround`, or `announceOrder`. Every other shape resolves to
- * `undefined` (full projection): older/newer pages, search targets, canonical
- * reads, delegation reads, and unbounded reads must never receive reduced
- * rows, and transports without the reduction (remote/native) drop the field
- * before the request leaves the main process regardless.
+ * Only a bounded latest main read may carry it: the literal `true` plus the
+ * bounded-latest-main shape above. Every other shape resolves to `undefined`
+ * (full projection): older/newer pages, search targets, canonical reads,
+ * delegation reads, and unbounded reads must never receive reduced rows, and
+ * transports without the reduction (remote/native) drop the field before
+ * the request leaves the main process regardless.
  */
 export function projectChildPayloadsForRead(options: {
   projectChildPayloads?: unknown;
@@ -71,18 +100,25 @@ export function projectChildPayloadsForRead(options: {
   announceOrder?: unknown;
 }): true | undefined {
   if (options.projectChildPayloads !== true) return undefined;
-  if (normalizeSessionHistoryScope(options.historyScope)?.kind !== "main") return undefined;
-  if (
-    typeof options.messageLimit !== "number" ||
-    !Number.isInteger(options.messageLimit) ||
-    options.messageLimit <= 0
-  ) return undefined;
-  if (options.messageBefore !== undefined && options.messageBefore !== null) return undefined;
-  if (
-    options.messageAround !== undefined &&
-    options.messageAround !== null &&
-    options.messageAround !== ""
-  ) return undefined;
-  if (options.announceOrder === true) return undefined;
-  return true;
+  return isBoundedLatestMainRead(options) ? true : undefined;
+}
+
+/**
+ * The one eligibility rule for the child-run-facts display projection: the
+ * same bounded latest main shape as `projectChildPayloadsForRead`, gated on
+ * the literal `projectChildFacts: true`. When honoured, the host omits the
+ * eligible cold child rows of the page and attaches their per-call facts to
+ * the retained `Task` rows; every other shape resolves to `undefined` (the
+ * legacy full-span answer, byte-for-byte in contract terms).
+ */
+export function projectChildFactsForRead(options: {
+  projectChildFacts?: unknown;
+  historyScope?: unknown;
+  messageLimit?: unknown;
+  messageBefore?: unknown;
+  messageAround?: unknown;
+  announceOrder?: unknown;
+}): true | undefined {
+  if (options.projectChildFacts !== true) return undefined;
+  return isBoundedLatestMainRead(options) ? true : undefined;
 }

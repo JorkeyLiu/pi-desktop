@@ -161,10 +161,36 @@ export function subagentStateParts({
   return duration ? [status, duration] : [status];
 }
 
+/**
+ * Reused formatters, one per language and kind. Construction resolves the
+ * locale and options every call; the instances themselves are stateless
+ * across `format` calls, so caching them changes no output. The cache is
+ * keyed by the language the caller passes (the app's current i18n
+ * language, a finite set), and a formatter is stored only after it
+ * constructs successfully — an invalid language throws on every call and
+ * keeps the manual fallbacks below, exactly as constructing per call did.
+ */
+const countFormattersByLanguage = new Map<string, Intl.NumberFormat>();
+const compactFormattersByLanguage = new Map<string, Intl.NumberFormat>();
+
+function formatterFor(
+  cache: Map<string, Intl.NumberFormat>,
+  language: string,
+  create: () => Intl.NumberFormat,
+): Intl.NumberFormat {
+  const cached = cache.get(language);
+  if (cached) return cached;
+  const created = create();
+  cache.set(language, created);
+  return created;
+}
+
 /** Thousands-grouped integer count, in the reader's locale. */
 export function formatCount(value: number, language: string): string {
   try {
-    return new Intl.NumberFormat(language || undefined).format(value);
+    return formatterFor(countFormattersByLanguage, language, () =>
+      new Intl.NumberFormat(language || undefined),
+    ).format(value);
   } catch {
     return `${value}`;
   }
@@ -173,10 +199,12 @@ export function formatCount(value: number, language: string): string {
 /** Compact token figure (41.2K), in the reader's locale. */
 export function formatCompactTokens(value: number, language: string): string {
   try {
-    return new Intl.NumberFormat(language || undefined, {
-      notation: "compact",
-      maximumFractionDigits: 1,
-    }).format(value);
+    return formatterFor(compactFormattersByLanguage, language, () =>
+      new Intl.NumberFormat(language || undefined, {
+        notation: "compact",
+        maximumFractionDigits: 1,
+      }),
+    ).format(value);
   } catch {
     if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
     if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;

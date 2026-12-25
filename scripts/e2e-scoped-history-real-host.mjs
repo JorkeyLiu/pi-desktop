@@ -67,10 +67,19 @@
  *                           post-measurement controls in fresh host
  *                           processes. The live renderer normally sends
  *                           the candidate bounded-latest-main request
- *                           (`projectChildPayloads: true`): the opening
- *                           read must carry it, keep the legacy row
- *                           counts/cursors, and fail if a flag-absent
- *                           legacy re-read happened during first open.
+ *                           (both `projectChildPayloads: true` and
+ *                           `projectChildFacts: true`; the Host contract
+ *                           is facts-first/exclusive): the opening read
+ *                           must carry both, return the facts projection
+ *                           (`mainDisplayProjection: "childRunFacts"`,
+ *                           eligible children omitted, oracle-retained
+ *                           rows only), keep the legacy cursors and the
+ *                           physical `messageCount`, and fail if a
+ *                           flag-absent legacy re-read happened during
+ *                           first open. The legacy 1427-row page is
+ *                           asserted only on the separate flag-absent
+ *                           warm/cold controls below (golden baseline),
+ *                           never as the candidate expectation.
  *                           Legacy controls (flag absent, through the
  *                           same proxy so NDJSON bytes match) run only
  *                           after the cold measurement: a warm-layout
@@ -80,6 +89,19 @@
  *                           bulk assertion compares the live candidate
  *                           read's serialized child bytes against the
  *                           cold legacy control (>= 95% removed).
+ *                           Alongside those controls, the same mode runs
+ *                           the `projectChildFacts` Host contract against
+ *                           dedicated synthetic sessions
+ *                           (`scripts/e2e/child-facts-fixture.mjs`): a
+ *                           structural session (nested/legacy/duplicate-call
+ *                           Task rows, unsupported child shapes) and scale
+ *                           sessions with 100/1k/10k eligible children,
+ *                           compared against an independent test-side fold
+ *                           of the canonical facts semantics. That scenario
+ *                           is Host-contract only (direct Host RPC): it does
+ *                           not exercise Main flag forwarding or renderer
+ *                           consumption, and it requires a Host binary built
+ *                           with the `projectChildFacts` contract.
  *                           Implies the perf profile (main-page NDJSON
  *                           bytes/RTT and click-to-visible spans are
  *                           observational; no latency threshold is
@@ -109,6 +131,7 @@ import {
   LARGE_DELEGATION_ID,
   LARGE_LAST_CHILD_ID,
   LARGE_LAST_TOOL_CHILD_ID,
+  LARGE_CALL_ID,
   LARGE_PHYSICAL_ROWS,
   LARGE_PROJECTED_EXPECTED,
   LARGE_SESSION,
@@ -118,6 +141,24 @@ import {
   LARGE_TOP_LEVEL_ROWS,
   largePayloadMessages,
 } from "./e2e/large-payload-fixture.mjs";
+import {
+  FACTS_DELEGATION_MAIN,
+  FACTS_ROUNDTRIP_TOKEN,
+  FACTS_SCALE_COUNTS,
+  FACTS_SESSION,
+  FACTS_STRUCTURAL_EXPECTED,
+  expectedChildRunFacts,
+  scaleFactsMessages,
+  scalePrefix,
+  scaleSessionId,
+  structuralFactsMessages,
+} from "./e2e/child-facts-fixture.mjs";
+import { assertForkCarriesSource } from "./e2e/scoped-fork-comparison.mjs";
+
+// Scale-fixture message identity: every row id in a scale session is
+// namespaced by scalePrefix(childCount) (see scaleFactsMessages), so the
+// root/task/tail anchors derive through this one helper.
+const scaleId = (childCount, suffix) => `${scalePrefix(childCount)}-${suffix}`;
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REAL_HOST =
@@ -470,6 +511,9 @@ function summarize(method, params, result) {
   return {
     id: session.id,
     historyScope: session.historyScope ?? null,
+    mainDisplayProjection: session.mainDisplayProjection ?? null,
+    factsRows: messages.filter((message) => message.childRunFacts).length,
+    factsTaskIds: messages.filter((message) => message.childRunFacts).map((message) => message.id),
     messageCount: session.messageCount,
     messageStart: session.messageStart,
     messageEnd: session.messageEnd,
@@ -893,6 +937,9 @@ function perfSessionGet(event) {
     seq: event.seq,
     historyScopeKind: event.params?.historyScope?.kind ?? null,
     projectChildPayloads: event.params?.projectChildPayloads ?? null,
+    projectChildFacts: event.params?.projectChildFacts ?? null,
+    mainDisplayProjection: event.summary?.mainDisplayProjection ?? null,
+    factsRows: event.summary?.factsRows ?? null,
     serializedChildBytes: event.summary?.serializedChildBytes ?? null,
     serializedProjectedChildBytes: event.summary?.serializedProjectedChildBytes ?? null,
     projectedChildRows: event.summary?.projectedChildRows ?? null,
@@ -1516,33 +1563,52 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   );
   const clickToVisibleMs = Date.now() - clickedAtMs;
   // Candidate compatibility: the live renderer normally sends the
-  // bounded-latest-main projection opt-in. Counts, cursors, and child
-  // order are exactly the legacy page's; child bulk arrives as markers.
+  // bounded-latest-main projection opt-ins. The live renderer sends BOTH
+  // `projectChildPayloads: true` and `projectChildFacts: true`; the Host
+  // contract is facts-first/exclusive, so the opening read is the facts
+  // projection: eligible span children are omitted, their facts ride on
+  // the retained Task row, and no payload markers survive. Cursors and
+  // the physical `messageCount` are exactly the legacy page's. The
+  // retained set is computed from this fixture with the independent
+  // oracle (100 counted rows + any structural/unsupported rows the
+  // contract preserves; this fixture preserves none beyond the counted
+  // rows). The legacy 1427-row page remains the separate flag-absent
+  // golden asserted by the warm/cold legacy controls below — it is not
+  // the candidate expectation any more.
+  const largeOracle = expectedChildRunFacts(largePayloadMessages());
+  const largeFacts = largeOracle.factsByCallId[LARGE_CALL_ID];
+  assert(largeFacts, "large fixture oracle folds facts onto its single Task call");
   const expectedChildDigest = createHash("sha256")
     .update(Array.from({ length: LARGE_CHILD_ROWS }, (_, index) => `large-child-${index}`).join("\n"))
     .digest("hex");
   assert.equal(firstRead.params.historyScope.kind, "main");
   assert.equal(firstRead.params.projectChildPayloads, true, "live bounded-latest-main read sends projectChildPayloads:true (candidate request)");
+  assert.equal(firstRead.params.projectChildFacts, true, "live bounded-latest-main read sends projectChildFacts:true (renderer sends both flags)");
   assert.notEqual(firstRead.params.announceOrder, true, "announce reads never project");
   assert.equal(firstRead.params.messageLimit, MAIN_PAGE_SIZE, "opening read uses the shipped main page policy");
   assert.equal(firstRead.params.contentLimit, 64 * 1024);
   assert.equal(firstRead.params.messageBefore, undefined, "the opening read is the transcript tail, not a page-in");
   assert.equal(firstRead.params.messageAround, undefined, "the opening read is latest, not an around read");
-  assert.equal(firstRead.summary.returnedRows, LARGE_PHYSICAL_ROWS, "candidate keeps the legacy page: 100 top-level rows plus every span child");
-  assert.equal(firstRead.summary.childRows, LARGE_CHILD_ROWS, "candidate keeps every span child row");
+  assert.equal(firstRead.summary.mainDisplayProjection, "childRunFacts", "live candidate applies the facts projection (both flags: facts win exclusively)");
+  assert.equal(firstRead.summary.returnedRows, largeOracle.retainedIds.length, "candidate returns exactly the oracle retained rows (100 counted top-level rows; no span child survives)");
   assert.equal(firstRead.summary.returnedRows - firstRead.summary.childRows, LARGE_TOP_LEVEL_ROWS, "candidate keeps exactly the fixture's 100 counted top-level rows");
-  assert.equal(firstRead.summary.messageCount, LARGE_PHYSICAL_ROWS, "candidate keeps the physical message count");
+  assert.equal(
+    firstRead.summary.childRows,
+    largeOracle.retainedIds.filter((id) => id.startsWith("large-child-")).length,
+    "candidate child rows are exactly the structural/unsupported rows the oracle preserves (none in this fixture)",
+  );
+  assert.equal(firstRead.summary.messageCount, LARGE_PHYSICAL_ROWS, "candidate keeps the physical message count (omitted children still counted)");
   assert.equal(firstRead.summary.messageStart, 0, "candidate keeps the legacy physical start cursor");
   assert.equal(firstRead.summary.messageEnd, LARGE_PHYSICAL_ROWS, "candidate keeps the legacy physical end cursor");
   assert.equal(firstRead.summary.hasMoreBefore, false, "candidate keeps the legacy hasMoreBefore cursor");
   assert.equal(firstRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
-  assert.equal(firstRead.summary.childOrderDigest, expectedChildDigest, "candidate keeps child count and order");
-  assert.equal(firstRead.summary.projectedChildRows, LARGE_PROJECTED_EXPECTED.projectedChildRows, "every span child arrives projected");
-  assert.equal(firstRead.summary.unprojectedChildRows, 0, "no span child is silently left unprojected");
-  assert.equal(firstRead.summary.markedWithContent, LARGE_PROJECTED_EXPECTED.markedWithContent, "every marked child reports its content");
-  assert.equal(firstRead.summary.markedWithThinking, LARGE_PROJECTED_EXPECTED.markedWithThinking, "only the fixture's thinking children report thinking");
-  assert.equal(firstRead.summary.markedMalformed, 0, "every marker is {hasContent:boolean, hasThinking:boolean}");
-  assert.equal(firstRead.summary.markerOnTopLevelRows, 0, "top-level rows are preserved unprojected");
+  assert.equal(firstRead.summary.projectedChildRows, 0, "facts projection carries no payload markers (precedence is exclusive, not layered)");
+  assert.equal(firstRead.summary.markedWithContent, 0, "facts candidate reports no payload content markers");
+  assert.equal(firstRead.summary.markedWithThinking, 0, "facts candidate reports no payload thinking markers");
+  assert.equal(firstRead.summary.markedMalformed, 0, "no malformed payload markers on the facts page");
+  assert.equal(firstRead.summary.markerOnTopLevelRows, 0, "top-level rows are preserved unmarked by payload projection");
+  assert.deepEqual(firstRead.summary.factsTaskIds, [LARGE_TASK_MESSAGE_ID], "facts ride only on the fixture's single retained Task row");
+  assert.equal(firstRead.summary.factsRows, 1, "exactly one Task row carries folded facts");
   const mainIds = await mainRowIds();
   assert(mainIds.includes(LARGE_TAIL_MESSAGE_ID), "the newest top-level row renders");
   assert(!mainIds.some((id) => id.startsWith("large-child-")), "no span child renders standalone in main");
@@ -1556,6 +1622,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   assert.equal(firstOpenGets.length, 1, "first open performs exactly one session.get before displaying");
   assert.equal(firstOpenGets[0].seq, firstRead.seq, "the single first-open session.get is the candidate read");
   assert.equal(firstOpenGets[0].params.projectChildPayloads, true, "no flag-absent legacy re-read during first open");
+  assert.equal(firstOpenGets[0].params.projectChildFacts, true, "no facts-absent re-read during first open (renderer sends both flags)");
   const layoutPath = join(dataDir, "sessions", `${LARGE_SESSION}.jsonl.layout`);
   const coldLayoutPersisted = existsSync(layoutPath);
   const announceSeedRequestsBeforeFirstRead = hostEvents(mainFrom, "request").filter(
@@ -1652,15 +1719,17 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   // Warm pair = seeded dataDir (layout persisted by the cold read);
   // cold legacy = freshly seeded temp dataDir with no persisted layout.
   const fixtureById = new Map(largePayloadMessages().map((row) => [row.id, row]));
-  const cursorShape = (summary) => ({
-    returnedRows: summary.returnedRows,
-    childRows: summary.childRows,
+  // One precise equivalence: candidate and legacy agree on cursors
+  // and the physical `messageCount` only. Candidate rows/facts are
+  // asserted separately above; the legacy (flag-absent) golden is
+  // asserted on its own rows/digest below. Comparing full page shapes
+  // across modes would bake the payload-page expectation back in.
+  const candidateCursorShape = (summary) => ({
     messageCount: summary.messageCount,
     messageStart: summary.messageStart,
     messageEnd: summary.messageEnd,
     hasMoreBefore: summary.hasMoreBefore,
     hasMoreAfter: summary.hasMoreAfter,
-    childOrderDigest: summary.childOrderDigest,
   });
   async function proxySessionGet(controlDataDir, params, label) {
     const controlHost = new Host(proxy.path, controlDataDir);
@@ -1685,7 +1754,15 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     historyScope: { kind: "main" },
   };
   const warmLegacy = await proxySessionGet(dataDir, liveMainParams, "the warm legacy main control read");
-  assert.deepEqual(cursorShape(warmLegacy.event.summary), cursorShape(firstRead.summary), "warm legacy control keeps the live candidate page's rows, cursors, and child order");
+  // Legacy golden, asserted first and on its own terms: the flag-absent
+  // page is the full 1427-row span. It is the baseline the candidate's
+  // cursors/messageCount must match — not the candidate's row shape.
+  assert.equal(warmLegacy.event.summary.returnedRows, LARGE_PHYSICAL_ROWS, "warm legacy golden: 100 top-level rows plus every span child");
+  assert.equal(warmLegacy.event.summary.childRows, LARGE_CHILD_ROWS, "warm legacy golden: every span child present");
+  assert.equal(warmLegacy.event.summary.childOrderDigest, expectedChildDigest, "warm legacy golden: child count and order");
+  assert.equal(warmLegacy.event.summary.mainDisplayProjection, null, "warm legacy golden: no facts discriminant");
+  assert.equal(warmLegacy.event.summary.factsRows, 0, "warm legacy golden: no facts on any row");
+  assert.deepEqual(candidateCursorShape(warmLegacy.event.summary), candidateCursorShape(firstRead.summary), "legacy and live candidate agree on cursors and physical messageCount (rows/facts differ by contract)");
   assert.equal(warmLegacy.event.summary.projectedChildRows, 0, "flag-absent warm control is never projected (legacy handling)");
   assert.equal(warmLegacy.messages.some((row) => row.childPayloadSummary), false, "warm legacy control carries no marker on any row");
   assert.equal(
@@ -1698,7 +1775,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     { ...liveMainParams, projectChildPayloads: true },
     "the warm candidate main control read",
   );
-  assert.deepEqual(cursorShape(warmCandidate.event.summary), cursorShape(warmLegacy.event.summary), "warm candidate control keeps the warm legacy page's rows, cursors, and child order");
+  assert.deepEqual(candidateCursorShape(warmCandidate.event.summary), candidateCursorShape(warmLegacy.event.summary), "warm payload candidate keeps the warm legacy page's cursors and physical count");
   assert.equal(warmCandidate.event.summary.projectedChildRows, LARGE_CHILD_ROWS, "warm candidate control projects every span child");
   assert.equal(warmCandidate.event.summary.markedWithContent, LARGE_CHILD_ROWS, "warm candidate markers report content for every child");
   assert.equal(warmCandidate.event.summary.markedWithThinking, LARGE_THINKING_CHILDREN, "warm candidate markers report thinking only for the fixture's thinking children");
@@ -1732,6 +1809,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
   const candidateTaskRow = warmCandidate.messages.find((row) => row.id === LARGE_TASK_MESSAGE_ID);
   const legacyTaskRow = legacyById.get(LARGE_TASK_MESSAGE_ID);
   assert.equal(candidateTaskRow?.childPayloadSummary, undefined, "the top-level Task row is preserved unprojected");
+  assert.equal(candidateTaskRow?.childRunFacts, undefined, "payload-only candidate carries no facts (facts are the exclusive both-flags/live mode)");
   assert.deepEqual(candidateTaskRow?.toolResult, legacyTaskRow?.toolResult, "top-level Task card facts (delegation handle, status, usage figures) survive projection verbatim");
   // Bounded delegation control: the panel contract. Its `contentLimit`
   // is a per-field display cap, so the 80 KiB tool detail legitimately
@@ -1838,32 +1916,566 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     "cold legacy control starts with no persisted layout",
   );
   const coldLegacy = await proxySessionGet(coldLegacyDataDir, liveMainParams, "the cold legacy main control read");
-  assert.deepEqual(cursorShape(coldLegacy.event.summary), cursorShape(firstRead.summary), "cold legacy control keeps the live candidate page's rows, cursors, and child order");
+  assert.deepEqual(candidateCursorShape(coldLegacy.event.summary), candidateCursorShape(firstRead.summary), "cold legacy and live candidate agree on cursors and physical messageCount");
+  assert.equal(coldLegacy.event.summary.returnedRows, LARGE_PHYSICAL_ROWS, "cold legacy golden: full physical span");
+  assert.equal(coldLegacy.event.summary.childOrderDigest, expectedChildDigest, "cold legacy golden: child order");
   assert.equal(coldLegacy.event.summary.projectedChildRows, 0, "flag-absent cold control is never projected (legacy handling)");
   assert.equal(coldLegacy.messages.some((row) => row.childPayloadSummary), false, "cold legacy control carries no marker on any row");
+  // Bulk, on the new-mode candidate: the live facts read omits every
+  // eligible child, so its serialized child bytes are the (zero, for
+  // this fixture) retained-child bytes. The >=95% removal claim is
+  // measured against the cold legacy golden's child bytes — the same
+  // threshold, now on total response bulk as well, because there are
+  // no marked child rows left to measure. The payload-only warm
+  // candidate above keeps its own per-row smaller/95%-style evidence
+  // via the semantic loop; the live candidate is not required to
+  // satisfy the payload-mode marker assertions.
   const bulkRemovalRatioVsColdLegacy =
     1 - firstRead.summary.serializedChildBytes / coldLegacy.event.summary.serializedChildBytes;
   assert(
     bulkRemovalRatioVsColdLegacy >= LARGE_PROJECTED_EXPECTED.minBulkRemovalRatio,
-    "candidate removes >=95% of serialized child bulk versus the same-fixture cold legacy control (ratio=" +
+    "facts candidate removes >=95% of serialized child bulk versus the same-fixture cold legacy control (ratio=" +
       bulkRemovalRatioVsColdLegacy.toFixed(4) +
       ")",
   );
+  const liveCandidateChildBytes = firstRead.summary.serializedChildBytes;
+  const liveCandidateTotalBytes = firstRead.summary.serializedMessageBytes;
+  const coldLegacyTotalBytes = coldLegacy.event.summary.serializedMessageBytes;
+  const bulkRemovalRatioTotalVsColdLegacy =
+    coldLegacyTotalBytes > 0 ? 1 - liveCandidateTotalBytes / coldLegacyTotalBytes : 0;
   assert(
-    firstRead.summary.maxProjectedChildBytes < LARGE_CHILD_TEXT_BYTES,
-    "every live projected child row is smaller than the smallest original child payload",
+    bulkRemovalRatioTotalVsColdLegacy >= LARGE_PROJECTED_EXPECTED.minBulkRemovalRatio,
+    "facts candidate removes >=95% of total serialized page bulk versus the cold legacy control (ratio=" +
+      bulkRemovalRatioTotalVsColdLegacy.toFixed(4) +
+      ")",
+  );
+  assert.equal(
+    firstRead.summary.maxProjectedChildBytes,
+    0,
+    "facts candidate carries no payload-projected child rows (max projected child bytes is 0)",
   );
   const bulkComparison = {
-    candidateChildBytes: firstRead.summary.serializedChildBytes,
+    candidateChildBytes: liveCandidateChildBytes,
     coldLegacyChildBytes: coldLegacy.event.summary.serializedChildBytes,
     warmLegacyChildBytes: warmLegacy.event.summary.serializedChildBytes,
     warmCandidateChildBytes: warmCandidate.event.summary.serializedChildBytes,
     bulkRemovalRatioVsColdLegacy,
+    bulkRemovalRatioTotalVsColdLegacy,
     liveResponseBytes: sessionGet.responseBytes,
     coldLegacyResponseBytes: coldLegacy.event.perf?.responseBytes ?? null,
     source:
-      "same-run controls through the harness proxy after the cold live measurement: warm legacy/candidate pair on the seeded data directory, delegation control on the seeded data directory, cold legacy on a freshly seeded temporary data directory with no persisted layout; absent flag = legacy handling, literal true = candidate projection",
+      "same-run controls through the harness proxy after the cold live measurement: warm legacy golden + payload-only warm candidate pair on the seeded data directory, delegation control on the seeded data directory, cold legacy on a freshly seeded temporary data directory with no persisted layout; live candidate = both flags (facts exclusive), payload-only control = projectChildPayloads alone, absent flags = legacy golden",
   };
+  // --- `projectChildFacts` contract (real Host, same synthetic sessions) ---
+  // Alongside the payload assertions above, the same
+  // bounded-main page is requested with `projectChildFacts: true`: eligible
+  // cold child rows are omitted and their per-call facts ride on the
+  // retained Task rows (`mainDisplayProjection: "childRunFacts"`). The
+  // oracle is the independent test-side fold in
+  // `scripts/e2e/child-facts-fixture.mjs` (canonical renderer semantics),
+  // cross-checked against hand-pinned expectations for the structural
+  // fixture; no production Host helper is used. This proves the Host query
+  // contract only: Main flag forwarding and renderer consumption are not
+  // claimed here; Main coupling is frozen out of this run.
+  const factsDataDir = join(tempRoot, "childfacts-data");
+  mkdirSync(factsDataDir, { recursive: true });
+  const factsSeedHost = new Host(REAL_HOST, factsDataDir);
+  let factsEvidence = null;
+  try {
+    await factsSeedHost.start();
+    await factsSeedHost.call("workspace.set", { path: workspace });
+    const factsImport = await factsSeedHost.call(
+      "session.import",
+      { session: summary(FACTS_SESSION, "Child facts fixture", 0), messages: structuralFactsMessages() },
+      120_000,
+    );
+    assert.equal(factsImport.imported, true, "child-facts structural fixture imported");
+    for (const childCount of FACTS_SCALE_COUNTS) {
+      const scaleImport = await factsSeedHost.call(
+        "session.import",
+        { session: summary(scaleSessionId(childCount), `Child facts scale ${childCount}`, 0), messages: scaleFactsMessages(childCount) },
+        120_000,
+      );
+      assert.equal(scaleImport.imported, true, `child-facts scale-${childCount} fixture imported`);
+    }
+    const factsGet = async (params) =>
+      (await factsSeedHost.call("session.get", params, 120_000)).session;
+    const cursorOf = (sessionDetail) => ({
+      messageCount: sessionDetail.messageCount,
+      messageStart: sessionDetail.messageStart,
+      messageEnd: sessionDetail.messageEnd,
+      hasMoreBefore: sessionDetail.hasMoreBefore,
+      hasMoreAfter: sessionDetail.hasMoreAfter,
+    });
+    const unmarked = (sessionDetail) =>
+      sessionDetail.mainDisplayProjection === undefined &&
+      sessionDetail.messages.every(
+        (row) => row.childRunFacts === undefined && row.childPayloadSummary === undefined,
+      );
+    async function assertFactsIneffective(label, params) {
+      const opted = await factsGet({ ...params, projectChildFacts: true });
+      const plain = await factsGet(params);
+      assert(unmarked(opted), `${label}: opted-in read stays unmarked`);
+      assert.deepEqual(
+        opted.messages.map((row) => row.id),
+        plain.messages.map((row) => row.id),
+        `${label}: opted-in read returns the same rows`,
+      );
+      assert.deepEqual(cursorOf(opted), cursorOf(plain), `${label}: cursors unchanged`);
+      return opted;
+    }
+    // Structural session: full page vs oracle vs opted-in facts page.
+    const structuralParams = {
+      id: FACTS_SESSION,
+      messageLimit: 100,
+      contentLimit: 64 * 1024,
+      historyScope: { kind: "main" },
+    };
+    const structuralFull = await factsGet(structuralParams);
+    assert.equal(
+      structuralFull.messageCount,
+      FACTS_STRUCTURAL_EXPECTED.physicalRows,
+      "structural full page: messageCount is the physical original",
+    );
+    assert.equal(
+      structuralFull.messages.length,
+      FACTS_STRUCTURAL_EXPECTED.physicalRows,
+      "structural full page: every physical row present",
+    );
+    assert(unmarked(structuralFull), "structural full page: unmarked");
+    assert.deepEqual(
+      structuralFull.messages.map((row) => row.id),
+      structuralFactsMessages().map((row) => row.id),
+      "structural full page: rows in fixture order",
+    );
+    const oracle = expectedChildRunFacts(structuralFull.messages);
+    assert.deepEqual(
+      oracle.retainedIds,
+      FACTS_STRUCTURAL_EXPECTED.retainedIds,
+      "test oracle matches the hand-pinned retained set (nested/legacy/ambiguous/unsupported preserved)",
+    );
+    assert.deepEqual(
+      oracle.omittedIds,
+      FACTS_STRUCTURAL_EXPECTED.omittedIds,
+      "test oracle matches the hand-pinned omitted set",
+    );
+    const oracleFactsByTaskId = {};
+    for (const [taskId, callId] of Object.entries(oracle.taskCallById)) {
+      if (oracle.factsByCallId[callId]) oracleFactsByTaskId[taskId] = oracle.factsByCallId[callId];
+    }
+    assert.deepEqual(
+      oracleFactsByTaskId,
+      FACTS_STRUCTURAL_EXPECTED.factsByTaskId,
+      "test oracle matches the hand-pinned facts (firstAgentName/hasRunFacts/hasAnswer/latestUsage ledger)",
+    );
+    const structuralOpted = await factsGet({ ...structuralParams, projectChildFacts: true });
+    assert.equal(
+      structuralOpted.mainDisplayProjection,
+      "childRunFacts",
+      "opted-in bounded main read: applied projection is marked only here",
+    );
+    assert.deepEqual(
+      cursorOf(structuralOpted),
+      cursorOf(structuralFull),
+      "facts page keeps cursors and the physical messageCount",
+    );
+    assert.equal(
+      structuralOpted.messageCount,
+      FACTS_STRUCTURAL_EXPECTED.physicalRows,
+      "facts page: messageCount remains the physical original",
+    );
+    assert.deepEqual(
+      structuralOpted.messages.map((row) => row.id),
+      oracle.retainedIds,
+      "Host retained set equals the oracle retained set",
+    );
+    assert.equal(
+      structuralOpted.messages.some((row) => row.childPayloadSummary !== undefined),
+      false,
+      "facts projection never marks payload redaction",
+    );
+    const structuralById = new Map(structuralFull.messages.map((row) => [row.id, row]));
+    const factsSeenByTaskId = {};
+    for (const row of structuralOpted.messages) {
+      const expectedFacts = oracle.factsByCallId[oracle.taskCallById[row.id]];
+      if (expectedFacts) {
+        assert.deepEqual(row.childRunFacts, expectedFacts, `Host facts on ${row.id} equal the oracle`);
+        factsSeenByTaskId[row.id] = row.childRunFacts;
+        const { childRunFacts, ...taskRest } = row;
+        assert.deepEqual(
+          taskRest,
+          structuralById.get(row.id),
+          `retained Task ${row.id} is unchanged besides its facts`,
+        );
+      } else {
+        assert.equal(row.childRunFacts, undefined, `no facts ride on ${row.id}`);
+        assert.deepEqual(
+          row,
+          structuralById.get(row.id),
+          `retained row ${row.id} is identical to the full page`,
+        );
+      }
+    }
+    assert.deepEqual(
+      factsSeenByTaskId,
+      FACTS_STRUCTURAL_EXPECTED.factsByTaskId,
+      "Host facts equal the hand-pinned facts",
+    );
+    // Same session through the payload projection already asserted above:
+    // every row stays, no facts are attached.
+    const payloadOpted = await factsGet({ ...structuralParams, projectChildPayloads: true });
+    assert.equal(
+      payloadOpted.mainDisplayProjection,
+      undefined,
+      "payload projection carries no facts discriminant",
+    );
+    assert(
+      payloadOpted.messages.every((row) => row.childRunFacts === undefined),
+      "payload projection carries no facts on any row",
+    );
+    assert.deepEqual(
+      payloadOpted.messages.map((row) => row.id),
+      structuralFull.messages.map((row) => row.id),
+      "payload projection keeps every row of the same page",
+    );
+    assert.deepEqual(
+      cursorOf(payloadOpted),
+      cursorOf(structuralFull),
+      "payload projection keeps the same cursors",
+    );
+    const payloadProjectedRows = payloadOpted.messages.filter((row) => row.childPayloadSummary);
+    assert(payloadProjectedRows.length > 0, "payload projection marks span children on the same session");
+    for (const row of payloadProjectedRows) {
+      assert.equal(typeof row.childPayloadSummary.hasContent, "boolean", "payload marker hasContent is boolean");
+      assert.equal(typeof row.childPayloadSummary.hasThinking, "boolean", "payload marker hasThinking is boolean");
+    }
+    // The two projections are disjoint on this page: a row reduced by the
+    // payload projection is never a facts candidate in the oracle fold
+    // (the legacy handle-less chain is not payload-projected, so it may
+    // still be a facts candidate — that is the published split).
+    const payloadFactCandidates = new Set(
+      expectedChildRunFacts(payloadOpted.messages).omittedIds,
+    );
+    assert(
+      payloadProjectedRows.every((row) => !payloadFactCandidates.has(row.id)),
+      "oracle: payload-reduced rows are never facts candidates",
+    );
+    // Combined flags, exactly as the frozen renderer sends them on an
+    // eligible cold read (`session-slice.ts` spreads both
+    // `projectChildPayloads: true` and `projectChildFacts: true`; Main
+    // forwards both to the Host). The contract is facts-first/exclusive:
+    // when both flags are set the answer is the facts projection —
+    // marker `childRunFacts`, eligible rows omitted, no payload markers
+    // left behind — identical to the facts-alone read above. Running
+    // payload redaction first would mark the eligible children, the
+    // facts fold skips already-reduced rows, and the combined read would
+    // silently degrade to a payload page with no facts marker.
+    const combinedOpted = await factsGet({
+      ...structuralParams,
+      projectChildPayloads: true,
+      projectChildFacts: true,
+    });
+    assert.equal(
+      combinedOpted.mainDisplayProjection,
+      "childRunFacts",
+      "combined flags: facts projection is applied and marked",
+    );
+    assert.deepEqual(
+      combinedOpted.messages.map((row) => row.id),
+      oracle.retainedIds,
+      "combined flags: eligible rows omitted exactly as facts-alone",
+    );
+    assert.deepEqual(
+      combinedOpted.messages,
+      structuralOpted.messages,
+      "combined flags: identical page to the facts-alone read",
+    );
+    assert.equal(
+      combinedOpted.messages.some((row) => row.childPayloadSummary !== undefined),
+      false,
+      "combined flags: no payload-reduced rows survive in a facts page",
+    );
+    assert.deepEqual(
+      cursorOf(combinedOpted),
+      cursorOf(structuralFull),
+      "combined flags: cursors and physical messageCount preserved",
+    );
+    const combinedScale = await factsGet({
+      id: scaleSessionId(100),
+      messageLimit: 100,
+      contentLimit: 64 * 1024,
+      historyScope: { kind: "main" },
+      projectChildPayloads: true,
+      projectChildFacts: true,
+    });
+    assert.equal(
+      combinedScale.mainDisplayProjection,
+      "childRunFacts",
+      "combined flags on scale-100: facts projection applied (payload-first would starve the fold)",
+    );
+    assert.deepEqual(
+      combinedScale.messages.map((row) => row.id),
+      [scaleId(100, "root"), scaleId(100, "task"), scaleId(100, "tail")],
+      "combined flags on scale-100: no O(child) rows survive",
+    );
+    // The flag is applied only on the bounded latest main shape. Every
+    // other Host read shape stays unmarked with identical rows/cursors:
+    // unscoped full (edit/model/context reads), legacy physical, older
+    // main page, around/search, announcement order, unbounded main, and
+    // delegation-scoped reads.
+    const ineffectiveLabels = [];
+    const ineffective = async (label, params) => {
+      ineffectiveLabels.push(label);
+      return assertFactsIneffective(label, params);
+    };
+    await ineffective("unscoped full", { id: FACTS_SESSION });
+    await ineffective("legacy physical bounded", { id: FACTS_SESSION, messageLimit: 10 });
+    await ineffective("main older page", { ...structuralParams, messageBefore: 5 });
+    await ineffective("main around", {
+      id: FACTS_SESSION,
+      messageLimit: 10,
+      messageAround: "f-c-fill-250",
+      historyScope: { kind: "main" },
+    });
+    await ineffective("main announce order", { ...structuralParams, announceOrder: true });
+    await ineffective("main unbounded", { id: FACTS_SESSION, historyScope: { kind: "main" } });
+    const delegationPage = await ineffective("delegation scoped", {
+      id: FACTS_SESSION,
+      messageLimit: SUBAGENT_PAGE,
+      historyScope: { kind: "delegation", id: FACTS_DELEGATION_MAIN },
+    });
+    await ineffective("delegation older page", {
+      id: FACTS_SESSION,
+      messageLimit: SUBAGENT_PAGE,
+      messageBefore: delegationPage.messageStart,
+      historyScope: { kind: "delegation", id: FACTS_DELEGATION_MAIN },
+    });
+    for (const [label, flag] of [["false flag", false], ["string flag", "true"]]) {
+      const flaggedRead = await factsGet({ ...structuralParams, projectChildFacts: flag });
+      assert(unmarked(flaggedRead), `${label}: only literal true applies the projection`);
+      assert.deepEqual(
+        flaggedRead.messages.map((row) => row.id),
+        structuralFull.messages.map((row) => row.id),
+        `${label}: legacy rows returned`,
+      );
+    }
+    // Fork copies the transcript server-side: its answer and follow-up
+    // reads are full and unmarked, omitted child bodies included.
+    const forkResult = await factsSeedHost.call(
+      "session.fork",
+      { sessionId: FACTS_SESSION, title: "Child facts fork control" },
+      120_000,
+    );
+    const forkSession = forkResult.session;
+    assert(forkSession && forkSession.id !== FACTS_SESSION, "fork creates a new session");
+    assert.equal(forkSession.mainDisplayProjection, undefined, "fork answer is unmarked");
+    assert.equal(
+      forkSession.messages.length,
+      FACTS_STRUCTURAL_EXPECTED.physicalRows,
+      "fork copies the full physical transcript",
+    );
+    assert(
+      forkSession.messages.every((row) => row.childRunFacts === undefined),
+      "fork carries no facts markers",
+    );
+    const forkEvidence = assertForkCarriesSource({
+      sourceRows: structuralFull.messages,
+      forkRows: forkSession.messages,
+      sourceCompactions: structuralFull.compactions ?? [],
+      forkCompactions: forkSession.compactions ?? [],
+      sourceSessionId: FACTS_SESSION,
+      forkSessionId: forkSession.id,
+      tokenBody: `filler 250 ${FACTS_ROUNDTRIP_TOKEN} body`,
+    });
+    assert(unmarked(await factsGet({ id: forkSession.id })), "fork follow-up full read is unmarked");
+    // Writers reject facts-carrying rows (including a forged marker on an
+    // ordinary row) before anything is persisted.
+    async function assertWriterRejects(label, method, params) {
+      let rejected = null;
+      try {
+        await factsSeedHost.call(method, params, 120_000);
+      } catch (error) {
+        rejected = error;
+      }
+      assert(rejected, `${label}: writer rejects facts-carrying rows`);
+      assert.equal(
+        rejected.errorCode ?? rejected.rpc?.data?.errorCode,
+        "INVALID_PARAMS",
+        `${label}: rejection is INVALID_PARAMS`,
+      );
+    }
+    const factsTaskRow = structuralOpted.messages.find((row) => row.id === "f-task-main");
+    await assertWriterRejects("session.appendMessage", "session.appendMessage", {
+      sessionId: FACTS_SESSION,
+      message: factsTaskRow,
+    });
+    await assertWriterRejects("session.replaceMessages", "session.replaceMessages", {
+      sessionId: FACTS_SESSION,
+      messages: structuralOpted.messages,
+    });
+    const forgedRows = structuredClone(structuralOpted.messages);
+    delete forgedRows.find((row) => row.id === "f-task-main").childRunFacts;
+    forgedRows.find((row) => row.id === "f-root").childRunFacts = {
+      hasRunFacts: true,
+      hasAnswer: false,
+    };
+    await assertWriterRejects("session.replaceMessages forged", "session.replaceMessages", {
+      sessionId: FACTS_SESSION,
+      messages: forgedRows,
+    });
+    await assertWriterRejects("session.saveInflightMessage", "session.saveInflightMessage", {
+      sessionId: FACTS_SESSION,
+      message: factsTaskRow,
+    });
+    await assertWriterRejects("session.import forged", "session.import", {
+      session: summary("childfacts-forged-import", "Forged import", 0),
+      messages: [forgedRows.find((row) => row.id === "f-root")],
+    });
+    const afterWriters = await factsGet(structuralParams);
+    assert.deepEqual(
+      afterWriters.messages.map((row) => row.id),
+      structuralFull.messages.map((row) => row.id),
+      "rejected writes left the transcript untouched",
+    );
+    assert.equal(
+      afterWriters.messageCount,
+      FACTS_STRUCTURAL_EXPECTED.physicalRows,
+      "rejected writes left the physical count untouched",
+    );
+    // Scale: the projected page is only the counted top-level rows at
+    // every child count — no O(child) eligible rows survive.
+    const scaleEvidence = [];
+    for (const childCount of FACTS_SCALE_COUNTS) {
+      const params = {
+        id: scaleSessionId(childCount),
+        messageLimit: 100,
+        contentLimit: 64 * 1024,
+        historyScope: { kind: "main" },
+      };
+      const fullScale = await factsGet(params);
+      assert.equal(fullScale.messageCount, childCount + 3, `scale ${childCount}: physical count`);
+      assert.equal(fullScale.messages.length, childCount + 3, `scale ${childCount}: full page rows`);
+      assert(unmarked(fullScale), `scale ${childCount}: full page unmarked`);
+      const scaleOracle = expectedChildRunFacts(fullScale.messages);
+      assert.deepEqual(
+        scaleOracle.retainedIds,
+        [scaleId(childCount, "root"), scaleId(childCount, "task"), scaleId(childCount, "tail")],
+        `scale ${childCount}: oracle retained set is the counted rows`,
+      );
+      assert.equal(scaleOracle.omittedIds.length, childCount, `scale ${childCount}: oracle omits every child`);
+      const optedScale = await factsGet({ ...params, projectChildFacts: true });
+      assert.equal(
+        optedScale.mainDisplayProjection,
+        "childRunFacts",
+        `scale ${childCount}: applied projection marked`,
+      );
+      assert.deepEqual(
+        optedScale.messages.map((row) => row.id),
+        [scaleId(childCount, "root"), scaleId(childCount, "task"), scaleId(childCount, "tail")],
+        `scale ${childCount}: projected page has no O(child) eligible rows`,
+      );
+      assert.deepEqual(
+        cursorOf(optedScale),
+        cursorOf(fullScale),
+        `scale ${childCount}: cursors preserved`,
+      );
+      assert.equal(
+        optedScale.messageCount,
+        childCount + 3,
+        `scale ${childCount}: messageCount remains the physical original`,
+      );
+      const scaleTask = optedScale.messages.find((row) => row.id === scaleId(childCount, "task"));
+      assert.deepEqual(
+        scaleTask.childRunFacts,
+        scaleOracle.factsByCallId[`call-scale-${childCount}`],
+        `scale ${childCount}: Host facts equal the oracle`,
+      );
+      const { childRunFacts: scaleFacts, ...scaleTaskRest } = scaleTask;
+      assert.deepEqual(
+        scaleTaskRest,
+        fullScale.messages.find((row) => row.id === scaleId(childCount, "task")),
+        `scale ${childCount}: Task row unchanged besides facts`,
+      );
+      scaleEvidence.push({
+        childRows: childCount,
+        retainedRows: optedScale.messages.length,
+        messageCount: optedScale.messageCount,
+        firstAgentName: scaleTask.childRunFacts.firstAgentName ?? null,
+        hasRunFacts: scaleTask.childRunFacts.hasRunFacts,
+        hasAnswer: scaleTask.childRunFacts.hasAnswer,
+        latestUsageOperationId: scaleTask.childRunFacts.latestUsage?.operationId ?? null,
+      });
+    }
+    // Roundtrip: a chain-scoped read of the session whose children the
+    // facts page omitted still pages through the whole chain (>500 rows
+    // at the shipped subagent page size) and returns original bodies.
+    // Host-only proof of query access; no Main/renderer coupling claimed.
+    const roundtripIds = [];
+    let roundtripPages = 0;
+    let roundtripBefore;
+    let tokenBody = null;
+    for (;;) {
+      const pageParams = {
+        id: FACTS_SESSION,
+        messageLimit: SUBAGENT_PAGE,
+        historyScope: { kind: "delegation", id: FACTS_DELEGATION_MAIN },
+        ...(roundtripBefore === undefined ? {} : { messageBefore: roundtripBefore }),
+      };
+      const page = await factsGet(pageParams);
+      assert(unmarked(page), "delegation roundtrip page is unmarked");
+      assert.equal(typeof page.messageStart, "number", "delegation page carries its physical cursor");
+      roundtripPages += 1;
+      assert(roundtripPages <= 20, "delegation roundtrip terminates");
+      for (const row of page.messages) {
+        roundtripIds.push(row.id);
+        if (row.id === "f-c-fill-250") tokenBody = row.content;
+      }
+      if (!page.hasMoreBefore) break;
+      assert(page.messageStart > 0, "delegation cursor advances toward the head");
+      roundtripBefore = page.messageStart;
+    }
+    assert.equal(
+      new Set(roundtripIds).size,
+      roundtripIds.length,
+      "delegation roundtrip pages are disjoint",
+    );
+    assert.equal(
+      tokenBody,
+      `filler 250 ${FACTS_ROUNDTRIP_TOKEN} body`,
+      "scoped history of an omitted child returns its original body",
+    );
+    factsEvidence = {
+      structural: {
+        physicalRows: FACTS_STRUCTURAL_EXPECTED.physicalRows,
+        retainedRows: structuralOpted.messages.length,
+        omittedRows: FACTS_STRUCTURAL_EXPECTED.omittedIds.length,
+        factsByTaskId: factsSeenByTaskId,
+        payloadProjectedRows: payloadProjectedRows.length,
+        combinedFlagsMatchFactsAlone:
+          combinedOpted.mainDisplayProjection === "childRunFacts" &&
+          combinedOpted.messages.length === oracle.retainedIds.length,
+      },
+      scale: scaleEvidence,
+      ineffectiveShapes: ineffectiveLabels,
+      writerRejections: [
+        "session.appendMessage",
+        "session.replaceMessages",
+        "session.replaceMessages forged",
+        "session.saveInflightMessage",
+        "session.import forged",
+      ],
+      fork: forkEvidence,
+      delegationRoundtrip: {
+        pages: roundtripPages,
+        rowsCollected: roundtripIds.length,
+        tokenRowBodyMatches: tokenBody === `filler 250 ${FACTS_ROUNDTRIP_TOKEN} body`,
+      },
+      scopeNote:
+        "Host contract only: Main flag forwarding (session-ipc/session.getLatestMainSession) and renderer consumption are not exercised here; the facts page is obtained by direct Host RPC.",
+    };
+  } finally {
+    await factsSeedHost.stop().catch(() => undefined);
+  }
 
   result.phases.largePayload = {
     read: compactEvent(firstRead),
@@ -1886,6 +2498,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     delegationControlRead: compactEvent(delegationControl.event),
     delegationFullControlRead: compactEvent(delegationFullControl.event),
     bulkComparison,
+    childFactsContract: factsEvidence,
   };
   result.evidence.largePayload = {
     projected: LARGE_PROJECTED_EXPECTED,
@@ -1893,9 +2506,14 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
     mainPageSize: MAIN_PAGE_SIZE,
     subagentPageSize: SUBAGENT_PAGE,
     observed: {
+      mode: "facts-candidate (both flags, facts exclusive)",
+      mainDisplayProjection: firstRead.summary.mainDisplayProjection,
       returnedRows: firstRead.summary.returnedRows,
       childRows: firstRead.summary.childRows,
       topLevelRows: firstRead.summary.returnedRows - firstRead.summary.childRows,
+      physicalRows: LARGE_PHYSICAL_ROWS,
+      omittedChildRows: LARGE_CHILD_ROWS - firstRead.summary.childRows,
+      factsRows: firstRead.summary.factsRows,
     },
     transcriptBytes: result.evidence.transcriptBefore.bytes,
     seedFullReadSkipped: true,
@@ -1909,6 +2527,7 @@ async function runLargePayloadOpen({ mainFrom, clickedAtMs }) {
       note: "panel bytes/RTT are intentionally not recorded; main-page bytes/RTT only",
     },
     bulkComparison,
+    childFactsContract: factsEvidence,
   };
 }
 try {

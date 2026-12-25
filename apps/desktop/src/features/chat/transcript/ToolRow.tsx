@@ -15,6 +15,10 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { UiMessage } from "@pi-desktop/shared";
+import { isChildRunFactsMessage } from "@pi-desktop/shared";
+import { useSubagentHistory } from "../../../hooks/use-subagent-history";
+import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
+import { buildSubagentTranscript } from "../../../lib/subagent-transcript";
 import { useOpenPreviewTarget } from "../../../hooks/use-preview-target";
 import { useChatFileMenu } from "../../../hooks/use-chat-file-menu";
 import { ContextMenu } from "../../../components/ContextMenu";
@@ -358,6 +362,7 @@ function HostToolRow({
     !preparing &&
     (hasToolDetails(message) ||
       Boolean(delegate) ||
+      isChildRunFactsMessage(message) ||
       Boolean(review) ||
       Boolean(editPreview));
   // The head states counts, never the directory: `headerToolChips` drops the
@@ -444,7 +449,19 @@ function HostToolRow({
       : "";
   // The delegate's last answer row is its report, so the body must not print
   // the same text a second time.
-  const nestedReport = delegate?.items.some((item) => item.kind === "answer");
+  // A facts-projected `Task` row carries facts exactly when cold child rows
+  // were omitted for THIS call. Any such facts make the inline body hydrate
+  // the delegate's own scoped history on expand — including a mixed run that
+  // kept structural rows inline, whose omitted steps are otherwise
+  // unreachable — and its credited answer hides the duplicated report text.
+  // The answer read is the canonical run property (folded across the whole
+  // resume chain by the collector); this row's own facts are only the
+  // run-less fallback.
+  const factsRun = isChildRunFactsMessage(message);
+  const nestedReport =
+    delegate?.items.some((item) => item.kind === "answer") ||
+    delegate?.hasAnswer === true ||
+    (factsRun && message.childRunFacts!.hasAnswer);
   // Keep mounted output and its reading position while an ancestor is folded,
   // but defer formatting hidden streaming updates until it becomes visible.
   const presentation = useRef<{
@@ -722,12 +739,21 @@ function HostToolRow({
         </div>
       ) : null}
       {!imagesInTurn && <GeneratedImages message={message} />}
-      {open && delegate ? (
-        <SubagentRunRows
-          run={delegate}
-          agentName={agentName}
-          onCollapse={collapseRow}
-        />
+      {open && (delegate || factsRun) ? (
+        factsRun ? (
+          <SubagentFactsRunRows
+            message={message}
+            agentName={agentName}
+            retainedRun={delegate}
+            onCollapse={collapseRow}
+          />
+        ) : delegate ? (
+          <SubagentRunRows
+            run={delegate}
+            agentName={agentName}
+            onCollapse={collapseRow}
+          />
+        ) : null
       ) : null}
       <ContextMenu state={fileMenu} onClose={closeFileMenu} />
     </div>
@@ -861,6 +887,97 @@ export const SubagentRunRows = memo(function SubagentRunRows({
         items={run.items}
         scrollable={scrollable}
       />
+    </div>
+  );
+});
+
+/**
+ * Inline expansion for a facts-projected `Task` row: the cold child rows were
+ * omitted from the main read, so expanding hydrates the delegate's own scoped
+ * history (the same entry the subagent tab reads) and draws its real run
+ * items. Mounted only while expanded, so a collapsed card never fetches; the
+ * hydrated rows stay in the subagent-history entry and never merge back into
+ * the main transcript. Paging is explicit: the loaded window is never
+ * presented as the whole run while older/newer pages remain.
+ */
+export const SubagentFactsRunRows = memo(function SubagentFactsRunRows({
+  message,
+  agentName,
+  retainedRun,
+  onCollapse,
+}: {
+  message: UiMessage;
+  agentName: string;
+  /**
+   * The inline rows the main read kept for this call (a mixed run's
+   * structural rows). They stay on screen while the scoped history loads;
+   * once hydrated pages exist they replace — never concat with — the
+   * retained rows, so no step renders twice.
+   */
+  retainedRun?: SubagentRun;
+  onCollapse?: () => void;
+}) {
+  const { t } = useTranslation();
+  // The pane that owns this row, not whichever session is active: retained
+  // panes stay mounted (inert) across a switch, so keying on global active
+  // would query this call's chain under the newly active session. Outside
+  // a pane (the subagent panel folds its rows under the active session)
+  // the active session is the owner, as in useMessageImageViewer.
+  const paneSessionId = useSlotSessionId();
+  const sessionId = useAppStore((s) => paneSessionId || s.activeSessionId) ?? "";
+  const tabKey = toolRowDelegationId(message) || message.toolCallId || message.id;
+  const history = useSubagentHistory(sessionId, tabKey);
+  const run = useMemo<SubagentRun | undefined>(() => {
+    const transcript = buildSubagentTranscript(history.transcriptMessages, tabKey);
+    if (!transcript) return undefined;
+    const items = transcript.turns.flatMap((turn) => turn.rows);
+    return items.length > 0 ? { items, agentName: transcript.agentName } : undefined;
+  }, [history.transcriptMessages, tabKey]);
+  const headingId = useId();
+  const visibleRun = run ?? ((retainedRun?.items.length ?? 0) > 0 ? retainedRun : undefined);
+  return (
+    <div className="subagent-run">
+      {onCollapse ? (
+        <DisclosureCollapseRail label={t("chat.collapseDetails")} onCollapse={onCollapse} />
+      ) : null}
+      <div className="subagent-run-heading" id={headingId}>
+        <IconBot size={13} aria-hidden />
+        <span>
+          {agentName
+            ? t("chat.subagentWork", { agent: agentName })
+            : t("chat.subagentWorkUnnamed")}
+        </span>
+        {visibleRun ? (
+          <span className="subagent-run-count">
+            {t("chat.processingSteps", { count: visibleRun.items.length })}
+          </span>
+        ) : null}
+      </div>
+      <div className="subagent-run-facts-actions">
+        {history.hasMoreBefore ? (
+          <button type="button" className="subagent-run-page" onClick={history.loadOlder}>
+            {history.refreshing ? t("chat.loadingEarlierMessages") : t("chat.showEarlierMessages")}
+          </button>
+        ) : null}
+        {history.hasMoreAfter ? (
+          <button type="button" className="subagent-run-page" onClick={history.loadNewer}>
+            {history.refreshing ? t("chat.loadingLaterMessages") : t("chat.showLaterMessages")}
+          </button>
+        ) : null}
+      </div>
+      {visibleRun ? (
+        <SubagentRunFollow headingId={headingId} items={visibleRun.items} />
+      ) : null}
+      {history.status === "error" ? (
+        <div className="subagent-run-facts-status" role="alert">
+          <span>{t("chat.subagentHistoryFailed")}</span>
+          <button type="button" className="subagent-run-page" onClick={history.retry}>
+            {t("chat.subagentHistoryRetry")}
+          </button>
+        </div>
+      ) : !visibleRun && history.status === "loading" ? (
+        <div className="subagent-run-facts-status">{t("chat.loadingSession")}</div>
+      ) : null}
     </div>
   );
 });

@@ -391,11 +391,24 @@ export async function turnProcessProbe() {
         process()?.querySelectorAll(".tool-row").length === 2,
       "compact keeps tools and progress accessible",
     );
-    flushSync(() =>
-      useAppStore.setState({
-        settings: { ...settings, thinkingDisplayMode: "detailed" },
-      }),
-    );
+    useAppStore.setState({
+      settings: { ...settings, thinkingDisplayMode: "detailed" },
+    });
+    // The bound store's raw state is already detailed, but its React
+    // notification is coalesced to the next publish frame, and flushSync
+    // flushes React work rather than that boundary. Wait until the mounted
+    // history actually renders detailed mode instead of treating the raw
+    // set above as a committed UI.
+    const detailedDeadline = performance.now() + 5_000;
+    while (!container.querySelector(".thinking")) {
+      assert(
+        performance.now() <= detailedDeadline,
+        "mode changes update mounted history: timed out waiting for the published detailed thinking",
+      );
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+    }
     check(
       Boolean(container.querySelector(".thinking")),
       "mode changes update mounted history",

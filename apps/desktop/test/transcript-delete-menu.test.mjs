@@ -899,10 +899,11 @@ test("a completed assistant turn never carries a delete action (history or tail,
     "/src/features/chat/transcript/AssistantTurn.tsx",
   );
   const { buildTranscriptEntries } = await ssr.load("/src/lib/assistant-turns.ts");
+  const { snapshotSequenceOf } = await ssr.load("/src/lib/snapshot-collections.ts");
 
   const renderHistory = (messages) => {
     const { entries } = buildTranscriptEntries(messages);
-    return { html: ssr.render(React.createElement(TranscriptHistory, { entries, isRunning: false })), entries };
+    return { html: ssr.render(React.createElement(TranscriptHistory, { entries: snapshotSequenceOf(entries), isRunning: false })), entries };
   };
   const assertNoAssistantDelete = (html, label) => {
     assert.doesNotMatch(html, /Delete everything after this turn/, `${label}: no assistant delete-after action`);

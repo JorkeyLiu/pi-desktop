@@ -5,7 +5,7 @@ import type {
   SessionSummary,
   UiMessage,
 } from "@pi-desktop/shared";
-import { BUILTIN_DEFAULT_AGENT_ID, isProjectedChildMessage, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
+import { BUILTIN_DEFAULT_AGENT_ID, isChildRunFactsMessage, isProjectedChildMessage, MAIN_HISTORY_SCOPE } from "@pi-desktop/shared";
 import {
   EMPTY_SESSION_WINDOW,
   sessionIsReusableEmpty,
@@ -154,6 +154,19 @@ function coldReadProjectChildPayloads(
   const summary = state.sessions.find((session) => session.id === id);
   if (summary && (isRemoteSession(summary) || summary.source === "pi-native")) return undefined;
   return true;
+}
+
+/**
+ * The `projectChildFacts` twin of `coldReadProjectChildPayloads`: the same
+ * bounded latest idle local main eligibility. Both opt-ins ride the same
+ * cold reads; the host honours facts when it supports them and answers the
+ * legacy span otherwise, so old hosts keep the reduced-payload behaviour.
+ */
+function coldReadProjectChildFacts(
+  state: Pick<AppState, "sessions" | "runningSessions">,
+  id: string,
+): true | undefined {
+  return coldReadProjectChildPayloads(state, id);
 }
 
 export function createSessionSlice({
@@ -553,6 +566,7 @@ export function createSessionSlice({
         // the field and answers the legacy transcript unchanged.
         historyScope: MAIN_HISTORY_SCOPE,
         ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
+        ...(coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
       });
     },
 
@@ -704,7 +718,7 @@ export function createSessionSlice({
         // committed under a session running at commit time.
         const projectedPreviewBlocked = (messages: UiMessage[]): boolean =>
           (runningAtSelection || get().runningSessions[id] === true) &&
-          messages.some(isProjectedChildMessage);
+          messages.some(isProjectedChildMessage) || messages.some(isChildRunFactsMessage);
         // Opening a conversation reads its own main scope: the session's
         // top-level records only, so a long delegation chain cannot consume
         // the page budget the reader is browsing. The reduced-child opt-in
@@ -719,6 +733,7 @@ export function createSessionSlice({
           contentLimit: 64 * 1024,
           historyScope: MAIN_HISTORY_SCOPE,
           ...(knownIdleForColdRead && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
+          ...(knownIdleForColdRead && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
         });
         let detail: Awaited<typeof detailPromise> | undefined;
         const retainedMessages =
@@ -833,6 +848,7 @@ export function createSessionSlice({
             contentLimit: 64 * 1024,
             historyScope: MAIN_HISTORY_SCOPE,
             ...(knownIdleForReread && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
+            ...(knownIdleForReread && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
           });
           if (!runtime.navigationIntentIsCurrent(intent)) return;
           if (reread.session && sessionReadLooksEmpty(reread.session)) {
@@ -865,6 +881,9 @@ export function createSessionSlice({
               contentLimited: true,
               ...((detail.session.messages ?? []).some(isProjectedChildMessage)
                 ? { childPayloadProjected: true }
+                : {}),
+              ...(detail.session.mainDisplayProjection === "childRunFacts"
+                ? { childRunFactsProjected: true }
                 : {}),
               ...(detail.session.historyScope
                 ? { scope: detail.session.historyScope }

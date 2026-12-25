@@ -55,6 +55,8 @@ test.after(async () => {
 const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
 const { useAppStore } = await vite.ssrLoadModule("/src/stores/app-store.ts");
 const { getTranscriptProjection } = await vite.ssrLoadModule("/src/lib/transcript-projection.ts");
+const { snapshotSequenceOf } = await vite.ssrLoadModule("/src/lib/snapshot-collections.ts");
+const seqArray = (sequence) => (Array.isArray(sequence) ? sequence : sequence.toArray());
 const { buildTranscriptEntries } = await vite.ssrLoadModule("/src/lib/assistant-turns.ts");
 const { TranscriptHistory } = await vite.ssrLoadModule(
   "/src/features/chat/transcript/AssistantTurn.tsx",
@@ -116,7 +118,7 @@ function renderHtml(messages) {
       createElement(
         SlotSessionProvider,
         { sessionId: "s1" },
-        createElement(TranscriptHistory, { entries, isRunning: true }),
+        createElement(TranscriptHistory, { entries: snapshotSequenceOf(entries), isRunning: true }),
       ),
     ),
   );
@@ -228,7 +230,7 @@ test("the live round keeps announcement order at every stage, A running while B 
   const messages = useAppStore.getState().messages;
   assert.deepEqual(paintedOrder(messages), expected, "painted entry order");
   assert.deepEqual(
-    getTranscriptProjection(messages).visible.map((row) => row.id),
+    seqArray(getTranscriptProjection(messages).visible).map((row) => row.id),
     expected,
     "visible row order",
   );

@@ -8,7 +8,7 @@ function hostFor(sessions, selected = "/local/app", groups = [{ primaryPath: "re
   const calls = [];
   return { calls, async call(method, params) {
     calls.push({ method, params });
-    if (method === "session.get") return { session: sessions[params.id] };
+    if (method === "session.getSummary") return { session: sessions[params.id] };
     if (method === "workspace.get") return { workspace: { path: selected } };
     if (method === "project.groups.list") return { groups };
     assert.fail("Unexpected persistence request: " + method);

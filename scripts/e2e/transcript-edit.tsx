@@ -19,6 +19,22 @@ function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
 }
 const painted = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+/**
+ * Wait until the mounted UI actually publishes `ready`, polling once per
+ * painted frame against one finite deadline. A raw store set or a fixed
+ * number of frames is not a committed UI: the React notification and the
+ * editor's own async staging settle on the publish clock, so every wait
+ * here observes the target DOM/state itself and still hard-fails at the
+ * deadline.
+ */
+async function untilPublished(ready: () => boolean, label: string, timeoutMs = 5_000) {
+  const deadline = performance.now() + timeoutMs;
+  while (!ready()) {
+    assert(performance.now() <= deadline, label);
+    await painted();
+  }
+}
 const PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9z8AAAAASUVORK5CYII=";
 
 /** The chip editor of an open message edit; null while hydration is pending. */
@@ -76,19 +92,45 @@ export async function transcriptEditProbe() {
   }
   const sent: Parameters<typeof api.prompt>[0][] = [];
   const toasts: string[] = [];
+  const readCalls: { scenario: string; id: string; options?: { messageAround?: string; messageLimit?: number; contentLimit?: number } }[] = [];
   api.prompt = async (input) => { sent.push(input); return { accepted: true }; };
   try {
     for (const scenario of ["long", "slash", "read-failure", "switch", "round-trip"] as const) {
       const canonical = scenario === "slash" ? slash : full;
       let finish!: () => void;
       const readGate = new Promise<void>((resolve) => { finish = resolve; });
-      api.getSession = async () => {
+      // Honor the bounded-read contract like the host: a messageAround read
+      // centered on a missing id answers no rows, a matched one answers only
+      // the messageLimit window around it, and a bare read is the full
+      // (optionally content-limited) subject. No options at all is the
+      // submit-time full hydration, and must stay distinguishable.
+      api.getSession = async (id, options) => {
+        readCalls.push({ scenario, id, options });
         await readGate;
         if (scenario === "read-failure") throw new Error("fixture read failed");
-        return { session: { ...session, messages: [canonical] } };
+        const all = [canonical];
+        let window: UiMessage[];
+        if (options?.messageAround) {
+          const index = all.findIndex((message) => message.id === options.messageAround);
+          if (index < 0) return { session: { ...session, messages: [] } };
+          const limit = options.messageLimit ?? 1;
+          window = all.slice(index, index + limit);
+        } else if (options?.messageLimit) {
+          window = all.slice(-options.messageLimit);
+        } else {
+          window = all;
+        }
+        if (options?.contentLimit) {
+          const limit = options.contentLimit;
+          window = window.map((message) => ({ ...message, content: message.content.slice(0, limit) }));
+        }
+        return { session: { ...session, messages: window } };
       };
       flushSync(() => useAppStore.setState({
         activeSessionId: sessionId, selectingSessionId: null, isRunning: false,
+        // The stubbed prompt never finishes a turn, so each scenario starts
+        // from the idle session it claims to be showing.
+        runningSessions: {},
         messages: [{
           ...canonical,
           // The long log is display-limited; the short slash turn shows whole.
@@ -117,22 +159,46 @@ export async function transcriptEditProbe() {
         assert(!editInput(host), "A→B→A must invalidate the pending edit even when the message array is unchanged");
         assert(useAppStore.getState().messages === originalMessages, "cancelled edit must not publish stale history");
         host.querySelector<HTMLButtonElement>('[aria-label="Edit and resend"]')!.click();
-        await painted();
-        await painted();
+        await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
       }
       if (scenario === "read-failure" || scenario === "switch") {
         assert(!editInput(host), `${scenario}: stale or failed read must not open an editor`);
         continue;
       }
+      await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
+      // Opening reads exactly the target row, uncapped — never the full
+      // session — for every scenario that reaches an editor.
+      const openRead = readCalls.at(-1);
+      assert(
+        openRead?.id === sessionId &&
+          openRead.options?.messageAround === canonical.id &&
+          openRead.options.messageLimit === 1 &&
+          openRead.options.contentLimit === undefined,
+        `${scenario}: opening the editor must make one bounded uncapped target read, got ${JSON.stringify(openRead)}`,
+      );
       const draft = readEditorValue(editInput(host)!);
       if (scenario === "slash") {
         // Baseline slash contract: the draft seeds the original typed
         // invocation alone, so an unchanged retry re-expands the template.
         assert(draft === "/review logs",
           "slash: editor must seed the typed invocation, not the stored expansion");
+        // `sent` is shared across scenarios: wait for THIS submit's prompt,
+        // not for any prompt ever recorded (the long scenario's is already
+        // there and would satisfy a bare `> 0` before this submit lands).
+        const sentBeforeSubmit = sent.length;
+        const readsBeforeSubmit = readCalls.length;
         host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-        await painted();
-        await painted();
+        await untilPublished(
+          () => sent.length > sentBeforeSubmit,
+          "slash: unchanged retry must resend the invocation for re-expansion",
+        );
+        // Submitting full-hydrates exactly once with a bare read; the
+        // bounded target read stays an open-only cost.
+        const submitReads = readCalls.slice(readsBeforeSubmit);
+        assert(
+          submitReads.length === 1 && submitReads[0].options === undefined,
+          `slash: submit must make exactly one full read, got ${JSON.stringify(submitReads)}`,
+        );
         const request = sent.at(-1);
         assert(request?.content === "/review logs" &&
           request.truncateFromMessageId === slash.id,
@@ -149,9 +215,12 @@ export async function transcriptEditProbe() {
       assert(chips.length === 1 && chips[0].textContent === "@screenshot.png",
         `${scenario}: the existing attachment must render as one inline chip`);
       typeAtEditEnd(host, "\nPlease focus on payment failures.");
+      const sentBeforeSubmit = sent.length;
       host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-      await painted();
-      await painted();
+      await untilPublished(
+        () => sent.length > sentBeforeSubmit,
+        `${scenario}: resend must preserve the complete edited content`,
+      );
       const request = sent.at(-1);
       assert(request?.content.startsWith(expected) &&
         request.content.includes("Please focus on payment failures.") &&
@@ -246,7 +315,7 @@ export async function inlineAttachmentResendProbe() {
    */
   const editAndResend = async (before: string, after: string) => {
     host.querySelector<HTMLButtonElement>('[aria-label="Edit and resend"]')!.click();
-    await painted();
+    await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
     const editor = editInput(host);
     assert(editor, "message edit did not open");
     const chip = editor.querySelector(".composer-reference");
@@ -261,9 +330,9 @@ export async function inlineAttachmentResendProbe() {
     const value = readEditorValue(editor);
     setEditorSelection(editor, placed + 2, value.length);
     assert(document.execCommand("insertText", false, after.trimStart()), "trailing edit failed");
+    const sentBeforeResend = sent.length;
     host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => sent.length > sentBeforeResend, "resend did not send a prompt");
     return sent.at(-1)!;
   };
   /** Delete one chip the way Backspace does: the reference leaves with it. */
@@ -298,6 +367,10 @@ export async function inlineAttachmentResendProbe() {
       `the stored blob keeps identifying the image: ${request.attachments?.[0]?.path}`);
     assert(request.attachments?.[0]?.inlinePath === INLINE_MARKER,
       `the recorded placement travels with the resend: ${request.attachments?.[0]?.inlinePath}`);
+    await untilPublished(
+      () => prose() === "Actually inline-a.png matters more than the log." && inlineChips().length === 1 && !trailingList(),
+      "edit-resend kept one image at its new position",
+    );
     assert(inlineChips().length === 1 && !trailingList(),
       `edit-resend: ${inlineChips().length} inline / ${trailingChips().length} trailing`);
     assert(prose() === "Actually inline-a.png matters more than the log.",
@@ -306,12 +379,13 @@ export async function inlineAttachmentResendProbe() {
     // Deleting the chip removes the attachment on resend; nothing trails behind.
     paintRow([inlineDurableRow()]);
     host.querySelector<HTMLButtonElement>('[aria-label="Edit and resend"]')!.click();
-    await painted();
+    await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
     removeChip("@inline-a.png");
+    await untilPublished(() => editChips(host).length === 0, "the deleted chip leaves the editor");
     assert(editChips(host).length === 0, "the deleted chip leaves the editor");
+    const sentBeforeRemoveResend = sent.length;
     host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => sent.length > sentBeforeRemoveResend, "resend after deleting the chip did not send a prompt");
     const removed = sent.at(-1)!;
     assert(removed.attachments?.length === 0, "a deleted chip removes its attachment");
     assert(!removed.content.includes(INLINE_PATH), `the removed marker leaves no path text: ${removed.content}`);
@@ -333,13 +407,17 @@ export async function inlineAttachmentResendProbe() {
         createdAt: "2026-09-23T00:00:01Z", content: "A log line",
       },
     ]);
+    const sentBeforeRetry = sent.length;
     await useAppStore.getState().retryAssistantMessage("inline-answer");
-    await painted();
-    await painted();
+    await untilPublished(() => sent.length > sentBeforeRetry, "assistant retry did not resend the user prompt");
     const retried = sent.at(-1)!;
     assert(retried.content === inlineDurableRow().content, "the retry replays the user prompt");
     assert(retried.attachments?.[0]?.inlinePath === INLINE_MARKER,
       `the retry carries the recorded placement: ${retried.attachments?.[0]?.inlinePath}`);
+    await untilPublished(
+      () => inlineChips().length === 1 && !trailingList(),
+      "assistant retry: 1 inline / 0 trailing",
+    );
     assert(inlineChips().length === 1 && !trailingList(),
       `assistant retry: ${inlineChips().length} inline / ${trailingChips().length} trailing`);
     return { durablePlacement: true, editResend: true, chipRemoved: true, unplacedTrailing: true, assistantRetry: true };
@@ -399,14 +477,12 @@ export async function userMessageEditAttachmentsProbe() {
   api.fsReadImageDataUrl = async () => ({ kind: "image", dataUrl: PNG_DATA_URL });
   const openEdit = async () => {
     host.querySelector<HTMLButtonElement>('[aria-label="Edit and resend"]')!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
     assert(editInput(host), "message edit did not open");
   };
   const submitEdit = async () => {
     host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => !editInput(host), "resend did not close the editor");
   };
   try {
     flushSync(() => useAppStore.setState({
@@ -433,14 +509,19 @@ export async function userMessageEditAttachmentsProbe() {
     imageChip.focus();
     assert(document.activeElement === imageChip, "image chip did not take keyboard focus");
     imageChip.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    await painted();
-    await painted();
+    await untilPublished(
+      () => Boolean(document.body.querySelector(".composer-image-preview")),
+      "activating an image chip did not open the preview",
+    );
     assert(
       document.body.querySelector(".composer-image-preview"),
       "activating an image chip did not open the preview",
     );
     document.body.querySelector<HTMLButtonElement>(".composer-image-preview [aria-label=\"Close\"]")!.click();
-    await painted();
+    await untilPublished(
+      () => !document.body.querySelector(".composer-image-preview"),
+      "activating an image chip did not close the preview",
+    );
 
     // Picking a file stages it through the shared intake as a new chip.
     api.pickFiles = async () => ({ token: "probe-token" });
@@ -448,8 +529,10 @@ export async function userMessageEditAttachmentsProbe() {
       files: [{ path: "/scratch/probe-new.png", name: "probe-new.png", kind: "image", mimeType: "image/png", size: 8 }],
     });
     host.querySelector<HTMLButtonElement>(`[aria-label="${en.chat.addFiles}"]`)!.click();
-    await painted();
-    await painted();
+    await untilPublished(
+      () => editChips(host).some((chip) => chip.textContent === "@probe-new.png"),
+      "a picked file did not stage into the editor",
+    );
     assert(
       editChips(host).some((chip) => chip.textContent === "@probe-new.png"),
       "a picked file did not stage into the editor",
@@ -501,7 +584,7 @@ export async function userMessageEditAttachmentsProbe() {
     await openEdit();
     typeAtEditEnd(host, " (do not send)");
     host.querySelector<HTMLButtonElement>(".message-edit-cancel")!.click();
-    await painted();
+    await untilPublished(() => !editInput(host), "cancel did not close the editor");
     assert(!editInput(host), "cancel did not close the editor");
     assert(sent.length === 1, "cancel sent a prompt it must not send");
     const mainDraft = readComposerDraft(sessionId);
@@ -522,8 +605,7 @@ export async function userMessageEditAttachmentsProbe() {
     await painted();
     flushSync(() => useAppStore.setState({ activeSessionId: "other-chat" }));
     releasePick({ token: "late-token" });
-    await painted();
-    await painted();
+    await untilPublished(() => !editInput(host), "a session switch during staging left the editor open");
     assert(!editInput(host), "a session switch during staging left the editor open");
     return { chipsHydrated: true, previewOpened: true, picked: true, chipRemoved: true, cancelled: true, switchIsolated: true };
   } finally {
@@ -572,13 +654,7 @@ export async function userMessageEditPasteProbe() {
       { path: "/scratch/memo.txt", name: "memo.txt", kind: "file", mimeType: "text/plain", size: 4 },
     ],
   });
-  const waitFor = async (ready: () => boolean, label: string) => {
-    for (let frame = 0; frame < 120; frame++) {
-      if (ready()) return;
-      await painted();
-    }
-    throw new Error(label);
-  };
+  const waitFor = (ready: () => boolean, label: string) => untilPublished(ready, label);
   const countOccurrences = (haystack: string, needle: string) =>
     haystack.split(needle).length - 1;
   try {
@@ -596,8 +672,7 @@ export async function userMessageEditPasteProbe() {
       ],
     });
     host.querySelector<HTMLButtonElement>('[aria-label="Edit and resend"]')!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => Boolean(editInput(host)), "message edit did not open");
     assert(editInput(host), "message edit did not open");
     assert(
       editChips(host).map((chip) => chip.textContent).join(" ") === "@inline-a.png",
@@ -637,14 +712,16 @@ export async function userMessageEditPasteProbe() {
     assert(memoIndex >= 0, "ordinary file chip has no token in the edit value");
     setEditorSelection(editInput(host)!, memoIndex, memoIndex + 1);
     assert(document.execCommand("delete"), "deleting the ordinary file chip failed");
-    await painted();
+    await untilPublished(
+      () => editChips(host).map((chip) => chip.textContent).join(" ") === "@inline-a.png @pasted-photo.png",
+      "removal did not narrow the chip set",
+    );
     assert(
       editChips(host).map((chip) => chip.textContent).join(" ") === "@inline-a.png @pasted-photo.png",
       "removal did not narrow the chip set",
     );
     host.querySelector<HTMLButtonElement>(".message-edit-submit")!.click();
-    await painted();
-    await painted();
+    await untilPublished(() => sent.length === 1, "the paste retry sent no prompt");
     assert(sent.length === 1, "the paste retry sent no prompt");
     const request = sent.at(-1)!;
     assert(

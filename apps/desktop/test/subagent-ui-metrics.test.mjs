@@ -31,6 +31,8 @@ const {
   joinSubagentInfo,
   subagentMetricsLine,
   subagentMetricsParts,
+  formatCount,
+  formatCompactTokens,
   subagentStateParts,
 } = await import("../src/lib/subagent-ui-metrics.ts");
 
@@ -748,5 +750,54 @@ test("one fold serves every card of a chain, and a resumed run updates all of th
     assert.equal(silent.get("call-9"), undefined);
   } finally {
     await vite.close();
+  }
+});
+
+/**
+ * The reused formatters must state exactly what a freshly constructed
+ * formatter with the same locale and options states — construction is an
+ * implementation cost, never an output. Checked differentially against
+ * independent fresh instances across abbreviation thresholds, rounding
+ * boundaries, zero, and non-finite values, in more than one locale, with
+ * languages interleaved so a locale-blind cache cannot pass.
+ */
+test("the reused formatters match fresh Intl formatters word for word", () => {
+  const values = [
+    0, 1, 12, 999, 1_000, 1_049, 1_050, 10_500, 999_949, 999_950,
+    1_000_000, 1_234_567, 12_345_678, Number.NaN, Number.POSITIVE_INFINITY,
+  ];
+  const languages = ["en", "zh-CN", "de-DE", ""];
+  for (const language of languages) {
+    const freshCount = new Intl.NumberFormat(language || undefined);
+    const freshCompact = new Intl.NumberFormat(language || undefined, {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    });
+    for (const value of values) {
+      // Two rounds: the second call is the cache-hit path.
+      for (let round = 0; round < 2; round += 1) {
+        assert.equal(formatCount(value, language), freshCount.format(value), `${language} count ${value}`);
+        assert.equal(
+          formatCompactTokens(value, language),
+          freshCompact.format(value),
+          `${language} compact ${value}`,
+        );
+      }
+    }
+  }
+  // Interleaved languages keep their own formatting.
+  assert.equal(formatCount(1_234, "en"), "1,234");
+  assert.equal(formatCount(1_234, "de-DE"), "1.234");
+  assert.equal(formatCount(1_234, "en"), "1,234");
+  assert.equal(formatCompactTokens(12_000, "en"), "12K");
+  assert.equal(formatCompactTokens(12_000, "zh-CN"), "1.2万");
+  assert.equal(formatCompactTokens(12_000, "en"), "12K");
+  // An invalid language is never cached as a formatter: the manual
+  // fallbacks state the plain figure, on every call.
+  for (let round = 0; round < 2; round += 1) {
+    assert.equal(formatCount(1_234, "not a locale"), "1234");
+    assert.equal(formatCompactTokens(999, "not a locale"), "999");
+    assert.equal(formatCompactTokens(1_500, "not a locale"), "1.5k");
+    assert.equal(formatCompactTokens(1_500_000, "not a locale"), "1.5M");
   }
 });

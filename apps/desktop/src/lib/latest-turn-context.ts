@@ -134,8 +134,8 @@ export function latestTurnContextInspector(
   const { entries } = getTranscriptProjection(messages, compactions);
   let latestTurn: ReturnType<typeof getAssistantTurnSummary> | undefined;
   for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index];
-    if (entry.kind !== "assistant-turn") continue;
+    const entry = entries.at(index);
+    if (!entry || entry.kind !== "assistant-turn") continue;
     const summary = getAssistantTurnSummary(entry);
     latestTurn ??= summary;
     if (summary.usage) {

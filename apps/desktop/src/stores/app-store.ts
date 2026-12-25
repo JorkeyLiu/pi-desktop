@@ -75,6 +75,7 @@ import {
 import { createInteractivePromptNotifier } from "./runtime/notification-runtime";
 import { createTranscriptReadingRuntime } from "./runtime/transcript-reading-runtime";
 import { createSubagentHistoryRuntime } from "./runtime/subagent-history-runtime";
+import { bindStoreToUiNotifications } from "./runtime/ui-notification-runtime";
 export type {
   AgentTurnResult,
   DraftSessionConfiguration,
@@ -138,6 +139,18 @@ export function pendingPermissionModeFor(
 ): GlobalPermissionMode | undefined {
   return sessionId ? sessionRuntime.pendingPermissionMode(sessionId) : undefined;
 }
+
+/**
+ * Aggregate transcript-cache counts for gated capture diagnostics.
+ * Scalars only; the cached arrays never leave the session runtime.
+ */
+export function sessionTranscriptCacheScalars(sessionId?: string | null): {
+  entries: number;
+  rows: number;
+  includesSession: boolean | null;
+} {
+  return sessionRuntime.cacheScalars(sessionId);
+}
 const catalogRuntime: CatalogRuntime = createCatalogRuntime();
 const interactionRuntime: InteractionRuntime = createInteractionRuntime();
 const notifyInteractivePrompt = createInteractivePromptNotifier(
@@ -177,7 +190,7 @@ const subagentHistoryRuntime = createSubagentHistoryRuntime(runtimeStoreAccess, 
  */
 let bootstrapGeneration = 0;
 
-export const useAppStore = create<AppState>((set, get) => {
+const rawUseAppStore = create<AppState>((set, get) => {
   storeAccess = { get, set };
   return {
   ...createInitialState(),
@@ -481,7 +494,17 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 });
 
+
+/**
+ * The React-facing binding: hook calls subscribe through the frame-coalescing
+ * UI scheduler over the same raw store, while the static primitives copied
+ * onto the hook (`getState`, `setState`, `getInitialState`, `subscribe`)
+ * remain the raw store's own synchronous semantics for programmatic and
+ * business observers.
+ */
+export const useAppStore = bindStoreToUiNotifications(rawUseAppStore);
 /** Reconcile reading views and canonical caches at the same publication boundary. */
+// Static subscribe is the raw store's synchronous subscription (the same function the raw store was created with); only React hook subscriptions are frame-coalesced.
 useAppStore.subscribe((state, previous) => {
   transcriptReading.reconcile(state, previous);
   sessionRuntime.syncTranscriptProjection(state, previous);

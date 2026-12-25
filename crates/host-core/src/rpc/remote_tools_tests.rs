@@ -387,3 +387,418 @@ async fn remote_projects_cannot_create_isolated_sessions() {
         .len();
     assert_eq!(before, after);
 }
+
+#[tokio::test]
+async fn session_get_summary_matches_get_header_and_survives_transcript_loss() {
+    let (dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    // An isolated-worktree row, so the summary must carry the worktree badge
+    // exactly like `session.list`/`session.get` do.
+    {
+        let st = state.lock().await;
+        st.db.conn().execute(
+            "INSERT INTO worktrees (id, session_id, path, common_dir, branch, owner_branch, status, created_at, updated_at) \
+             VALUES ('wt-summary', ?1, '/tmp/wt-summary-path', '/tmp/wt-summary-common', 'pi/summary', 'main', 'active', 1, 1)",
+            rusqlite::params![id],
+        ).unwrap();
+    }
+    let detail = handle_request(state.clone(), "session.get", json!({"id": id}), tx.clone())
+        .await
+        .unwrap();
+    let summary = handle_request(
+        state.clone(),
+        "session.getSummary",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let header = detail["session"].as_object().unwrap();
+    let got = summary["session"].as_object().unwrap();
+    for field in [
+        "id",
+        "title",
+        "messageCount",
+        "projectPath",
+        "providerId",
+        "modelId",
+        "modelSelectionSource",
+        "agentId",
+        "mode",
+        "thinkingLevel",
+        "permissionMode",
+        "createdAt",
+        "updatedAt",
+        "scheduledRun",
+        "worktree",
+        "remoteWorkspace",
+    ] {
+        assert_eq!(
+            got.get(field),
+            header.get(field),
+            "summary field {field} must match session.get"
+        );
+    }
+    assert_eq!(got["worktree"]["branch"], "pi/summary");
+    assert_eq!(got["remoteWorkspace"]["hostKey"], "host-a");
+    assert_eq!(got["remoteWorkspace"]["path"], "/srv/work");
+    assert!(
+        got.get("messages").is_none(),
+        "summary must not carry a transcript body"
+    );
+
+    // The transcript file is gone entirely: the summary is metadata-only and
+    // must still answer from the database row.
+    let transcript = dir.path().join("sessions").join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "{}\n").unwrap();
+    std::fs::remove_file(&transcript).unwrap();
+    let after = handle_request(
+        state.clone(),
+        "session.getSummary",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after["session"]["id"], id);
+    assert_eq!(after["session"]["remoteWorkspace"]["path"], "/srv/work");
+}
+
+#[tokio::test]
+async fn session_get_summary_missing_and_invalid_id_contract() {
+    let (_dir, state, tx, _rx) = fixture();
+    let missing = handle_request(
+        state.clone(),
+        "session.getSummary",
+        json!({"id": "no-such-session"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing, json!({"session": null}));
+    for params in [json!({}), json!({"id": 42}), json!({"id": null})] {
+        let err = handle_request(state.clone(), "session.getSummary", params, tx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 1002);
+    }
+    // The legacy read keeps the identical invalid-id contract.
+    let err = handle_request(state.clone(), "session.get", json!({}), tx.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 1002);
+}
+
+async fn append_user(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+    message_id: &str,
+    content: &str,
+) {
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": message_id, "role": "user", "content": content, "createdAt": "2026-09-18T00:00:00Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn append_checkpoint(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+    compaction_id: &str,
+    through: &str,
+    details: Value,
+) {
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({
+            "sessionId": id,
+            "compaction": {
+                "id": compaction_id,
+                "summary": "summary text that must not cross",
+                "throughMessageId": through,
+                "tokensBefore": 10,
+                "retainedTail": [{"role": "user", "content": "tail"}],
+                "details": details,
+                "createdAt": "2026-09-18T00:00:01Z"
+            }
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn active_checkpoint_id(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+) -> Value {
+    let detail = handle_request(state.clone(), "session.get", json!({"id": id}), tx.clone())
+        .await
+        .unwrap();
+    detail["session"]["compaction"]["id"].clone()
+}
+
+#[tokio::test]
+async fn session_get_context_state_matches_get_active_checkpoint() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+
+    let initial = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial["checkpoint"], Value::Null);
+    assert_eq!(initial["session"]["remoteWorkspace"]["path"], "/srv/work");
+    assert!(initial["session"].get("messages").is_none());
+    assert!(initial["session"].get("compactions").is_none());
+    assert!(initial.get("messages").is_none() && initial.get("compactions").is_none());
+
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    append_checkpoint(
+        &state,
+        &tx,
+        &id,
+        "c-legacy",
+        "u2",
+        json!({"strategy": "task_flow"}),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active_checkpoint_id(&state, &tx, &id).await,
+        json!("c-legacy")
+    );
+    assert_eq!(
+        got["checkpoint"],
+        json!({"id": "c-legacy", "strategy": "task_flow"})
+    );
+    assert!(got["checkpoint"].get("summary").is_none());
+    assert!(got["checkpoint"].get("retainedTail").is_none());
+    assert!(got["checkpoint"].get("source").is_none());
+    assert!(got["checkpoint"].get("throughMessageId").is_none());
+
+    append_checkpoint(
+        &state,
+        &tx,
+        &id,
+        "c-msg",
+        "u2",
+        json!({"strategy": "task_flow", "rebuildMode": "message_flow"}),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got["checkpoint"],
+        json!({"id": "c-msg", "strategy": "task_flow", "rebuildMode": "message_flow"})
+    );
+
+    append_checkpoint(
+        &state,
+        &tx,
+        &id,
+        "c-undo",
+        "u2",
+        json!({"strategy": "context_restore"}),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active_checkpoint_id(&state, &tx, &id).await,
+        json!("c-undo")
+    );
+    assert_eq!(
+        got["checkpoint"],
+        json!({"id": "c-undo", "strategy": "context_restore"})
+    );
+
+    append_checkpoint(
+        &state,
+        &tx,
+        &id,
+        "c-future",
+        "u2",
+        json!({"strategy": "task_flow", "rebuildMode": "future_mode"}),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got["checkpoint"],
+        json!({"id": "c-future", "strategy": "task_flow", "rebuildMode": "future_mode"})
+    );
+
+    let summary = handle_request(
+        state.clone(),
+        "session.getSummary",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(summary["session"].get("compaction").is_none());
+    assert!(summary["session"].get("compactions").is_none());
+    assert!(summary.get("checkpoint").is_none());
+
+    let missing = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": "no-such-session"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing, json!({"session": null, "checkpoint": null}));
+    for params in [json!({}), json!({"id": 42}), json!({"id": null})] {
+        let err = handle_request(state.clone(), "session.getContextState", params, tx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 1002);
+    }
+}
+
+#[tokio::test]
+async fn session_get_context_state_invalid_latest_exposes_previous() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    let snapshot_source = |state: Arc<Mutex<AppState>>| {
+        let id = id.clone();
+        async move {
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, &id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(snapshot.source.unwrap()).unwrap()
+        }
+    };
+    let valid_source = snapshot_source(state.clone()).await;
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({
+            "sessionId": id,
+            "compaction": {
+                "id": "c-valid", "summary": "s", "throughMessageId": "u2",
+                "tokensBefore": 1, "details": {"strategy": "task_flow"},
+                "source": valid_source, "createdAt": "2026-09-18T00:00:01Z"
+            }
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a3", "role": "assistant", "content": "provisional", "status": "streaming", "createdAt": "2026-09-18T00:00:02Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let stale_source = snapshot_source(state.clone()).await;
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({
+            "sessionId": id,
+            "compaction": {
+                "id": "c-stale", "summary": "s", "throughMessageId": "a3",
+                "tokensBefore": 1, "details": {"strategy": "context_restore"},
+                "source": stale_source, "createdAt": "2026-09-18T00:00:03Z"
+            }
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a3", "role": "assistant", "content": "settled reply", "status": "complete", "createdAt": "2026-09-18T00:00:02Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let data_dir = {
+        let st = state.lock().await;
+        st.db.data_dir().to_path_buf()
+    };
+    let raw_last = crate::transcripts::read_compactions(&data_dir, &id)
+        .unwrap()
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(raw_last, "c-stale");
+    assert_eq!(
+        active_checkpoint_id(&state, &tx, &id).await,
+        json!("c-valid")
+    );
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        got["checkpoint"],
+        json!({"id": "c-valid", "strategy": "task_flow"})
+    );
+}

@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -37,6 +36,11 @@ import {
   LATER_REVEAL_THRESHOLD_PX,
   reduceTranscriptScroll,
   scrollPageStepPx,
+  scrollGestureDirection,
+  upwardGestureTakesOverFollow,
+  advanceTrackedTouch,
+  trackedTouchDeltaY,
+  type TrackedTouch,
   shouldContinueEarlierHistory,
   shouldOfferLatestNavigation,
   transcriptHasLayout,
@@ -79,6 +83,30 @@ type UseTranscriptScrollOptions = {
   onLoadNewer?: () => Promise<void>;
 };
 
+/**
+ * The touch point of one event to name or end: the tracked finger's own
+ * entry, never a blind first touch. A start (or an untracked end) reads
+ * `changedTouches`, which is where the new/ended finger actually is.
+ */
+function findTouchPoint(
+  event: TouchEvent,
+  identifier: number | undefined,
+  preferChanged: boolean,
+): TrackedTouch | undefined {
+  const lists = preferChanged
+    ? [event.changedTouches]
+    : [event.touches, event.changedTouches];
+  for (const list of lists) {
+    for (let index = 0; index < list.length; index++) {
+      const touch = list.item(index);
+      if (touch && (identifier === undefined || touch.identifier === identifier)) {
+        return { identifier: touch.identifier, clientY: touch.clientY };
+      }
+    }
+  }
+  return undefined;
+}
+
 export function useTranscriptScroll({
   sessionId,
   messages,
@@ -111,6 +139,12 @@ export function useTranscriptScroll({
   // hide transition must restore this rather than the collapsed value.
   const lastLaidOutScrollTopRef = useRef(0);
   const lastScrollGestureAtRef = useRef(-Infinity);
+  // The tracked touch of a scroll drag, so the next move can name its
+  // direction before attribution (a chained nested owner at its edge is
+  // decided with that direction). A pointer session is only armed by a press
+  // on the scroller's own scrollbar, never by ordinary pointer travel.
+  const activeTouchRef = useRef<TrackedTouch | null>(null);
+  const scrollbarDragYRef = useRef<number | null>(null);
   const wasRunningRef = useRef(isRunning);
   /*
     Automatic history continuation is not a reading gesture until this pane has
@@ -310,40 +344,120 @@ export function useTranscriptScroll({
   }, [continueEarlierHistory]);
   useEffect(() => () => cancelAnimationFrame(continueFrameRef.current), []);
 
-  // A user scroll-up gesture always emits input before its scroll events;
+  // A user scroll gesture always emits input before its scroll events;
   // programmatic follow scrolling and layout clamps (composer collapse on
   // send, indicator mount/unmount) never do. Track the last real input so
   // `handleScroll` can tell the two apart and never let a clamp between a
-  // follow `scrollTo` and its native event release follow mode. Only input
-  // that can move *this* scroller counts: a press on a row control is an
-  // ordinary click, a field owns its own keys, and a gesture a nested dock
+  // follow `scrollTo` and its native event release follow mode. An upward
+  // gesture additionally releases follow synchronously in `markScrollGesture`
+  // below, so no delayed scroll event can resurrect a queued follow. Only
+  // input that can move *this* scroller counts: a press on a row control is
+  // an ordinary click, a field owns its own keys, and a gesture a nested dock
   // consumes belongs to that dock.
   const markScrollGesture = useCallback(
     (event: Event) => {
+      const type = event.type as ScrollInputType;
+      // Ordinary pointer travel is not a scroll input: only a drag armed by a
+      // press on this scroller's own scrollbar may name itself here.
+      if (type === "pointermove" && scrollbarDragYRef.current === null) return;
+      // Candidate touch travel is named before attribution: a chained nested
+      // owner at its edge decides with this direction, so an edge touch the
+      // browser hands to this scroller is attributed here instead of reading
+      // as a programmatic clamp. Only attributed input stamps the gesture
+      // and may take over follow below.
+      let touchDeltaY: number | undefined;
+      let touchPoint: TrackedTouch | undefined;
+      if (event instanceof TouchEvent && (type === "touchstart" || type === "touchmove")) {
+        const active = activeTouchRef.current;
+        touchPoint = findTouchPoint(event, active?.identifier, type === "touchstart");
+        touchDeltaY = type === "touchmove" ? trackedTouchDeltaY(active, touchPoint) : undefined;
+      }
       const input = readScrollInputContext(
         event,
         scrollRef.current,
         contentRef.current,
+        touchDeltaY !== undefined ? { touchDeltaY } : undefined,
       );
-      if (!isScrollGestureInput(event.type as ScrollInputType, input)) return;
+      if (!isScrollGestureInput(type, input)) {
+        // Sampling only: the tracked point advances so the next move names
+        // its direction from the previous point, chained or not.
+        if (touchPoint && (type === "touchstart" || type === "touchmove")) {
+          activeTouchRef.current = advanceTrackedTouch(activeTouchRef.current, type, touchPoint);
+        }
+        return;
+      }
       cancelReadingPosition();
       lastScrollGestureAtRef.current = performance.now();
       // Real input takes the viewport back from a held disclosure position.
       releaseDisclosureAnchor();
+      if (touchPoint && (type === "touchstart" || type === "touchmove")) {
+        activeTouchRef.current = advanceTrackedTouch(activeTouchRef.current, type, touchPoint);
+      }
+      let pointerDeltaY: number | undefined;
+      if (event instanceof PointerEvent) {
+        if (type === "pointerdown" && event.target === scrollRef.current) {
+          scrollbarDragYRef.current = event.clientY;
+        } else if (type === "pointermove" && scrollbarDragYRef.current !== null) {
+          pointerDeltaY = event.clientY - scrollbarDragYRef.current;
+          scrollbarDragYRef.current = event.clientY;
+        }
+      }
+      /*
+        The first upward gesture pauses follow at the gesture itself, not at
+        the scroll event it produces: that event can be delivered after a
+        queued follow frame or a resize has already run, and the 200 ms
+        gesture window that protects clamps has expired by then. Releasing
+        here flips the one authority every follow entry reads (`pinnedRef`),
+        cancels any queued follow frame, and leaves the late scroll event
+        with nothing to resurrect. A gesture at the very top has no offset
+        to change and stays a history reach, not a takeover.
+      */
+      const el = scrollRef.current;
+      if (
+        el &&
+        upwardGestureTakesOverFollow({
+          direction: scrollGestureDirection({
+            type,
+            wheelDeltaY: event instanceof WheelEvent ? event.deltaY : undefined,
+            key: input.key,
+            touchDeltaY,
+            pointerDeltaY,
+          }),
+          scrollTop: el.scrollTop,
+        })
+      ) {
+        releaseFollow();
+      }
       /*
         A gesture at the top boundary is a reach even when the scroller cannot
         move. At the very top the browser has no offset left to produce, so it
         emits no scroll event: a reader pushing for older history would
         otherwise stall on the page already in view. The gesture also owns the
-        viewport for the hold taken before the resulting commit, even though
-        the follow state is only released by the scroll event that follows.
+        viewport for the hold taken before the resulting commit.
       */
       if (event.type === "wheel" || event.type === "touchmove") {
         continueEarlierHistory(true);
       }
     },
-    [cancelReadingPosition, continueEarlierHistory, releaseDisclosureAnchor],
+    [cancelReadingPosition, continueEarlierHistory, releaseDisclosureAnchor, releaseFollow],
   );
+  const endScrollbarDrag = useCallback(() => {
+    scrollbarDragYRef.current = null;
+  }, []);
+  // The tracked finger lifting off or being cancelled ends its session, so
+  // the next drag names its direction from its own first point.
+  const endTouchDrag = useCallback((event: TouchEvent) => {
+    const active = activeTouchRef.current;
+    if (!active) return;
+    const ended =
+      findTouchPoint(event, active.identifier, false) ??
+      findTouchPoint(event, undefined, true);
+    activeTouchRef.current = advanceTrackedTouch(
+      active,
+      event.type as "touchend" | "touchcancel",
+      ended,
+    );
+  }, []);
 
   /*
     Plain PageUp/PageDown page this scroller when the press belongs to the
@@ -421,18 +535,34 @@ export function useTranscriptScroll({
     el.addEventListener("wheel", markScrollGesture, { passive: true });
     el.addEventListener("touchstart", markScrollGesture, { passive: true });
     el.addEventListener("touchmove", markScrollGesture, { passive: true });
+    el.addEventListener("touchend", endTouchDrag, { passive: true });
+    el.addEventListener("touchcancel", endTouchDrag, { passive: true });
     el.addEventListener("pointerdown", markScrollGesture, { passive: true });
+    el.addEventListener("pointermove", markScrollGesture, { passive: true });
+    el.addEventListener("pointerup", endScrollbarDrag, { passive: true });
+    el.addEventListener("pointercancel", endScrollbarDrag, { passive: true });
     el.addEventListener("keydown", markScrollGesture, { passive: true });
     window.addEventListener("keydown", handlePagingKeydown);
+    window.addEventListener("pointerup", endScrollbarDrag, { passive: true });
+    window.addEventListener("pointercancel", endScrollbarDrag, { passive: true });
     return () => {
+      endScrollbarDrag();
+      activeTouchRef.current = null;
       el.removeEventListener("wheel", markScrollGesture);
       el.removeEventListener("touchstart", markScrollGesture);
       el.removeEventListener("touchmove", markScrollGesture);
+      el.removeEventListener("touchend", endTouchDrag);
+      el.removeEventListener("touchcancel", endTouchDrag);
       el.removeEventListener("pointerdown", markScrollGesture);
+      el.removeEventListener("pointermove", markScrollGesture);
+      el.removeEventListener("pointerup", endScrollbarDrag);
+      el.removeEventListener("pointercancel", endScrollbarDrag);
       el.removeEventListener("keydown", markScrollGesture);
       window.removeEventListener("keydown", handlePagingKeydown);
+      window.removeEventListener("pointerup", endScrollbarDrag);
+      window.removeEventListener("pointercancel", endScrollbarDrag);
     };
-  }, [handlePagingKeydown, markScrollGesture]);
+  }, [endScrollbarDrag, endTouchDrag, handlePagingKeydown, markScrollGesture]);
 
   // Cold first visits still settle at the newest turn. A runtime bookmark wins
   // over initialization and progressive hydration when an evicted pane remounts.
@@ -466,6 +596,14 @@ export function useTranscriptScroll({
       // A hold belongs to the layout this pane was reading; a hidden scroller
       // has none, and the reveal below owns the position instead.
       releasePrependAnchor();
+      // A drag in flight when the pane hides loses its touchend: the hidden
+      // wrap is inert and takes no pointer events, so the lifted finger
+      // never reaches `endTouchDrag`. End the tracked touch here, with the
+      // releases above, or its stale identifier would refuse every later
+      // touchstart as a finger stealing the drag — the next gesture on the
+      // revisited pane would name no direction and never take over follow
+      // at a chained nested owner's edge.
+      activeTouchRef.current = null;
       // Do not read `el.scrollTop` here: the hide CSS has already skipped
       // rendering, so the box reports 0. Restore the last laid-out offset.
       retainedScrollTopRef.current = lastLaidOutScrollTopRef.current;
@@ -671,7 +809,7 @@ export function useTranscriptScroll({
     }
     /*
       The page this pane asked for lands in a commit that can be several frames
-      away: entries arrive through a deferred projection. The reader may keep
+      away: its read resolves after this request. The reader may keep
       scrolling until then, so the hold taken at request time is re-read on
       every scroll event that follows - the commit is answered with where the
       reader is, not with where they were when the page was requested.
@@ -814,19 +952,19 @@ export function useTranscriptScroll({
     return () => ro.disconnect();
   }, [followScrollNow]);
 
-  // Defer one immutable projection, never messages and compaction boundaries
-  // independently. First paint, reading, and pane reveal use the current source.
+  // One immutable projection, rendered in the commit that publishes its
+  // source. The UI notification boundary already coalesces publications to
+  // one frame, so a second deferred copy of the whole projection only kept
+  // the live body on the previous snapshot after that publish — with
+  // bypasses for first paint, reading, and reveal to paper over it. The
+  // current projection is the only copy from the first commit on.
   const firstCommitRef = useRef(true);
   const firstCommit = firstCommitRef.current;
-  const paneRevealed = paneVisible && !wasPaneVisibleRef.current;
   const projection = useMemo(
     () => getTranscriptProjection(messages, compactions),
     [messages, compactions],
   );
-  const deferredProjection = useDeferredValue(projection);
-  const renderedProjection =
-    readingWindow || firstCommit || paneRevealed ? projection : deferredProjection;
-  const { entries, visible, history: allHistoryEntries } = renderedProjection;
+  const { entries, visible, history: allHistoryEntries } = projection;
   const tailEntry = entries.at(-1);
   // Published for `reachTop`, which is declared above this projection but only
   // runs from a scroll event, long after this render committed.
@@ -902,12 +1040,13 @@ export function useTranscriptScroll({
     initialCommit: hydrationBounded,
   });
   // Memoized so unrelated re-renders (jump pill, loading row) hand
-  // `TranscriptHistory` the same array and it can bail on identity instead of
-  // walking every mounted row.
+  // `TranscriptHistory` the same snapshot sequence and it can bail on identity
+  // instead of walking every mounted row. The bounded window is an O(1) range
+  // view; materialization happens only where rows actually mount.
   const historyEntries = useMemo(
     () =>
       transcriptWindow.bounded
-        ? allHistoryEntries.slice(-transcriptWindow.mounted)
+        ? allHistoryEntries.range(allHistoryEntries.length - transcriptWindow.mounted)
         : allHistoryEntries,
     [allHistoryEntries, transcriptWindow.bounded, transcriptWindow.mounted],
   );
@@ -951,7 +1090,7 @@ export function useTranscriptScroll({
   /*
     The one write of the upward hold (ADR 0331). It runs in the layout phase of
     the commit that actually changed the mounted history - not on the request
-    that asked for it, and not on a deferred render that mounted nothing - so it
+    that asked for it, and not on a render that mounted nothing - so it
     reads the layout the browser has already produced, native anchoring
     included, and covers only the residual: no double compensation, no
     geometry loop, one write per hold.
@@ -1079,10 +1218,14 @@ export function useTranscriptScroll({
   const minimapMessages = useMemo(
     () =>
       transcriptWindow.bounded
-        ? transcriptEntryMessages(
-            tailEntry ? [...historyEntries, tailEntry] : historyEntries,
+        ? // Explicit mounted-window materialization: the minimap describes
+          // exactly the rows being mounted, tail included.
+          transcriptEntryMessages(
+            tailEntry
+              ? [...historyEntries.toArray(), tailEntry]
+              : historyEntries.toArray(),
           )
-        : visible,
+        : visible.toArray(),
     [historyEntries, tailEntry, transcriptWindow.bounded, visible],
   );
   const hasEarlierHistory = transcriptWindow.hiddenAbove > 0 || hasMoreBefore;

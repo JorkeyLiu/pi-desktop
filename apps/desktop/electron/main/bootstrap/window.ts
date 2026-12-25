@@ -1416,6 +1416,479 @@ export async function createWindow({
               `void window.__PI_DESKTOP__?.seedDelegationRows?.(0)`,
             );
             await new Promise((r) => setTimeout(r, 250));
+            // Child-run-facts inline expansion, proven on the production
+            // `ToolRow` the rig mounts (see seedChildRunFactsRows): the
+            // mixed facts `Task` (retained structural rows kept, cold rows
+            // omitted) must fetch nothing while collapsed, keep its
+            // retained rows on screen while the scoped read is held,
+            // replace them with the hydrated canonical steps (never
+            // duplicate), page explicitly in both directions, suppress
+            // the resume-duplicated report, and survive a session switch
+            // during a pending read. There is no panel fallback: only the
+            // inline surface counts as success for this scene.
+            await windowState.mainWindow!.webContents.executeJavaScript(
+              `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(1)`,
+            );
+            await new Promise((r) => setTimeout(r, 500));
+            const factsProbe = async (label: string) =>
+              windowState.mainWindow!.webContents.executeJavaScript(`
+                (() => {
+                  const host = document.querySelector("#capture-child-run-facts");
+                  const row = host?.querySelector('[data-message-id="capture-facts-task-2"]');
+                  const header = row?.querySelector(".tool-row-header");
+                  const text = host?.innerText ?? "";
+                  const count = (needle) => text.split(needle).length - 1;
+                  // [capture-row-probe] BEGIN
+                  // Logical-row counting over the rendered subtree: a
+                  // message row is one element carrying data-message-id,
+                  // and a token is attributed to its leaf-most such row
+                  // (ancestors that merely contain nested rows never
+                  // count). One row may repeat a label in its own markup
+                  // (a path summary plus its sr-only description), so raw
+                  // text occurrence is not a row count.
+                  const messageIdOccurrences = (root, id) => {
+                    if (!root) return 0;
+                    let occurrences = 0;
+                    for (const el of root.querySelectorAll("[data-message-id]")) {
+                      if (el.getAttribute("data-message-id") === id) occurrences += 1;
+                    }
+                    return occurrences;
+                  };
+                  const rowsWithToken = (root, token) => {
+                    if (!root) return 0;
+                    const has = (el) => (el.innerText ?? "").includes(token);
+                    return [...root.querySelectorAll("[data-message-id]")].filter(
+                      (el) =>
+                        has(el) &&
+                        ![...el.querySelectorAll("[data-message-id]")].some(has),
+                    ).length;
+                  };
+                  // [capture-row-probe] END
+                  const calls = window.__PI_CAPTURE_GET_CALLS__ ?? [];
+                  const delegationCalls = calls.filter(
+                    (c) =>
+                      c.id === "capture-facts-session" &&
+                      c.options?.historyScope?.kind === "delegation",
+                  );
+                  return {
+                    label: ${JSON.stringify(label)},
+                    hostPresent: Boolean(host),
+                    rowPresent: Boolean(row),
+                    expanded: header?.getAttribute("aria-expanded") ?? null,
+                    calls: calls.length,
+                    delegationCalls: delegationCalls.length,
+                    callBefores: delegationCalls.map((c) => c.options?.messageBefore ?? null),
+                    // [capture-facts-reads] BEGIN
+                    // Per-read attribution for the switch phase: scope keeps
+                    // an other-session read out of the facts count, and
+                    // the before cursor distinguishes the initial page (no cursor)
+                    // from explicit older/newer paging and from the tail
+                    // refresh an unfinalized entry owes on remount.
+                    delegationScopes: delegationCalls.map(
+                      (c) => c.options?.historyScope?.id ?? null,
+                    ),
+                    // [capture-facts-reads] END
+                    pageButtons: [...(host?.querySelectorAll(".subagent-run-facts-actions .subagent-run-page") ?? [])].map(
+                      (b) => (b.textContent ?? "").trim(),
+                    ),
+                    older: rowsWithToken(host, "FACTS-OLDER"),
+                    mid: rowsWithToken(host, "FACTS-MID"),
+                    newer: rowsWithToken(host, "FACTS-NEWER"),
+                    reportRows: rowsWithToken(host, "FACTS-REPORT"),
+                    reportText: count("FACTS-REPORT"),
+                    retainedRows: rowsWithToken(host, "capture-rig.ts"),
+                    retainedText: count("capture-rig.ts"),
+                    liveReadIds: messageIdOccurrences(host, "capture-facts-live-read"),
+                  };
+                })()
+              `);
+            const factsWait = async (label: string, ok: (s: any) => boolean) => {
+              let state = await factsProbe(label);
+              for (let attempt = 0; attempt < 24 && !ok(state); attempt += 1) {
+                await new Promise((r) => setTimeout(r, 250));
+                state = await factsProbe(label);
+              }
+              return state;
+            };
+            const factsClickHeader = async () => {
+              const clicked = await windowState.mainWindow!.webContents.executeJavaScript(`
+                (() => {
+                  const header = document.querySelector(
+                    '#capture-child-run-facts [data-message-id="capture-facts-task-2"] .tool-row-header',
+                  );
+                  if (!header) return false;
+                  header.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                  return true;
+                })()
+              `);
+              await new Promise((r) => setTimeout(r, 700));
+              return clicked;
+            };
+            // [capture-page-button] BEGIN
+            // One shared selector for the injected facts scene's page
+            // controls. Labels are the exact shipped i18n strings for
+            // chat.show{Earlier,Later}Messages (en + zh-CN), plus the
+            // loading variants the same buttons render while refreshing.
+            // Exact-label matching keeps a later lookup off the earlier
+            // control, which is always listed first.
+            const FACTS_PAGE_LABELS: Record<string, string[]> = {
+              earlier: ["Show earlier messages", "显示更早的消息", "Loading earlier messages…", "正在加载更早的消息…"],
+              later: ["Show later messages", "显示后续消息", "Loading later messages…", "正在加载后续消息…"],
+            };
+            const factsPageLabels = (direction: string): string[] => FACTS_PAGE_LABELS[direction] ?? [];
+            const isEarlierPageLabel = (label: string): boolean =>
+              factsPageLabels("earlier").includes(label.trim());
+            const isLaterPageLabel = (label: string): boolean =>
+              factsPageLabels("later").includes(label.trim());
+            const findPageButton = (buttons: { textContent: string | null }[], direction: string) =>
+              buttons.find((b) => {
+                const label = (b.textContent ?? "").trim();
+                return direction === "later" ? isLaterPageLabel(label) : isEarlierPageLabel(label);
+              });
+            // [capture-page-button] END
+            const factsClickPage = async (direction: string) => {
+              const clicked = await windowState.mainWindow!.webContents.executeJavaScript(`
+                (() => {
+                  const buttons = [
+                    ...document.querySelectorAll(
+                      "#capture-child-run-facts .subagent-run-facts-actions .subagent-run-page",
+                    ),
+                  ];
+                  const labels = ${JSON.stringify(factsPageLabels(direction))};
+                  const button = buttons.find((b) => labels.includes((b.textContent ?? "").trim()));
+                  if (!button) return false;
+                  button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+                  return true;
+                })()
+              `);
+              await new Promise((r) => setTimeout(r, 500));
+              return clicked;
+            };
+            const factsArmHold = async () => {
+              await windowState.mainWindow!.webContents.executeJavaScript(`
+                (() => {
+                  let release;
+                  window.__PI_CAPTURE_GET_HOLD__ = new Promise((resolve) => { release = resolve; });
+                  window.__PI_CAPTURE_GET_RELEASE__ = release;
+                })()
+              `);
+            };
+            const factsReleaseHold = async () => {
+              await windowState.mainWindow!.webContents.executeJavaScript(`
+                (() => {
+                  window.__PI_CAPTURE_GET_RELEASE__?.();
+                  window.__PI_CAPTURE_GET_HOLD__ = undefined;
+                  window.__PI_CAPTURE_GET_RELEASE__ = undefined;
+                })()
+              `);
+            };
+            const factsFail = async (what: string, state: unknown): Promise<never> => {
+              // Screenshot the scene as found before reporting, so a
+              // failing assertion leaves visual evidence behind.
+              try {
+                await shot("pi-child-run-facts-failed");
+              } catch {
+                // The assertion error below is the evidence that matters.
+              }
+              throw new Error(`pi-child-run-facts: ${what} (${JSON.stringify(state)})`);
+            };
+            // Collapsed: the inline row is mounted but nothing is fetched.
+            const factsCollapsed = await factsProbe("seeded-collapsed");
+            if (!factsCollapsed.hostPresent || !factsCollapsed.rowPresent || factsCollapsed.expanded === "true") {
+              await factsFail("inline facts row not mounted collapsed", factsCollapsed);
+            }
+            if (factsCollapsed.calls !== 0) {
+              await factsFail("collapsed facts row fetched history", factsCollapsed);
+            }
+            // Expand with the scoped read externally held: the retained
+            // structural row stays visible and no cold row leaks in early.
+            await factsArmHold();
+            if (!(await factsClickHeader())) {
+              await factsFail("expand header not found", await factsProbe("expand-missing"));
+            }
+            const factsHeld = await factsWait(
+              "held",
+              (s) => s.delegationCalls === 1 && s.liveReadIds === 1,
+            );
+            await shot("pi-child-run-facts-held");
+            if (factsHeld.delegationCalls !== 1 || factsHeld.mid !== 0 || factsHeld.reportRows !== 0) {
+              await factsFail("held expand did not spend exactly one scoped read", factsHeld);
+            }
+            if (factsHeld.liveReadIds !== 1 || factsHeld.retainedRows !== 1) {
+              await factsFail("retained inline row not visible while read held", factsHeld);
+            }
+            // Release: hydrated canonical steps replace the retained rows.
+            await factsReleaseHold();
+            const factsExpanded = await factsWait("expanded", (s) => s.mid === 1);
+            if (factsExpanded.mid !== 1) {
+              await factsFail("expand did not hydrate scoped history", factsExpanded);
+            }
+            if (factsExpanded.liveReadIds !== 0 || factsExpanded.retainedRows !== 0) {
+              await factsFail("hydrated steps did not replace retained rows", factsExpanded);
+            }
+            if (factsExpanded.newer !== 1 || factsExpanded.reportRows !== 1) {
+              await factsFail("resume report not suppressed exactly once", factsExpanded);
+            }
+            if (
+              !findPageButton(factsExpanded.pageButtons.map((textContent: string) => ({ textContent })), "earlier") ||
+              !findPageButton(factsExpanded.pageButtons.map((textContent: string) => ({ textContent })), "later")
+            ) {
+              await factsFail("both explicit page controls not observed after hydrate", factsExpanded);
+            }
+            // Page older explicitly through the inline control: the read
+            // asks from the held window start, and the retained live row
+            // returns exactly once as its canonical hydrated copy.
+            if (!(await factsClickPage("earlier"))) {
+              await factsFail("earlier page button not found", await factsProbe("earlier-missing"));
+            }
+            const factsOlder = await factsWait("older-paged", (s) => s.older === 1);
+            if (factsOlder.older !== 1 || factsOlder.liveReadIds !== 1 || factsOlder.retainedRows !== 1) {
+              await factsFail("older page did not land exactly once", factsOlder);
+            }
+            if (!factsOlder.callBefores.includes(103)) {
+              await factsFail("older read did not ask from window start 103", factsOlder);
+            }
+            // Page newer explicitly: the read asks from beyond the held
+            // end and the tail page dedupes rows already on screen.
+            if (!(await factsClickPage("later"))) {
+              await factsFail("later page button not found", await factsProbe("later-missing"));
+            }
+            const factsNewer = await factsWait(
+              "newer-paged",
+              (s) =>
+                s.callBefores.includes(607) &&
+                !findPageButton(s.pageButtons.map((textContent: string) => ({ textContent })), "later"),
+            );
+            if (factsNewer.newer !== 1 || factsNewer.mid !== 1) {
+              await factsFail("newer page duplicated held rows", factsNewer);
+            }
+            if (findPageButton(factsNewer.pageButtons.map((textContent: string) => ({ textContent })), "later")) {
+              await factsFail("later control still offered after tail page", factsNewer);
+            }
+            await shot("pi-child-run-facts");
+            // Close and reopen on the same alias: the finalized entry is
+            // reused and no further scoped read is spent.
+            const factsCallsBeforeReopen = factsNewer.delegationCalls;
+            if (!(await factsClickHeader())) await factsFail("collapse header not found", factsNewer);
+            const factsClosed = await factsProbe("closed");
+            if (factsClosed.expanded === "true") await factsFail("row did not collapse", factsClosed);
+            if (!(await factsClickHeader())) await factsFail("reopen header not found", factsClosed);
+            const factsReopened = await factsWait("reopened", (s) => s.mid === 1);
+            if (factsReopened.delegationCalls !== factsCallsBeforeReopen || factsReopened.mid !== 1) {
+              await factsFail("reopen spent a scoped read or lost hydrated rows", factsReopened);
+            }
+            console.log("FACTS_SCENE_MAIN_PASS", JSON.stringify(factsReopened));
+            // Session switch during a pending read: the fixture row is
+            // owned by capture-facts-session (its pane session), so
+            // switching the active session must not retarget its reads.
+            // No facts delegation read may be spent under the other
+            // session, no facts body may appear in the other session's
+            // view, and returning + explicit expansion restores the same
+            // rows exactly once. Open-ness while inactive is the row's
+            // own disclosure state and is not asserted either way.
+            //
+            // Read accounting is semantic, not a bare call count. Two
+            // lifecycle facts shape what a correct run spends here:
+            // (1) The reseeded row inherits the previous phase's OPEN
+            // disclosure choice from the renderer-lifetime reading state
+            // the fixture shares with the real pane (disclosure.tsx), so
+            // a reseed can mount already expanded and spend its initial
+            // read before this phase arms the hold. The phase therefore
+            // converges the row to a known state first — collapsing an
+            // inherited-open row and waiting for that early read to
+            // settle — instead of assuming the reseed starts collapsed.
+            // (2) A read that lands while its owner session is off
+            // screen is not finalized for free: switch-back commits the
+            // owner session's page as the live array, live ingest routes
+            // the chain's Task/child rows into the entry, and routing
+            // live truth into a durable entry clears its finalized claim
+            // (subagent-history.ts applySubagentLiveRows). The next
+            // expansion of that still-mounted row therefore owes exactly
+            // one tail refresh (`latest` direction in
+            // subagent-history-runtime.ts ensure) — a bounded second
+            // page-sized read of the same scope, never a duplicate
+            // in-flight read and never a second consumer. Both reads
+            // must carry the facts delegation scope; a read issued
+            // under the other session, a paging cursor
+            // (messageBefore), or any further read fails the scene.
+            // The row opens under its own delegation id
+            // (capture-facts-delegation-2, its tabKey); the first answer
+            // canonicalizes the entry to the stub scope id
+            // (capture-facts-delegation), which later reads carry. Both
+            // are this chain; anything else is another chain/session.
+            const factsScopes = [
+              "capture-facts-delegation",
+              "capture-facts-delegation-2",
+            ];
+            const factsIsInitialRead = (s: any, index: number) =>
+              factsScopes.includes(s.delegationScopes?.[index]) &&
+              (s.callBefores?.[index] ?? null) === null;
+            const factsSettledState = (s: any) =>
+              s.hostPresent &&
+              s.mid === 1 &&
+              s.newer === 1 &&
+              s.reportRows === 1 &&
+              s.liveReadIds === 0 &&
+              s.retainedRows === 0;
+            await windowState.mainWindow!.webContents.executeJavaScript(
+              `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(0)`,
+            );
+            await new Promise((r) => setTimeout(r, 250));
+            await windowState.mainWindow!.webContents.executeJavaScript(
+              `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(1)`,
+            );
+            await new Promise((r) => setTimeout(r, 500));
+            // Converge an inherited-open reseed before arming the hold.
+            // Collapsing the row writes an explicit closed choice into
+            // the shared renderer-lifetime disclosure map, so one
+            // normalize reseed (seed 0 + seed 1) then mounts the row
+            // deterministically collapsed with a fresh history entry
+            // and a reset call log. Without this, the inherited-open
+            // row's early read could settle finalized and the expand
+            // below would legitimately spend no held read at all.
+            const factsReseeded = await factsProbe("switch-reseeded");
+            if (!factsReseeded.hostPresent || !factsReseeded.rowPresent) {
+              await factsFail("switch scene row not mounted after reseed", factsReseeded);
+            }
+            if (factsReseeded.delegationCalls > 1) {
+              await factsFail("switch scene reseeded more than one early scoped read", factsReseeded);
+            }
+            for (let i = 0; i < factsReseeded.delegationCalls; i += 1) {
+              if (!factsIsInitialRead(factsReseeded, i)) {
+                await factsFail("switch scene early read was not a facts initial read", factsReseeded);
+              }
+            }
+            if (factsReseeded.expanded === "true") {
+              // Let any early initial read settle while still expanded
+              // (a collapsed row unmounts its rows, so settled tokens are
+              // only observable expanded), before collapsing and letting
+              // the normalize reseed clear the entry.
+              if (factsReseeded.delegationCalls > 0) {
+                const factsReseedSettled = await factsWait(
+                  "switch-reseed-settled",
+                  (s) => factsSettledState(s),
+                );
+                if (!factsSettledState(factsReseedSettled)) {
+                  await factsFail("switch scene early reseed read did not settle", factsReseedSettled);
+                }
+              }
+              if (!(await factsClickHeader())) {
+                await factsFail("switch scene inherited-open collapse header not found", factsReseeded);
+              }
+              const factsCollapsedReseed = await factsWait(
+                "switch-reseed-collapsed",
+                (s) => s.expanded !== "true",
+              );
+              if (factsCollapsedReseed.expanded === "true") {
+                await factsFail("switch scene reseeded row did not collapse", factsCollapsedReseed);
+              }
+              await windowState.mainWindow!.webContents.executeJavaScript(
+                `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(0)`,
+              );
+              await new Promise((r) => setTimeout(r, 250));
+              await windowState.mainWindow!.webContents.executeJavaScript(
+                `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(1)`,
+              );
+              await new Promise((r) => setTimeout(r, 500));
+              const factsNormalized = await factsWait(
+                "switch-reseed-normalized",
+                (s) => s.expanded !== "true" && s.delegationCalls === 0,
+              );
+              if (
+                !factsNormalized.hostPresent ||
+                !factsNormalized.rowPresent ||
+                factsNormalized.expanded === "true" ||
+                factsNormalized.delegationCalls !== 0
+              ) {
+                await factsFail("switch scene normalize reseed did not mount collapsed", factsNormalized);
+              }
+            }
+            const factsPreHoldReads = 0;
+            await factsArmHold();
+            if (!(await factsClickHeader())) {
+              await factsFail("switch-scene expand header not found", await factsProbe("switch-expand-missing"));
+            }
+            const factsSwitchHeld = await factsWait(
+              "switch-held",
+              (s) =>
+                s.delegationCalls === factsPreHoldReads + 1 && s.liveReadIds === 1,
+            );
+            if (
+              factsSwitchHeld.delegationCalls !== factsPreHoldReads + 1 ||
+              factsSwitchHeld.mid !== 0 ||
+              !factsIsInitialRead(factsSwitchHeld, factsPreHoldReads)
+            ) {
+              await factsFail("switch scene expand did not spend one held scoped read", factsSwitchHeld);
+            }
+            await windowState.mainWindow!.webContents.executeJavaScript(`
+              void window.__PI_DESKTOP__?.selectSession?.("capture-other-session")?.catch?.(() => {});
+            `);
+            // Explicit state: the other session's own read was issued
+            // (second getSession call) while the facts read stayed held,
+            // and no facts body leaked into the other session's view.
+            const factsDuringSwitch = await factsWait(
+              "switched-during-read",
+              (s) => s.calls >= factsPreHoldReads + 2,
+            );
+            if (
+              !factsDuringSwitch.hostPresent ||
+              factsDuringSwitch.delegationCalls !== factsPreHoldReads + 1 ||
+              factsDuringSwitch.mid !== 0 ||
+              factsDuringSwitch.reportRows !== 0
+            ) {
+              await factsFail("switch retargeted facts reads or leaked facts body", factsDuringSwitch);
+            }
+            // Release while the other session is active: the late answer
+            // lands in the owner session's entry only, spending nothing.
+            await factsReleaseHold();
+            await windowState.mainWindow!.webContents.executeJavaScript(`
+              void window.__PI_DESKTOP__?.selectSession?.("capture-facts-session")?.catch?.(() => {});
+            `);
+            const factsBack = await factsProbe("switched-back");
+            if (factsBack.expanded !== "true") {
+              if (!(await factsClickHeader())) {
+                await factsFail("switchback re-expand header not found", factsBack);
+              }
+            }
+            // Return contract: the owner entry was unfinalized by the
+            // live rows switch-back committed, so the remount may spend
+            // exactly one tail refresh (same facts scope, no paging
+            // cursor). It must settle to the same canonical rows —
+            // mid/newer/report exactly once, retained row replaced,
+            // nothing truncated, nothing duplicated, nothing under the
+            // other session — and no read beyond that refresh.
+            const factsSwitchedBack = await factsWait(
+              "switched-back-expanded",
+              (s) =>
+                factsSettledState(s) &&
+                s.delegationCalls >= factsPreHoldReads + 1 &&
+                s.delegationCalls <= factsPreHoldReads + 2,
+            );
+            if (!factsSettledState(factsSwitchedBack)) {
+              await factsFail("switch return lost or duplicated the hydrated scene", factsSwitchedBack);
+            }
+            if (
+              factsSwitchedBack.delegationCalls < factsPreHoldReads + 1 ||
+              factsSwitchedBack.delegationCalls > factsPreHoldReads + 2
+            ) {
+              await factsFail("switch return spent an unbounded number of scoped reads", factsSwitchedBack);
+            }
+            for (let i = 0; i < factsSwitchedBack.delegationCalls; i += 1) {
+              if (!factsIsInitialRead(factsSwitchedBack, i)) {
+                await factsFail("switch return read was not a facts initial/latest read", factsSwitchedBack);
+              }
+            }
+            if (
+              factsSwitchedBack.callBefores.some((before: any) => before !== null) ||
+              factsSwitchedBack.delegationScopes.some((scope: any) => !factsScopes.includes(scope))
+            ) {
+              await factsFail("switch return read carried a paging cursor or wrong scope", factsSwitchedBack);
+            }
+            console.log("FACTS_SCENE_PASS", JSON.stringify(factsSwitchedBack));
+            await windowState.mainWindow!.webContents.executeJavaScript(
+              `void window.__PI_DESKTOP__?.seedChildRunFactsRows?.(0)`,
+            );
+            await new Promise((r) => setTimeout(r, 250));
             await openPanelArtifact("browser");
             await new Promise((r) => setTimeout(r, 400));
             await shot("pi-panel-browser");

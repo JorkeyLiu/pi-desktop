@@ -78,7 +78,7 @@ const registerImports = {
 };
 const { registerIpcHandlers } = loadTs("../electron/main/ipc/register.ts", registerImports);
 
-function harness({ settings, source = "desktop", completionText = "Fix login flow" }) {
+function harness({ settings, source = "desktop", completionText = "Fix login flow", missing = false }) {
   const handlers = new Map();
   const ipcMain = { handle: (channel, listener) => handlers.set(channel, listener) };
   const hostCalls = [];
@@ -87,7 +87,7 @@ function harness({ settings, source = "desktop", completionText = "Fix login flo
     call: async (method, params) => {
       hostCalls.push({ method, params });
       if (method === "settings.get") return settings;
-      if (method === "session.get") return { session: { id: params.id, source } };
+      if (method === "session.getSummary") return missing ? { session: null } : { session: { id: params.id, source } };
       if (method === "session.setAutomaticTitle") return { updated: true };
       throw new Error(`unexpected host call: ${method}`);
     },
@@ -207,6 +207,16 @@ test("remote sessions never spend the local fast model", async () => {
   const title = harness({
     settings: { fastModelProviderId: "provider", fastModelId: "model" },
     source: "remote",
+  });
+  assert.deepEqual(await title.invoke(request), { ok: true, data: { updated: false } });
+  assert.equal(title.completions.length, 0);
+  assert.equal(title.titleWrites().length, 0);
+});
+
+test("a session with no local summary never spends the local fast model", async () => {
+  const title = harness({
+    settings: { fastModelProviderId: "provider", fastModelId: "model" },
+    missing: true,
   });
   assert.deepEqual(await title.invoke(request), { ok: true, data: { updated: false } });
   assert.equal(title.completions.length, 0);

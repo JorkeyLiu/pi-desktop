@@ -129,6 +129,7 @@ function applyStreamMessageEvent(
   if (event.type === "tool_update") {
     if (event.partialResult === undefined) return messages;
     const indices = getSessionToolMessagePositions(messages, event.toolCallId)
+      .toArray()
       .filter((index) => messages[index].toolStatus === "running");
     if (indices.length === 0) return messages;
     const content = typeof event.partialResult === "string"

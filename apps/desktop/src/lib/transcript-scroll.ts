@@ -349,6 +349,7 @@ export type ScrollInputType =
   | "touchstart"
   | "touchmove"
   | "pointerdown"
+  | "pointermove"
   | "keydown";
 
 export type ScrollInputContext = {
@@ -398,8 +399,9 @@ export function consumesVerticalScroll(geometry: {
  * and the transcript would neither follow nor release follow — it would just
  * sit where the reader left it while the jump control refused to appear.
  *
- * A gesture with no vertical direction (a touch, or a horizontal wheel) keeps
- * the previous answer: geometry alone, which is also what a trapped owner gets.
+ * A gesture with no known vertical direction yet (a touchstart, a horizontal
+ * wheel, a move whose touch is not the tracked one) keeps the previous
+ * answer: geometry alone, which is also what a trapped owner gets.
  */
 export function chainedOwnerConsumesGesture(
   geometry: {
@@ -444,10 +446,124 @@ export function isScrollGestureInput(
   context: ScrollInputContext = {},
 ): boolean {
   if (context.nestedOwner) return false;
-  if (type === "pointerdown") return context.pointerOnScrollSurface === true;
+  if (type === "pointerdown" || type === "pointermove")
+    return context.pointerOnScrollSurface === true;
   if (type === "keydown") {
     if (context.editable) return false;
     return context.key !== undefined && SCROLL_GESTURE_KEYS.has(context.key);
   }
   return true;
+}
+
+/** The vertical direction a scroll gesture asks for: -1 up, 0 none, 1 down. */
+export type ScrollGestureDirection = -1 | 0 | 1;
+
+const SCROLL_UP_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "PageUp", "Home"]);
+const SCROLL_DOWN_KEYS: ReadonlySet<string> = new Set([
+  "ArrowDown",
+  "PageDown",
+  "End",
+  " ",
+]);
+
+function deltaDirection(delta: number | undefined): ScrollGestureDirection {
+  if (delta === undefined || !Number.isFinite(delta) || delta === 0) return 0;
+  return delta > 0 ? 1 : -1;
+}
+
+/**
+ * The direction one attributed input event asks this scroller for.
+ *
+ * A wheel names its own delta. A scrolling key names its own step. A touch
+ * moves the content opposite the finger, so a finger travelling down asks the
+ * scroller up. A scrollbar thumb follows the pointer directly, so its travel
+ * names the direction as-is. A press (`touchstart`, `pointerdown`) has no
+ * direction yet and answers 0: the takeover waits for the move that has one.
+ */
+export function scrollGestureDirection(input: {
+  type: ScrollInputType;
+  wheelDeltaY?: number;
+  key?: string;
+  /** Finger travel since the previous touch point, in CSS pixels. */
+  touchDeltaY?: number;
+  /** Pointer travel since the previous point of a scrollbar drag. */
+  pointerDeltaY?: number;
+}): ScrollGestureDirection {
+  switch (input.type) {
+    case "wheel":
+      return wheelDirectionFromDelta(input.wheelDeltaY ?? 0);
+    case "touchmove": {
+      const direction = deltaDirection(input.touchDeltaY);
+      return direction === 0 ? 0 : (direction === 1 ? -1 : 1);
+    }
+    case "pointermove":
+      return deltaDirection(input.pointerDeltaY);
+    case "keydown":
+      if (input.key !== undefined && SCROLL_UP_KEYS.has(input.key)) return -1;
+      if (input.key !== undefined && SCROLL_DOWN_KEYS.has(input.key)) return 1;
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Whether an attributed gesture takes the viewport back from follow now —
+ * at the gesture itself, before its scroll event is delivered.
+ *
+ * Only upward travel with room above can move the reader away from the
+ * bottom. At the very top an upward gesture is a reach for earlier history,
+ * not a reading position: no offset changes and follow stays.
+ */
+export function upwardGestureTakesOverFollow(input: {
+  direction: ScrollGestureDirection;
+  scrollTop: number;
+}): boolean {
+  return input.direction === -1 && input.scrollTop > 0;
+}
+
+/**
+ * The one touch a drag is named from, by pointer identifier and last point.
+ *
+ * A touchmove's direction exists only relative to this finger's previous
+ * point, and ownership at a chained nested scroller is decided with that
+ * direction before the gesture is attributed. The tracked point is sampling
+ * state, not a second gesture authority: stamping and takeover still happen
+ * only for attributed input, in the hook.
+ */
+export type TrackedTouch = { identifier: number; clientY: number };
+
+/** Travel of `touch` since the tracked point; another finger names nothing. */
+export function trackedTouchDeltaY(
+  active: TrackedTouch | null,
+  touch: { identifier: number; clientY: number } | undefined,
+): number | undefined {
+  if (!active || !touch || touch.identifier !== active.identifier) return undefined;
+  return touch.clientY - active.clientY;
+}
+
+/**
+ * The tracked session after one touch phase.
+ *
+ * A start adopts its finger only when nothing is tracked (a second finger
+ * never steals the drag), a move advances the tracked point, and the tracked
+ * finger ending or being cancelled clears the session so the next drag
+ * inherits no stale point or direction.
+ */
+export function advanceTrackedTouch(
+  active: TrackedTouch | null,
+  phase: "touchstart" | "touchmove" | "touchend" | "touchcancel",
+  touch: { identifier: number; clientY: number } | undefined,
+): TrackedTouch | null {
+  switch (phase) {
+    case "touchstart":
+      return active ?? (touch ? { identifier: touch.identifier, clientY: touch.clientY } : null);
+    case "touchmove":
+      return active && touch && touch.identifier === active.identifier
+        ? { identifier: active.identifier, clientY: touch.clientY }
+        : active;
+    case "touchend":
+    case "touchcancel":
+      return active && touch && touch.identifier === active.identifier ? null : active;
+  }
 }

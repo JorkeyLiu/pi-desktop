@@ -21,18 +21,22 @@ test("model system records remain hidden after loading and live projection updat
   const user = message("user", "user", "Hello");
   const notice = message("notice", "system", "Visible notice");
   let rows = [state, user, notice];
-  assert.deepEqual(assertProjection(rows).visible.map((row) => row.id), ["user", "notice"]);
+  assert.deepEqual(seqArray(assertProjection(rows).visible).map((row) => row.id), ["user", "notice"]);
   rows = upsertLiveSessionMessage(rows, message("answer", "assistant", "Hello back"));
-  assert.deepEqual(assertProjection(rows).visible.map((row) => row.id), ["user", "notice", "answer"]);
+  assert.deepEqual(seqArray(assertProjection(rows).visible).map((row) => row.id), ["user", "notice", "answer"]);
   assert.equal(rows[0], state);
 });
+
+// Materialization seam: projection sequences are explicit snapshot roots,
+// so array-shaped assertions materialize here, at the test boundary only.
+const seqArray = (sequence) => (Array.isArray(sequence) ? sequence : sequence.toArray());
 
 function assertProjection(messages, compactions) {
   const actual = getTranscriptProjection(messages, compactions);
   const expected = buildTranscriptEntries(messages, compactions);
-  assert.deepEqual(actual.entries, expected.entries);
-  assert.deepEqual(actual.visible, expected.visible);
-  assert.deepEqual(actual.history, expected.entries.slice(0, -1));
+  assert.deepEqual(seqArray(actual.entries), expected.entries);
+  assert.deepEqual(seqArray(actual.visible), expected.visible);
+  assert.deepEqual(seqArray(actual.history), seqArray(expected.entries).slice(0, -1));
   return actual;
 }
 
@@ -59,13 +63,13 @@ test("appending tool calls does not reread completed parent or delegate text", (
     getTranscriptProjection(messages);
   }
   assert.equal(reads, 0, "structural appends must reuse immutable content facts");
-  assert.equal(before.entries[1].parts.at(-1).kind, "message", "old snapshots stay unchanged");
+  assert.equal(seqArray(before.entries)[1].parts.at(-1).kind, "message", "old snapshots stay unchanged");
   assertProjection(messages);
   // A same-id replacement is a new immutable snapshot and must invalidate text.
   messages = upsertLiveSessionMessage(messages, message("old-0", "assistant", "  ", { thinking: "Still thinking" }));
   const updated = assertProjection(messages);
-  assert.equal(updated.entries[1].anchorId, "old-2");
-  assert.equal(updated.entries[1].parts[1].items[0].message.thinking, "Still thinking");
+  assert.equal(seqArray(updated.entries)[1].anchorId, "old-2");
+  assert.equal(seqArray(updated.entries)[1].parts[1].items[0].message.thinking, "Still thinking");
 });
 
 for (const count of [100, 1_000, 10_784]) {
@@ -125,9 +129,9 @@ test("one giant turn preserves completed activity parts and old snapshots", () =
   const oldSource = messages;
   messages = upsertLiveSessionMessage(messages, { ...messages.at(-1), thinking: "Plan more", content: "Live more" });
   const after = assertProjection(messages);
-  assert.equal(after.entries[1].parts[0], before.entries[1].parts[0]);
-  assert.equal(before.entries[1].parts.at(-1).message.content, "Live");
-  assert.equal(after.entries[1].parts.at(-1).message.content, "Live more");
+  assert.equal(seqArray(after.entries)[1].parts[0], seqArray(before.entries)[1].parts[0]);
+  assert.equal(seqArray(before.entries)[1].parts.at(-1).message.content, "Live");
+  assert.equal(seqArray(after.entries)[1].parts.at(-1).message.content, "Live more");
   assert.equal(getTranscriptProjection(oldSource), before);
 });
 
@@ -155,11 +159,11 @@ test("interleaved delegate text patches every answer/thinking slot, not a guesse
   const before = assertProjection(messages);
   messages = upsertLiveSessionMessage(messages, { ...messages[2], content: "Child answer updated", thinking: "Child reasoning updated" });
   const after = assertProjection(messages);
-  const items = after.entries[1].parts[0].items[0].delegate.items;
+  const items = seqArray(after.entries)[1].parts[0].items[0].delegate.items;
   assert.equal(items[0].message, messages[2]);
   assert.equal(items[1].message, messages[2]);
-  assert.equal(after.entries[1].parts[1], before.entries[1].parts[1]);
-  assert.equal(before.entries[1].parts[0].items[0].delegate.items[1].message.content, "Child answer");
+  assert.equal(seqArray(after.entries)[1].parts[1], seqArray(before.entries)[1].parts[1]);
+  assert.equal(seqArray(before.entries)[1].parts[0].items[0].delegate.items[1].message.content, "Child answer");
 });
 
 test("structural visibility, compaction, resume, rewrite and duplicate inputs match full grouping", () => {
@@ -254,9 +258,9 @@ test("in-order tail appends do not reread historical message ids", () => {
   assert.ok(reads < 50, `tail appends read ${reads} historical ids, expected only the seeded tail turn`);
   // Every entry before the seeded last turn keeps its identity, and the
   // previously published snapshot is not mutated by the append.
-  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterAnswer.entries[index] === entry));
+  assert.ok(seqArray(before.entries).slice(0, -1).every((entry, index) => seqArray(afterAnswer.entries)[index] === entry));
   assert.equal(before.entries.at(-1).parts.length, beforeTurnParts);
-  assert.ok(afterUser.entries.slice(0, -2).every((entry, index) => afterAnswer.entries[index] === entry));
+  assert.ok(seqArray(afterUser.entries).slice(0, -2).every((entry, index) => seqArray(afterAnswer.entries)[index] === entry));
   assertProjection(messages);
 });
 
@@ -285,13 +289,13 @@ test("tail appends match full grouping across tricky transitions without mutatin
   ];
   for (const step of steps) {
     const before = getTranscriptProjection(messages);
-    const beforeJson = JSON.stringify(before.entries);
+    const beforeJson = JSON.stringify(seqArray(before.entries));
     const beforeEntryCount = before.entries.length;
     messages = upsertLiveSessionMessage(messages, step);
     const after = assertProjection(messages);
-    assert.equal(JSON.stringify(before.entries), beforeJson, `snapshot mutated by appending ${step.id}`);
+    assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, `snapshot mutated by appending ${step.id}`);
     if (step.role === "user") {
-      assert.ok(before.entries.every((entry, index) => after.entries[index] === entry));
+      assert.ok(seqArray(before.entries).every((entry, index) => seqArray(after.entries)[index] === entry));
       assert.equal(after.entries.length, beforeEntryCount + 1);
     }
   }
@@ -322,7 +326,7 @@ test("appending Task calls and delegate rows after delegate history matches full
   assertProjection(messages);
   messages = upsertLiveSessionMessage(messages, message("child-2", "assistant", "Second report", { parentToolCallId: "call-2", agentName: "worker" }));
   const projected = assertProjection(messages);
-  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const turn = seqArray(projected.entries).find((entry) => entry.kind === "assistant-turn");
   const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
   const delegateItems = items.filter((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.id === "child-2"));
   assert.equal(delegateItems.length, 1);
@@ -336,7 +340,7 @@ test("appending a tool whose call id already parents delegate rows matches full 
   assertProjection(messages);
   messages = upsertLiveSessionMessage(messages, message("t1", "tool", "result", { toolName: "Read", toolCallId: "shared-call" }));
   const projected = assertProjection(messages);
-  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const turn = seqArray(projected.entries).find((entry) => entry.kind === "assistant-turn");
   const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
   assert.ok(items.some((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.id === "orphan")));
 });
@@ -386,11 +390,11 @@ test("throughCoord marks behind tail appends keep placement without rereading hi
   ];
   const before = getTranscriptProjection(messages, compactions);
   assert.deepEqual(
-    before.entries.slice(0, 8).map((entry) => entry.kind),
+    seqArray(before.entries).slice(0, 8).map((entry) => entry.kind),
     Array(8).fill("compaction"),
   );
-  const beforeJson = JSON.stringify(before.entries);
-  const compactionEntries = before.entries.filter((entry) => entry.kind === "compaction");
+  const beforeJson = JSON.stringify(seqArray(before.entries));
+  const compactionEntries = seqArray(before.entries).filter((entry) => entry.kind === "compaction");
   reads = 0;
   messages = upsertLiveSessionMessage(messages, coordMessage("live-1", "assistant", "Live answer", 2_001, { thinking: "Live plan", status: "streaming" }));
   const afterAnswer = getTranscriptProjection(messages, compactions);
@@ -399,12 +403,12 @@ test("throughCoord marks behind tail appends keep placement without rereading hi
   messages = upsertLiveSessionMessage(messages, coordMessage("live-user", "user", "Steering", 2_003));
   const afterUser = getTranscriptProjection(messages, compactions);
   assert.ok(reads < 80, `coord-mark tail appends read ${reads} historical ids`);
-  assert.equal(JSON.stringify(before.entries), beforeJson, "published snapshot mutated");
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "published snapshot mutated");
   // Divider identity and position are untouched by the appends.
-  assert.ok(afterUser.entries.filter((entry) => entry.kind === "compaction").every((entry, index) => entry === compactionEntries[index]));
-  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterAnswer.entries[index] === entry));
+  assert.ok(seqArray(afterUser.entries).filter((entry) => entry.kind === "compaction").every((entry, index) => entry === compactionEntries[index]));
+  assert.ok(seqArray(before.entries).slice(0, -1).every((entry, index) => seqArray(afterAnswer.entries)[index] === entry));
   assert.equal(afterUser.entries.length, before.entries.length + 1);
-  assert.ok(before.entries.slice(0, -1).every((entry, index) => afterUser.entries[index] === entry));
+  assert.ok(seqArray(before.entries).slice(0, -1).every((entry, index) => seqArray(afterUser.entries)[index] === entry));
   assert.equal(afterUser.entries.at(-1).message.id, "live-user");
   assertProjection(messages, compactions);
 });
@@ -451,10 +455,10 @@ test("throughCoord marks at or beyond the append boundary fall back to full grou
     let messages = history;
     getTranscriptProjection(messages, compactions);
     const before = getTranscriptProjection(messages, compactions);
-    const beforeJson = JSON.stringify(before.entries);
+    const beforeJson = JSON.stringify(seqArray(before.entries));
     messages = upsertLiveSessionMessage(messages, appended);
     assertProjection(messages, compactions);
-    assert.equal(JSON.stringify(before.entries), beforeJson, `${name}: snapshot mutated`);
+    assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, `${name}: snapshot mutated`);
   }
 });
 
@@ -488,7 +492,7 @@ test("appending an orphan delegate row changes no visible grouping until its cal
     toolName: "Task", toolCallId: "never-announced", toolArgs: {}, toolStatus: "running",
   }));
   const projected = assertProjection(messages);
-  const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+  const turn = seqArray(projected.entries).find((entry) => entry.kind === "assistant-turn");
   const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
   assert.ok(items.some((item) => item.kind === "tool" && item.delegate?.items.some((row) => row.message.id === "child-1")));
 });
@@ -525,7 +529,7 @@ test("appending delegate rows of announced calls falls back to full grouping", (
     getTranscriptProjection(history);
     const rows = Array.isArray(appended) ? [...history, ...appended] : upsertLiveSessionMessage(history, appended);
     const projected = assertProjection(rows);
-    const turn = projected.entries.find((entry) => entry.kind === "assistant-turn");
+    const turn = seqArray(projected.entries).find((entry) => entry.kind === "assistant-turn");
     const items = turn.parts.flatMap((part) => part.kind === "activity" ? part.items : []);
     assert.ok(
       items.some((item) => item.kind === "tool" && item.delegate?.items.some((child) => child.message.content === "Report" || child.message.id === "child-2")),
@@ -554,20 +558,20 @@ test("appending delegate rows of a stable announced call stays incremental and b
   const firstChild = message("child-1", "assistant", "First report", { parentToolCallId: "task-1", agentName: "worker" });
   messages.push(task, firstChild);
   const before = getTranscriptProjection(messages);
-  const beforeEntries = before.entries;
-  const beforeJson = JSON.stringify(before.entries);
+  const beforeEntries = seqArray(before.entries);
+  const beforeJson = JSON.stringify(seqArray(before.entries));
   reads = 0;
   // Append second delegate assistant row (thinking+answer in one message).
   messages = upsertLiveSessionMessage(messages, message("child-2", "assistant", "Second report", { parentToolCallId: "task-1", agentName: "worker", thinking: "Child plan" }));
   const after = getTranscriptProjection(messages);
   assert.ok(reads < 80, `delegate append read ${reads} historical fields`);
-  assert.equal(JSON.stringify(before.entries), beforeJson, "published snapshot mutated by delegate append");
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "published snapshot mutated by delegate append");
   // Untouched prefix entries keep identity; only the task's turn may change.
   const taskEntryIndex = beforeEntries.findIndex((e) => e.kind === "assistant-turn" && e.parts.some((p) => p.kind === "activity" && p.items.some((i) => i.kind === "tool" && i.message.id === "task-call")));
   assert.ok(taskEntryIndex >= 0);
-  assert.ok(beforeEntries.slice(0, taskEntryIndex).every((entry, i) => after.entries[i] === entry), "untouched prefix identity lost");
+  assert.ok(beforeEntries.slice(0, taskEntryIndex).every((entry, i) => seqArray(after.entries)[i] === entry), "untouched prefix identity lost");
   assert.equal(after.entries.length, beforeEntries.length, "delegate append must not add entries");
-  const turn = after.entries[taskEntryIndex];
+  const turn = seqArray(after.entries)[taskEntryIndex];
   assert.equal(turn.kind, "assistant-turn");
   const toolItem = turn.parts.flatMap((p) => p.kind === "activity" ? p.items : []).find((i) => i.kind === "tool" && i.message.id === "task-call");
   assert.deepEqual(toolItem.delegate.items.map((i) => [i.kind, i.message.id]), [
@@ -583,7 +587,7 @@ test("appending delegate rows of a stable announced call stays incremental and b
   const afterTool = getTranscriptProjection(messages);
   assert.ok(reads < 160, `delegate tool append read ${reads} (cumulative)`);
   assertProjection(messages);
-  const items2 = afterTool.entries[taskEntryIndex].parts.flatMap((p) => p.kind === "activity" ? p.items : []).find((i) => i.kind === "tool" && i.message.id === "task-call").delegate.items;
+  const items2 = seqArray(afterTool.entries)[taskEntryIndex].parts.flatMap((p) => p.kind === "activity" ? p.items : []).find((i) => i.kind === "tool" && i.message.id === "task-call").delegate.items;
   assert.deepEqual(items2.map((i) => i.kind), ["answer", "thinking", "answer", "steering-user", "tool"]);
 });
 
@@ -606,7 +610,7 @@ test("appending delegate rows across compaction, resume and rejection edges matc
   assertProjection(messages, compactions);
   messages = upsertLiveSessionMessage(messages, message("child-4", "assistant", "Resumed via old call id", { parentToolCallId: "call-1", agentName: "worker" }));
   const projected = assertProjection(messages, compactions);
-  const toolItems = projected.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((p) => p.kind === "activity" ? p.items : []) : []).filter((i) => i.kind === "tool");
+  const toolItems = seqArray(projected.entries).flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((p) => p.kind === "activity" ? p.items : []) : []).filter((i) => i.kind === "tool");
   const latest = toolItems.find((i) => i.message.id === "t2");
   assert.ok(latest?.delegate?.items.some((i) => i.message.id === "child-4"), "old-call child must route to latest card");
   // rejected resume attempt (error status, no handle, no children yet) must NOT steal chain:
@@ -642,7 +646,7 @@ test("scenario B: running resume Task settled to error by completeLiveToolMessag
     toolName: "Task", toolCallId: "call-2", toolArgs: args, toolStatus: "error", toolResult: undefined,
   }));
   const settled = assertProjection(messages);
-  const settledItems = settled.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
+  const settledItems = seqArray(settled.entries).flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
   const priorCard = settledItems.find((i) => i.kind === "tool" && i.message.id === "t1");
   const failedCard = settledItems.find((i) => i.kind === "tool" && i.message.id === "call-2");
   assert.deepEqual(priorCard?.delegate?.items.map((i) => i.message.id), ["c1"]);
@@ -650,7 +654,7 @@ test("scenario B: running resume Task settled to error by completeLiveToolMessag
   // A later child naming the prior call must stay on the prior card, not the failed resume.
   messages = upsertLiveSessionMessage(messages, message("c2", "assistant", "Via prior", { parentToolCallId: "call-1", agentName: "worker" }));
   const projected = assertProjection(messages);
-  const items = projected.entries.flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
+  const items = seqArray(projected.entries).flatMap((e) => e.kind === "assistant-turn" ? e.parts.flatMap((part) => part.kind === "activity" ? part.items : []) : []);
   assert.deepEqual(items.find((i) => i.kind === "tool" && i.message.id === "t1")?.delegate?.items.map((i) => i.message.id), ["c1", "c2"]);
   assert.equal(items.find((i) => i.kind === "tool" && i.message.id === "call-2")?.delegate, undefined);
 });
@@ -711,4 +715,154 @@ test("delegate appends interleaved with replacement and out-of-order delivery ma
   // duplicate-id append must match full grouping (non-unique source falls back)
   const dup = [...batched, { ...batched[3], content: "Duplicate child" }];
   assertProjection(dup);
+});
+
+const { completeLiveToolMessage } = await import("../src/lib/session-transcript.ts");
+
+// Historical rows expose `id` through a counting getter: registration,
+// snapshot block reuse and the incremental gates never re-read a settled
+// row's id, while the full builder's anchor maps do. That makes a full
+// rebuild observable as a field-read count, unlike content (cached per
+// object by messageContentFacts).
+function gatedHistory(reads) {
+  const task = message("task-1", "tool", "", {
+    toolName: "Task", toolCallId: "call-1", toolArgs: {}, toolStatus: "running",
+    toolResult: { details: { delegationId: "dlg-1" } },
+  });
+  const firstChild = message("child-1", "assistant", "First report", {
+    parentToolCallId: "call-1", agentName: "worker",
+  });
+  const rows = [message("u", "user", "Work")];
+  for (let index = 0; index < 1_200; index++) {
+    const row = message(`m-${index}`, index % 2 ? "assistant" : "user", `Content ${index}`, index % 2 ? { usage } : {});
+    Object.defineProperty(row, "id", {
+      enumerable: true,
+      get() { reads.count++; return `m-${index}`; },
+    });
+    rows.push(row);
+  }
+  rows.push(message("tail", "assistant", "Live tail", { thinking: "Plan", status: "streaming" }), task, firstChild);
+  return { rows, task };
+}
+
+const taskEntryIndexOf = (entries) => entries.findIndex((entry) => entry.kind === "assistant-turn" &&
+  entry.parts.some((part) => part.kind === "activity" && part.items.some((item) => item.kind === "tool" && item.message.id === "task-1")));
+const delegateItemsOf = (entry) => entry.parts.flatMap((part) => part.kind === "activity" ? part.items : [])
+  .find((item) => item.kind === "tool" && item.message.id === "task-1")?.delegate?.items;
+
+test("coalesced tool metadata replacement plus child append stays incremental and bounded", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const before = getTranscriptProjection(rows);
+  const beforeJson = JSON.stringify(seqArray(before.entries));
+  const taskIndex = taskEntryIndexOf(seqArray(before.entries));
+  assert.ok(taskIndex >= 0);
+  const updatedTask = { ...rows[rows.length - 2], toolResult: { details: { delegationId: "dlg-1" }, progressText: "Still working" }, content: "running" };
+  const mixed = upsertLiveSessionMessage(
+    completeLiveToolMessage(rows, updatedTask),
+    message("child-2", "assistant", "Second report", { parentToolCallId: "call-1", agentName: "worker", thinking: "Child plan" }),
+  );
+  reads.count = 0;
+  const after = getTranscriptProjection(mixed);
+  assert.ok(reads.count < 80, `mixed metadata+child read ${reads.count} historical ids`);
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "retained snapshot mutated");
+  assert.notEqual(after, before);
+  const afterEntries = seqArray(after.entries);
+  const beforeEntries = seqArray(before.entries);
+  assert.ok(beforeEntries.slice(0, taskIndex).every((entry, index) => afterEntries[index] === entry), "untouched prefix entries must keep identity");
+  assert.deepEqual(delegateItemsOf(afterEntries[taskIndex]).map((item) => [item.kind, item.message.id]),
+    [["answer", "child-1"], ["thinking", "child-2"], ["answer", "child-2"]]);
+  assertProjection(mixed);
+  assert.equal(getTranscriptProjection(rows), before, "old generation must still be served verbatim");
+});
+
+test("coalesced tail delta plus child append stays incremental and bounded", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const before = getTranscriptProjection(rows);
+  const beforeJson = JSON.stringify(seqArray(before.entries));
+  const tailIndex = rows.findIndex((row) => row.id === "tail");
+  const mixed = upsertLiveSessionMessage(
+    upsertLiveSessionMessage(rows, { ...rows[tailIndex], content: "Live tail delta" }),
+    message("child-9", "assistant", "Later report", { parentToolCallId: "call-1", agentName: "worker" }),
+  );
+  reads.count = 0;
+  const after = getTranscriptProjection(mixed);
+  assert.ok(reads.count < 80, `mixed tail+child read ${reads.count} historical ids`);
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "retained snapshot mutated");
+  assert.equal(seqArray(after.visible).find((row) => row.id === "tail").content, "Live tail delta");
+  assertProjection(mixed);
+});
+
+test("coalesced multiple old updates plus a new tail row stays incremental and bounded", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const before = getTranscriptProjection(rows);
+  const first = rows.findIndex((row) => row.id === "m-10");
+  const second = rows.findIndex((row) => row.id === "m-500");
+  let mixed = upsertLiveSessionMessage(rows, { ...rows[first], content: "Early update" });
+  mixed = upsertLiveSessionMessage(mixed, { ...mixed[second], content: "Mid update" });
+  mixed = upsertLiveSessionMessage(mixed, message("brand-new", "assistant", "Brand new tail", { thinking: "Fresh plan" }));
+  reads.count = 0;
+  const after = getTranscriptProjection(mixed);
+  assert.ok(reads.count < 80, `mixed multiple+tail read ${reads.count} historical ids`);
+  const visible = seqArray(after.visible);
+  assert.equal(visible.find((row) => row.id === "m-10").content, "Early update");
+  assert.equal(visible.find((row) => row.id === "m-500").content, "Mid update");
+  assert.equal(visible.at(-1).id, "brand-new");
+  assertProjection(mixed);
+  assert.equal(getTranscriptProjection(rows), before);
+});
+
+test("coalesced plain tool-end replacement plus parent append stays incremental and bounded", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const readTool = message("read-1", "tool", "", { toolName: "Read", toolCallId: "read-call", toolStatus: "running" });
+  const base = [...rows, readTool, message("note", "assistant", "Working")];
+  const before = getTranscriptProjection(base);
+  const beforeJson = JSON.stringify(seqArray(before.entries));
+  const mixed = upsertLiveSessionMessage(
+    completeLiveToolMessage(base, { ...readTool, toolStatus: "success", content: "File contents" }),
+    message("live-answer", "assistant", "Live narration", { thinking: "Plan" }),
+  );
+  reads.count = 0;
+  const after = getTranscriptProjection(mixed);
+  assert.ok(reads.count < 80, `mixed tool-end+append read ${reads.count} historical ids`);
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "retained snapshot mutated");
+  assert.equal(seqArray(after.visible).find((row) => row.id === "read-1").content, "File contents");
+  assertProjection(mixed);
+});
+
+test("coalesced status-flipping Task replacement plus prior-call child append falls back correctly", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const before = getTranscriptProjection(rows);
+  const beforeJson = JSON.stringify(seqArray(before.entries));
+  const runningResume = message("t-resume", "tool", "", {
+    toolName: "Task", toolCallId: "call-resume", toolArgs: { resume: "dlg-1" }, toolStatus: "running",
+  });
+  const withResume = [...rows, runningResume];
+  assertProjection(withResume);
+  const mixed = upsertLiveSessionMessage(
+    completeLiveToolMessage(withResume, { ...runningResume, toolStatus: "error" }),
+    message("child-prior", "assistant", "Prior report", { parentToolCallId: "call-1", agentName: "worker" }),
+  );
+  const after = assertProjection(mixed);
+  assert.equal(JSON.stringify(seqArray(before.entries)), beforeJson, "retained snapshot mutated");
+  const taskIndex = taskEntryIndexOf(seqArray(after.entries));
+  assert.deepEqual(delegateItemsOf(seqArray(after.entries)[taskIndex]).map((item) => item.message.id),
+    ["child-1", "child-prior"]);
+});
+
+test("unsourced prefix insertion, rewrite and duplicate tail still match full grouping", () => {
+  const reads = { count: 0 };
+  const { rows } = gatedHistory(reads);
+  const before = getTranscriptProjection(rows);
+  const inserted = [rows[0], message("late-insert", "user", "Inserted late"), ...rows.slice(1)];
+  assertProjection(inserted);
+  const rewritten = rows.map((row, index) => index === 5 ? { ...row, content: "Rewritten body" } : row);
+  assertProjection(rewritten);
+  const duplicateTail = [...rows, { ...rows[3], content: "Duplicate id tail" }];
+  assertProjection(duplicateTail);
+  assert.equal(getTranscriptProjection(rows), before);
 });

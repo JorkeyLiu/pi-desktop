@@ -27,6 +27,7 @@ const {
   upsertLiveSessionMessage,
 } = await import("../src/lib/session-transcript.ts");
 const { buildTranscriptEntries } = await import("../src/lib/assistant-turns.ts");
+const { snapshotSequenceOf } = await import("../src/lib/snapshot-collections.ts");
 const { createAnnouncementAllocator } = await import(
   "../electron/main/runtime/announcement-order.ts"
 );
@@ -829,7 +830,7 @@ test("reverse-arrival live inserts project a waiting tool before the steering us
   );
   const history = third.slice(0, -1);
   const html = ssr.render(createElement(TranscriptHistory, {
-    entries: history,
+    entries: snapshotSequenceOf(history),
     isRunning: true,
     liveDelegations: collectLiveDelegationEntries(history, third.at(-1), true),
   }));
@@ -1076,7 +1077,7 @@ test("turn-segment coordinates keep a late-announced tool row in its turn, befor
   );
   const history = third.slice(0, -1);
   const html = ssr.render(createElement(TranscriptHistory, {
-    entries: history,
+    entries: snapshotSequenceOf(history),
     isRunning: true,
     liveDelegations: collectLiveDelegationEntries(history, third.at(-1), true),
   }));
