@@ -494,3 +494,197 @@ test("child-run facts and unsettled-parent evidence never reuse a stale chain", 
     await server.close();
   }
 });
+
+test("a first child under a previously unaccepted call rebuilds, whoever names the parent", async () => {
+  const server = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    esbuild: { jsx: "automatic" },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    const { createSubagentChainCache, incrementalSubagentChainCallIds } =
+      await server.ssrLoadModule("/src/lib/subagent-index-incremental.ts");
+    const { subagentChainCallIds } = await server.ssrLoadModule("/src/lib/subagent-chain.ts");
+    const { applySubagentLiveRows, createSubagentHistoryEntry } =
+      await server.ssrLoadModule("/src/lib/subagent-history.ts");
+
+    const setup = () => {
+      const cache = createSubagentChainCache();
+      let chainObject;
+      const commit = (evidence, reuse) => {
+        const chain = incrementalSubagentChainCallIds(evidence, "d1", cache);
+        assert.deepEqual(
+          [...chain].sort(),
+          [...subagentChainCallIds(evidence, "d1")].sort(),
+          "incremental chain must equal the full analysis",
+        );
+        if (reuse === true) assert.equal(cache.chain, chainObject, "proven evidence must reuse");
+        if (reuse === false) assert.notEqual(cache.chain, chainObject, "unproven evidence must rebuild");
+        chainObject = cache.chain;
+        return chain;
+      };
+      return { commit };
+    };
+    const errorTask = (id, callId, extra = {}) =>
+      message(id, "tool", "", {
+        toolName: "Task",
+        toolCallId: callId,
+        toolStatus: "error",
+        toolArgs: { agent: "explorer", task: "brief" },
+        ...extra,
+      });
+
+    // Probe D: call-2 sits in chain(d1) only through call-1's backward bare
+    // resume edge, yet it is an unaccepted failed start resuming d9. Its
+    // first child accepts it, and the canonical chain gains call-9.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        errorTask("t2", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "d9" } }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "call-2"]);
+      const evidence1 = [...evidence0, child("c2", "first child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence1, false)].sort(), ["call-1", "call-2", "call-9"]);
+    }
+
+    // Probe A (fork-steal): call-2 is in the chain as a backward bare-resume
+    // target of call-1 while its own bare resume of call-1 is unaccepted.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t1", "call-1", { delegationId: "d1" }),
+        task("tF", "call-F", { delegationId: "dF", resume: "d1" }),
+        errorTask("t2", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "call-1" } }),
+        task("t3", "call-3", { delegationId: "d3", resume: "call-2" }),
+      ];
+      commit(evidence0);
+      const evidence1 = [...evidence0, child("c2", "first child", { parentToolCallId: "call-2" })];
+      commit(evidence1, false);
+    }
+
+    // Probe B (ghost parent): no Task row carries the parent call id, so no
+    // acceptance can move; the insertion reuses and membership is unchanged.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t1", "call-1", { delegationId: "d1", resume: "ghost-call" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "ghost-call"]);
+      const evidence1 = [...evidence0, child("cg", "ghost child", { parentToolCallId: "ghost-call" })];
+      assert.deepEqual([...commit(evidence1, true)].sort(), ["call-1", "ghost-call"]);
+    }
+
+    // Duplicate call ids with conflicting evidence: one settled call-2 row
+    // does not prove the error call-2 row accepted. The first child accepts
+    // the error row and the chain gains call-9, so it must rebuild.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        task("t2a", "call-2", { delegationId: "d2" }),
+        errorTask("t2b", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "d9" } }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "call-2"]);
+      const evidence1 = [...evidence0, child("c2", "first child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence1, false)].sort(), ["call-1", "call-2", "call-9"]);
+    }
+
+    // Already accepted by existing child evidence: the error call-2 already
+    // has a child row, so a further child cannot move acceptance and reuses
+    // with the full chain already holding call-9.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        errorTask("t2", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "d9" } }),
+        child("c2a", "already here", { parentToolCallId: "call-2" }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "call-2", "call-9"]);
+      const evidence1 = [...evidence0, child("c2b", "second child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence1, true)].sort(), ["call-1", "call-2", "call-9"]);
+    }
+
+    // Intrinsically accepted without being "settled": a no-handle success
+    // Task is accepted by its status alone, so its first child reuses.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        errorTask("t2", "call-2", {
+          toolStatus: "success",
+          toolArgs: { agent: "explorer", task: "brief", resume: "d9" },
+        }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "call-2", "call-9"]);
+      const evidence1 = [...evidence0, child("c2", "first child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence1, true)].sort(), ["call-1", "call-2", "call-9"]);
+    }
+
+    // Facts-only acceptance, bare resume: call-2 is accepted in the main
+    // index only through a facts row's own call id (no parent link). The
+    // bare-resume walker credits only parent links, so call-9 does not join
+    // yet; the cursor's smaller parent-only evidence set also leaves call-2
+    // unaccepted, so the first ordinary child rebuilds (conservatively for
+    // the delegation-form walk, necessarily for the bare walk) and the
+    // chain gains call-9 exactly as the full analysis does.
+    {
+      const { commit } = setup();
+      const evidence0 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        errorTask("t2", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "call-9" } }),
+        message("f2", "tool", "", {
+          toolName: "Bash",
+          toolCallId: "call-2",
+          toolStatus: "running",
+          childRunFacts: { hasRunFacts: true, hasAnswer: false },
+        }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      assert.deepEqual([...commit(evidence0)].sort(), ["call-1", "call-2"]);
+      const evidence1 = [...evidence0, child("c2", "first child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence1, false)].sort(), ["call-1", "call-2", "call-9"]);
+    }
+
+    // Public-path ownership (Probe D frames): accepting call-2 makes its
+    // call-9 segment part of this chain, so the frame routes t9 into the
+    // entry context exactly as the uncached path does.
+    const run = (useCache) => {
+      const cache = useCache ? createSubagentChainCache() : undefined;
+      let entry = createSubagentHistoryEntry("s1", "d1");
+      const frame1 = [
+        message("u1", "user", "go"),
+        task("t9", "call-9", { delegationId: "d9" }),
+        errorTask("t2", "call-2", { toolArgs: { agent: "explorer", task: "brief", resume: "d9" } }),
+        task("t1", "call-1", { delegationId: "d1", resume: "call-2" }),
+      ];
+      entry = applySubagentLiveRows(entry, frame1, undefined, cache) ?? entry;
+      const frame2 = [...frame1, child("c2", "first child", { parentToolCallId: "call-2" })];
+      entry = applySubagentLiveRows(entry, frame2, undefined, cache) ?? entry;
+      return {
+        context: entry.context.map((row) => row.id),
+        messages: entry.messages.map((row) => row.id),
+      };
+    };
+    const cachedRun = run(true);
+    assert.deepEqual(cachedRun, run(false));
+    assert.ok(cachedRun.context.includes("t9"), "call-9 segment must route into this chain");
+    assert.ok(cachedRun.messages.includes("c2"));
+  } finally {
+    await server.close();
+  }
+});

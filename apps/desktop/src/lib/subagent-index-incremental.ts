@@ -1,6 +1,6 @@
 import { isChildRunFactsMessage, type UiMessage } from "@pi-desktop/shared";
 import { sameChainFacts, sameChildRunFacts } from "./subagent-chain-facts";
-import { isSettledSubagentCall } from "./assistant-turns";
+import { isAcceptedSubagentCall } from "./assistant-turns";
 import { subagentTranscriptIndex } from "./subagent-index";
 import { isDelegationStartTool } from "./tool-display";
 
@@ -46,10 +46,12 @@ export function createSubagentChainCache(): SubagentChainCache {
  * the row it replaces, and an inserted row reuses only when it cannot seed,
  * extend or accept a chain — it is not a `Task` call, carries no child-run
  * facts (a facts row's own call id is child-presence evidence for that
- * call), and either it carries no parent call or its parent is a settled
- * `Task` call in the previous evidence (the same settled rule the
- * registered-snapshot store applies in `isInertAppend`), so for an
- * unsettled parent its first child row still takes the full analysis.
+ * call), and either it carries no parent call or no `Task` row for its
+ * parent call id in the previous evidence was unaccepted there (see
+ * `unacceptedCallIdsOf`: chain membership is not settlement, and one
+ * settled duplicate row does not prove a conflicting sibling row for the
+ * same call accepted), so a first child under a previously unaccepted call
+ * takes the full analysis.
  * Alignment, not position, is what lets a grown held segment
  * (`entry.messages` routed in between the context and the live tail) reuse
  * instead of shifting every later row into a mismatch. Anything else,
@@ -66,7 +68,7 @@ export function incrementalSubagentChainCallIds(
     previous &&
     cache.chain &&
     cache.delegationId === delegationId &&
-    canReuseChain(previous, messages, cache.chain)
+    canReuseChain(previous, messages)
   ) {
     cache.messages = messages;
     return new Set(cache.chain);
@@ -81,13 +83,12 @@ export function incrementalSubagentChainCallIds(
 function canReuseChain(
   previous: readonly UiMessage[],
   next: readonly UiMessage[],
-  chain: ReadonlySet<string>,
 ): boolean {
   if (next.length < previous.length) return false;
-  let settledCallIds: ReadonlySet<string> | undefined;
-  const settledParents = (): ReadonlySet<string> => {
-    settledCallIds ??= settledCallIdsOf(previous);
-    return settledCallIds;
+  let unacceptedCallIds: ReadonlySet<string> | undefined;
+  const unacceptedParents = (): ReadonlySet<string> => {
+    unacceptedCallIds ??= unacceptedCallIdsOf(previous);
+    return unacceptedCallIds;
   };
   let before = 0;
   let after = 0;
@@ -105,36 +106,68 @@ function canReuseChain(
       after += 1;
       continue;
     }
-    if (isChainInertInsertion(current, settledParents, chain)) {
+    if (isChainInertInsertion(current, unacceptedParents)) {
       after += 1;
       continue;
     }
     return false;
   }
   for (; after < next.length; after += 1) {
-    if (!isChainInertInsertion(next[after], settledParents, chain)) return false;
+    if (!isChainInertInsertion(next[after], unacceptedParents)) return false;
   }
   return true;
 }
 
 /**
- * The call ids whose `Task` row in `previous` is settled: a first child row
- * under such a call cannot move its acceptance, so it cannot move any
- * resume edge — judged by the one predicate the index owner derives its
- * settled set with, never a gate-local derivation.
+ * The call ids that carry at least one `Task` row in `previous` the
+ * canonical analysis did not accept there — judged by the one acceptance
+ * predicate every surface shares (`isAcceptedSubagentCall`), with the
+ * child evidence `previous` already held.
+ *
+ * An inserted ordinary child row adds exactly one fact to that analysis:
+ * its parent call id joins the child-parent set. That can move membership
+ * only by accepting a same-call `Task` row that was unaccepted before —
+ * seeding it, or letting its resume edge appear — so reuse requires the
+ * parent to be absent from this set. Three consequences the old
+ * settled/chain rule got wrong, in both directions:
+ *
+ * - a parent can sit in the cached chain yet be unaccepted (reached only
+ *   backward along another call's bare resume edge): its first child
+ *   accepts it and retargets the chain, so it rebuilds;
+ * - a parent with no `Task` row at all in `previous` (a dangling resume
+ *   name) cannot gain acceptance, so its inserted child reuses;
+ * - duplicate rows for one call id are judged per row: a settled sibling
+ *   does not prove a conflicting failed sibling accepted.
+ *
+ * Child evidence here is previous rows' `parentToolCallId` only — the
+ * smaller of the two sets the canonical gates consult (the bare-edge walk
+ * in `subagentResumeLinks` uses only parent links, while the
+ * delegation-form walk also credits facts rows' own call ids), so
+ * acceptance proven against it holds under both, and a row only the
+ * larger set accepts simply rebuilds. A row whose own facts carry
+ * `hasRunFacts`, a distinct delegation handle, or a non-failure status is
+ * accepted intrinsically by the predicate and never lands in this set.
  */
-function settledCallIdsOf(previous: readonly UiMessage[]): ReadonlySet<string> {
-  const settled = new Set<string>();
+function unacceptedCallIdsOf(previous: readonly UiMessage[]): ReadonlySet<string> {
+  const childParents = new Set<string>();
   for (const row of previous) {
-    if (row.toolCallId && isSettledSubagentCall(row)) settled.add(row.toolCallId);
+    if (row.parentToolCallId) childParents.add(row.parentToolCallId);
   }
-  return settled;
+  const unaccepted = new Set<string>();
+  for (const row of previous) {
+    if (!row.toolCallId) continue;
+    if (unaccepted.has(row.toolCallId)) continue;
+    if (row.role !== "tool" || !isDelegationStartTool(row.toolName)) continue;
+    if (!isAcceptedSubagentCall(row, childParents.has(row.toolCallId))) {
+      unaccepted.add(row.toolCallId);
+    }
+  }
+  return unaccepted;
 }
 
 function isChainInertInsertion(
   message: UiMessage,
-  settledParents: () => ReadonlySet<string>,
-  chain: ReadonlySet<string>,
+  unacceptedParents: () => ReadonlySet<string>,
 ): boolean {
   if (message.role === "tool" && isDelegationStartTool(message.toolName)) return false;
   // Any facts-carrying row rebuilds: with `hasRunFacts` its own call id is
@@ -144,5 +177,5 @@ function isChainInertInsertion(
   if (isChildRunFactsMessage(message)) return false;
   const parent = message.parentToolCallId;
   if (parent === undefined) return true;
-  return chain.has(parent) || settledParents().has(parent);
+  return !unacceptedParents().has(parent);
 }
