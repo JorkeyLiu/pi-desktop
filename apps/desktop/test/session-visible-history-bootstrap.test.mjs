@@ -14,7 +14,7 @@ import { register } from "node:module";
 import test from "node:test";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
-const { useAppStore } = await import("../src/stores/app-store.ts");
+const { useAppStore, sessionTranscriptCacheScalars } = await import("../src/stores/app-store.ts");
 const { api } = await import("../src/lib/api.ts");
 const { getTranscriptProjection } = await import(
   "../src/lib/transcript-projection.ts"
@@ -351,4 +351,82 @@ test("a non-progress page or a missing page cannot widen the window", () => {
     "a forward-offset page cannot be read as older history",
   );
   assert.equal(mergeOlderTranscriptWindow(tail.session, null), null);
+});
+
+test("a byte-evicted retained pane keeps its page cursor when revisited against an empty detail read", async (t) => {
+  const id = "topic-byte-evicted-pane";
+  seedStore(id);
+  useAppStore.setState({
+    sessions: [
+      ...useAppStore.getState().sessions,
+      { id: "other-small", title: "Other", mode: "agent", providerId: "p", modelId: "m", messageCount: 1 },
+    ],
+  });
+  const heavyContent = "h".repeat(64 * 1024);
+  const heavyPage = (sessionId) => sessionPage(
+    sessionId,
+    Array.from({ length: 100 }, (_, index) => ({
+      id: `${sessionId}-row-${index}`,
+      role: "assistant",
+      content: heavyContent,
+      createdAt: stamp(index),
+      status: "complete",
+    })),
+    { messageStart: 0, hasMoreBefore: false, messageCount: 100 },
+  );
+  let paneReads = 0;
+  t.mock.method(api, "getSession", async (sessionId) => {
+    if (sessionId === id) {
+      paneReads++;
+      if (paneReads === 1) {
+        return sessionPage(id, [...rows(254, 352), userRow(353)], {
+          messageStart: 254,
+          messageEnd: 353,
+          hasMoreBefore: true,
+          hasMoreAfter: true,
+        });
+      }
+      // Revisit reads come back suspiciously empty (the #795 shape), so
+      // selection must recover from the retained pane.
+      return sessionPage(id, [], { messageStart: 0, hasMoreBefore: true });
+    }
+    if (sessionId === "other-small") {
+      return sessionPage(sessionId, [userRow(1)], { messageStart: 0, hasMoreBefore: false, messageCount: 1 });
+    }
+    return heavyPage(sessionId);
+  });
+
+  await useAppStore.getState().selectSession(id);
+  assert.deepEqual(useAppStore.getState().sessionHistory[id], {
+    messageStart: 254,
+    hasMoreBefore: true,
+    contentLimited: true,
+  });
+  await useAppStore.getState().selectSession("other-small");
+
+  // Hover-prefetch eight heavy sessions: the cache-only path prices them
+  // past the byte budget and evicts this pane's cache entry (and its
+  // paired runtime history window) while the pane itself stays retained.
+  for (let index = 0; index < 8; index++) {
+    await useAppStore.getState().prefetchSession(`heavy-filler-${index}`);
+  }
+  assert.equal(
+    sessionTranscriptCacheScalars(id).includesSession,
+    false,
+    "the pane session's cache entry was byte-evicted",
+  );
+  assert.equal(
+    useAppStore.getState().retainedTranscripts[id]?.length,
+    100,
+    "the retained pane still holds its painted partial page",
+  );
+
+  await useAppStore.getState().selectSession(id);
+  const state = useAppStore.getState();
+  assert.equal(state.messages.length, 100, "the retained partial page is recovered, not blanked");
+  assert.deepEqual(
+    state.sessionHistory[id],
+    { messageStart: 254, hasMoreBefore: true, contentLimited: true },
+    "the partial page is not relabeled a complete window after cache eviction",
+  );
 });
