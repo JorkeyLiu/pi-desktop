@@ -45,6 +45,7 @@ function projectedAssistantOrder(
   allocator.seed("session-causal", 1);
   for (const row of prestamped) allocator.stampMessage("session-causal", row);
   const rows: UiMessage[] = [];
+  const contextInputIdByRowId = new Map<string, string | undefined>();
   for (const envelope of envelopes) {
     const stamped = allocator.attach(envelope);
     if (
@@ -54,7 +55,30 @@ function projectedAssistantOrder(
         ? !stamped.parentToolCallId
         : stamped.parentToolCallId === parentToolCallId)
     ) {
-      rows.push(stamped.event.message);
+      const message = stamped.event.message;
+      const existingIndex = rows.findIndex((row) => row.id === message.id);
+      if (existingIndex < 0) {
+        rows.push(message);
+        contextInputIdByRowId.set(message.id, stamped.contextInputId);
+        continue;
+      }
+      // A repeated id is only the response-finality promotion of the
+      // birth row (see response-finality.test.ts): the same row,
+      // re-announced at the real end with byte-identical content and
+      // stamps, only `responseFinality` flipping non_final -> final.
+      // The host consumes it by replacing that row in place
+      // (projectMessageEnd/upsertLiveSessionMessage), so it must keep
+      // the birth row's slot, id, context anchor, and announceOrder.
+      // Any other repeat fails here instead of being deduped away.
+      const birth = rows[existingIndex];
+      if (!birth) throw new Error(`missing birth row for repeated id ${message.id}`);
+      expect(birth.responseFinality).toBe("non_final");
+      expect(message.responseFinality).toBe("final");
+      expect(stamped.contextInputId).toBe(contextInputIdByRowId.get(message.id));
+      expect(message).toEqual({ ...birth, responseFinality: "final" });
+      expect(message.contextAnchor).toBe(birth.contextAnchor);
+      expect(message.announceOrder).toBe(birth.announceOrder);
+      rows[existingIndex] = message;
     }
   }
   return sortMessagesByAnnouncementOrder(rows).map((row) => ({
@@ -89,6 +113,47 @@ describe("causal anchors through the shared allocator (real loops)", () => {
 
         // Consumption proof from the wire, not from reply wording.
         expect(JSON.stringify(provider.requests[1].messages)).toContain("steer B");
+        // Wire frames: the old generation's birth, the new generation's
+        // birth, then the new row's finality promotion -- a second
+        // message_end for the same id carrying the identical row except
+        // responseFinality (response-finality.test.ts), anchored to the
+        // same input. The old row carries no promotion frame: only the
+        // trailing candidate at the real end is promoted. Counted
+        // explicitly here, not deduped:
+        // the projected order below must still collapse to the two
+        // birth rows, in birth order, with the promotion in the new
+        // row's original slot.
+        const assistantFrames = envelopes.flatMap((e) =>
+          !e.parentToolCallId &&
+          e.event.type === "message_end" &&
+          e.event.message?.role === "assistant"
+            ? [
+                {
+                  id: e.event.message.id,
+                  content: e.event.message.content,
+                  responseFinality: e.event.message.responseFinality,
+                  contextInputId: e.contextInputId,
+                },
+              ]
+            : [],
+        );
+        expect(assistantFrames.map((f) => f.content)).toEqual([
+          "old answer",
+          "new answer",
+          "new answer",
+        ]);
+        expect(assistantFrames.map((f) => f.contextInputId)).toEqual([
+          "message:a-user-id",
+          "message:b-user-id",
+          "message:b-user-id",
+        ]);
+        expect(assistantFrames[0]?.responseFinality).toBe("non_final");
+        expect(assistantFrames[1]?.responseFinality).toBe("non_final");
+        expect(assistantFrames[2]?.id).toBe(assistantFrames[1]?.id);
+        expect(assistantFrames[2]).toEqual({
+          ...assistantFrames[1]!,
+          responseFinality: "final",
+        });
         const projected = projectedAssistantOrder(envelopes, undefined, [
           userRow("a-user-id", "first question"),
           userRow("b-user-id", "steer B"),
@@ -104,7 +169,13 @@ describe("causal anchors through the shared allocator (real loops)", () => {
               e.event.message?.role === "assistant",
           )
           .map((e) => e.contextInputId);
-        expect(stampedRows).toEqual(["message:a-user-id", "message:b-user-id"]);
+        // The third entry is the new row's promotion frame (asserted
+        // above): same id, same B anchor, in the birth row's slot.
+        expect(stampedRows).toEqual([
+          "message:a-user-id",
+          "message:b-user-id",
+          "message:b-user-id",
+        ]);
       } finally {
         await runtime.dispose();
       }
