@@ -664,18 +664,67 @@ struct LayoutKey {
 /// before the fresher insert can then no longer refill it after the
 /// eviction (its Vacant expectation cannot claim an occupied slot, and
 /// pre-eviction Token holders were fenced by the fresh token), while a
-/// fresh observer claims the tombstone by its new token. Tombstones
+/// token. Tombstones
 /// occupy ordinary slots, so their number is bounded by the entry
-/// budget and the oldest are reclaimed under entry pressure; a stale
+/// budget and the oldest are reclaimed under entry pressure -- the
+/// eviction loop rechecks the budgets after every victim, so entry
+/// pressure may delete a tombstone created earlier in the very same
+/// eviction pass; a stale
 /// vacant publisher delayed past that reclamation can refill, which is
 /// safe (the refill's identity/file-length still gate every read) and
-/// avoids unbounded per-key tombstone state.
+/// avoids unbounded per-key tombstone state. A placeholder left by
+/// the append demotion additionally carries `append_base`: O(1)
+/// accounting metadata captured from the snapshot it took (charge,
+/// identity, prefix lengths, implied prefix heap), so the append's
+/// publish can reuse the previous charge without re-walking every
+/// pooled id -- and without cloning the `Arc`, which would pin the
+/// allocation the demotion exists to reuse in place. Resident and
+/// tombstone slots carry no base: a resident's base is captured O(1)
+/// from the layout itself at publish/demotion time, and a tombstone
+/// must not lend its predecessor's charge to a refiller.
 struct CachedLayout {
     token: u64,
     layout: Option<Arc<TranscriptLayout>>,
     estimated_bytes: usize,
     last_used: u64,
     evicted: bool,
+    append_base: Option<AppendEstimateBase>,
+}
+
+/// O(1) accounting snapshot of a resident layout, captured at demotion
+/// (or at publish, from the resident slot) for delta-charging the next
+/// append: reading capacities/lengths of a constant number of vectors
+/// plus subtracting their charge from the slot's recorded estimate
+/// yields the implied prefix heap bytes, with no walk over pooled ids
+/// or Task rows. The next publish recomputes every Vec/rank charge
+/// from the *new* layout's actual capacities, so copy-on-write clone
+/// shrinkage is reflected immediately and cannot accumulate; only the
+/// prefix heap sum is carried, exactly once, which bounds any
+/// copy-on-write slack overcharge to the slack present when it was
+/// first carried rather than growing per append.
+#[derive(Debug, Clone)]
+struct AppendEstimateBase {
+    identity: FileIdentity,
+    file_len: u64,
+    message_offsets_len: usize,
+    compaction_offsets_len: usize,
+    parent_call_ids_len: usize,
+    task_calls_len: usize,
+    prefix_heap_bytes: usize,
+}
+
+impl AppendEstimateBase {
+    fn capture(layout: &TranscriptLayout, estimated_bytes: usize) -> Self {
+        Self {
+            identity: layout.identity.clone(),
+            file_len: layout.file_len,
+            message_offsets_len: layout.message_offsets.len(),
+            compaction_offsets_len: layout.compaction_offsets.len(),
+            parent_call_ids_len: layout.parent_call_ids.len(),
+            task_calls_len: layout.task_calls.len(),
+            prefix_heap_bytes: estimated_bytes.saturating_sub(non_heap_estimated_bytes(layout)),
+        }
+    }
 }
 struct LayoutCacheState {
     slots: HashMap<LayoutKey, CachedLayout>,
@@ -760,6 +809,29 @@ fn fresh_tick(state: &mut LayoutCacheState) -> u64 {
 /// never a correctness input: saturating arithmetic keeps a corrupt
 /// or hand-built layout chargeable but panic-free.
 fn estimated_resident_bytes(layout: &TranscriptLayout) -> usize {
+    let mut bytes = non_heap_estimated_bytes(layout);
+    for call_id in &layout.parent_call_ids {
+        bytes = bytes.saturating_add(call_id.capacity());
+    }
+    for task in &layout.task_calls {
+        bytes = bytes.saturating_add(task.call_id.capacity());
+        if let Some(id) = &task.delegation_id {
+            bytes = bytes.saturating_add(id.capacity());
+        }
+        if let Some(resume) = &task.resume {
+            bytes = bytes.saturating_add(resume.capacity());
+        }
+    }
+    bytes
+}
+
+/// Every capacity-based charge except pooled/Task string heaps: the
+/// struct itself, all parallel Vec capacities, both coord-walk tables,
+/// and the lazy canonical-ranks component (filled capacity, or a
+/// reserve of one `usize` per row before the first canonical read).
+/// O(1) in the number of pooled ids and Task rows -- it reads vector
+/// capacities only, never their contents.
+fn non_heap_estimated_bytes(layout: &TranscriptLayout) -> usize {
     let rows = layout.message_offsets.len();
     let mut bytes = std::mem::size_of::<TranscriptLayout>();
     let mut charge = |capacity: usize, elem: usize| {
@@ -798,8 +870,8 @@ fn estimated_resident_bytes(layout: &TranscriptLayout) -> usize {
     // Vec storage for the pooled ids and Task rows themselves: the
     // element charge covers every inline field (each `String` header
     // and each `Option<String>` discriminant/payload in a
-    // `TaskCallIndex`); heap bodies are charged separately below, so
-    // nothing is double-counted.
+    // `TaskCallIndex`); heap bodies are charged separately by the
+    // caller, so nothing is double-counted.
     charge(
         layout.parent_call_ids.capacity(),
         std::mem::size_of::<String>(),
@@ -809,18 +881,52 @@ fn estimated_resident_bytes(layout: &TranscriptLayout) -> usize {
         std::mem::size_of::<TaskCallIndex>(),
     );
     // Reserve for the lazy canonical ranks (see above); charged here
-    // so the closure's borrow ends before the heap additions below.
+    // so the closure's borrow ends before the heap additions by callers.
     let ranks = if let Some(ranks) = layout.canonical_ranks_cache.get() {
         ranks.capacity()
     } else {
         rows
     };
     charge(ranks, std::mem::size_of::<usize>());
-    drop(charge);
-    for call_id in &layout.parent_call_ids {
+    bytes
+}
+
+/// Delta estimate against a captured `AppendEstimateBase`: Vec/rank
+/// charges are recomputed from the new layout's actual capacities
+/// (O(1) capacity reads), the carried prefix heap is added once, and
+/// only strings appended past the captured prefix lengths are walked.
+/// This keeps an append publish from re-walking every pooled id on
+/// the hot append path -- the pre-budget publish was O(1), a naive
+/// full re-estimate is O(parent ids + Task rows), and this is
+/// O(appended ids) on the append path (full estimate only for cold,
+/// rebuilt, or non-append publications). Prefix string slack lost by
+/// a copy-on-write clone is not credited back, so the result may
+/// modestly overstate -- the safe direction for a budget; Vec charges
+/// are always recomputed from the new layout's actual capacities, so
+/// that overcharge is bounded by the slack carried once and never
+/// accumulates across appends.
+/// Returns `None` when `layout` is not a monotonic append of the
+/// captured snapshot (different identity, shorter file or prefix
+/// vectors), letting the caller fall back to the full estimate --
+/// replacements and truncations therefore always re-charge fully.
+fn estimated_bytes_after_append_from_base(
+    base: &AppendEstimateBase,
+    layout: &TranscriptLayout,
+) -> Option<usize> {
+    if layout.identity != base.identity
+        || layout.file_len < base.file_len
+        || layout.message_offsets.len() < base.message_offsets_len
+        || layout.compaction_offsets.len() < base.compaction_offsets_len
+        || layout.parent_call_ids.len() < base.parent_call_ids_len
+        || layout.task_calls.len() < base.task_calls_len
+    {
+        return None;
+    }
+    let mut bytes = non_heap_estimated_bytes(layout).saturating_add(base.prefix_heap_bytes);
+    for call_id in &layout.parent_call_ids[base.parent_call_ids_len..] {
         bytes = bytes.saturating_add(call_id.capacity());
     }
-    for task in &layout.task_calls {
+    for task in &layout.task_calls[base.task_calls_len..] {
         bytes = bytes.saturating_add(task.call_id.capacity());
         if let Some(id) = &task.delegation_id {
             bytes = bytes.saturating_add(id.capacity());
@@ -829,123 +935,7 @@ fn estimated_resident_bytes(layout: &TranscriptLayout) -> usize {
             bytes = bytes.saturating_add(resume.capacity());
         }
     }
-    bytes
-}
-
-/// Incremental resident estimate for a layout that grew by append from
-/// `previous` (whose charge is `previous_estimated`): O(1) Vec-capacity
-/// deltas plus heap capacities of only the newly appended pooled ids
-/// and Task rows. This keeps an append publish from re-walking every
-/// pooled id on the hot append path -- the pre-budget publish was O(1),
-/// a naive full re-estimate is O(parent ids + Task rows), and this is
-/// O(appended ids) on the append path (full estimate only for cold,
-/// rebuilt, or non-append publications). Returns `None` when `layout`
-/// is not a monotonic append of `previous` (different identity, shorter
-/// file or vectors), letting the caller fall back to the full estimate.
-/// Prefix string slack lost by a copy-on-write clone is not credited
-/// back, so the result may modestly overstate -- the safe direction
-/// for a budget. Saturating signed deltas keep it panic-free.
-fn estimated_bytes_after_append(
-    previous: &TranscriptLayout,
-    previous_estimated: usize,
-    layout: &TranscriptLayout,
-) -> Option<usize> {
-    if layout.identity != previous.identity
-        || layout.file_len < previous.file_len
-        || layout.message_offsets.len() < previous.message_offsets.len()
-        || layout.compaction_offsets.len() < previous.compaction_offsets.len()
-        || layout.parent_call_ids.len() < previous.parent_call_ids.len()
-        || layout.task_calls.len() < previous.task_calls.len()
-    {
-        return None;
-    }
-    let mut delta: i128 = 0;
-    let mut charge_delta = |new_capacity: usize, old_capacity: usize, elem: usize| {
-        delta += (new_capacity as i128 - old_capacity as i128) * elem as i128;
-    };
-    charge_delta(
-        layout.message_offsets.capacity(),
-        previous.message_offsets.capacity(),
-        std::mem::size_of::<u64>(),
-    );
-    charge_delta(
-        layout.compaction_offsets.capacity(),
-        previous.compaction_offsets.capacity(),
-        std::mem::size_of::<u64>(),
-    );
-    charge_delta(
-        layout.message_parent.capacity(),
-        previous.message_parent.capacity(),
-        std::mem::size_of::<Option<u32>>(),
-    );
-    charge_delta(
-        layout.message_announce.capacity(),
-        previous.message_announce.capacity(),
-        std::mem::size_of::<i64>(),
-    );
-    charge_delta(
-        layout.message_anchor.capacity(),
-        previous.message_anchor.capacity(),
-        std::mem::size_of::<i64>(),
-    );
-    charge_delta(
-        layout.effective_coords.capacity(),
-        previous.effective_coords.capacity(),
-        std::mem::size_of::<i64>(),
-    );
-    charge_delta(
-        layout.top_level.capacity(),
-        previous.top_level.capacity(),
-        std::mem::size_of::<usize>(),
-    );
-    charge_delta(
-        layout.coord_walk.floor_table.capacity(),
-        previous.coord_walk.floor_table.capacity(),
-        std::mem::size_of::<(i64, i64)>(),
-    );
-    charge_delta(
-        layout.coord_walk.run_coords.capacity(),
-        previous.coord_walk.run_coords.capacity(),
-        std::mem::size_of::<(i64, i64)>(),
-    );
-    charge_delta(
-        layout.parent_call_ids.capacity(),
-        previous.parent_call_ids.capacity(),
-        std::mem::size_of::<String>(),
-    );
-    charge_delta(
-        layout.task_calls.capacity(),
-        previous.task_calls.capacity(),
-        std::mem::size_of::<TaskCallIndex>(),
-    );
-    let new_ranks = match layout.canonical_ranks_cache.get() {
-        Some(ranks) => ranks.capacity(),
-        None => layout.message_offsets.len(),
-    };
-    let old_ranks = match previous.canonical_ranks_cache.get() {
-        Some(ranks) => ranks.capacity(),
-        None => previous.message_offsets.len(),
-    };
-    charge_delta(new_ranks, old_ranks, std::mem::size_of::<usize>());
-    drop(charge_delta);
-    for call_id in &layout.parent_call_ids[previous.parent_call_ids.len()..] {
-        delta += call_id.capacity() as i128;
-    }
-    for task in &layout.task_calls[previous.task_calls.len()..] {
-        delta += task.call_id.capacity() as i128;
-        if let Some(id) = &task.delegation_id {
-            delta += id.capacity() as i128;
-        }
-        if let Some(resume) = &task.resume {
-            delta += resume.capacity() as i128;
-        }
-    }
-    let estimated = previous_estimated as i128 + delta;
-    Some(if estimated < 0 {
-        0
-    } else {
-        usize::try_from(estimated).unwrap_or(usize::MAX)
-    })
+    Some(bytes)
 }
 
 /// Drop the resident-byte charge of a removed/replaced slot.
@@ -962,7 +952,9 @@ fn release_resident_charge(state: &mut LayoutCacheState, slot: &CachedLayout) {
 /// tombstone (see `CachedLayout`): the byte charge is released and a
 /// fresh token fences pre-eviction publishers, but the slot stays so
 /// a stale Vacant publisher cannot refill it. Under entry pressure
-/// the oldest tombstones are reclaimed outright -- that is the
+/// the oldest tombstones are reclaimed outright (the loop rechecks
+/// after every victim, so a tombstone made earlier in this same pass
+/// may itself be deleted outright later in the pass) -- that is the
 /// bounded window in which a very delayed vacant publisher could
 /// refill, accepted to keep tombstone state bounded by the same
 /// entry budget. Terminates with the pinned entry alone when it is
@@ -1007,6 +999,7 @@ fn evict_lru(state: &mut LayoutCacheState, pinned: &LayoutKey) {
             slot.layout = None;
             slot.estimated_bytes = 0;
             slot.evicted = true;
+            slot.append_base = None;
         }
     }
 }
@@ -1089,13 +1082,19 @@ fn publish_layout(key: &LayoutKey, expected: PublishExpectation, layout: &Arc<Tr
     // or O(slots) work; the claim in `observe_layout_claim` already
     // stamped recency on the `session_layout` path, and stamping
     // again here keeps direct publishers (recovery, tests) honest.
-    // This phase also captures the previous resident snapshot (if
-    // any) so an append publication can reuse its charge via
-    // `estimated_bytes_after_append` instead of re-walking every
-    // pooled id; the compare-and-swap itself is rechecked under the
-    // second lock in `publish_into`, so a publisher racing the
-    // estimate window can only win or lose cleanly.
-    let mut previous: Option<(Arc<TranscriptLayout>, usize)> = None;
+    // This phase also captures O(1) accounting metadata for the
+    // previous resident snapshot (if any) so an append publication can
+    // reuse its charge instead of re-walking every pooled id. The
+    // metadata comes from the resident layout itself, or from a
+    // placeholder's demotion-captured base when the append path has
+    // already taken the snapshot out of its slot -- the common
+    // `session_layout` append case. No `Arc` is cloned here: pinning
+    // the previous snapshot across the estimate window would defeat
+    // the demotion's in-place allocation reuse. The compare-and-swap
+    // itself is rechecked under the second lock in `publish_into`, so
+    // a publisher racing the estimate window can only win or lose
+    // cleanly.
+    let mut previous_base: Option<AppendEstimateBase> = None;
     if let Ok(mut state) = layout_cache().lock() {
         let already = state
             .slots
@@ -1110,17 +1109,23 @@ fn publish_layout(key: &LayoutKey, expected: PublishExpectation, layout: &Arc<Tr
             return;
         }
         if let Some(slot) = state.slots.get(key) {
-            if let Some(previous_layout) = &slot.layout {
-                previous = Some((previous_layout.clone(), slot.estimated_bytes));
+            match &slot.layout {
+                Some(previous_layout) => {
+                    previous_base = Some(AppendEstimateBase::capture(
+                        previous_layout,
+                        slot.estimated_bytes,
+                    ));
+                }
+                // Append-demoted placeholder: reuse the base captured
+                // when the snapshot was taken. Tombstones carry none.
+                None => previous_base = slot.append_base.clone(),
             }
         }
     }
     // Estimate outside the lock; charged atomically with the insert.
-    let estimated_bytes = match &previous {
-        Some((previous_layout, previous_estimated)) => {
-            estimated_bytes_after_append(previous_layout, *previous_estimated, layout)
-                .unwrap_or_else(|| estimated_resident_bytes(layout))
-        }
+    let estimated_bytes = match &previous_base {
+        Some(base) => estimated_bytes_after_append_from_base(base, layout)
+            .unwrap_or_else(|| estimated_resident_bytes(layout)),
         None => estimated_resident_bytes(layout),
     };
     if let Ok(mut state) = layout_cache().lock() {
@@ -1178,6 +1183,7 @@ fn publish_into(
             estimated_bytes,
             last_used: tick,
             evicted: false,
+            append_base: None,
         },
     ) {
         release_resident_charge(state, &previous);
@@ -1206,6 +1212,7 @@ fn seed_cached_layout(key: &LayoutKey, layout: Arc<TranscriptLayout>) {
                 estimated_bytes,
                 last_used: tick,
                 evicted: false,
+                append_base: None,
             },
         ) {
             release_resident_charge(&mut state, &previous);
@@ -1412,6 +1419,17 @@ fn refresh_with_identity_shared(
             state.resident_bytes = state.resident_bytes.saturating_sub(charged);
             match state.slots.get_mut(&key) {
                 Some(slot) => {
+                    // Capture O(1) accounting metadata from the
+                    // snapshot being taken *before* the take, while
+                    // its recorded charge is still on the slot: the
+                    // placeholder carries it (charged at 0 meanwhile)
+                    // so the append's publish can delta-charge
+                    // without an `Arc` clone or a full re-walk.
+                    let base = slot
+                        .layout
+                        .as_ref()
+                        .map(|entry| AppendEstimateBase::capture(entry, charged));
+                    slot.append_base = base;
                     slot.estimated_bytes = 0;
                     slot.layout.take().map(|entry| (slot.token, entry))
                 }

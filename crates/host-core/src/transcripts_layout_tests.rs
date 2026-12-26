@@ -1589,10 +1589,184 @@ fn cache_state_with(entries: &[(LayoutKey, Arc<TranscriptLayout>)]) -> LayoutCac
                 estimated_bytes,
                 last_used: tick,
                 evicted: false,
+                append_base: None,
             },
         );
     }
     state
+}
+
+/// Runs through the real `session_layout` append path (demotion ->
+/// tail scan -> publish), not a helper: a seeded snapshot whose pooled
+/// / Task strings carry slack capacity. The first append is
+/// copy-on-write (a held reader forces a clone, dropping the slack);
+/// the second is sole-owner in-place. Both publishes must charge the
+/// *captured* prefix heap (slack included, counted once) on top of the
+/// new layout's actual Vec charges -- a full re-estimate at publish
+/// would silently drop the slack (charge == full estimate), and
+/// re-adding it per append would grow the gap without bound.
+#[test]
+fn append_publish_through_session_layout_reuses_captured_charge_cow_and_sole_owner() {
+    fn slot_charge(dir: &Path) -> usize {
+        let state = layout_cache().lock().unwrap();
+        state.slots[&layout_key(dir, "layout-regression")].estimated_bytes
+    }
+    fn prefix_heap(layout: &TranscriptLayout) -> usize {
+        let mut heap: usize = layout.parent_call_ids.iter().map(|id| id.capacity()).sum();
+        for task in &layout.task_calls {
+            heap += task.call_id.capacity();
+            if let Some(id) = &task.delegation_id {
+                heap += id.capacity();
+            }
+            if let Some(resume) = &task.resume {
+                heap += resume.capacity();
+            }
+        }
+        heap
+    }
+
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one")],
+    )
+    .unwrap();
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    if !base.identity.is_available() {
+        return;
+    }
+    // Slack-carrying prefix strings: capacity far above length. A
+    // copy-on-write clone drops the slack; an in-place append keeps
+    // the strings (and capacities) untouched.
+    let mut pool_id = String::new();
+    pool_id.reserve_exact(64);
+    pool_id.push_str("pool-1");
+    base.parent_call_ids.push(pool_id);
+    let mut call_id = String::new();
+    call_id.reserve_exact(48);
+    call_id.push_str("task-1");
+    let mut delegation_id = String::new();
+    delegation_id.reserve_exact(32);
+    delegation_id.push_str("del-1");
+    base.task_calls.push(TaskCallIndex {
+        message_index: 0,
+        call_id,
+        delegation_id: Some(delegation_id),
+        resume: None,
+    });
+    base.message_offsets.reserve(8);
+    let seeded_heap = prefix_heap(&base);
+    seed_cached_layout(&layout_key(dir.path(), "layout-regression"), Arc::new(base));
+
+    let held = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(held.message_count(), 1);
+    assert_eq!(prefix_heap(&held), seeded_heap);
+
+    // COW append: the held reader forces a clone of the demoted
+    // snapshot, so prefix string capacities shrink to their lengths.
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m2", "two"),
+    )
+    .unwrap();
+    let cow = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(cow.message_count(), 2);
+    assert!(
+        !Arc::ptr_eq(&cow, &held),
+        "the held reader forces copy-on-write"
+    );
+    assert_eq!(held.message_count(), 1, "the held snapshot stays stable");
+    let carried = seeded_heap.saturating_sub(prefix_heap(&cow));
+    assert!(
+        carried > 0,
+        "the fixture must carry prefix slack: {carried}"
+    );
+    assert_eq!(
+        slot_charge(dir.path()),
+        estimated_resident_bytes(&cow) + carried,
+        "a COW append publish must reuse the captured prefix charge, \
+         not a full re-estimate over every pooled id and Task row"
+    );
+
+    // Sole-owner append: no reader holds the snapshot, so the demoted
+    // allocation is reused in place and the carried slack must not be
+    // counted a second time.
+    let cow_offsets = cow.message_offsets.as_ptr();
+    let cow_heap = prefix_heap(&cow);
+    drop(held);
+    drop(cow);
+    append_message(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &message("m3", "three"),
+    )
+    .unwrap();
+    let sole = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(sole.message_count(), 3);
+    assert_eq!(
+        sole.message_offsets.as_ptr(),
+        cow_offsets,
+        "a reader-free append must reuse the cached allocation in place"
+    );
+    assert_eq!(
+        prefix_heap(&sole),
+        cow_heap,
+        "an in-place append leaves prefix strings untouched"
+    );
+    assert_eq!(
+        slot_charge(dir.path()),
+        estimated_resident_bytes(&sole) + carried,
+        "a sole-owner append publish must reuse the captured charge exactly \
+         once (carried slack constant, never accumulated per append)"
+    );
+}
+
+#[test]
+fn rewritten_transcript_publish_recomputes_the_full_charge() {
+    // Replacement is not an append: session_layout must fall back to
+    // the full estimate for the rebuilt layout, with no captured
+    // prefix charge leaking across the rewrite.
+    let dir = tempdir().unwrap();
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("m1", "one"), message("m2", "two")],
+    )
+    .unwrap();
+    let mut base =
+        refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
+    if !base.identity.is_available() {
+        return;
+    }
+    let mut pool_id = String::new();
+    pool_id.reserve_exact(64);
+    pool_id.push_str("pool-1");
+    base.parent_call_ids.push(pool_id);
+    seed_cached_layout(&layout_key(dir.path(), "layout-regression"), Arc::new(base));
+
+    write_transcript(
+        dir.path(),
+        "layout-regression",
+        CREATED_AT,
+        &[message("only", "x")],
+    )
+    .unwrap();
+    let rebuilt = session_layout(dir.path(), "layout-regression").unwrap();
+    assert_eq!(rebuilt.message_count(), 1);
+    let state = layout_cache().lock().unwrap();
+    let slot = &state.slots[&layout_key(dir.path(), "layout-regression")];
+    assert_eq!(
+        slot.estimated_bytes,
+        estimated_resident_bytes(&rebuilt),
+        "a rebuilt (non-append) publication is charged by the full estimate"
+    );
 }
 
 #[test]
@@ -1672,6 +1846,7 @@ fn oversize_entry_is_admitted_alone_and_placeholder_is_pinned() {
         estimated_bytes: 0,
         last_used: 0,
         evicted: false,
+        append_base: None,
     };
     state.slots.insert(key("inflight"), placeholder);
     evict_lru(&mut state, &key("big"));
@@ -1784,7 +1959,7 @@ fn estimated_bytes_charges_run_coords_vec_storage_and_heap_without_double_count(
 }
 
 #[test]
-fn estimated_bytes_after_append_charges_only_the_appended_delta() {
+fn estimated_bytes_from_captured_base_charges_only_the_appended_delta() {
     fn sized_string(len: usize) -> String {
         let mut value = String::new();
         value.reserve_exact(len);
@@ -1792,8 +1967,10 @@ fn estimated_bytes_after_append_charges_only_the_appended_delta() {
         value
     }
     fn build(prefix_ids: usize, extra_task: bool) -> TranscriptLayout {
-        let mut layout = TranscriptLayout::default();
-        layout.file_len = 100 + prefix_ids as u64;
+        let mut layout = TranscriptLayout {
+            file_len: 100 + prefix_ids as u64,
+            ..TranscriptLayout::default()
+        };
         for index in 0..prefix_ids {
             layout.parent_call_ids.push(sized_string(8 + index % 5));
         }
@@ -1820,8 +1997,9 @@ fn estimated_bytes_after_append_charges_only_the_appended_delta() {
     // delta path must reproduce the full estimate for a true append.
     let previous = build(64, false);
     let previous_estimated = estimated_resident_bytes(&previous);
+    let base = AppendEstimateBase::capture(&previous, previous_estimated);
     let appended = build(64, true);
-    let delta_estimated = estimated_bytes_after_append(&previous, previous_estimated, &appended)
+    let delta_estimated = estimated_bytes_after_append_from_base(&base, &appended)
         .expect("a monotonic append uses the delta estimate");
     assert_eq!(
         delta_estimated,
@@ -1834,14 +2012,14 @@ fn estimated_bytes_after_append_charges_only_the_appended_delta() {
     // layout or a regressed file length is not a monotonic append.
     let shorter = build(1, false);
     assert_eq!(
-        estimated_bytes_after_append(&previous, previous_estimated, &shorter),
+        estimated_bytes_after_append_from_base(&base, &shorter),
         None,
         "a layout shorter than the previous snapshot is not an append"
     );
     let mut regressed = build(64, true);
     regressed.file_len = 0;
     assert_eq!(
-        estimated_bytes_after_append(&previous, previous_estimated, &regressed),
+        estimated_bytes_after_append_from_base(&base, &regressed),
         None,
         "a regressed file length is not an append"
     );
