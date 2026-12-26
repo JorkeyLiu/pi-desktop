@@ -89,9 +89,10 @@ test("the incremental chain cursor matches a full rebuild across a live delegate
 
     // A running child tool republishes output: still not a chain fact.
     evidence = [...evidence, childTool("ct1", "partial output")];
-    // The first child tool row append carries a parent, so the cursor rebuilds
-    // once rather than guessing whether acceptance moved.
-    commit(evidence, "d1", { reuse: false });
+    // The Task call is settled (it carries its delegation handle), so a first
+    // child row under it cannot move acceptance or any resume edge: the
+    // cursor reuses the settled chain instead of rebuilding.
+    commit(evidence, "d1", { reuse: true });
     evidence = [...evidence.slice(0, -1), childTool("ct1", "more output")];
     commit(evidence, "d1", { reuse: true });
 
@@ -272,6 +273,72 @@ test("settle, handle-landing and envelope-only delegation shapes match the full 
     });
     evidence = [evidence[0], detailsShape, resumeRow];
     assert.deepEqual([...commit(evidence, "d1", { reuse: false })].sort(), ["call-1", "call-2"]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("evidence with inserted settled-parent children reuses membership and keeps live routing order", async () => {
+  const server = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    esbuild: { jsx: "automatic" },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    const { createSubagentChainCache, incrementalSubagentChainCallIds } =
+      await server.ssrLoadModule("/src/lib/subagent-index-incremental.ts");
+    const { subagentChainCallIds } = await server.ssrLoadModule("/src/lib/subagent-chain.ts");
+    const { applySubagentLiveRows, createSubagentHistoryEntry } =
+      await server.ssrLoadModule("/src/lib/subagent-history.ts");
+    const run = (useCache) => {
+      const cache = useCache ? createSubagentChainCache() : undefined;
+      let entry = createSubagentHistoryEntry("s1", "d1");
+      const frames = [];
+      frames.push([message("u1", "user", "go"), task("t1", "call-1", { delegationId: "d1" })]);
+      frames.push([...frames[0], child("c1", "one"), childTool("ct1", "out")]);
+      frames.push([...frames[1], child("c2", "two")]);
+      frames.push([...frames[2].slice(0, -1), { ...child("c2", "two"), status: "complete" }]);
+      const steps = [];
+      for (const frame of frames) {
+        entry = applySubagentLiveRows(entry, frame, undefined, cache) ?? entry;
+        const evidence = [...entry.context, ...entry.messages, ...frame];
+        const chain = cache
+          ? incrementalSubagentChainCallIds(evidence, "d1", cache)
+          : subagentChainCallIds(evidence, "d1");
+        assert.deepEqual([...chain].sort(), [...subagentChainCallIds(evidence, "d1")].sort());
+        steps.push({ ids: entry.messages.map((row) => row.id), chain: [...chain].sort() });
+      }
+      return steps;
+    };
+    const cachedRun = run(true);
+    assert.deepEqual(cachedRun.map((s) => s.ids), run(false).map((s) => s.ids));
+    assert.deepEqual(cachedRun.at(-1).ids, ["c1", "ct1", "c2"]);
+    assert.deepEqual(cachedRun.at(-1).chain, ["call-1"]);
+    const cache = createSubagentChainCache();
+    let chainObject;
+    const commit = (evidence, reuse) => {
+      const chain = incrementalSubagentChainCallIds(evidence, "d1", cache);
+      assert.deepEqual([...chain].sort(), [...subagentChainCallIds(evidence, "d1")].sort());
+      if (reuse === true) assert.equal(cache.chain, chainObject, "proven insertion must reuse");
+      if (reuse === false) assert.notEqual(cache.chain, chainObject, "unproven insertion must rebuild");
+      chainObject = cache.chain;
+      return chain;
+    };
+    let evidence = [
+      message("u1", "user", "go"),
+      task("t1", "call-1", { delegationId: "d1" }),
+      message("a1", "assistant", "tail"),
+    ];
+    assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+    evidence = [evidence[0], evidence[1], child("c-mid", "inserted before tail"), evidence[2]];
+    commit(evidence, true);
+    evidence = [evidence[0], evidence[1], { ...evidence[2], parentToolCallId: "call-x" }, evidence[3]];
+    commit(evidence, false);
+    evidence = [...evidence, task("t2", "call-2", { delegationId: "d2", resume: "d1" })];
+    assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
   } finally {
     await server.close();
   }

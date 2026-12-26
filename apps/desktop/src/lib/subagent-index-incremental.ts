@@ -1,5 +1,6 @@
 import type { UiMessage } from "@pi-desktop/shared";
 import { sameChainFacts } from "./subagent-chain-facts";
+import { isSettledSubagentCall } from "./assistant-turns";
 import { subagentTranscriptIndex } from "./subagent-index";
 import { isDelegationStartTool } from "./tool-display";
 
@@ -40,10 +41,17 @@ export function createSubagentChainCache(): SubagentChainCache {
  * The `Task` call ids of `delegationId`'s chain, reused from the previous
  * evidence array while every row keeps the facts membership reads.
  *
- * A replaced row reuses only when ids and chain facts match the row it
- * replaces; an appended row reuses only when it cannot seed, extend or
- * accept a chain — it is not a `Task` call and carries no parent call, so
- * it names no child run either. Anything else, including a shorter array,
+ * The two arrays are aligned in order rather than by position: a replaced
+ * row reuses only when ids and chain facts match the row it replaces, and
+ * an inserted row reuses only when it cannot seed, extend or accept a
+ * chain — it is not a `Task` call, and either it carries no parent call or
+ * its parent is a settled `Task` call in the previous evidence (the same
+ * settled rule the registered-snapshot store applies in `isInertAppend`),
+ * so for an unsettled parent its first child row still takes the full
+ * analysis. Alignment, not position, is what lets a grown held segment
+ * (`entry.messages` routed in between the context and the live tail) reuse
+ * instead of shifting every later row into a mismatch. Anything else,
+ * including a shorter array or a previous row with no match in order,
  * falls back to the full analysis of the new array.
  */
 export function incrementalSubagentChainCallIds(
@@ -56,7 +64,7 @@ export function incrementalSubagentChainCallIds(
     previous &&
     cache.chain &&
     cache.delegationId === delegationId &&
-    canReuseChain(previous, messages)
+    canReuseChain(previous, messages, cache.chain)
   ) {
     cache.messages = messages;
     return new Set(cache.chain);
@@ -71,21 +79,58 @@ export function incrementalSubagentChainCallIds(
 function canReuseChain(
   previous: readonly UiMessage[],
   next: readonly UiMessage[],
+  chain: ReadonlySet<string>,
 ): boolean {
   if (next.length < previous.length) return false;
-  for (let position = 0; position < previous.length; position += 1) {
-    const before = previous[position];
-    const after = next[position];
-    if (before === after) continue;
-    if (!sameChainFacts(before, after)) return false;
+  let settledCallIds: ReadonlySet<string> | undefined;
+  const settledParents = (): ReadonlySet<string> => {
+    settledCallIds ??= settledCallIdsOf(previous);
+    return settledCallIds;
+  };
+  let before = 0;
+  let after = 0;
+  while (before < previous.length) {
+    if (after >= next.length) return false;
+    const prior = previous[before];
+    const current = next[after];
+    if (prior === current || sameChainFacts(prior, current)) {
+      before += 1;
+      after += 1;
+      continue;
+    }
+    if (isChainInertInsertion(current, settledParents, chain)) {
+      after += 1;
+      continue;
+    }
+    return false;
   }
-  for (let position = previous.length; position < next.length; position += 1) {
-    if (!isChainInertAppend(next[position])) return false;
+  for (; after < next.length; after += 1) {
+    if (!isChainInertInsertion(next[after], settledParents, chain)) return false;
   }
   return true;
 }
 
-function isChainInertAppend(message: UiMessage): boolean {
-  return message.parentToolCallId === undefined &&
-    !(message.role === "tool" && isDelegationStartTool(message.toolName));
+/**
+ * The call ids whose `Task` row in `previous` is settled: a first child row
+ * under such a call cannot move its acceptance, so it cannot move any
+ * resume edge — judged by the one predicate the index owner derives its
+ * settled set with, never a gate-local derivation.
+ */
+function settledCallIdsOf(previous: readonly UiMessage[]): ReadonlySet<string> {
+  const settled = new Set<string>();
+  for (const row of previous) {
+    if (row.toolCallId && isSettledSubagentCall(row)) settled.add(row.toolCallId);
+  }
+  return settled;
+}
+
+function isChainInertInsertion(
+  message: UiMessage,
+  settledParents: () => ReadonlySet<string>,
+  chain: ReadonlySet<string>,
+): boolean {
+  if (message.role === "tool" && isDelegationStartTool(message.toolName)) return false;
+  const parent = message.parentToolCallId;
+  if (parent === undefined) return true;
+  return chain.has(parent) || settledParents().has(parent);
 }
