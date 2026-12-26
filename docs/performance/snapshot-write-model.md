@@ -26,9 +26,18 @@ proposed for implementation now. Verified against the heavy-session worktree at 
   overlay; keys absent from the rewrite, or with no launch row to judge against, are retained
   (`snapshots.rs:1013`, `:1040` heavy; `:305`, `:332` integration). `update_message` calls
   `forget()` for the same reason (`transcripts.rs:1528`).
-- Lines a build cannot interpret (foreign session, newer schema, malformed, torn) are skipped by
-  readers and copied back **verbatim** by sidecar rewrite/fold, so a newer build still finds its
-  data (`snapshots.rs:1051`, `:1222` heavy; `:369` integration).
+- Lines a build cannot interpret are skipped by readers and preserved only within each path's
+  limits (see [snapshot-format-transition.md](snapshot-format-transition.md) §2): only
+  valid-UTF-8, non-empty complete lines are classified at all (foreign session, newer schema,
+  malformed, fenced). Heavy fold copies every non-recorded byte verbatim — empty and
+  invalid-UTF-8 lines included, never re-parsed (`snapshots.rs:842`); heavy rewrite/prune copies
+  valid-UTF-8 unaccepted lines and invalid-UTF-8 bytes verbatim (`:1216`) but drops empty
+  complete lines and an excluded-key parseable tail (`:1108`). Integration is String-only:
+  one invalid-UTF-8 line fails its whole read (`read_line`, `:184` there) and its whole-file
+  rewrite (`read_to_string`, `:355` there); valid-UTF-8 unknown lines are retained
+  (`trim_end`-ed) and empty lines are skipped (`:369` there); and its rewrite treats an
+  unterminated tail as a final `lines()` segment, re-emitting retained lines with a terminating
+  newline — so "verbatim" does not hold at the tail there.
 - The heavy tree adds no format change, only write discipline: a shared persistent sidecar lock
   (`snapshots.rs:729`), a fold dropping exactly the recorded superseded ranges once obsolete bytes
   clear 8 MiB and half of live bytes within a 32 MiB scan ceiling (`:75`, `:82`, `:814`, `:871`),
@@ -95,7 +104,10 @@ Keep V1; change no format now. If a byte problem is later proven on realistic ca
 new shape as: (1) a **reader-first compatibility phase** — new readers accept both shapes, writers
 still emit only V1; then (2) an **explicit migration boundary** for writers, with a **rollback
 export** that materializes refs/deltas into full V1 records old builds can read, verified before
-any old build opens the file. Never silently emit a shape an older field build will rewrite,
+any old build opens the file. The full transition design — phased enablement gates, explicit
+no-write conditions while an older binary cannot be constrained, rollback-export rules, and an
+executable acceptance matrix — is in [snapshot-format-transition.md](snapshot-format-transition.md)
+(proposal under review; it decides no encoding and approves no format change). Never silently emit a shape an older field build will rewrite,
 forget, or fold.
 
 ## Falsifiable upgrade/downgrade test matrix
@@ -105,7 +117,7 @@ forget, or fold.
 | 1 | V1 only: progress ×n → settlement → rewrite/fold → reopen | Effective records equal the pre-change baseline; settled report survives sidecar pruning | Any field differs, or settlement lost on prune |
 | 2 | New reader + old (integration) writer files incl. edit/`forget` | New reader equals old reader effective records | New reader applies/drops/resurrects any overlay differently |
 | 3 | New writer (V2 progress + V1 settlement) → new reader | Equals row 1 baseline | Progress or settlement differs by any field |
-| 4 | Row 3 → **old app** edits the Task row, rewrites/compacts → new reader reopens | Explicit edit wins; no progress resurrection; checkpoint generation ≥ maximum previously accepted | Old edit overwritten, or checkpoint regresses |
+| 4 | Row 3 → **old app** edits the Task row, rewrites/compacts → new reader reopens (**no rollback export first**) | *Documented hazard, not a pass expectation* (unified with snapshot-format-transition.md A5): the old app's String rewrite preserves unknown new-shape lines verbatim, so resurrected progress overwriting the explicit edit and/or checkpoint regression on reopen is the **expected** outcome. This row demonstrates the downgrade window; "explicit edit wins, generation ≥ maximum" is expected only after rollback export (row 5 / transition A6) | Row treated as "edit must win" without export, or resurrection/regression observed after a verified rollback export |
 | 5 | Row 3 → rollback export → old app reads | Full settled record incl. checkpoint; zero refs/deltas remain | Old app shows launch-only or partial record |
 | 6 | Refs/deltas + fold dropping the source; branch truncation without launch; restart mid-sequence; torn tail at each boundary | No dangling ref: materialized/retained source or loud error, never a wrong record | A record silently resolves to a missing/wrong source |
 | 7 | `text` battery: JS-order text, `keep_stored`-diverged text, semantically-equal reordered/escaped text | Stored `text` byte-identical to the producer's raw text in all cases | Any case normalizes/reorders/regenerates `text` |
@@ -114,6 +126,6 @@ forget, or fold.
 ## Decision gates before any writer change
 
 - Byte-saving thresholds are recorded **before** the experiment runs, on realistic captured sidecars; synthetic fixture output alone cannot pass a gate.
-- Rows 2–5 pass on the exact builds that would ship and downgrade in the field.
+- Rows 2, 3, and 5 pass on the exact builds that would ship and downgrade in the field; row 4's hazard outcome is demonstrated and recorded (transition §4/D2) — row 4 passing as an edit-wins expectation without export would contradict the old build's verbatim-preservation semantics.
 - The migration boundary (when writers switch, what triggers rollback export) is a recorded decision, not an emergent property of a release.
 - No gate here was run; this note asserts code facts and required evidence only, and claims no measurements.
