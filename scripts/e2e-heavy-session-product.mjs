@@ -39,6 +39,7 @@ import {
 } from "./e2e/heavy-session-product-model.mjs";
 import {
   analyzeChunks,
+  visibilityObservationFor,
   createPanelExposureTracker,
   evaluateBudgets,
   exitCodeFor,
@@ -1254,6 +1255,12 @@ async function runFull(config) {
       cardDroppedReceipts: 0,
       cardSamples: [],
       panelSamples: [],
+      panelSamplesDropped: 0,
+      panelDroppedInPage: 0,
+      panelDroppedSeen: 0,
+      frameStampsAcc: [],
+      frameStampsDropped: 0,
+      framesTruncatedBeforePerfMs: null,
       cardDroppedSamples: 0,
       awayIntervals: [],
       receiptSeq: 0,
@@ -1293,6 +1300,14 @@ async function runFull(config) {
           const frames = drained.frames ?? [];
           for (let i = 1; i < frames.length; i += 1) gaps.push(frames[i] - frames[i - 1]);
           sustainedState.frameGaps.push(...gaps);
+          sustainedState.frameStampsAcc.push(...frames);
+          if (sustainedState.frameStampsAcc.length > 20_000) {
+            const dropCount = sustainedState.frameStampsAcc.length - 20_000;
+            const lastDropped = sustainedState.frameStampsAcc[dropCount - 1];
+            sustainedState.frameStampsAcc.splice(0, dropCount);
+            sustainedState.frameStampsDropped += dropCount;
+            if (typeof lastDropped === "number") sustainedState.framesTruncatedBeforePerfMs = lastDropped;
+          }
           sustainedState.longtaskCount += (drained.longtasks ?? []).filter((t) => t.startPerfMs >= 0).length;
           sustainedState.acc.recordFrames(Date.now(), gaps, (drained.longtasks ?? []).filter((t) => t.startPerfMs >= 0).length);
           // Task-card scalars: parse message_end receipts once, retain
@@ -1322,9 +1337,15 @@ async function runFull(config) {
             sustainedState.cardSamples.push({ ...cs });
           }
           for (const ps of drained.panelSamples ?? []) {
-            if (sustainedState.panelSamples.length >= 2048) continue;
             sustainedState.panelSamples.push(ps);
+            if (sustainedState.panelSamples.length > 2048) {
+              const droppedOldest = sustainedState.panelSamples.splice(0, sustainedState.panelSamples.length - 2048);
+              sustainedState.panelSamplesDropped += droppedOldest.length;
+            }
           }
+          const pagePanelDroppedNow = typeof drained.panelDroppedTotal === "number" ? drained.panelDroppedTotal : 0;
+          sustainedState.panelDroppedInPage += Math.max(0, pagePanelDroppedNow - (sustainedState.panelDroppedSeen ?? 0));
+          sustainedState.panelDroppedSeen = pagePanelDroppedNow;
           const pageDroppedNow = typeof drained.cardDroppedTotal === "number" ? drained.cardDroppedTotal : 0;
           sustainedState.cardDroppedSamples += Math.max(0, pageDroppedNow - (sustainedState.cardDroppedSeen ?? 0));
           sustainedState.cardDroppedSeen = pageDroppedNow;
@@ -1395,6 +1416,20 @@ async function runFull(config) {
             else if (strictPanel && !identityAt(vState)) observationClass = "identity-unverified";
             else if (strictPanel && (vState.atBottom !== true || vState.loading || vState.error || between.some((s) => identityAt(s) && s.atBottom === false))) observationClass = "history-reading";
             else observationClass = "continuous";
+            // Refresh the provisional visibility verdict on late
+            // settlement (same shared helper + current frame stamps and
+            // retention horizon, incl scan counts) — never stale.
+            const refreshedVisibilityObservation = visibilityObservationFor({
+              receiptPerfMs: chunk.receiptAtPerfMs,
+              receiptToSwitchOutMs,
+              observationClass,
+              deadlineMissed,
+              visibleAtPerfMs,
+              rawReceiptToVisibleMs: rawMs,
+              framesPerfMs: sustainedState.frameStampsAcc,
+              framesTruncatedBeforePerfMs: sustainedState.framesTruncatedBeforePerfMs,
+            });
+            chunk.visibilityObservation = refreshedVisibilityObservation;
             const switchOuts = visibleEpochMs !== null ? snapshot.filter((iv) => iv.startEpochMs > chunk.providerWriteAtEpochMs && iv.startEpochMs <= visibleEpochMs).length : 0;
             chunk.visibleAtPerfMs = visibleAtPerfMs;
             chunk.observationClass = observationClass;
@@ -1402,7 +1437,7 @@ async function runFull(config) {
             chunk.receiptToSwitchOutMs = receiptToSwitchOutMs;
             chunk.revisitUpperBoundMs = observationClass === "revisit-upper-bound" || observationClass === "observation-interrupted" ? rawMs : null;
             chunk.receiptToVisibleMs = observationClass === "continuous" && !deadlineMissed ? rawMs : null;
-            lateUpdates.push({ token: chunk.token, providerWriteAtEpochMs: chunk.providerWriteAtEpochMs, receiptToVisibleMs: rawMs, workerKey: chunk.workerKey, observationClass, deadlineMissed, receiptToSwitchOutMs, revisitUpperBoundMs: rawMs, switchOuts, actualPanelId: vState ? (vState.activeTabId ?? vState.tabLabel ?? vState.header ?? null) : null, visibleAtPerfMs, receiptAtPerfMs: chunk.receiptAtPerfMs, receiptAtEpochMs: chunk.receiptAtEpochMs ?? null, exposureIndex: chunk.exposureIndex ?? null });
+            lateUpdates.push({ token: chunk.token, providerWriteAtEpochMs: chunk.providerWriteAtEpochMs, receiptToVisibleMs: rawMs, workerKey: chunk.workerKey, observationClass, deadlineMissed, receiptToSwitchOutMs, revisitUpperBoundMs: rawMs, switchOuts, actualPanelId: vState ? (vState.activeTabId ?? vState.tabLabel ?? vState.header ?? null) : null, visibleAtPerfMs, receiptAtPerfMs: chunk.receiptAtPerfMs, receiptAtEpochMs: chunk.receiptAtEpochMs ?? null, exposureIndex: chunk.exposureIndex ?? null, visibilityObservation: refreshedVisibilityObservation, visibilityVerdict: refreshedVisibilityObservation.verdict });
           }
           if (lateUpdates.length) sustainedState.acc.applyLateVisible(lateUpdates);
           sustainedState.pendingUncoveredChunks = sustainedState.pendingUncoveredChunks.filter((c) => c.receiptToVisibleMs === null && !c.deadlineMissed && (c.observationClass === undefined || c.observationClass === "continuous"));
@@ -1428,6 +1463,8 @@ async function runFull(config) {
             epochToPerfOffsetMs,
             panelStates: sustainedState.panelSamples,
             workerTitlesByKey: Object.fromEntries(Array.from({ length: config.workers }, (_, i) => [workerKey(i + 1), workerTitle(i + 1)])),
+            framesPerfMs: sustainedState.frameStampsAcc,
+            framesTruncatedBeforePerfMs: sustainedState.framesTruncatedBeforePerfMs,
           });
           // Provisional eligible-unobserved chunks (with a receipt to
           // measure against) stay pending for late-visibility settlement
@@ -1475,6 +1512,8 @@ async function runFull(config) {
     let receipts = [];
     let visible = {};
     let frames = [];
+    let panelSamplesStandard = [];
+    let panelDroppedStandard = 0;
     let longtasks = [];
     let settlePhaseMs = null;
     let lastWriteAt = promptAt;
@@ -1843,6 +1882,8 @@ async function runFull(config) {
       receipts = await driver.evaluate(`window.__HSP_RECEIPTS__ || []`).catch(() => []);
       visible = await driver.evaluate(`window.__HSP_VISIBLE__ || {}`).catch(() => ({}));
       frames = await driver.evaluate(`window.__HSP_FRAMES__ || []`).catch(() => []);
+      panelSamplesStandard = await driver.evaluate(`window.__HSP_PANEL_SAMPLES__ || []`).catch(() => []);
+      panelDroppedStandard = Number(await driver.evaluate(`window.__HSP_PANEL_DROPPED__ || 0`).catch(() => 0)) || 0;
       longtasks = await driver.evaluate(`window.__HSP_LONGTASKS__ || []`).catch(() => []);
       await driver.evaluate(`window.__HSP_UNSUB__?.()`).catch(() => null);
       closePanelExposure(Date.now());
@@ -2110,6 +2151,10 @@ async function runFull(config) {
             drainError: sustainedState.drainError,
             pollError: sustainedState.pollError,
             droppedChunkRows: sustainedState.droppedChunkRows,
+            frameStampsDropped: sustainedState.frameStampsDropped ?? 0,
+            framesTruncatedBeforePerfMs: sustainedState.framesTruncatedBeforePerfMs ?? null,
+            panelDroppedInPage: sustainedState.panelDroppedInPage ?? 0,
+            panelDroppedRunner: sustainedState.panelSamplesDropped ?? 0,
             workerCoverage: sustainedState.workerCoverage ?? null,
             pendingWorkerEntries: finalPendingWorkerEntries,
             fixtureCounters: { ...fixture.counters, personaCounts: fixture.counters.personaCounts, emittedByWorker: fixture.counters.emittedByWorker },
@@ -2162,6 +2207,9 @@ async function runFull(config) {
       tokensByWorker,
       panelExposureIntervals: panelExposureSnapshot(),
       epochToPerfOffsetMs,
+      panelStates: panelSamplesStandard,
+      workerTitlesByKey: Object.fromEntries(Array.from({ length: config.workers }, (_, i) => [workerKey(i + 1), workerTitle(i + 1)])),
+      framesPerfMs: frames,
     });
     const receiptCatchUp = sustained
       ? {
@@ -2174,7 +2222,16 @@ async function runFull(config) {
           scope: "sustained: provider writes -> renderer preload receipts only (drained per poll); NOT Host queue/store/paint",
         }
       : streamReceiptCatchUp({ writes: runWrites, receipts, chunks });
-    const chunkSummary = summarizeChunks(chunks);
+    const chunkSummary = summarizeChunks(chunks, { exposureOnlyBaseline: !sustained });
+    // Retention-truncation honesty: sustained chunk-row drops make the
+    // receipt gate inconclusive (never a PASS on a truncated tail);
+    // standard mode retains all rows (0). Raw counts above unchanged.
+    chunkSummary.clockIntegrity.truncatedRows = sustained ? (sustainedState.droppedChunkRows ?? 0) : 0;
+    chunkSummary.clockIntegrity.panelDroppedInPage = sustained ? (sustainedState.panelDroppedInPage ?? 0) : (Number.isFinite(panelDroppedStandard) && panelDroppedStandard > 0 ? panelDroppedStandard : 0);
+    chunkSummary.clockIntegrity.panelDroppedRunner = sustained ? (sustainedState.panelSamplesDropped ?? 0) : 0;
+    chunkSummary.clockIntegrity.panelSamplesDropped = chunkSummary.clockIntegrity.panelDroppedRunner;
+    chunkSummary.clockIntegrity.frameStampsDropped = sustained ? (sustainedState.frameStampsDropped ?? 0) : 0;
+    chunkSummary.clockIntegrity.framesTruncatedBeforePerfMs = sustained ? (sustainedState.framesTruncatedBeforePerfMs ?? null) : null;
     const chunkWriteCountForRate = sustained
       ? sustainedSummary.windows.reduce((sum, w) => sum + w.chunkWrites, 0)
       : runWrites.filter((w) => w.kind === "chunk").length;
@@ -2197,6 +2254,11 @@ async function runFull(config) {
         providerWriteAt: c.providerWriteAtEpochMs, receiptAtEpochMs: c.receiptAtEpochMs,
         receiptAtPerfMs: c.receiptAtPerfMs, visibleAtPerfMs: c.visibleAtPerfMs,
         receiptToVisibleMs: c.receiptToVisibleMs,
+        observationClass: c.observationClass ?? null,
+        visibilityObservation: c.visibilityObservation ?? null,
+        legacyExposureOnly: c.legacyExposureOnly ?? null,
+        deadlineMissed: c.deadlineMissed ?? false,
+        receiptToSwitchOutMs: c.receiptToSwitchOutMs ?? null,
         providerWriteToEnvelopeTsMs: c.providerWriteToEnvelopeTsMs,
         envelopeTsToReceiptMs: c.envelopeTsToReceiptMs, mappingBasis: c.mappingBasis,
       })),

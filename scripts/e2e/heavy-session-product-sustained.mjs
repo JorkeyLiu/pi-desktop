@@ -137,6 +137,10 @@ export function createSustainedAccumulator({ startMs, windowMs, maxSnapshots = M
           actualPanelId: c?.actualPanelId ?? null,
           deadlineMissed: Boolean(c?.deadlineMissed),
           receiptToSwitchOutMs: typeof c?.receiptToSwitchOutMs === "number" ? c.receiptToSwitchOutMs : null,
+          visibilityVerdict: c?.visibilityObservation?.verdict ?? null,
+          scansInExposureWindow: typeof c?.visibilityObservation?.scansInExposureWindow === "number" ? c.visibilityObservation.scansInExposureWindow : null,
+          scansInWindowKnown: c?.visibilityObservation?.scansInWindowKnown === true,
+          frameRetentionTruncatedInWindow: c?.visibilityObservation?.frameRetentionTruncatedInWindow === true,
         };
         // Non-continuous observations (revisit/history/unverified) are
         // retained as bounded late-seen identities for attribution; they
@@ -206,6 +210,20 @@ export function createSustainedAccumulator({ startMs, windowMs, maxSnapshots = M
           stamp = win?.chunkStamps.find((s) => s.eligible && s.receiptToVisibleMs === null && chunkIdentityKey(s) === key) ?? null;
           if (!stamp) continue;
         }
+        // Refresh the provisional visibility verdict on late settlement
+        // (shared recorder helper verdict carried on the update, incl
+        // scan counts + retention-truncation flags) — never stale.
+        const refreshVisibility = () => {
+          const obs = u.visibilityObservation ?? null;
+          if (obs && typeof obs === "object") {
+            stamp.visibilityVerdict = typeof obs.verdict === "string" ? obs.verdict : stamp.visibilityVerdict;
+            stamp.scansInExposureWindow = typeof obs.scansInExposureWindow === "number" ? obs.scansInExposureWindow : null;
+            stamp.scansInWindowKnown = obs.scansInWindowKnown === true;
+            stamp.frameRetentionTruncatedInWindow = obs.frameRetentionTruncatedInWindow === true;
+          } else if (typeof u.visibilityVerdict === "string") {
+            stamp.visibilityVerdict = u.visibilityVerdict;
+          }
+        };
         // Claim separation at settlement: visibility arriving after the
         // panel switched away/closed settles as a revisit upper bound —
         // retained as a bounded late-seen identity, never promoted into
@@ -219,6 +237,7 @@ export function createSustainedAccumulator({ startMs, windowMs, maxSnapshots = M
           stamp.receiptAtPerfMs = typeof u.receiptAtPerfMs === "number" ? u.receiptAtPerfMs : stamp.receiptAtPerfMs;
           stamp.receiptAtEpochMs = typeof u.receiptAtEpochMs === "number" ? u.receiptAtEpochMs : stamp.receiptAtEpochMs;
           stamp.exposureIndex = u.exposureIndex ?? stamp.exposureIndex;
+          refreshVisibility();
           // Settled-as-revisit leaves the continuous-eligible bucket
           // explicitly (identity retained in lateSeen below), so
           // uncoveredEligible does not keep counting it as continuous.
@@ -240,11 +259,13 @@ export function createSustainedAccumulator({ startMs, windowMs, maxSnapshots = M
           stamp.deadlineMissed = true;
           stamp.receiptToSwitchOutMs = typeof u.receiptToSwitchOutMs === "number" ? u.receiptToSwitchOutMs : stamp.receiptToSwitchOutMs;
           stamp.visibleAtPerfMs = typeof u.visibleAtPerfMs === "number" ? u.visibleAtPerfMs : stamp.visibleAtPerfMs;
+          refreshVisibility();
           uncoveredIdentities.delete(key);
           applied += 1;
           acc.lateVisibilityApplied += 1;
           continue;
         }
+        refreshVisibility();
         stamp.receiptToVisibleMs = u.receiptToVisibleMs;
         uncoveredIdentities.delete(key);
         win.observedVisible += 1;
@@ -1032,6 +1053,16 @@ export function summarizeSustainedRun({
       continuousMissed: allStamps.filter((s) => s.deadlineMissed).length,
       historyReading: allStamps.filter((s) => s.observationClass === "history-reading").length,
       identityUnverified: allStamps.filter((s) => s.observationClass === "identity-unverified").length,
+    },
+    visibilityObservation: {
+      inconclusiveNoScanOpportunity: allStamps.filter((s) => s.visibilityVerdict === "observation-inconclusive-no-scan-opportunity").length,
+      inconclusiveFrameRetentionTruncated: allStamps.filter((s) => s.visibilityVerdict === "observation-inconclusive-no-scan-opportunity" && s.frameRetentionTruncatedInWindow === true).length,
+      scannedAndMissedShortExposure: allStamps.filter((s) => s.visibilityVerdict === "scanned-and-missed-in-short-exposure").length,
+      scannedAndMissedContinuous: allStamps.filter((s) => s.visibilityVerdict === "scanned-and-missed-continuous").length,
+      deadlineMissedScanned: allStamps.filter((s) => s.visibilityVerdict === "deadline-missed-scanned").length,
+      observedVisible: allStamps.filter((s) => s.visibilityVerdict === "observed-visible").length,
+      unknownNoFrameEvidence: allStamps.filter((s) => (s.visibilityVerdict ?? "unknown-no-frame-evidence") === "unknown-no-frame-evidence").length,
+      basis: "sustained parity: same recorder verdicts as standard mode (frames accumulated across drains); diagnostic only, raw counts unchanged",
     },
     heapTrend: heapValues.length
       ? { supported: true, samples: heapValues.length, firstBytes: heapValues[0], lastBytes: heapValues[heapValues.length - 1], minBytes: Math.min(...heapValues), maxBytes: Math.max(...heapValues) }

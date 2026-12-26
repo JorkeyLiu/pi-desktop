@@ -69,7 +69,7 @@ function statsOf(values) {
 const SEGMENT_DEFS = {
   "start>runnerResolveEnd": { name: "runnerResolve", klass: "harness-setup-cdp", note: "runner-side dock-row resolve CDP evaluate, before the helper runs; duplicates the helper resolve below" },
   "resolveStart>resolveDone": { name: "helperResolve", klass: "harness-setup-cdp", note: "shared helper dock-row resolve CDP evaluate" },
-  "expandStart>expandDone": { name: "dockExpand", klass: "harness-preparation", note: "dock waitResolved polls + header resolve + at most one real header-toggle click (clickCandidate emits no stamps); sub-split NOT MEASURED" },
+  "expandStart>expandDone": { name: "dockExpand", klass: "harness-preparation", note: "dock waitResolved polls + header resolve + at most one real header-toggle click; sub-legs in expandBreakdown when sub-stamps are present, otherwise sub-split NOT MEASURED (aggregate still measured)" },
   "stableWaitStart>settleDone": { name: "settlePoll", klass: "harness-stabilization", note: "settle condition polls at 25ms cadence (waitFor default); may include real wheel navigation ticks (50ms pacing each) — poll vs wheel sub-split NOT MEASURED" },
   "settleDone>stableReady": { name: "rectStabilization", klass: "harness-stabilization", note: "two-identical-rect polls at 25ms cadence + final no-scroll verify (+ optional click-diagnostic bind evaluate); harness rect stability, NOT renderer paint stability" },
   "pointerCall>pointerDone": { name: "pointerCdp", klass: "harness-cdp-transport", note: "CDP realClick round-trip until the driver call resolves; in-page trusted-event stamps (assessTabTrace.dispatch) measure from the browser event timeStamp onward, so the sub-span before event creation inside this round-trip is bounded by, not equal to, this segment" },
@@ -80,7 +80,7 @@ const SEGMENT_DEFS = {
 
 export const TAB_TIMING_NOT_MEASURED = Object.freeze([
   "CDP transport before the browser creates the trusted pointer/click event is NOT MEASURED directly (pointerCall -> trusted event timeStamp is bracket-converted; browser-internal queueing before the event timeStamp is NOT MEASURED)",
-  "dockExpand sub-split (polls vs the optional real header-toggle click) is NOT MEASURED: clickCandidate emits no phase stamps",
+  "dockExpand sub-split (dock-present polls vs header resolve vs toggle stabilization vs the optional real header-toggle CDP click vs the usable-state stamp) is measured ONLY when expandBreakdown sub-stamps are present; samples without them keep the aggregate dockExpand segment and report the sub-split missing, not zero. No evaluate is added inside the timed expand path: the usable stamp reuses already-resolved header evidence or reports post-click fields null; none of these legs are renderer/React/paint timing",
   "settlePoll sub-split (condition polls vs real wheel navigation ticks) is NOT MEASURED",
   "panelPresentPoll measures presence of ANY subagent panel, not target-panel visibility; target present/ready marks come only from the scoped in-page observer and are absent when it cannot install",
   "DOM presence/hydration-ready is NOT visual paint (no rAF/paint timing is taken here)",
@@ -117,6 +117,131 @@ export function classifyTabAccessKind({ workerIndex = null, successfulWorkerInde
  * Partition one tab-switch sample. All inputs are harness-clock epoch ms.
  * Returns null-valued segments (never coerced 0) for absent stamps.
  */
+export const EXPAND_BREAKDOWN_LEGS = Object.freeze([
+  "dockPresentWaitMs", "headerResolveMs", "toggleStabilizeMs", "toggleClickCdpMs", "usableCheckMs",
+]);
+
+/**
+ * Focused dock-expand breakdown from REAL observer stamps only (harness
+ * node-Date.now clock, same as the segments). Every leg is a duration
+ * between two present stamps; an absent sub-step (already-expanded skips
+ * the toggle click, or a legacy sample has no sub-phases) is null +
+ * coverageMissing, never fabricated 0. Header state / toggleNeeded /
+ * usableTabCount / stable sig+point are facts carried ON the stamps
+ * (re-reads the helper already performed), never inferred here. This is
+ * harness/CDP preparation time, NOT renderer/React/paint timing.
+ *
+ * Order expected: expand-start, expand-dock-ready,
+ * expand-header-resolved, [toggle-stable-ready, toggle-click-call,
+ * toggle-click-done] | toggle-skipped, expand-usable-ready, expand-done.
+ * Legs: dockPresentWait (start->dock-ready), headerResolve
+ * (dock-ready->header-resolved), toggleStabilize (header-resolved->
+ * toggle-stable-ready; includes clickCandidate's own resolve+stable
+ * polls), toggleClickCdp (click-call->click-done; the CDP realClick
+ * round-trip), usableCheck (click-done -> usable-ready; when skipped,
+ * header-resolved -> usable-ready), plus the trailing gap to
+ * expand-done kept as an explicit unattributed remainder leg.
+ */
+export function buildExpandBreakdown(stamps = []) {
+  const stampOf = (phase) => (stamps ?? []).find((x) => x && x.phase === phase) ?? null;
+  const at = (phase) => num(stampOf(phase)?.atMs);
+  const start = at("expand-start");
+  const dockReady = at("expand-dock-ready");
+  const headerResolved = at("expand-header-resolved");
+  const stableReady = at("toggle-stable-ready");
+  const clickCall = at("toggle-click-call");
+  const clickDone = at("toggle-click-done");
+  const usableReady = at("expand-usable-ready");
+  const done = at("expand-done");
+  const headerStamp = stampOf("expand-header-resolved");
+  const stableStamp = stampOf("toggle-stable-ready");
+  const usableStamp = stampOf("expand-usable-ready");
+  const skippedStamp = stampOf("toggle-skipped");
+  // "Present" means at least one SUB-phase stamp exists (the focused
+  // breakdown), not merely the aggregate expand-start/done pair: legacy
+  // samples carry only the pair and must report the sub-split missing.
+  const present = dockReady !== null || headerResolved !== null || stableReady !== null
+    || clickCall !== null || clickDone !== null || usableReady !== null || skippedStamp !== null;
+  const invalidSegments = [];
+  const leg = (name, fromMs, toMs) => {
+    if (fromMs === null || toMs === null) return null;
+    if (toMs < fromMs) { invalidSegments.push(name); return null; }
+    return toMs - fromMs;
+  };
+  const toggleNeeded = headerStamp
+    ? (typeof headerStamp.toggleNeeded === "boolean" ? headerStamp.toggleNeeded : null)
+    : null;
+  const headerState = headerStamp
+    ? (["collapsed", "expanded", "missing"].includes(headerStamp.headerState) ? headerStamp.headerState : "unknown")
+    : "unknown";
+  const toggleSkippedReason = skippedStamp
+    ? (typeof skippedStamp.reason === "string" ? skippedStamp.reason : "skipped")
+    : toggleNeeded === false ? "already-expanded" : null;
+  const segments = {
+    dockPresentWaitMs: leg("dockPresentWait", start, dockReady),
+    headerResolveMs: leg("headerResolve", dockReady, headerResolved),
+    toggleStabilizeMs: toggleNeeded === true ? leg("toggleStabilize", headerResolved, stableReady) : null,
+    toggleClickCdpMs: toggleNeeded === true ? leg("toggleClickCdp", clickCall, clickDone) : null,
+    usableCheckMs: toggleNeeded === true
+      ? leg("usableCheck", clickDone, usableReady)
+      : toggleNeeded === false ? leg("usableCheck", headerResolved, usableReady) : null,
+  };
+  const segmentsList = [];
+  if (start !== null && done !== null && done >= start) {
+    const chain = [
+      ["dockPresentWaitMs", start, dockReady],
+      ["headerResolveMs", dockReady, headerResolved],
+      ...(toggleNeeded === true
+        ? [["toggleStabilizeMs", headerResolved, stableReady], ["toggleClickCdpMs", clickCall, clickDone], ["usableCheckMs", clickDone, usableReady]]
+        : toggleNeeded === false
+          ? [["usableCheckMs", headerResolved, usableReady]]
+          : []),
+    ];
+    let cursor = start;
+    for (const [name, fromMs, toMs] of chain) {
+      if (fromMs !== null && cursor !== null && fromMs > cursor) {
+        segmentsList.push({ name: "intraExpandGap", from: "gap", to: name, ms: fromMs - cursor });
+      }
+      const ms = segments[name] ?? null;
+      if (ms !== null) segmentsList.push({ name, from: name, to: name, ms });
+      cursor = toMs !== null ? toMs : cursor;
+    }
+    if (usableReady !== null && done > usableReady) {
+      segmentsList.push({ name: "trailingToExpandDoneMs", from: "usableCheckMs", to: "expandDone", ms: done - usableReady });
+    } else if (usableReady === null && cursor !== null && done > cursor) {
+      segmentsList.push({ name: "trailingToExpandDoneMs", from: "gap", to: "expandDone", ms: done - cursor });
+    }
+  }
+  const coverageMissing = [];
+  if (!present) {
+    coverageMissing.push("expandBreakdown absent (no expand sub-stamps): dockExpand sub-split missing, not zero; aggregate dockExpand segment still applies when start/done stamps exist");
+  } else {
+    if (toggleNeeded === null) coverageMissing.push("expand header state stamp absent: toggleNeeded/headerState unknown, toggle legs missing not zero");
+    if (toggleNeeded === false) coverageMissing.push("toggle click absent (already-expanded): toggleStabilizeMs/toggleClickCdpMs are missing values, not measured zero");
+    if (usableReady === null) coverageMissing.push("expand-usable-ready stamp absent: usableCheckMs and usableTabCount missing, not zero");
+    if (segmentsList.length === 0) coverageMissing.push("expand sub-stamps present but no complete leg pair: every sub-leg missing, not zero");
+  }
+  return {
+    present,
+    clockDomain: TAB_TIMING_CLOCK_DOMAINS.harness,
+    headerState,
+    headerFound: headerStamp ? headerStamp.headerFound === true : null,
+    ariaExpanded: headerStamp && typeof headerStamp.ariaExpanded === "string" ? headerStamp.ariaExpanded : null,
+    toggleNeeded,
+    toggleSkippedReason,
+    stableSig: stableStamp && typeof stableStamp.sig === "string" ? stableStamp.sig : null,
+    stablePoint: stableStamp && typeof stableStamp.x === "number" && typeof stableStamp.y === "number"
+      ? { x: stableStamp.x, y: stableStamp.y } : null,
+    usableTabCount: usableStamp ? num(usableStamp.usableTabCount) : null,
+    postClickAriaExpanded: usableStamp && typeof usableStamp.ariaExpanded === "string" ? usableStamp.ariaExpanded : null,
+    segments,
+    segmentsList,
+    invalidSegments,
+    coverageMissing,
+    basis: "harness node-Date.now stamps between real helper phases (dock waitResolved return, header resolveInfo, clickCandidate two-identical-rect gate, CDP realClick call/done, usable-ready stamp from reused header evidence with no added evaluate in the timed path); NOT renderer/React/paint timing; missing legs are null, never 0",
+  };
+}
+
 export function buildTabSwitchTiming({
   startMs = null,
   endMs = null,
@@ -192,6 +317,10 @@ export function buildTabSwitchTiming({
   if (outcome === "timeout") coverageMissing.push("timeout sample: panelReadyPoll/activationMs are truncated at the readyCheck deadline (30s), not true ready latency; excluded from success summaries");
   if (outcome === "error") coverageMissing.push("error sample: derived values describe elapsed-to-failure only; excluded from success summaries");
   if (kind === "unknown") coverageMissing.push("access kind unknown/missing: sample is counted under byAccessKind.unknown (missing), never merged into a real access kind and never zeroed");
+  const expandBreakdown = buildExpandBreakdown(stamps);
+  if (!expandBreakdown.present && landmarks.expandStart !== null) {
+    coverageMissing.push("expandBreakdown sub-stamps absent: dockExpand sub-split missing (aggregate segment measured), not zero");
+  }
   return {
     clockDomain: TAB_TIMING_CLOCK_DOMAINS.harness,
     startMs: landmarks.start,
@@ -202,6 +331,7 @@ export function buildTabSwitchTiming({
     accountedMs,
     unattributedMs,
     segments,
+    expandBreakdown,
     invalidSegments,
     landmarks,
     derived: {
@@ -329,6 +459,37 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
     if (TAB_DISPATCH_VERDICTS.includes(v)) dispatchVerdictCounts[v] = (dispatchVerdictCounts[v] ?? 0) + 1;
     else dispatchMissing += 1;
   }
+  // Expand breakdown aggregation (success samples only, same population
+  // as segments): sub-legs are null when the sub-step never happened
+  // (already-expanded) or was never stamped (legacy) — counted missing,
+  // never averaged as 0.
+  const expandBreakdownSummary = (() => {
+    const legs = {};
+    for (const name of EXPAND_BREAKDOWN_LEGS) {
+      const values = successList.map((x) => num(x.expandBreakdown?.segments?.[name])).filter((v) => v !== null);
+      legs[name] = { ...statsOf(values), missing: successList.length - values.length };
+    }
+    const headerStateCounts = { collapsed: 0, expanded: 0, missing: 0, unknown: 0 };
+    const usableCounts = [];
+    let withBreakdown = 0;
+    for (const x of successList) {
+      const b = x.expandBreakdown;
+      if (b?.present === true) withBreakdown += 1;
+      const hs = b?.headerState;
+      if (hs === "collapsed" || hs === "expanded" || hs === "missing") headerStateCounts[hs] += 1;
+      else headerStateCounts.unknown += 1;
+      if (num(b?.usableTabCount) !== null) usableCounts.push(b.usableTabCount);
+    }
+    return {
+      samples: successList.length,
+      withBreakdown,
+      missing: successList.length - withBreakdown,
+      segments: legs,
+      headerStateCounts,
+      usableTabCount: statsOf(usableCounts),
+      basis: "success samples only; a leg missing counts as missing (already-expanded toggle legs and unstamped legacy samples are never zero)",
+    };
+  })();
   const outcomes = { ready: 0, timeout: 0, error: 0, unknown: 0 };
   for (const s of list) outcomes[outcomeOf(s)] += 1;
   const dropped = Math.max(0, Math.floor(num(droppedCount) ?? 0));
@@ -360,6 +521,7 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
       missing: dispatchMissing,
       basis: "success samples only; missing = no measured trusted-dispatch verdict (never counted as a fast verdict, never zero)",
     },
+    expandBreakdown: expandBreakdownSummary,
     clockDomains: TAB_TIMING_CLOCK_DOMAINS,
     notMeasured: [...TAB_TIMING_NOT_MEASURED],
   };

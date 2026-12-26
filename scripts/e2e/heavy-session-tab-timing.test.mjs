@@ -967,3 +967,117 @@ test("summary RPC: frozen-bridge observer-only samples are NOT traced (real froz
   assert.equal(mixed.rpc.missing, 1);
   assert.equal(mixed.rpc.channels["pi-desktop/session/get"].count, 1);
 });
+
+// ---- expandDock breakdown (focused, real observer stamps only) ----
+function expandStamps({ expanded = false } = {}) {
+  const at = (phase, atMs, extra = {}) => ({ phase, atMs, ...extra });
+  const stamps = [
+    at("resolve-start", T0 + 14),
+    at("resolve-done", T0 + 20),
+    at("expand-start", T0 + 21),
+    at("expand-dock-ready", T0 + 30),
+    at("expand-header-resolved", T0 + 38, expanded
+      ? { headerFound: true, ariaExpanded: "true", headerState: "expanded", toggleNeeded: false }
+      : { headerFound: true, ariaExpanded: "false", headerState: "collapsed", toggleNeeded: true }),
+  ];
+  if (!expanded) {
+    stamps.push(
+      at("toggle-stable-ready", T0 + 55, { sig: "10,20,30,10", x: 10, y: 20 }),
+      at("toggle-click-call", T0 + 56),
+      at("toggle-click-done", T0 + 70),
+    );
+  }
+  stamps.push(
+    at("expand-usable-ready", T0 + (expanded ? 45 : 76), { headerFound: true, ariaExpanded: "true", usableTabCount: expanded ? 3 : 12 }),
+    at("expand-done", T0 + (expanded ? 50 : 80)),
+    at("stable-wait-start", T0 + (expanded ? 52 : 82)),
+    at("settle-done", T0 + (expanded ? 152 : 182)),
+    at("stable-ready", T0 + (expanded ? 452 : 482)),
+    at("pointer-call", T0 + (expanded ? 454 : 484)),
+    at("pointer-done", T0 + (expanded ? 460 : 490)),
+    at("panel-wait-start", T0 + (expanded ? 461 : 491)),
+    at("panel-found", T0 + (expanded ? 486 : 516)),
+    at("panel-ready-start", T0 + (expanded ? 487 : 517)),
+    at("panel-ready", T0 + (expanded ? 587 : 617)),
+  );
+  return stamps;
+}
+
+test("expandBreakdown: collapsed dock splits dockExpand into real stamped legs that sum to the segment", () => {
+  const timing = fullTiming({ stamps: expandStamps() });
+  assert.equal(seg(timing, "dockExpand").ms, 59, "legacy dockExpand segment unchanged");
+  const b = timing.expandBreakdown;
+  assert.ok(b, "expandBreakdown present when expand stamps exist");
+  assert.equal(b.headerState, "collapsed");
+  assert.equal(b.toggleNeeded, true);
+  assert.equal(b.toggleSkippedReason, null);
+  assert.equal(b.usableTabCount, 12);
+  assert.equal(b.postClickAriaExpanded, "true");
+  assert.equal(b.segments.dockPresentWaitMs, 9, "expand-start -> expand-dock-ready");
+  assert.equal(b.segments.headerResolveMs, 8, "expand-dock-ready -> expand-header-resolved");
+  assert.equal(b.segments.toggleStabilizeMs, 17, "expand-header-resolved -> toggle-stable-ready (clickCandidate resolve+stable polls)");
+  assert.equal(b.segments.toggleClickCdpMs, 14, "toggle-click-call -> toggle-click-done (CDP realClick round-trip)");
+  assert.equal(b.segments.usableCheckMs, 6, "toggle-click-done -> expand-usable-ready");
+  const subSum = b.segmentsList.reduce((a, x) => a + (x.ms ?? 0), 0);
+  assert.equal(subSum, 59, "sub-legs + intra-expand gaps reconstruct dockExpand exactly");
+  assert.equal(b.stableSig, "10,20,30,10");
+  assert.deepEqual(b.stablePoint, { x: 10, y: 20 });
+  assert.match(b.basis, /NOT renderer\/React\/paint timing/);
+  const sum = timing.segments.reduce((a, x) => a + (x.ms ?? 0), 0);
+  assert.equal(sum, 620, "total partition unchanged by the breakdown");
+});
+
+test("expandBreakdown: already-expanded dock reports toggle legs missing (null, never 0) and usable evidence", () => {
+  const timing = fullTiming({ stamps: expandStamps({ expanded: true }), endMs: T0 + 590, totalMs: 590 });
+  assert.equal(seg(timing, "dockExpand").ms, 29);
+  const b = timing.expandBreakdown;
+  assert.equal(b.headerState, "expanded");
+  assert.equal(b.toggleNeeded, false);
+  assert.equal(b.toggleSkippedReason, "already-expanded");
+  assert.equal(b.segments.toggleStabilizeMs, null, "no toggle click happened: leg is missing, not zero");
+  assert.equal(b.segments.toggleClickCdpMs, null);
+  assert.equal(b.segments.dockPresentWaitMs, 9);
+  assert.equal(b.segments.headerResolveMs, 8);
+  assert.equal(b.usableTabCount, 3);
+  assert.ok(b.coverageMissing.some((m) => /toggle click absent/.test(m)), "absence is named, never implied measured");
+  assert.equal(b.stableSig, null);
+});
+
+test("expandBreakdown: legacy stamps without sub-phases report the sub-split missing, never zero", () => {
+  const timing = fullTiming();
+  const b = timing.expandBreakdown;
+  assert.equal(b.present, false);
+  assert.equal(b.headerState, "unknown");
+  assert.equal(b.toggleNeeded, null);
+  assert.equal(b.usableTabCount, null);
+  for (const v of Object.values(b.segments)) assert.equal(v, null, "every sub-leg missing, never fabricated 0");
+  assert.ok(b.coverageMissing.some((m) => /sub-split/.test(m) && /missing, not zero/.test(m)));
+  assert.equal(seg(timing, "dockExpand").ms, 59, "aggregate segment still measured from start/done stamps");
+  assert.ok(timing.coverageMissing.some((m) => /expandBreakdown sub-stamps absent/.test(m)));
+});
+
+test("expandBreakdown: out-of-order sub-stamp nulls that leg and is reported invalid", () => {
+  const stamps = expandStamps().map((s) => (s.phase === "toggle-click-done" ? { ...s, atMs: T0 + 40 } : s));
+  const timing = fullTiming({ stamps });
+  const b = timing.expandBreakdown;
+  assert.equal(b.segments.toggleClickCdpMs, null);
+  assert.ok(b.invalidSegments.includes("toggleClickCdp"), "out-of-order leg named in invalidSegments");
+  assert.equal(seg(timing, "dockExpand").ms, 59, "aggregate segment unaffected");
+});
+
+test("expandBreakdown summary: success-only sub-leg stats with missing counts and header-state counts", () => {
+  const collapsed = fullTiming({ stamps: expandStamps() });
+  const expanded = fullTiming({ stamps: expandStamps({ expanded: true }), endMs: T0 + 590, totalMs: 590 });
+  const legacy = fullTiming();
+  const summary = summarizeTabTimingSamples([collapsed, expanded, legacy]);
+  const eb = summary.expandBreakdown;
+  assert.equal(eb.samples, 3);
+  assert.equal(eb.withBreakdown, 2);
+  assert.equal(eb.missing, 1, "legacy sample without sub-stamps is missing, never zero legs");
+  assert.equal(eb.segments.toggleClickCdpMs.count, 1);
+  assert.equal(eb.segments.toggleClickCdpMs.p95, 14);
+  assert.equal(eb.segments.toggleClickCdpMs.missing, 2, "already-expanded + legacy both missing for the click leg");
+  assert.equal(eb.segments.dockPresentWaitMs.count, 2);
+  assert.deepEqual(eb.headerStateCounts, { collapsed: 1, expanded: 1, missing: 0, unknown: 1 });
+  assert.deepEqual(eb.usableTabCount, { count: 2, min: 3, p50: 3, p95: 12, max: 12, mean: 7.5 });
+});

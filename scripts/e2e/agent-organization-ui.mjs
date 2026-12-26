@@ -449,7 +449,13 @@ export async function waitResolved(driver, candidates, surface, { scopeCss = nul
   return info;
 }
 
-/** Real click (CDP mouse) on the first resolved candidate. */
+/**
+ * Real click (CDP mouse) on the first resolved candidate.
+ * Opt-in `opts.observer` + `opts.togglePhases` (dock-toggle diagnostic
+ * only) emit toggle-stable-ready / toggle-click-call / toggle-click-done
+ * stamps from the SAME stability gate and the SAME realClick call below —
+ * no extra polls, no extra clicks. Default path is unchanged.
+ */
 export async function clickCandidate(driver, candidates, surface, opts = {}) {
   await waitResolved(driver, candidates, surface, opts);
   let info = null;
@@ -462,7 +468,12 @@ export async function clickCandidate(driver, candidates, surface, opts = {}) {
       // Entrance animations and anchor repositioning move the rect between
       // polls; only a rect seen unchanged twice is safe to click.
       const sig = `${Math.round(info.x)},${Math.round(info.y)},${Math.round(info.w ?? 0)},${Math.round(info.h ?? 0)}`;
-      if (sig === prevSig) return true;
+      if (sig === prevSig) {
+        if (opts.togglePhases === true) {
+          emitPhase(opts.observer ?? null, { phase: "toggle-stable-ready", surface, sig, x: info.x, y: info.y });
+        }
+        return true;
+      }
       if (sigTrail[sigTrail.length - 1] !== sig) { sigTrail.push(sig); if (sigTrail.length > 8) sigTrail.shift(); }
       prevSig = sig;
       return false;
@@ -473,7 +484,13 @@ export async function clickCandidate(driver, candidates, surface, opts = {}) {
   if (info?.pressDisabled === true || info?.disabled === true) {
     throw await clickGap(driver, surface, "target is press-disabled (a disabled native button produces no click activation; pointer not delivered)", info, `sigTrail=${JSON.stringify(sigTrail)}`);
   }
+  if (opts.togglePhases === true) {
+    emitPhase(opts.observer ?? null, { phase: "toggle-click-call", surface });
+  }
   await driver.realClick(info.x, info.y);
+  if (opts.togglePhases === true) {
+    emitPhase(opts.observer ?? null, { phase: "toggle-click-done", surface });
+  }
   return info;
 }
 
@@ -2389,10 +2406,45 @@ export async function readDockRows(driver) {
 
 async function expandDock(driver, observer = null, titleText = null) {
   emitPhase(observer, { phase: "expand-start", surface: "dock-expand", titleText });
-  await waitResolved(driver, UI.dock, "subagent-dock");
+  const dockInfo = await waitResolved(driver, UI.dock, "subagent-dock");
+  emitPhase(observer, {
+    phase: "expand-dock-ready", surface: "dock-expand", titleText,
+    found: dockInfo?.found === true,
+  });
   const header = await resolveInfo(driver, UI.dockHeaderToggle).catch(() => null);
-  if (header?.ariaExpanded !== "true") {
-    await clickCandidate(driver, UI.dockHeaderToggle, "subagent-dock-toggle");
+  const headerFound = Boolean(header?.found);
+  const ariaExpanded = header?.ariaExpanded ?? null;
+  const toggleNeeded = headerFound ? ariaExpanded !== "true" : null;
+  emitPhase(observer, {
+    phase: "expand-header-resolved", surface: "dock-expand", titleText,
+    headerFound, ariaExpanded,
+    headerState: !headerFound ? "missing" : toggleNeeded ? "collapsed" : "expanded",
+    toggleNeeded,
+  });
+  let toggleClicked = false;
+  if (!headerFound || toggleNeeded === true) {
+    // Header missing keeps the legacy behavior exactly: clickCandidate
+    // condition-waits and fails closed with its own gap if the toggle
+    // never resolves. Already-expanded skips the click entirely.
+    await clickCandidate(driver, UI.dockHeaderToggle, "subagent-dock-toggle", { observer, togglePhases: true });
+    toggleClicked = true;
+  } else {
+    emitPhase(observer, { phase: "toggle-skipped", surface: "dock-expand", titleText, reason: "already-expanded" });
+  }
+  if (observer) {
+    // Usable-ready stamp WITHOUT any new evaluate inside this timed
+    // path (measurement comparability with the pre-breakdown caliber):
+    // reuse the header evidence already resolved above. When the
+    // toggle was clicked that evidence is pre-click, so post-click
+    // fields stay null (unknown, never fabricated); when the click was
+    // skipped it is still current. No post-click query is added here.
+    emitPhase(observer, {
+      phase: "expand-usable-ready", surface: "dock-expand", titleText,
+      headerFound: toggleClicked ? null : headerFound,
+      ariaExpanded: toggleClicked ? null : ariaExpanded,
+      usableTabCount: null,
+      usableEvidence: toggleClicked ? "unavailable-post-click-no-new-evaluate" : "header-resolve-reused",
+    });
   }
   emitPhase(observer, { phase: "expand-done", surface: "dock-expand", titleText });
 }

@@ -57,6 +57,10 @@ import {
   validateSeedRelationships,
 } from "./heavy-session-product-seed.mjs";
 import {
+  createSustainedAccumulator,
+  summarizeSustainedRun,
+} from "./heavy-session-product-sustained.mjs";
+import {
   HISTORICAL_PER_TARGET_MS,
   HISTORICAL_PHASE_DEADLINE_MS,
   openHistoricalChainTab,
@@ -1252,6 +1256,269 @@ test("observation class: never-visible with follow proven at write stays eligibl
   assert.equal(wrongPanel[0].observationClass, "identity-unverified");
   assert.equal(wrongPanel[0].eligible, false);
   assert.equal(summarizeChunks(wrongPanel).observationClasses.identityUnverified, 1);
+});
+
+// ---- visibility observation qualification: scan opportunity vs exposure ----
+const shortExposureBase = () => ({
+  writes: writeAt(OFFSET + 10_000),
+  receipts: [receipt(`${TOKEN} `, OFFSET + 10_000, 10_000)],
+  tokensByWorker: { HVW01: [TOKEN] },
+  panelExposureIntervals: EXPOSURE_3,
+  panelStates: [panelState(0, "Heavy worker 1"), panelState(10_100, "Heavy worker 2"), panelState(120_000, "Heavy worker 1")],
+  workerTitlesByKey: TITLES,
+  epochToPerfOffsetMs: OFFSET,
+});
+
+test("visibility observation: switch-out before any post-receipt scan is observation-inconclusive (raw miss kept, no PASS, no deadline credit)", () => {
+  // Receipt at perf 10_000; panel switches away at perf 10_100. The only
+  // recorded scans are at 9_990 (before receipt) and 10_400 (after the
+  // switch): the token was never inside a scanned window while its panel
+  // was exposed. This must read as INCONCLUSIVE observation, never as a
+  // measured receipt->visible miss and never as a pass.
+  const chunks = analyzeChunks({
+    ...shortExposureBase(), visible: { [TOKEN]: 125_000 },
+    framesPerfMs: [9_990, 10_400],
+  });
+  const c = chunks[0];
+  assert.equal(c.observationClass, "observation-interrupted", "legacy class preserved");
+  assert.equal(c.visibilityObservation.verdict, "observation-inconclusive-no-scan-opportunity");
+  assert.equal(c.visibilityObservation.scansInExposureWindow, 0);
+  assert.equal(c.visibilityObservation.receiptToSwitchOutMs, 100);
+  assert.equal(c.visibilityObservation.rawReceiptToVisibleMs, 115_000, "raw eventual span kept verbatim");
+  assert.equal(c.deadlineMissed, false);
+  const summary = summarizeChunks(chunks);
+  assert.equal(summary.visibilityObservation.inconclusiveNoScanOpportunity, 1);
+  assert.equal(summary.uncoveredEligible, 0, "interrupted samples were never uncovered-eligible");
+  const budget = evaluateBudgets(
+    { chunkSummary: summary, tabSwitchMs: [10], inputMs: [10] },
+    { receiptToVisibleP95Ms: 250, tabSwitchP95Ms: 500, inputFeedbackP95Ms: 100 },
+  ).find((x) => x.name === "receiptToVisibleP95Ms");
+  assert.equal(budget.status, "inconclusive", "no-scan-opportunity evidence cannot PASS the receipt gate");
+});
+
+test("visibility observation: a scan inside the short exposure that missed the token is 'scanned-and-missed' (raw miss kept in observationInterrupted)", () => {
+  const chunks = analyzeChunks({
+    ...shortExposureBase(), visible: { [TOKEN]: 125_000 },
+    framesPerfMs: [9_990, 10_050, 10_400],
+  });
+  const c = chunks[0];
+  assert.equal(c.visibilityObservation.verdict, "scanned-and-missed-in-short-exposure");
+  assert.equal(c.visibilityObservation.scansInExposureWindow, 1);
+  assert.equal(c.visibilityObservation.firstScanAfterReceiptMs, 10_050);
+  const summary = summarizeChunks(chunks);
+  assert.equal(summary.visibilityObservation.scannedAndMissedShortExposure, 1);
+  assert.equal(summary.observationInterrupted.count, 1, "raw interrupted count unchanged");
+});
+
+test("visibility observation: no frame evidence supplied is explicitly unknown (never inferred scanned or unscanned)", () => {
+  const chunks = analyzeChunks({ ...shortExposureBase(), visible: { [TOKEN]: 125_000 } });
+  const c = chunks[0];
+  assert.equal(c.visibilityObservation.verdict, "unknown-no-frame-evidence");
+  assert.equal(c.visibilityObservation.scansInExposureWindow, null);
+  assert.equal(c.visibilityObservation.frameEvidence, "none-supplied");
+  assert.equal(c.observationClass, "observation-interrupted", "classification unchanged by missing evidence");
+});
+
+test("visibility observation: deadlineMissed keeps its verdict and numeric receiptToSwitchOut with scan evidence present", () => {
+  const chunks = analyzeChunks({
+    writes: writeAt(OFFSET + 10_000),
+    receipts: [receipt(`${TOKEN} `, OFFSET + 10_000, 10_000)],
+    visible: { [TOKEN]: 125_000 },
+    tokensByWorker: { HVW01: [TOKEN] },
+    panelExposureIntervals: EXPOSURE_3,
+    panelStates: [panelState(0, "Heavy worker 1"), panelState(60_000, "Heavy worker 2"), panelState(120_000, "Heavy worker 1")],
+    workerTitlesByKey: TITLES,
+    epochToPerfOffsetMs: OFFSET,
+    framesPerfMs: [10_000, 10_016, 20_000, 59_000],
+  });
+  const c = chunks[0];
+  assert.equal(c.observationClass, "continuous");
+  assert.equal(c.deadlineMissed, true);
+  assert.equal(c.visibilityObservation.verdict, "deadline-missed-scanned");
+  assert.equal(c.visibilityObservation.receiptToSwitchOutMs, 50_000);
+  assert.ok(c.visibilityObservation.scansInExposureWindow >= 1);
+});
+
+test("visibility observation: genuinely unseen continuous token with scans after receipt is 'scanned-and-missed-continuous' and stays uncovered", () => {
+  const chunks = analyzeChunks({
+    writes: writeAt(OFFSET + 1000),
+    receipts: [receipt(`${TOKEN} `, OFFSET + 2000, 2000)],
+    visible: {},
+    tokensByWorker: { HVW01: [TOKEN] },
+    // Still-open interval: no switch-out exists, so this is a genuine
+    // continuous uncovered (not a deadline miss).
+    panelExposureIntervals: [{ workerKey: "HVW01", startEpochMs: OFFSET, endEpochMs: null }],
+    panelStates: [panelState(0, "Heavy worker 1")],
+    workerTitlesByKey: TITLES,
+    epochToPerfOffsetMs: OFFSET,
+    framesPerfMs: [0, 2_500, 5_000],
+  });
+  const c = chunks[0];
+  assert.equal(c.observationClass, "continuous");
+  assert.equal(c.visibilityObservation.verdict, "scanned-and-missed-continuous");
+  assert.equal(c.eligible, true, "raw uncovered eligibility preserved");
+  assert.equal(summarizeChunks(chunks).uncoveredEligible, 1, "raw uncovered count preserved");
+});
+
+test("budgets: receipt gate cannot PASS with null clocks, truncated chunk rows, or a missing-receipt switch-out exit", () => {
+  const budgets = { receiptToVisibleP95Ms: 250, tabSwitchP95Ms: 500, inputFeedbackP95Ms: 100 };
+  const gateOf = (chunkSummary) => evaluateBudgets(
+    { chunkSummary, tabSwitchMs: [10], inputMs: [10] }, budgets,
+  ).find((x) => x.name === "receiptToVisibleP95Ms");
+  // (a) null-clocks summary without the evidence fields: inconclusive, never pass.
+  const nullClocks = gateOf({ eligible: 1, uncoveredEligible: 0, continuousMissed: { count: 0 }, receiptToVisible: { p95: 100 } });
+  assert.equal(nullClocks.status, "inconclusive", "missing clock evidence cannot grant PASS");
+  assert.ok(nullClocks.integrityIssues.some((i) => /clock/.test(i)));
+  // (b) truncated chunk rows reaching the summary: inconclusive.
+  const truncated = gateOf({ eligible: 1, uncoveredEligible: 0, continuousMissed: { count: 0 }, receiptToVisible: { p95: 100 }, clockIntegrity: { unknownClocks: 0, truncatedRows: 2, totalRows: 5 } });
+  assert.equal(truncated.status, "inconclusive", "truncated chunk rows cannot grant PASS");
+  // (c) missing-receipt chunk that switched away inside the deadline must
+  // NOT exit the gate as observation-interrupted: with no receipt clock the
+  // switch-out leg is unknown, so the chunk stays continuous-uncovered.
+  const noReceipt = analyzeChunks({
+    writes: writeAt(OFFSET + 10_000), receipts: [], visible: { [TOKEN]: 125_000 },
+    tokensByWorker: { HVW01: [TOKEN] }, panelExposureIntervals: EXPOSURE_3,
+    panelStates: [panelState(0, "Heavy worker 1"), panelState(10_100, "Heavy worker 2"), panelState(120_000, "Heavy worker 1")],
+    workerTitlesByKey: TITLES, epochToPerfOffsetMs: OFFSET,
+  });
+  assert.notEqual(noReceipt[0].observationClass, "observation-interrupted", "no receipt clock: cannot claim switched-away-before-deadline");
+  assert.equal(noReceipt[0].eligible, true, "missing receipt stays in the eligible denominator (raw miss kept)");
+  assert.equal(summarizeChunks(noReceipt).uncoveredEligible, 1);
+  const noReceiptGate = gateOf(summarizeChunks(noReceipt));
+  assert.equal(noReceiptGate.status, "inconclusive", "missing-receipt uncovered keeps the gate inconclusive, never PASS");
+});
+
+const auditGateOf = (chunkSummary) => evaluateBudgets(
+  { chunkSummary, tabSwitchMs: [10], inputMs: [10] },
+  { receiptToVisibleP95Ms: 250, tabSwitchP95Ms: 500, inputFeedbackP95Ms: 100 },
+).find((x) => x.name === "receiptToVisibleP95Ms");
+// ---- audit follow-ups: panel-drop proof loss, frame retention, legacy guard ----
+test("audit F6: deadline miss with zero scans in window is not labeled scanned; proven deadline still FAILs", () => {
+  const chunks = analyzeChunks({
+    writes: writeAt(OFFSET + 10_000),
+    receipts: [receipt(`${TOKEN} `, OFFSET + 10_000, 10_000)],
+    visible: { [TOKEN]: 125_000 },
+    tokensByWorker: { HVW01: [TOKEN] },
+    panelExposureIntervals: EXPOSURE_3,
+    panelStates: [panelState(0, "Heavy worker 1"), panelState(60_000, "Heavy worker 2"), panelState(120_000, "Heavy worker 1")],
+    workerTitlesByKey: TITLES,
+    epochToPerfOffsetMs: OFFSET,
+    framesPerfMs: [9_990, 70_000],
+  });
+  const c = chunks[0];
+  assert.equal(c.deadlineMissed, true);
+  assert.equal(c.visibilityObservation.scansInExposureWindow, 0);
+  assert.equal(c.visibilityObservation.verdict, "observation-inconclusive-no-scan-opportunity", "zero scans must never be labeled scanned");
+  const summary = summarizeChunks(chunks);
+  assert.equal(summary.visibilityObservation.deadlineMissedScanned, 0);
+  assert.equal(summary.visibilityObservation.inconclusiveNoScanOpportunity, 1);
+  const gate = evaluateBudgets({ chunkSummary: summary, tabSwitchMs: [10], inputMs: [10] }, { receiptToVisibleP95Ms: 250, tabSwitchP95Ms: 500, inputFeedbackP95Ms: 100 }).find((x) => x.name === "receiptToVisibleP95Ms");
+  assert.equal(gate.status, "fail", "panel-timeline-proven deadline miss stays FAIL");
+});
+
+test("audit F2: frame retention truncated inside window makes scan count unknown; global expiry of settled stamps does not gate", () => {
+  const chunks = analyzeChunks({
+    ...shortExposureBase(), visible: { [TOKEN]: 125_000 },
+    framesPerfMs: [10_400],
+    framesTruncatedBeforePerfMs: 10_050,
+  });
+  const c = chunks[0];
+  assert.equal(c.visibilityObservation.frameRetentionTruncatedInWindow, true, "receipt at 10_000 <= last dropped stamp 10_050");
+  assert.equal(c.visibilityObservation.scansInWindowKnown, false, "retained zero does not prove no scan happened");
+  assert.equal(c.visibilityObservation.verdict, "observation-inconclusive-no-scan-opportunity");
+  const summary = summarizeChunks(chunks);
+  assert.equal(summary.visibilityObservation.inconclusiveFrameRetentionTruncated, 1);
+  // Settled evidence expiring later is normal bounded retention: a bare
+  // global dropped-stamp count with no inconclusive row cannot block PASS.
+  const settled = auditGateOf({ eligible: 1, uncoveredEligible: 0, continuousMissed: { count: 0 }, receiptToVisible: { p95: 100 }, clockIntegrity: { unknownClocks: 0, truncatedRows: 0, totalRows: 1, frameStampsDropped: 5000, framesTruncatedBeforePerfMs: 999_999 }, visibilityObservation: { inconclusiveNoScanOpportunity: 0 } });
+  assert.equal(settled.status, "pass", "global frame-stamp expiry alone never penalizes settled proof");
+});
+
+test("audit F1: panel timeline proof loss (in-page + runner) gates inconclusive in both modes; proven deadline stays FAIL", () => {
+  const base = { eligible: 1, uncoveredEligible: 0, continuousMissed: { count: 0 }, receiptToVisible: { p95: 100 }, clockIntegrity: { unknownClocks: 0, truncatedRows: 0, totalRows: 1, panelDroppedInPage: 3, panelDroppedRunner: 2 } };
+  const gate = auditGateOf(base);
+  assert.equal(gate.status, "inconclusive", "dropped panel proof samples cannot grant PASS");
+  assert.ok(gate.integrityIssues.some((i) => /panel/.test(i) && /proof/.test(i)), gate.integrityIssues.join(";"));
+  const proven = auditGateOf({ ...base, continuousMissed: { count: 1 } });
+  assert.equal(proven.status, "fail", "proven deadline miss stays FAIL even with proof loss present");
+});
+
+test("audit F5: strict short-switch reclassification cannot wash out exposure-only miss; baseline guard blocks PASS", () => {
+  const TOKEN2 = tokenFor(1, 1, 1);
+  const good = { ...writeAt(OFFSET + 1000)[0], token: TOKEN };
+  const missed = { ...writeAt(OFFSET + 10_000)[0], seq: 2, token: TOKEN2 };
+  const chunks = analyzeChunks({
+    writes: [good, missed],
+    receipts: [
+      receipt(`${TOKEN} `, OFFSET + 2000, 2000),
+      { ...receipt(`${TOKEN2} `, OFFSET + 10_050, 10_050), messageId: "m2" },
+    ],
+    visible: { [TOKEN]: 2050 },
+    tokensByWorker: { HVW01: [TOKEN, TOKEN2] },
+    panelExposureIntervals: EXPOSURE_3,
+    panelStates: [panelState(0, "Heavy worker 1"), panelState(10_100, "Heavy worker 2"), panelState(120_000, "Heavy worker 1")],
+    workerTitlesByKey: TITLES,
+    epochToPerfOffsetMs: OFFSET,
+    framesPerfMs: [0, 2050, 10_020, 10_050, 10_400],
+  });
+  const byToken = Object.fromEntries(chunks.map((c) => [c.token, c]));
+  assert.equal(byToken[TOKEN].observationClass, "continuous");
+  assert.equal(byToken[TOKEN2].observationClass, "observation-interrupted", "strict diagnostics reclassify the short switch");
+  assert.equal(byToken[TOKEN2].visibilityObservation.verdict, "scanned-and-missed-in-short-exposure", "scan existed: reported, not proof of success");
+  assert.equal(byToken[TOKEN2].legacyExposureOnly.eligible, true, "original exposure-only denominator retained per chunk");
+  assert.equal(byToken[TOKEN2].legacyExposureOnly.receiptToVisibleMs, null, "never visible: exposure-only uncovered");
+  const summary = summarizeChunks(chunks, { exposureOnlyBaseline: true });
+  assert.equal(summary.exposureOnlyBaseline.eligible, 2);
+  assert.equal(summary.exposureOnlyBaseline.uncoveredEligible, 1);
+  assert.equal(summary.eligible, 1, "strict denominator unchanged alongside the guard");
+  const gate = auditGateOf(summary);
+  assert.equal(gate.status, "inconclusive", "baseline guard: no new PASS path from strict switching");
+  assert.ok(gate.integrityIssues.some((i) => /exposure-only/.test(i)), gate.integrityIssues.join(";"));
+});
+
+const TS0 = 5_000_000;
+test("audit F2: late settlement refreshes provisional visibility verdict on chunk stamps incl counts", () => {
+  const acc = createSustainedAccumulator({ startMs: TS0, windowMs: 60_000 });
+  acc.recordChunks([{
+    token: "HVW01R1C00", providerWriteAtEpochMs: TS0 + 1000, eligible: true, exact: true,
+    receiptAtEpochMs: TS0 + 1100, receiptAtPerfMs: 1100, receiptToVisibleMs: null, workerKey: "HVW01",
+    exposureIndex: 0, observationClass: "continuous",
+    visibilityObservation: { verdict: "scanned-and-missed-continuous", scansInExposureWindow: 3, scansInWindowKnown: true, frameRetentionTruncatedInWindow: false, receiptClockKnown: true },
+  }]);
+  acc.recordChunks([{
+    token: "HVW01R1C01", providerWriteAtEpochMs: TS0 + 2000, eligible: true, exact: true,
+    receiptAtEpochMs: TS0 + 2100, receiptAtPerfMs: 2100, receiptToVisibleMs: null, workerKey: "HVW01",
+    exposureIndex: 0, observationClass: "continuous",
+    visibilityObservation: { verdict: "observation-inconclusive-no-scan-opportunity", scansInExposureWindow: 0, scansInWindowKnown: false, frameRetentionTruncatedInWindow: true, receiptClockKnown: true },
+  }]);
+  const applied = acc.applyLateVisible([{
+    token: "HVW01R1C00", providerWriteAtEpochMs: TS0 + 1000, receiptToVisibleMs: 40, workerKey: "HVW01",
+    observationClass: "continuous", receiptAtPerfMs: 1100, visibleAtPerfMs: 1140,
+    visibilityObservation: { verdict: "observed-visible", scansInExposureWindow: 0, scansInWindowKnown: false, frameRetentionTruncatedInWindow: true, receiptClockKnown: true },
+  }]);
+  assert.equal(applied.applied, 1);
+  const stamp = [...acc.windows.values()].flatMap((w) => w.chunkStamps).find((c) => c.token === "HVW01R1C00");
+  assert.ok(stamp, "accumulator stamp retained for the settled chunk");
+  assert.equal(stamp.visibilityVerdict, "observed-visible", "provisional verdict refreshed on settlement");
+  assert.equal(stamp.scansInExposureWindow, 0);
+  assert.equal(stamp.scansInWindowKnown, false);
+  assert.equal(stamp.frameRetentionTruncatedInWindow, true);
+  const summary = summarizeSustainedRun({ acc, plannedDurationMs: 120_000, completionReason: "duration", actualElapsedMs: 120_000 });
+  assert.equal(summary.visibilityObservation.observedVisible, 1, "refreshed verdict replaces provisional scanned-miss");
+  assert.equal(summary.visibilityObservation.inconclusiveFrameRetentionTruncated, 1, "only the unresolved truncated row counts inconclusive");
+});
+
+test("audit F1/F2 runner seam: panel-dropped counting both modes, frame truncation counted, late verdict refresh", () => {
+  const source = readFileSync(join(repositoryRootFromHere(), "scripts/e2e-heavy-session-product.mjs"), "utf8");
+  assert.ok(source.includes("drained.panelDroppedTotal"), "sustained drain must count cumulative in-page panel drops");
+  assert.ok(source.includes("__HSP_PANEL_DROPPED__"), "standard mode must read the in-page panel drop counter");
+  assert.ok(source.includes("panelDroppedInPage"), "both modes must report panel proof loss into clockIntegrity");
+  assert.ok(source.includes("frameStampsDropped"), "sustained frame-stamp expiry must be counted, not silent");
+  assert.ok(source.includes("framesTruncatedBeforePerfMs"), "analysis must receive the frame retention horizon");
+  const lateAt = source.indexOf("Late-visibility settlement");
+  const lateSlice = source.slice(lateAt, source.indexOf("applyLateVisible", lateAt));
+  assert.ok(lateSlice.includes("visibilityObservationFor"), "late settlement must refresh the provisional verdict via the shared helper");
+  assert.ok(lateSlice.includes("visibilityObservation"), "late updates must carry the refreshed verdict to the accumulator");
 });
 
 test("runner seam: sustained analysis passes panel identity timeline; recorder sampler carries atBottom follow state", () => {

@@ -543,6 +543,52 @@ function panelIdentityText(state) {
 }
 
 /**
+ * Visibility-observation verdict from recorder scan evidence only.
+ * Shared by analyzeChunks and the runner's late-visibility settlement
+ * (one verdict truth). `framesTruncatedBeforePerfMs` is the last stamp
+ * expired from bounded retention: when the receipt predates that
+ * horizon the retained scan count may undercount, so it is reported
+ * unknown (scansInWindowKnown=false) instead of proven zero. A deadline
+ * miss with zero retained scans is inconclusive observation, never
+ * "scanned". Global expiry alone is never a verdict: rows settled
+ * before their stamps expire keep their settled verdict.
+ */
+export function visibilityObservationFor({ receiptPerfMs = null, receiptToSwitchOutMs = null, observationClass = null, deadlineMissed = false, visibleAtPerfMs = null, rawReceiptToVisibleMs = null, framesPerfMs = null, framesTruncatedBeforePerfMs = null } = {}) {
+  const framesUsable = Array.isArray(framesPerfMs);
+  const receiptKnown = typeof receiptPerfMs === "number";
+  const switchOutPerfMs = receiptKnown && typeof receiptToSwitchOutMs === "number" ? receiptPerfMs + receiptToSwitchOutMs : null;
+  const scansInExposureWindow = framesUsable && receiptKnown
+    ? framesPerfMs.filter((f) => typeof f === "number" && f >= receiptPerfMs && (switchOutPerfMs === null || f <= switchOutPerfMs)).length
+    : null;
+  const firstScanAfterReceiptMs = framesUsable && receiptKnown
+    ? (framesPerfMs.find((f) => typeof f === "number" && f >= receiptPerfMs) ?? null)
+    : null;
+  const truncatedBefore = typeof framesTruncatedBeforePerfMs === "number" ? framesTruncatedBeforePerfMs : null;
+  const frameRetentionTruncatedInWindow = framesUsable && receiptKnown && truncatedBefore !== null && receiptPerfMs <= truncatedBefore;
+  let verdict;
+  if (!framesUsable) verdict = "unknown-no-frame-evidence";
+  else if (!receiptKnown) verdict = "unknown-missing-receipt-clock";
+  else if (deadlineMissed) verdict = scansInExposureWindow > 0 ? "deadline-missed-scanned" : "observation-inconclusive-no-scan-opportunity";
+  else if (observationClass === "observation-interrupted") verdict = scansInExposureWindow === 0 ? "observation-inconclusive-no-scan-opportunity" : "scanned-and-missed-in-short-exposure";
+  else if (observationClass === "continuous" && visibleAtPerfMs === null) verdict = scansInExposureWindow === 0 ? "observation-inconclusive-no-scan-opportunity" : "scanned-and-missed-continuous";
+  else if (observationClass === "continuous") verdict = "observed-visible";
+  else verdict = "not-applicable";
+  return {
+    verdict,
+    frameEvidence: framesUsable ? "frames-supplied" : "none-supplied",
+    scansInExposureWindow,
+    scansInWindowKnown: framesUsable && receiptKnown ? !frameRetentionTruncatedInWindow : false,
+    frameRetentionTruncatedInWindow,
+    framesTruncatedBeforePerfMs: truncatedBefore,
+    firstScanAfterReceiptMs,
+    receiptToSwitchOutMs: typeof receiptToSwitchOutMs === "number" ? receiptToSwitchOutMs : null,
+    rawReceiptToVisibleMs: typeof rawReceiptToVisibleMs === "number" ? rawReceiptToVisibleMs : null,
+    receiptClockKnown: receiptKnown,
+    basis: "recorder rAF scan instants (framesPerfMs, perf clock) vs receipt/switch-out on the same perf clock; diagnostic only \u2014 eligibility, receiptToVisibleMs, deadlineMissed and budgets unchanged; no-scan-opportunity is INCONCLUSIVE evidence, never a measured miss or a pass; a zero retained scan count inside a truncated retention window is unknown, not proven zero",
+  };
+}
+
+/**
  * Observation classification (claim separation). Claim A (continuous
  * display latency, receipt -> DOM-current upper bound, NOT visual paint)
  * counts ONLY `continuous` chunks: written inside the worker's exposure
@@ -558,7 +604,7 @@ function panelIdentityText(state) {
  * exposure-only rule applies and is labelled `continuous` on that basis.
  * Selected panel alone never again constitutes the whole eligibility.
  */
-export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panelExposureIntervals = [], awayIntervals = [], epochToPerfOffsetMs = null, panelStates = [], workerTitlesByKey = null }) {
+export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panelExposureIntervals = [], awayIntervals = [], epochToPerfOffsetMs = null, panelStates = [], workerTitlesByKey = null, framesPerfMs = null, framesTruncatedBeforePerfMs = null }) {
   annotateCumulativeLengths(receipts);
   const indexed = receipts.map((r, i) => ({ r, index: i }));
   const isStream = (r) => Boolean(r.parentToolCallId);
@@ -678,7 +724,15 @@ export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panel
           const switchCands = [endPerfMs, firstOther?.atPerfMs].filter((v) => typeof v === "number" && (visibleEpochMs === null || v <= visibleEpochMs));
           const switchOutPerfMs = switchCands.length ? Math.min(...switchCands) : null;
           receiptToSwitchOutMs = receiptPerfMs !== null && switchOutPerfMs !== null ? switchOutPerfMs - receiptPerfMs : null;
-          if (receiptToSwitchOutMs !== null && receiptToSwitchOutMs > RECEIPT_VISIBLE_DEADLINE_MS) {
+          if (receiptPerfMs === null) {
+            // No receipt clock: switch-out timing is unknown; never
+            // claim observation-interrupted from a missing clock.
+            // Falls through to revisit-upper-bound via the else below
+            // only when delivery was proven; with NO receipt at all the
+            // token was never delivered, so keep it continuous-uncovered.
+            observationClass = chosen ? "revisit-upper-bound" : "continuous";
+            ineligibleReason = chosen ? "visible-only-on-revisit" : "missing-no-stream-receipt-contains-token";
+          } else if (receiptToSwitchOutMs !== null && receiptToSwitchOutMs > RECEIPT_VISIBLE_DEADLINE_MS) {
             observationClass = "continuous";
             deadlineMissed = true;
           } else if (receiptToSwitchOutMs !== null) {
@@ -709,6 +763,12 @@ export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panel
       } else if (!followAt(wState)) {
         observationClass = "history-reading";
         ineligibleReason = "panel-not-at-bottom";
+      } else if (receiptPerfMsNv === null) {
+        // No receipt clock: receipt->switch-out cannot be computed, so
+        // the chunk can never exit via switched-away-before-deadline.
+        // It stays continuous-uncovered (raw miss kept) — the gate
+        // fails closed on it instead of reading it as interrupted.
+        observationClass = "continuous";
       } else if (receiptToSwitchOutMsNv !== null && receiptToSwitchOutMsNv > RECEIPT_VISIBLE_DEADLINE_MS) {
         observationClass = "continuous";
         deadlineMissed = true;
@@ -721,6 +781,35 @@ export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panel
         observationClass = "continuous";
       }
     }
+    // ---- visibility observation qualification (diagnostic only) ----
+    // Did the rAF recorder actually get a scan opportunity while this
+    // token's panel was exposed AND its receipt had landed? Frames are
+    // recorder scan instants (perf clock). Switch-out instant reuses the
+    // receiptToSwitchOutMs already derived above (same clocks/basis) —
+    // no second switch-out truth. Verdicts never change eligibility,
+    // receiptToVisibleMs, deadlineMissed, or any budget; they only stop
+    // a short-exposure no-scan case from reading as a measured miss.
+    const receiptPerfForObs = typeof chosen?.r?.receivedAtPerfMs === "number" && !rejectedAfterVisible ? chosen.r.receivedAtPerfMs : null;
+    const visibilityObservation = visibilityObservationFor({
+      receiptPerfMs: receiptPerfForObs,
+      receiptToSwitchOutMs,
+      observationClass,
+      deadlineMissed,
+      visibleAtPerfMs,
+      rawReceiptToVisibleMs,
+      framesPerfMs,
+      framesTruncatedBeforePerfMs,
+    });
+    // Original exposure-only rule (interval only, no panel timeline),
+    // retained per chunk as the comparable baseline denominator/gate
+    // guard alongside the strict diagnostics above: strict switching
+    // reclassifies short exposures, it must never wash them out.
+    const legacyExposureOnly = {
+      observationClass: (!interval || inAwayInterval) ? "hidden-or-away" : "continuous",
+      eligible: Boolean(interval && !inAwayInterval),
+      receiptToVisibleMs: Boolean(interval && !inAwayInterval) ? rawReceiptToVisibleMs : null,
+      basis: "original exposure-only rule (panel interval only); guard alongside strict panel diagnostics, identical denominator to the pre-timeline gate",
+    };
     const eligible = observationClass === "continuous";
     const receiptToVisibleMs = observationClass === "continuous" && !deadlineMissed ? rawReceiptToVisibleMs : null;
     const revisitUpperBoundMs = observationClass === "revisit-upper-bound" || observationClass === "observation-interrupted" ? rawReceiptToVisibleMs : null;
@@ -764,6 +853,8 @@ export function analyzeChunks({ writes, receipts, visible, tokensByWorker, panel
       ineligibleReason,
       revisitUpperBoundMs,
       switchOuts,
+      visibilityObservation,
+      legacyExposureOnly,
       actualPanelId,
       actualPanelAtBottom: vState ? (vState.atBottom ?? null) : null,
       visibleAtEpochMs: visibleEpochMs,
@@ -826,7 +917,13 @@ export function lateSeenChunkIdentityOf(c) {
     receiptToVisibleMs: c.receiptToVisibleMs ?? null,
     switchOuts: c.switchOuts ?? 0,
     actualPanelId: c.actualPanelId ?? null,
+    visibilityVerdict: c.visibilityObservation?.verdict ?? null,
   };
+}
+
+// Bounded late-seen identities gain the same verdict (see above).
+export function visibilityVerdictOf(c) {
+  return c?.visibilityObservation?.verdict ?? null;
 }
 
 export function uncoveredChunkIdentityOf(c) {
@@ -842,6 +939,7 @@ export function uncoveredChunkIdentityOf(c) {
     ineligibleReason: c.ineligibleReason ?? null,
     actualPanelId: c.actualPanelId ?? null,
     switchOuts: c.switchOuts ?? 0,
+    receiptToSwitchOutMs: c.receiptToSwitchOutMs ?? null,
     exact: Boolean(c.exact),
     // Eligibility clock = the panel-exposure interval the write fell in;
     // observable state = whether a receipt / visibility was ever seen.
@@ -856,7 +954,7 @@ export function uncoveredChunkIdentityOf(c) {
   };
 }
 
-export function summarizeChunks(chunks) {
+export function summarizeChunks(chunks, { exposureOnlyBaseline = false } = {}) {
   const eligible = chunks.filter((c) => c.eligible);
   const withVisible = eligible.filter((c) => c.receiptToVisibleMs !== null);
   const uncovered = eligible.filter((c) => c.receiptToVisibleMs === null);
@@ -875,8 +973,46 @@ export function summarizeChunks(chunks) {
     identityUnverified: chunks.filter((c) => c.observationClass === "identity-unverified").length,
     hiddenOrAway: chunks.filter((c) => classOf(c) === "hidden-or-away").length,
   };
+  const clockIntegrity = {
+    unknownClocks: chunks.filter((c) => c.visibilityObservation?.receiptClockKnown !== true && (c.observationClass === "continuous" || c.eligible === true)).length,
+    totalRows: chunks.length,
+    truncatedRows: 0,
+    panelDroppedInPage: 0,
+    panelDroppedRunner: 0,
+    panelSamplesDropped: 0,
+    frameStampsDropped: 0,
+    framesTruncatedBeforePerfMs: null,
+    basis: "unknownClocks = continuous/eligible rows without a known receipt clock on their visibilityObservation (legacy hand-built rows count here — they cannot grant a receipt-gate PASS); truncatedRows/panelDropped*/frameStampsDropped are filled by the runner from measured retention loss (panel loss gates the receipt gate; frame-stamp expiry gates only via per-row inconclusive verdicts, never globally)",
+  };
+  const visOf = (c) => c.visibilityObservation?.verdict ?? "unknown-no-frame-evidence";
+  const visibilityObservation = {
+    inconclusiveNoScanOpportunity: chunks.filter((c) => visOf(c) === "observation-inconclusive-no-scan-opportunity").length,
+    inconclusiveFrameRetentionTruncated: chunks.filter((c) => visOf(c) === "observation-inconclusive-no-scan-opportunity" && c.visibilityObservation?.frameRetentionTruncatedInWindow === true).length,
+    scannedAndMissedShortExposure: chunks.filter((c) => visOf(c) === "scanned-and-missed-in-short-exposure").length,
+    scannedAndMissedContinuous: chunks.filter((c) => visOf(c) === "scanned-and-missed-continuous").length,
+    deadlineMissedScanned: chunks.filter((c) => visOf(c) === "deadline-missed-scanned").length,
+    observedVisible: chunks.filter((c) => visOf(c) === "observed-visible").length,
+    unknownNoFrameEvidence: chunks.filter((c) => visOf(c) === "unknown-no-frame-evidence").length,
+    unknownMissingReceiptClock: chunks.filter((c) => visOf(c) === "unknown-missing-receipt-clock").length,
+    notApplicable: chunks.filter((c) => visOf(c) === "not-applicable").length,
+    basis: "diagnostic counts over ALL chunk rows; raw eligible/uncovered/missed counts above are unchanged — a no-scan-opportunity row is inconclusive evidence, never a measured miss and never a pass",
+  };
+  const blOf = (c) => c.legacyExposureOnly ?? { eligible: Boolean(c.eligible), receiptToVisibleMs: typeof c.receiptToVisibleMs === "number" ? c.receiptToVisibleMs : null };
+  const blEligible = chunks.filter((c) => blOf(c).eligible === true);
+  const blVisible = blEligible.filter((c) => typeof blOf(c).receiptToVisibleMs === "number");
+  const exposureOnlyBaselineSummary = exposureOnlyBaseline ? {
+    scope: "standard-exposure-only-baseline",
+    eligible: blEligible.length,
+    observedVisible: blVisible.length,
+    uncoveredEligible: blEligible.length - blVisible.length,
+    receiptToVisibleP95Ms: percentile(blVisible.map((c) => blOf(c).receiptToVisibleMs), 95),
+    basis: "comparable original exposure-only denominator/gate retained as guard when strict panel eligibility is supplied (standard mode); strict classes/counts alongside are diagnostics \u2014 reclassification (e.g. a scanned short switch) is reported, never proof of success, and creates no new PASS path",
+  } : null;
   return {
     total: chunks.length,
+    clockIntegrity,
+    visibilityObservation,
+    exposureOnlyBaseline: exposureOnlyBaselineSummary,
     eligible: eligible.length,
     exact: chunks.filter((c) => c.exact).length,
     observedVisible: withVisible.length,
@@ -926,8 +1062,31 @@ export function summarizeChunks(chunks) {
  */
 export function evaluateBudgets({ chunkSummary, tabSwitchMs, inputMs, cardSummary }, budgets) {
   const checks = [];
-  const gate = (name, value, budget, eligibleCount, uncovered, missed = 0) => {
-    const inconclusive = eligibleCount === 0 || uncovered > 0;
+  // Receipt-gate integrity: a PASS requires positive clock evidence.
+  // Hand-built/legacy summaries without clockIntegrity, summaries with
+  // unknown receipt clocks on counted rows, or truncated chunk rows can
+  // never grant PASS (inconclusive, fail-closed) — the raw p95 value is
+  // still reported as evidence.
+  const integrityIssues = [];
+  const ci = chunkSummary?.clockIntegrity ?? null;
+  if (!ci || typeof ci !== "object") integrityIssues.push("clock evidence missing: chunkSummary.clockIntegrity absent (null clocks cannot grant PASS)");
+  else {
+    if ((ci.unknownClocks ?? 0) > 0) integrityIssues.push(`clock evidence incomplete: ${ci.unknownClocks} counted chunk row(s) without a known receipt clock`);
+    if ((ci.truncatedRows ?? 0) > 0) integrityIssues.push(`chunk rows truncated: ${ci.truncatedRows} row(s) dropped by retention cannot grant PASS`);
+  }
+  const panelInPage = ci?.panelDroppedInPage ?? 0;
+  const panelRunner = ci?.panelDroppedRunner ?? ci?.panelSamplesDropped ?? 0;
+  if ((panelInPage + panelRunner) > 0) integrityIssues.push(`panel timeline proof loss: ${panelInPage} in-page + ${panelRunner} runner panel sample(s) dropped \u2014 strict identity/follow proof incomplete`);
+  const baseline = chunkSummary?.exposureOnlyBaseline ?? null;
+  let baselineGuardFail = false;
+  if (baseline && typeof baseline === "object") {
+    if ((baseline.uncoveredEligible ?? 0) > 0) integrityIssues.push(`exposure-only baseline guard: ${baseline.uncoveredEligible} of ${baseline.eligible ?? 0} originally eligible chunk(s) uncovered \u2014 strict reclassification cannot wash out exposure-only misses`);
+    if ((baseline.eligible ?? 0) > 0 && (baseline.uncoveredEligible ?? 0) === 0 && typeof baseline.receiptToVisibleP95Ms === "number" && baseline.receiptToVisibleP95Ms > budgets.receiptToVisibleP95Ms) baselineGuardFail = true;
+  }
+  const noScanRows = chunkSummary?.visibilityObservation?.inconclusiveNoScanOpportunity ?? 0;
+  if (noScanRows > 0) integrityIssues.push(`${noScanRows} chunk(s) had no recorder scan opportunity during their exposure (inconclusive observation)`);
+  const gate = (name, value, budget, eligibleCount, uncovered, missed = 0, integrity = [], guardFail = false) => {
+    const inconclusive = eligibleCount === 0 || uncovered > 0 || integrity.length > 0;
     checks.push({
       name,
       value: value ?? null,
@@ -935,7 +1094,8 @@ export function evaluateBudgets({ chunkSummary, tabSwitchMs, inputMs, cardSummar
       eligible: eligibleCount,
       uncovered,
       missed,
-      status: missed > 0 ? "fail" : inconclusive ? "inconclusive" : value !== null && value <= budget ? "pass" : "fail",
+      ...(name === "receiptToVisibleP95Ms" ? { integrityIssues: integrity } : {}),
+      status: missed > 0 || guardFail ? "fail" : inconclusive ? "inconclusive" : value !== null && value <= budget ? "pass" : "fail",
     });
   };
   gate(
@@ -945,6 +1105,8 @@ export function evaluateBudgets({ chunkSummary, tabSwitchMs, inputMs, cardSummar
     chunkSummary?.eligible ?? 0,
     chunkSummary?.uncoveredEligible ?? 0,
     chunkSummary?.continuousMissed?.count ?? 0,
+    integrityIssues,
+    baselineGuardFail,
   );
   const tabValues = (tabSwitchMs ?? []).filter((v) => typeof v === "number");
   checks.push({

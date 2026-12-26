@@ -2972,3 +2972,151 @@ uncertainty 6/1/2 ms). RPC/invoke remains unavailable live:
 samples (frozen bridge) — observer marks only, no Host/RPC spans
 claimed. No production, IPC, or helper change, and the legacy timing
 and budgets are unchanged.
+
+### Expand breakdown + visibility-observation qualification (2026-12-26 slice)
+
+Status: implemented in the heavy-session test harness only (no product,
+protocol, or Rust change); Electron NOT RUN in this slice (centrally
+scheduled). Budgets unchanged (`tabSwitchP95Ms` 500,
+`inputFeedbackP95Ms` 100, `receiptToVisibleP95Ms` 250), legacy
+`totalMs` caliber, full durations, and raw uncovered/missed counts are
+preserved; nothing is relaxed, no sample is dropped by these additions,
+and no gate gained a new PASS path — the receipt gate gained fail-closed
+integrity conditions only.
+
+**Expand breakdown (`expandDock`).** `expandDock` in
+`scripts/e2e/agent-organization-ui.mjs` now emits real sub-phase stamps
+when an observer is threaded (the heavy runner always threads one; the
+default no-observer path is behaviorally unchanged):
+
+| Stamp | Real evidence behind it |
+| --- | --- |
+| `expand-dock-ready` | `waitResolved(UI.dock)` returned (dock candidate found in viewport) |
+| `expand-header-resolved` | one `resolveInfo` re-read: `headerFound`, `ariaExpanded`, `headerState` (collapsed/expanded/missing), `toggleNeeded` |
+| `toggle-stable-ready` | `clickCandidate`'s existing two-identical-rect gate (same rounded-rect signature, compared twice) — reused, no new layout polls inside the measured window |
+| `toggle-click-call` / `toggle-click-done` | bracketing the single CDP `realClick` round-trip |
+| `toggle-skipped` | header already expanded; reason `already-expanded`, zero pointer delivery |
+| `expand-usable-ready` | reused header-resolve evidence only — NO new post-click `driver.evaluate` inside the timed path (comparability with the pre-breakdown caliber); after a toggle click the post-click fields are `null` (unknown), when the click was skipped the reused header state is current; `usableTabCount` is not queried here and stays `null` |
+
+`buildExpandBreakdown` (tab-timing) derives five legs —
+`dockPresentWaitMs`, `headerResolveMs`, `toggleStabilizeMs`,
+`toggleClickCdpMs`, `usableCheckMs` — plus explicit intra/trailing gap
+legs, so sub-legs + gaps reconstruct the aggregate `dockExpand` segment
+exactly (the segment and the total partition are unchanged). Clock: the
+runner's harness `node-Date.now`, same as all segments. Every leg
+requires both endpoint stamps; an absent sub-step (already-expanded ⇒
+no toggle click; legacy samples without sub-phases) is `null` +
+`coverageMissing`, never `0`, and out-of-order stamps null the leg and
+are named in `invalidSegments`. The `usableCheckMs` leg contains no
+added CDP evaluate cost. None of these legs
+are renderer/React/paint timing. The former one-shot post-click
+re-read evaluate was removed by audit follow-up: it sat inside the
+timed expand segment and inflated `dockExpand` versus the legacy
+caliber; `usableCheckMs` is now the click-done -> stamp-emission gap
+with reused evidence or explicit nulls. Aggregate:
+`performance.tabSwitchTiming.expandBreakdown` (success-only leg stats
+with missing counts, `headerStateCounts`, and `usableTabCount` stats — now always empty from `expandDock` since no query is issued there).
+
+**Visibility observation qualification.** The recorder scans token
+visibility once per rAF (`__HSP_FRAMES__` instants); on a panel switch a
+token can be exposed only briefly and never land inside a scanned
+window. `analyzeChunks` now stamps each chunk with
+`visibilityObservation` (verdict + scan counts + the already-derived
+`receiptToSwitchOutMs` + raw eventual span), computed from the same
+perf clock as receipt/switch-out — no second switch-out truth:
+
+- `observation-inconclusive-no-scan-opportunity`: receipt landed,
+  panel switched away within the 250 ms deadline, and **zero** recorded
+  scans fell in (receipt, switch-out]. Raw interrupted/uncovered counts
+  and the eventual first-seen upper bound are kept; the receipt gate
+  treats this as inconclusive evidence (listed in `integrityIssues`),
+  never a measured miss and never a PASS.
+- `scanned-and-missed-in-short-exposure`: ≥1 scan opportunity existed
+  and the token was not in the panel text at that scan.
+- `deadline-missed-scanned` requires at least one retained scan inside
+  the receipt->switch-out window; a deadline miss with zero retained
+  scans is `observation-inconclusive-no-scan-opportunity` (the panel
+  timeline still proves the deadline, so the gate stays FAIL — the
+  label just never claims a scan).
+- `scanned-and-missed-continuous` / `observed-visible` /
+  `deadline-missed-scanned`: the corresponding measured cases;
+  `unknown-no-frame-evidence` when no frames were supplied (never
+  inferred), `unknown-missing-receipt-clock` when the receipt clock is
+  absent.
+
+Standard/sustained parity: the standard final analysis now passes the
+same strict evidence as sustained (retrieved `__HSP_PANEL_SAMPLES__`
+timeline, worker titles, and `__HSP_FRAMES__`; the away excursion is
+sustained-only, so standard passes `awayIntervals: []` by construction,
+recorded here rather than silently omitted). Sustained accumulates
+frame stamps across drains (bounded 20,000 ring) so its verdicts use
+the same evidence. Sustained panel-sample retention is now a counted
+ring (drop-oldest, `panelSamplesDropped`) instead of freeze-at-2048,
+which could silently freeze identity/follow proof at an early segment.
+
+Audit follow-ups (same slice, red/green tests):
+- Frame-stamp expiry is counted (`frameStampsDropped` +
+  `framesTruncatedBeforePerfMs` horizon passed to analysis). When the
+  horizon reaches a chunk's receipt, its retained scan count is
+  reported unknown (`scansInWindowKnown: false`,
+  `frameRetentionTruncatedInWindow: true`); only rows still unresolved
+  at analysis/settlement read inconclusive from this — expiry of
+  already-settled stamps is normal bounded retention and never gates
+  by itself. Late settlement refreshes the provisional verdict via the
+  shared `visibilityObservationFor` helper (chunk row and accumulator
+  stamp, incl. scan counts), never leaving the stale provisional label.
+- Panel-timeline proof loss is counted in BOTH modes: sustained sums
+  cumulative in-page `panelDroppedTotal` deltas plus runner ring drops;
+  standard reads `__HSP_PANEL_DROPPED__` at finalize. Any loss gates
+  the receipt gate inconclusive (both modes) via `clockIntegrity`.
+- Standard strict switching keeps the comparable original
+  exposure-only denominator/gate as a guard (`exposureOnlyBaseline` +
+  per-chunk `legacyExposureOnly`): a strict-reclassified short scanned
+  switch is reported (`scanned-and-missed-in-short-exposure`), never
+  proof of success, and no new PASS path exists — baseline uncovered
+  blocks PASS inconclusive, a baseline p95 over budget FAILs.
+
+**Gate integrity (no new PASS).** A chunk with no receipt clock can no
+longer exit as `observation-interrupted` via switch-out arithmetic
+(it stays continuous-uncovered; with proven delivery only-on-revisit
+it stays `revisit-upper-bound`). `evaluateBudgets` receipt gate now
+fails closed (inconclusive, with `integrityIssues`) when the summary
+has no `clockIntegrity`, when counted rows lack known receipt clocks,
+when chunk-row retention truncated rows (`truncatedRows`, sustained
+`droppedChunkRows`), when panel-timeline proof was dropped in-page or
+runner-side (`panelDroppedInPage`/`panelDroppedRunner`, both modes),
+when the standard exposure-only baseline guard is uncovered, or when
+no-scan-opportunity rows are present (incl. frame-retention-truncated
+and zero-scan deadline rows). Proven deadline misses (`missed > 0`, or
+baseline p95 over budget with no baseline uncovered) stay FAIL ahead
+of every inconclusive integrity condition.
+The p95 value is still reported as evidence; legacy raw counts
+(eligible/uncovered/missed/interrupted) are unchanged.
+
+Known non-measurements carried forward: CDP transport before trusted
+event creation, the Host-only split inside an invoke, visual paint
+(DOM-current text presence is an upper-bound proxy), and the true
+ready instant inside the 100 ms readiness poll.
+
+How to parse a real run: per-probe
+`performance.panelSamples.tabProbes[].timing.expandBreakdown` (standard)
+or sustained window probes for the expand legs; `performance.chunks[]`
+(standard) rows carry `visibilityObservation` per token;
+`performance.chunkSummary.visibilityObservation` /
+`clockIntegrity` and `budgetChecks[receiptToVisibleP95Ms].integrityIssues`
+for the diagnosis; sustained
+`performance.sustained.visibilityObservation` mirrors the counts.
+
+Tests (no Electron): failing-baseline-first additions in
+`heavy-session-tab-timing.test.mjs` (expand legs sum, already-expanded
+nulls, legacy missing, out-of-order, summary),
+`heavy-session-product.test.mjs` (no-scan inconclusive,
+scanned-and-missed, unknown evidence, deadline-kept, gate integrity,
+missing-receipt never interrupted, audit F1/F2/F5/F6 panel-loss +
+frame-retention + baseline-guard + runner seam), and
+`agent-organization-click-diagnostic.test.mjs` (dock-branch seam:
+staged phases, stable sig reuse, skip reason, single toggle delivery,
+no post-click `usableTabCount` evaluate in the timed path); plus the
+sustained late-settlement verdict-refresh test (accumulator stamps,
+incl. counts) in `heavy-session-product.test.mjs`.
+Electron product runs remain centrally scheduled (NOT RUN here).

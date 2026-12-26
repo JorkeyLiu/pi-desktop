@@ -1639,3 +1639,120 @@ test("wheel nav: denied (press-disabled) card above the fold still fails closed 
   await assert.rejects(() => openSubagentTabByTitle(driver, "Heavy worker 11"), /press-disabled/);
   assert.equal(driver.clicks.length, 0, "denied target must never receive a pointer after navigation");
 });
+
+// ---- expandDock breakdown seam (dock branch): real sub-phase stamps ----
+test("expandDock breakdown seam: collapsed dock emits staged phases and clicks the stable toggle exactly once", async () => {
+  let expanded = false;
+  const clicks = [];
+  const headerInfo = (aria) => ({
+    found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 200, h: 24,
+    ariaExpanded: aria, pressDisabled: false, disabled: false,
+    rect: { left: 40, top: 60, right: 240, bottom: 84 },
+    identity: { dockRowMain: false, dockToggle: true },
+  });
+  const evalScripts = [];
+  const driver = {
+    async evaluate(script) {
+      const s = String(script);
+      evalScripts.push(s);
+      if (s.includes("addEventListener")) return true;
+      if (s.includes("removeEventListener")) return { removed: true, remaining: false };
+      if (s.includes("expectedMessageId =")) return true;
+      if (s.includes("rec.events.slice")) return { token: "t", armed: true, boundMessageId: null, events: [], seenEventCount: 0, storedEventCount: 0, droppedOverCapacity: 0, droppedExpired: 0, droppedUnarmed: 0 };
+      if (s.includes("is-panel-open[data-message-id]")) return { panelOpenMessageId: null, panelOpenPresent: false, activeTabLabel: null, activeTabId: null };
+      if (s.includes('{"testid":"subagent-dock-toggle"')) return headerInfo(expanded ? "true" : "false");
+      if (s.includes('{"testid":"subagent-dock"')) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
+      if (s.includes(".subagent-dock-row")) {
+        if (s.includes("__orgInfo")) {
+          return {
+            found: true, inViewport: true, hitOk: true, x: 50, y: 100, w: 300, h: 32,
+            pressDisabled: false, disabled: false,
+            rect: { left: 50, top: 100, right: 350, bottom: 132 },
+            identity: { dockRowMain: true, dockRowPresent: true, messageId: "hv-task-11" },
+          };
+        }
+        return true; // dock-row presence probe at open start
+      }
+      if (s.includes("subagent-dock-toggle")) return headerInfo(expanded ? "true" : "false");
+      if (s.includes("subagent-dock") || s.includes(".subagent-dock")) {
+        return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, x: 40, y: 60 };
+      return null;
+    },
+    async realClick(x, y) { clicks.push({ x, y }); expanded = true; },
+  };
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  const expand = phases.filter((p) => p.phase.startsWith("expand-") || p.phase.startsWith("toggle-"));
+  const names = expand.map((p) => p.phase);
+  for (const expected of ["expand-start", "expand-dock-ready", "expand-header-resolved", "toggle-stable-ready", "toggle-click-call", "toggle-click-done", "expand-usable-ready", "expand-done"]) {
+    assert.ok(names.includes(expected), `missing phase ${expected}; saw ${names.join(",")}`);
+  }
+  const header = phases.find((p) => p.phase === "expand-header-resolved");
+  assert.equal(header.headerFound, true);
+  assert.equal(header.ariaExpanded, "false");
+  assert.equal(header.toggleNeeded, true);
+  const stable = phases.find((p) => p.phase === "toggle-stable-ready");
+  assert.equal(stable.sig, "40,60,200,24", "stable rect signature from the existing two-identical-rect gate, reused not re-polled");
+  assert.deepEqual([stable.x, stable.y], [40, 60]);
+  assert.equal(clicks.length, 2, "one real pointer delivery to the header toggle plus the dock-row open click");
+  assert.deepEqual([clicks[0].x, clicks[0].y], [40, 60], "toggle click lands on the verified stable point");
+  const usable = phases.find((p) => p.phase === "expand-usable-ready");
+  assert.equal(usable.ariaExpanded, null, "no post-click re-read evaluate inside the timed path: post-click state stays unknown, never fabricated");
+  assert.equal(usable.usableTabCount, null, "usableTabCount not queried after the click");
+  assert.ok(!evalScripts.some((sc) => sc.includes("usableTabCount")), "expandDock must not add a post-click evaluate to the timed path");
+  const order = ["expand-start", "expand-dock-ready", "expand-header-resolved", "toggle-stable-ready", "toggle-click-call", "toggle-click-done", "expand-usable-ready", "expand-done"];
+  const idx = order.map((n) => names.indexOf(n));
+  assert.deepEqual(idx, [...idx].sort((a, b) => a - b), "phases emitted in causal order");
+});
+
+test("expandDock breakdown seam: already-expanded dock clicks no toggle and reports the skip reason", async () => {
+  const clicks = [];
+  const headerInfo = {
+    found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 200, h: 24,
+    ariaExpanded: "true", pressDisabled: false, disabled: false,
+    rect: { left: 40, top: 60, right: 240, bottom: 84 },
+    identity: { dockRowMain: false, dockToggle: true },
+  };
+  const driver = {
+    async evaluate(script) {
+      const s = String(script);
+      if (s.includes("addEventListener")) return true;
+      if (s.includes("removeEventListener")) return { removed: true, remaining: false };
+      if (s.includes("expectedMessageId =")) return true;
+      if (s.includes("rec.events.slice")) return { token: "t", armed: true, boundMessageId: null, events: [], seenEventCount: 0, storedEventCount: 0, droppedOverCapacity: 0, droppedExpired: 0, droppedUnarmed: 0 };
+      if (s.includes("is-panel-open[data-message-id]")) return { panelOpenMessageId: null, panelOpenPresent: false, activeTabLabel: null, activeTabId: null };
+      if (s.includes('{"testid":"subagent-dock-toggle"')) return headerInfo;
+      if (s.includes('{"testid":"subagent-dock"')) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
+      if (s.includes(".subagent-dock-row")) {
+        if (s.includes("__orgInfo")) {
+          return {
+            found: true, inViewport: true, hitOk: true, x: 50, y: 100, w: 300, h: 32,
+            pressDisabled: false, disabled: false,
+            rect: { left: 50, top: 100, right: 350, bottom: 132 },
+            identity: { dockRowMain: true, dockRowPresent: true, messageId: "hv-task-11" },
+          };
+        }
+        return true;
+      }
+      if (s.includes("subagent-dock-toggle")) return headerInfo;
+      if (s.includes("subagent-dock") || s.includes(".subagent-dock")) {
+        return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, x: 40, y: 60 };
+      return null;
+    },
+    async realClick(x, y) { clicks.push({ x, y }); },
+  };
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  const header = phases.find((p) => p.phase === "expand-header-resolved");
+  assert.equal(header.toggleNeeded, false);
+  assert.ok(phases.some((p) => p.phase === "toggle-skipped" && p.reason === "already-expanded"), "skip is a real emitted phase with reason, not a silent absence");
+  assert.ok(!phases.some((p) => p.phase === "toggle-click-call"), "no toggle click call when already expanded");
+  assert.equal(clicks.length, 1, "only the dock-row open click is delivered; the toggle is never clicked");
+  const usableSkipped = phases.find((p) => p.phase === "expand-usable-ready");
+  assert.equal(usableSkipped.ariaExpanded, "true", "no click happened: reused header-resolve evidence is current");
+  assert.equal(usableSkipped.usableTabCount, null, "usableTabCount is not queried inside expandDock");
+});
