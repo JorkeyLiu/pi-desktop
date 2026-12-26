@@ -111,6 +111,20 @@ test("gate is closed by default and opens only for the harness flag", async () =
     const viaWorkingSet = await api.getRendererWorkingSet("s-active");
     assert.equal(viaWorkingSet.schema, "renderer-working-set/v1");
     assert.equal(viaWorkingSet.activeSessionMatches, true);
+    // The expected-session probe doubles as cache-membership proof for
+    // that one candidate: the seeded active session is a cache entry,
+    // an unknown candidate is not, and no probe reports null.
+    assert.equal(viaWorkingSet.sessionTranscriptCache.requestedSessionIncludes, true);
+    assert.equal(
+      typeof viaWorkingSet.sessionTranscriptCache.requestedSessionEstimatedBytes,
+      "number",
+    );
+    const absent = await api.getRendererWorkingSet("s-absent-candidate");
+    assert.equal(absent.sessionTranscriptCache.requestedSessionIncludes, false);
+    assert.equal(absent.sessionTranscriptCache.requestedSessionEstimatedBytes, null);
+    const unprobed = await api.getRendererWorkingSet();
+    assert.equal(unprobed.sessionTranscriptCache.requestedSessionIncludes, null);
+    assert.equal(unprobed.sessionTranscriptCache.requestedSessionEstimatedBytes, null);
     delete window.__PI_WORKING_SET__;
     window.__PI_CAPTURE__ = 1;
     assert.equal((await api.getRendererWorkingSet("s-active")).activeSessionMatches, true);
@@ -234,13 +248,36 @@ test("session transcript cache scalars come from the runtime seam", () => {
       entries: scalars.entries,
       rows: scalars.rows,
       includesActiveSession: scalars.includesSession,
+      estimatedBytes: scalars.estimatedBytes,
+      byteBudget: scalars.byteBudget,
+      sessionEstimatedBytes: scalars.sessionEstimatedBytes,
+      protectedEstimatedBytes: scalars.protectedEstimatedBytes,
+      entryEstimatedBytesDesc: scalars.entryEstimatedBytesDesc,
+      requestedSessionIncludes: scalars.includesSession,
+      requestedSessionEstimatedBytes: scalars.sessionEstimatedBytes,
     },
   });
   assert.deepEqual(got.sessionTranscriptCache, {
     entries: scalars.entries,
     rows: scalars.rows,
     includesActiveSession: scalars.includesSession,
+    estimatedBytes: scalars.estimatedBytes,
+    byteBudget: scalars.byteBudget,
+    activeSessionEstimatedBytes: scalars.sessionEstimatedBytes,
+    protectedEstimatedBytes: scalars.protectedEstimatedBytes,
+    entryEstimatedBytesDesc: scalars.entryEstimatedBytesDesc,
+    requestedSessionIncludes: scalars.includesSession,
+    requestedSessionEstimatedBytes: scalars.sessionEstimatedBytes,
   });
+  assert.equal(scalars.byteBudget, 64 * 1024 * 1024, "the finalized 64 MiB budget is forwarded");
+  assert.equal(typeof scalars.estimatedBytes, "number");
+  assert.equal(typeof scalars.protectedEstimatedBytes, "number");
+  assert.ok(Array.isArray(scalars.entryEstimatedBytesDesc));
+  assert.equal(
+    scalars.entryEstimatedBytesDesc.reduce((sum, bytes) => sum + bytes, 0),
+    scalars.estimatedBytes,
+    "anonymous per-entry fingerprints sum to the forwarded total",
+  );
   assert.equal(
     readRendererWorkingSet(useAppStore.getState()).sessionTranscriptCache,
     null,

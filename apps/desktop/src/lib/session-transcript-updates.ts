@@ -1,5 +1,9 @@
 import type { UiMessage } from "@pi-desktop/shared";
 import { isChildRunFactsMessage, isProjectedChildMessage } from "@pi-desktop/shared";
+import {
+  estimateTranscriptRowBytes,
+  transcriptArrayBaseBytes,
+} from "./session-transcript-cache-bytes";
 
 export const SESSION_MESSAGE_BLOCK_SIZE = 64;
 
@@ -41,6 +45,14 @@ export type SessionMessageSnapshot = {
   readonly projectedChildCount: number;
   /** Exact physical count of rows `isChildRunFactsMessage` selects in this generation. */
   readonly childRunFactsCount: number;
+  /**
+   * Exact estimated bytes of this generation's rows (see
+   * `session-transcript-cache-bytes`): array base plus every row's
+   * estimate, seeded while indexing and advanced by changed rows only,
+   * like the counts above. Equals a one-pass estimate of the same
+   * array; readers must use it instead of re-scanning row references.
+   */
+  readonly estimatedTranscriptBytes: number;
 };
 
 /**
@@ -94,6 +106,9 @@ type TrackedSessionMessages = {
 // lineage instead of mutating the shared one, so no published view ever
 // changes its answers. Abandoned lineages stay reachable only from their
 // own WeakMap entries; nothing here retains an update history.
+// `estimatedTranscriptBytes` rides the same rule: each generation carries
+// one scalar seeded at build and advanced by its changed rows only —
+// never a retained per-row or per-generation history.
 const snapshots = new WeakMap<UiMessage[], TrackedSessionMessages>();
 
 /**
@@ -264,6 +279,7 @@ function buildSnapshot(messages: UiMessage[], owner: object, generation: number)
   let unique = true;
   let projectedChildCount = 0;
   let childRunFactsCount = 0;
+  let estimatedTranscriptBytes = transcriptArrayBaseBytes(messages.length);
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
     const { id, toolCallId } = message;
@@ -271,6 +287,7 @@ function buildSnapshot(messages: UiMessage[], owner: object, generation: number)
     else idIndex.add(id, index);
     if (toolCallId !== undefined) toolIndex.add(toolCallId, index);
     if (isProjectedChildMessage(message)) projectedChildCount += 1;
+    estimatedTranscriptBytes += estimateTranscriptRowBytes(message);
     if (isChildRunFactsMessage(message)) childRunFactsCount += 1;
   }
   const blocks: (readonly UiMessage[])[] = [];
@@ -285,6 +302,7 @@ function buildSnapshot(messages: UiMessage[], owner: object, generation: number)
       unique,
       projectedChildCount,
       childRunFactsCount,
+      estimatedTranscriptBytes,
       blocks: Object.freeze(blocks),
     }),
     toolIndex,
@@ -387,6 +405,15 @@ export function registerSessionMessageReplacements(
 
   let projectedChildCount = snapshot.projectedChildCount;
   let childRunFactsCount = snapshot.childRunFactsCount;
+  let estimatedTranscriptBytes = snapshot.estimatedTranscriptBytes;
+  for (const index of new Set(indices)) {
+    const before = previous[index];
+    const after = next[index];
+    if (before && after) {
+      estimatedTranscriptBytes +=
+        estimateTranscriptRowBytes(after) - estimateTranscriptRowBytes(before);
+    }
+  }
   for (const index of new Set(indices)) {
     const before = previous[index];
     const after = next[index];
@@ -407,6 +434,7 @@ export function registerSessionMessageReplacements(
       generation: snapshot.generation + 1,
       blocks: Object.freeze(blocks),
       projectedChildCount,
+      estimatedTranscriptBytes,
       childRunFactsCount,
     }),
     toolIndex: replaceToolIndex(tracked.toolIndex, previous, next, indices),
@@ -535,6 +563,9 @@ export function registerSessionMessageInsert(
       unique: true,
       projectedChildCount: snapshot.projectedChildCount + Number(isProjectedChildMessage(inserted)),
       childRunFactsCount: snapshot.childRunFactsCount + Number(isChildRunFactsMessage(inserted)),
+      estimatedTranscriptBytes: snapshot.estimatedTranscriptBytes +
+        (transcriptArrayBaseBytes(next.length) - transcriptArrayBaseBytes(previous.length)) +
+        estimateTranscriptRowBytes(inserted),
       blocks: Object.freeze(blocks),
     }),
     toolIndex,
@@ -584,6 +615,9 @@ export function registerSessionMessageAppend(previous: UiMessage[], next: UiMess
       unique: true,
       projectedChildCount: snapshot.projectedChildCount + Number(isProjectedChildMessage(appended)),
       childRunFactsCount: snapshot.childRunFactsCount + Number(isChildRunFactsMessage(appended)),
+      estimatedTranscriptBytes: snapshot.estimatedTranscriptBytes +
+        (transcriptArrayBaseBytes(next.length) - transcriptArrayBaseBytes(previous.length)) +
+        estimateTranscriptRowBytes(appended),
       blocks: Object.freeze(blocks),
     }),
     toolIndex: tracked.toolIndex,

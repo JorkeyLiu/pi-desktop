@@ -7,10 +7,12 @@
  * no messages, identities, or store reference ever leaves it — and it
  * retains nothing, builds no projection or index, and scans no history.
  *
- * Bytes are deliberately not reported: no existing accounting knows them,
- * and deriving them would need a fresh linear content walk or a new
- * mutable counter. The one exception is an explicit, bounded sample of
- * the active transcript's newest rows (lengths only, never the bodies).
+ * Whole-cache bytes are reported only as the session runtime's own
+ * maintained estimates (`sessionTranscriptCache.estimatedBytes` against
+ * `byteBudget`): the runtime already prices every cache write
+ * incrementally, so this read walks nothing. The one exception is an
+ * explicit, bounded sample of the active transcript's newest rows
+ * (lengths only, never the bodies).
  */
 import type { AppState } from "../stores/app-store";
 import { peekTranscriptProjection } from "../lib/transcript-projection";
@@ -72,6 +74,27 @@ export type RendererWorkingSet = {
     entries: number;
     rows: number;
     includesActiveSession: boolean | null;
+    /** Runtime-maintained estimated bytes across all cache entries. */
+    estimatedBytes: number | null;
+    /** The cache's soft byte budget (64 MiB), as a scalar. */
+    byteBudget: number | null;
+    /** Estimated bytes of the active session's entry, when cached. */
+    activeSessionEstimatedBytes: number | null;
+    /** Estimated bytes over protected entries (the soft-budget floor). */
+    protectedEstimatedBytes: number | null;
+    /**
+     * Per-entry estimates sorted descending: anonymous size
+     * fingerprints (no ids) proving a heavy entry's residency.
+     */
+    entryEstimatedBytesDesc: number[] | null;
+    /**
+     * Whether the session named by the caller's expected-session probe
+     * is currently a cache entry (`null` when no probe was given). The
+     * id itself never leaves the seam.
+     */
+    requestedSessionIncludes: boolean | null;
+    /** That probed entry's estimated bytes, when it is cached. */
+    requestedSessionEstimatedBytes: number | null;
   } | null;
   /**
    * Counts of the projection/index the live render already built for the
@@ -109,6 +132,13 @@ export function readRendererWorkingSet(
       entries: number;
       rows: number;
       includesActiveSession: boolean | null;
+      estimatedBytes?: number | null;
+      byteBudget?: number | null;
+      sessionEstimatedBytes?: number | null;
+      protectedEstimatedBytes?: number | null;
+      entryEstimatedBytesDesc?: number[] | null;
+      requestedSessionIncludes?: boolean | null;
+      requestedSessionEstimatedBytes?: number | null;
     } | null;
   },
 ): RendererWorkingSet {
@@ -202,7 +232,25 @@ export function readRendererWorkingSet(
       activeSessionEntries: activeSessionId === null ? null : activeEntries.length,
       activeSessionEntryRows: activeEntryRows,
     },
-    sessionTranscriptCache: options?.cacheCounts ?? null,
+    sessionTranscriptCache: options?.cacheCounts
+      ? {
+          entries: options.cacheCounts.entries,
+          rows: options.cacheCounts.rows,
+          includesActiveSession: options.cacheCounts.includesActiveSession,
+          estimatedBytes: options.cacheCounts.estimatedBytes ?? null,
+          byteBudget: options.cacheCounts.byteBudget ?? null,
+          activeSessionEstimatedBytes:
+            options.cacheCounts.sessionEstimatedBytes ?? null,
+          protectedEstimatedBytes:
+            options.cacheCounts.protectedEstimatedBytes ?? null,
+          entryEstimatedBytesDesc:
+            options.cacheCounts.entryEstimatedBytesDesc ?? null,
+          requestedSessionIncludes:
+            options.cacheCounts.requestedSessionIncludes ?? null,
+          requestedSessionEstimatedBytes:
+            options.cacheCounts.requestedSessionEstimatedBytes ?? null,
+        }
+      : null,
     activeProjection,
     bytes: {
       status: "not-measured",

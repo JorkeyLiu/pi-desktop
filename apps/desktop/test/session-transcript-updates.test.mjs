@@ -82,10 +82,15 @@ test("unknown arrays validate once and receive independent owners", () => {
   const snapshot = getSessionMessageSnapshot(rows);
   assert.equal(getSessionMessageSnapshot(rows), snapshot);
   assert.equal(dedupeSessionMessages(rows), rows);
-  assert.equal(reads, 1);
+  // One validation total: id is read once to index the row and once to
+  // price it for the snapshot's estimated-bytes scalar; repeat calls
+  // above added no further reads.
+  assert.equal(reads, 2);
   const copy = rows.slice();
   assert.notEqual(getSessionMessageSnapshot(copy).owner, snapshot.owner);
-  assert.equal(reads, 2);
+  // The copy re-indexes the same row object (one read) but its pricing
+  // is an identity-memo hit from the first validation (no read).
+  assert.equal(reads, 3);
   const reordered = history(3).reverse();
   assert.equal(getSessionMessageSnapshot(reordered).positions.get("row-2"), 0);
 });

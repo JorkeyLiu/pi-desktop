@@ -24854,3 +24854,54 @@ are preserved.
   user approval (no ADR claims it); search/edit/retry/revision/legacy
   behaviour and old-Host compatibility must be preserved either way.
   This record does not mark the task ready to ship.
+
+### E2E-RENDERER-transcript-cache-byte-budget: heavy sessions evict by estimated bytes, revisit recovers durably
+
+Renderer-internal retention only (no persistent, protocol, or
+user-visible change: content, ordering, scope, and rendering are
+unchanged; only `sessionTranscriptCache` residency changes). The
+existing 20-entry count cap (`SESSION_TRANSCRIPT_CACHE_LIMIT`) is
+retained and joined by an estimated-byte budget of 64 MiB
+(`64 * 1024 * 1024`, `SESSION_TRANSCRIPT_CACHE_BYTE_BUDGET` in
+`apps/desktop/src/lib/session-transcript-cache-bytes.ts`), so a few
+heavy sessions cannot all stay resident merely because the count
+fits. Figures are structural estimates (see the estimator header),
+not JSON length, heap, or RSS. One unified trim serves both
+pressures: evict the oldest unprotected entry until count and bytes
+fit. Protected means active, being selected, running, or carrying
+live provenance (including pending optimistic rows); both caps are
+soft only while every remaining entry is protected, and trimming
+never clears live provenance merely to evict — it settles through
+durable cover, after which a later trim repays the pin. Eviction
+removes the paired history window with the transcript; recovery
+uses the existing durable bounded read through the same cache
+funnel. Accounting covers only this cache map: retained panes,
+reading views, and subagent history are separate owners, neither
+counted nor freed by eviction. Detail and source anchors:
+`docs/performance/renderer-retention.md`.
+
+- **Automated probe:** `node scripts/e2e-renderer-retention.mjs`
+  (default), `--large-sessions N` (2..19), or `--skip-large` for the
+  original sweep only. Default runs the unchanged 24-session sweep
+  (12 rows each) plus the large journey: 8 heavy sessions x 89 rows
+  (84 tool + 5 framing) x 61,440 chars of structured tool-result
+  text (82,575,360 UTF-16 string bytes, exceeding the 64 MiB soft
+  cap by more than one whole heavy session), so byte eviction must
+  drop at least one whole heavy entry while the heavy count (8) is
+  itself below the 20-entry cap.
+- **Expected:** Exact identity is proven with the requested-session
+  seam (`getRendererWorkingSet(firstHeavyId)`:
+  `requestedSessionIncludes` / `requestedSessionEstimatedBytes` —
+  `false`/`null` before the revisit, `true`/non-negative integer
+  after; `includesActiveSession` is never candidate evidence). On
+  revisit the last tool row renders in the visible pane, residency
+  is reported again, and only then does the bounded digest run at
+  the switch parameters (per-row length + SHA-256 + marker
+  scalars). That digest proves durable fidelity of the bounded host
+  read; it does not inspect the renderer's cached array directly.
+  Captures remain estimates/serialized sizes, not RSS; heap samples
+  are directional only.
+- **Status:** NOT RUN in this documentation sync — this entry
+  defines the acceptance caliber only and claims no pass. When run,
+  record tested source, base, result, and environment here (the
+  performance page carries the same record template).

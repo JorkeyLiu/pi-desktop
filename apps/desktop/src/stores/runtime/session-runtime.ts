@@ -56,7 +56,12 @@ import { formatToolValue } from "../../lib/tool-display";
 import { recordPaneTranscript } from "../../lib/session-panes";
 import type { AppState, SessionHistoryWindow } from "../app-state";
 import type { StoreAccess } from "../slices/types";
+import {
+  estimateTranscriptBytes,
+  SESSION_TRANSCRIPT_CACHE_BYTE_BUDGET,
+} from "../../lib/session-transcript-cache-bytes";
 
+export { SESSION_TRANSCRIPT_CACHE_BYTE_BUDGET } from "../../lib/session-transcript-cache-bytes";
 export const SESSION_TRANSCRIPT_CACHE_LIMIT = 20;
 export const SESSION_TRANSCRIPT_PAGE_SIZE = 100;
 export const SESSION_TRANSCRIPT_CONTENT_LIMIT = 64 * 1024;
@@ -105,6 +110,24 @@ export type SessionRuntime = {
     window?: SessionHistoryWindow,
   ) => UiMessage[];
   syncTranscriptProjection: (state: AppState, previous: AppState) => void;
+  /**
+   * Remove one cached transcript and its paired history/live provenance,
+   * settling its byte accounting. For the session-deletion purge only;
+   * budget trimming never clears live provenance (see
+   * `trimSessionTranscriptCache`).
+   */
+  deleteCachedSessionTranscript: (id: string) => void;
+  /**
+   * Reconsider both cache pressures now — the estimated-byte budget
+   * and the count cap of twenty: evict least-recently-used cold
+   * entries while either is exceeded, skipping protected entries
+   * (active, selecting, running, or carrying not-yet-durable live
+   * provenance). Soft only while every remaining entry is protected;
+   * live provenance is never cleared merely to evict. Never touches
+   * reading views, retained panes, or subagent history, which are
+   * separate owners.
+   */
+  trimSessionTranscriptCache: () => void;
   loadSessionDetail: (
     id: string,
     options?: {
@@ -161,14 +184,33 @@ export type SessionRuntime = {
   nextPlanSyncGeneration: (sessionId: string) => number;
   planSyncGeneration: (sessionId: string) => number;
   /**
-   * Aggregate counts of the transcript cache (entries, retained rows,
+   * Aggregate counts and estimated bytes of the transcript cache
+   * (entries, retained rows, estimated total against the byte budget,
    * and whether `sessionId` is cached). Read-only: the cached arrays
    * themselves never leave the runtime. `rows` sums array lengths over
-   * at most SESSION_TRANSCRIPT_CACHE_LIMIT entries.
+   * at most SESSION_TRANSCRIPT_CACHE_LIMIT entries; `estimatedBytes`
+   * sums the per-entry estimates maintained at every cache write, and
+   * `sessionEstimatedBytes` is the requested entry's own estimate
+   * (`null` when absent or not requested).
    */
   cacheScalars: (
     sessionId?: string | null,
-  ) => { entries: number; rows: number; includesSession: boolean | null };
+  ) => {
+    entries: number;
+    rows: number;
+    includesSession: boolean | null;
+    estimatedBytes: number;
+    byteBudget: number;
+    sessionEstimatedBytes: number | null;
+    /** Estimated bytes over protected entries (the soft-budget floor). */
+    protectedEstimatedBytes: number;
+    /**
+     * Per-entry estimates sorted descending. Anonymous size
+     * fingerprints only — no ids — so diagnostics can prove a heavy
+     * entry's residency without naming the session.
+     */
+    entryEstimatedBytesDesc: number[];
+  };
 };
 
 type ToolStart = NonNullable<ReturnType<SessionRuntime["getToolStart"]>>;
@@ -225,7 +267,62 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
 
   const pendingNewSessionRequests = new Map<string, Promise<void>>();
   const sessionTranscriptCache = new Map<string, UiMessage[]>();
-  const liveSessionTranscripts = new Set<string>();
+  // Estimated bytes per cached entry, mirroring `sessionTranscriptCache`
+  // key-for-key. Every mutation of the cache map goes through
+  // `rememberCachedTranscript` / `forgetCachedTranscript` below so the
+  // running total cannot drift from the entries actually held. This
+  // accounting covers the cache map only: retained pane transcripts
+  // (a separate presentation owner, at most three arrays) and reading
+  // views keep their own references and are neither counted nor freed
+  // by cache eviction.
+  const sessionTranscriptCacheBytes = new Map<string, number>();
+  let sessionTranscriptCacheEstimatedBytes = 0;
+  // Live-provenance ownership, without changing the exposed Set contract:
+  // every add/delete/clear through this collection — including a no-op
+  // re-add of an already-live session — stamps that session with the next
+  // value of one monotonic clock. The stamp map therefore holds at most
+  // one scalar per currently-live session, and a stamp can never be
+  // reused after its entry is deleted or cleared (the clock only moves
+  // forward). A retract may roll back a pin only when the stamp it
+  // recorded right after its own add is still the session's stamp, which
+  // proves no other provenance writer touched this session in between.
+  let liveProvenanceClock = 0;
+  const liveRevisionBySession = new Map<string, number>();
+
+  class LiveSessionTranscriptSet extends Set<string> {
+    override add(value: string): this {
+      liveProvenanceClock += 1;
+      liveRevisionBySession.set(value, liveProvenanceClock);
+      return super.add(value);
+    }
+
+    override delete(value: string): boolean {
+      liveProvenanceClock += 1;
+      liveRevisionBySession.delete(value);
+      return super.delete(value);
+    }
+
+    override clear(): void {
+      liveProvenanceClock += 1;
+      liveRevisionBySession.clear();
+      super.clear();
+    }
+  }
+
+  const liveSessionTranscripts = new LiveSessionTranscriptSet();
+  // Optimistic-only rollback claims, keyed by the exact row object. A
+  // claim exists only when the background insert itself added the live
+  // pin (the session was not live before, was not being selected, and
+  // the upsert appended exactly one row). The WeakMap keeps the claim
+  // bounded by the row's own lifetime: once the row is unreachable the
+  // claim is collectable, and no history of past pins is retained.
+  type OptimisticLiveClaim = {
+    sessionId: string;
+    revisionAfterAdd: number;
+    cachedAfterInsert: UiMessage[];
+    retainedAfterInsert: UiMessage[] | undefined;
+  };
+  const optimisticLiveClaims = new WeakMap<UiMessage, OptimisticLiveClaim>();
   // Session inventory revisions: a list read publishes its snapshot only if no
   // local mutation changed inventory while it was in flight.
   let sessionListRevision = 0;
@@ -236,6 +333,97 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
   const sessionDetailLoads = new Map<string, ReturnType<typeof api.getSession>>();
   const toolStartsByCallId = new Map<string, ToolStart>();
   const planSyncGenerations = new Map<string, number>();
+
+  /**
+   * The only ways the cache map and its byte accounting change together.
+   * `touch` moves the entry to the most-recently-used end (the funnel's
+   * long-standing order); the optimistic writers pass `touch: false` to
+   * keep the position their direct `set` always kept. Re-remembering the
+   * identical array keeps its previous estimate untouched.
+   */
+  function rememberCachedTranscript(
+    id: string,
+    messages: UiMessage[],
+    options: { touch: boolean },
+  ): void {
+    const previousBytes = sessionTranscriptCacheBytes.get(id) ?? 0;
+    // Pricing reads the registered snapshot's maintained scalar — an
+    // O(1) field read on the lineage, never a row-reference scan. Only
+    // an array no snapshot was ever registered for pays the one-pass
+    // fallback estimate (same total, by construction).
+    const nextBytes =
+      sessionTranscriptCache.get(id) === messages && sessionTranscriptCacheBytes.has(id)
+        ? previousBytes
+        : peekSessionMessageSnapshot(messages)?.estimatedTranscriptBytes ??
+          estimateTranscriptBytes(messages);
+    if (options.touch) sessionTranscriptCache.delete(id);
+    sessionTranscriptCache.set(id, messages);
+    sessionTranscriptCacheBytes.set(id, nextBytes);
+    sessionTranscriptCacheEstimatedBytes += nextBytes - previousBytes;
+  }
+
+  function forgetCachedTranscript(id: string): void {
+    const bytes = sessionTranscriptCacheBytes.get(id);
+    if (bytes !== undefined) {
+      sessionTranscriptCacheEstimatedBytes -= bytes;
+      sessionTranscriptCacheBytes.delete(id);
+    }
+    sessionTranscriptCache.delete(id);
+  }
+
+  /**
+   * An entry is protected while discarding it could lose state that no
+   * durable read can simply re-serve: the session on screen, the session
+   * being selected, a running/streaming session, or any session carrying
+   * live provenance (not-yet-durable rows whose only full copy may be
+   * this entry). Retained panes are deliberately not protection: the
+   * pane presentation owns its own transcript reference and keeps
+   * painting and reopening from it after a cache eviction.
+   */
+  function cachedTranscriptIsProtected(id: string): boolean {
+    const state = get();
+    return (
+      id === state.activeSessionId ||
+      id === state.selectingSessionId ||
+      state.runningSessions?.[id] === true ||
+      liveSessionTranscripts.has(id)
+    );
+  }
+
+  /**
+   * One trim for both pressures — the estimated-byte budget and the
+   * long-standing count cap of twenty. Each round evicts the oldest
+   * unprotected entry until both fit. The cap is soft ONLY in the same
+   * case the budget is: every remaining entry is safety-protected
+   * (active, selecting, running, or carrying live provenance), so
+   * discarding any of them to hit the number could lose state no
+   * durable read can re-serve. Live provenance is likewise never
+   * cleared here merely to evict; it settles only through the
+   * durable-cover path, after which a later trim repays the pin.
+   */
+  function trimSessionTranscriptCache(): void {
+    while (
+      sessionTranscriptCacheEstimatedBytes > SESSION_TRANSCRIPT_CACHE_BYTE_BUDGET ||
+      sessionTranscriptCache.size > SESSION_TRANSCRIPT_CACHE_LIMIT
+    ) {
+      let victim: string | undefined;
+      for (const id of sessionTranscriptCache.keys()) {
+        if (!cachedTranscriptIsProtected(id)) {
+          victim = id;
+          break;
+        }
+      }
+      if (victim === undefined) break;
+      forgetCachedTranscript(victim);
+      sessionHistoryCache.delete(victim);
+    }
+  }
+
+  function deleteCachedSessionTranscript(id: string): void {
+    forgetCachedTranscript(id);
+    sessionHistoryCache.delete(id);
+    liveSessionTranscripts.delete(id);
+  }
 
   function cacheSessionTranscript(
     id: string,
@@ -248,8 +436,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     const normalized = dedupeSessionMessages(
       preserveFullChildRows(sessionTranscriptCache.get(id), messages),
     );
-    sessionTranscriptCache.delete(id);
-    sessionTranscriptCache.set(id, normalized);
+    rememberCachedTranscript(id, normalized, { touch: true });
     if (window) {
       // The stored marker describes the array actually cached: preservation
       // may have replaced every reduced row with its full counterpart (or
@@ -271,13 +458,10 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       else delete nextWindow.childRunFactsProjected;
       sessionHistoryCache.set(id, nextWindow);
     }
-    while (sessionTranscriptCache.size > SESSION_TRANSCRIPT_CACHE_LIMIT) {
-      const oldestId = sessionTranscriptCache.keys().next().value;
-      if (typeof oldestId !== "string") break;
-      sessionTranscriptCache.delete(oldestId);
-      sessionHistoryCache.delete(oldestId);
-      liveSessionTranscripts.delete(oldestId);
-    }
+    // One unified trim over byte budget and count cap alike (see
+    // `trimSessionTranscriptCache`): oldest unprotected first, soft
+    // only while every remaining entry is safety-protected.
+    trimSessionTranscriptCache();
     return normalized;
   }
 
@@ -384,14 +568,21 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
 
   /** Every canonical writer (streaming, edits, retries) shares this cache boundary. */
   function syncTranscriptProjection(state: AppState, previous: AppState) {
-    if (state.messages === previous.messages && state.activeSessionId === previous.activeSessionId) return;
     const id = state.activeSessionId;
-    if (!id) return;
-    if (state.runningSessions[id] || previous.runningSessions[id]) liveSessionTranscripts.add(id);
-    cacheSessionTranscript(id, state.messages, state.sessionHistory[id]);
-    if (state.retainedTranscripts[id] === state.messages) return;
-    set((current) => current.activeSessionId === id
-      ? recordPaneTranscript(current, id, current.messages) : {});
+    if (id && (state.messages !== previous.messages || state.activeSessionId !== previous.activeSessionId)) {
+      if (state.runningSessions[id] || previous.runningSessions[id]) liveSessionTranscripts.add(id);
+      cacheSessionTranscript(id, state.messages, state.sessionHistory[id]);
+      if (state.retainedTranscripts[id] !== state.messages) {
+        set((current) => current.activeSessionId === id
+          ? recordPaneTranscript(current, id, current.messages) : {});
+      }
+    }
+    // Protection changes without any messages-identity change: a run
+    // settles, a selection completes, or the durable-cover path clears
+    // live provenance elsewhere. Reconsider the byte budget on every
+    // publication so a settled pin is repaid promptly; the trim reads
+    // only cached per-entry totals and set lookups, never payloads.
+    trimSessionTranscriptCache();
   }
 
   async function loadFullSessionMessages(id: string, cache = true): Promise<UiMessage[] | null> {
@@ -411,6 +602,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
   function insertOptimisticUserMessage(sessionId: string, message: UiMessage): void {
     const state = get();
     if (state.activeSessionId === sessionId) {
+      optimisticLiveClaims.delete(message);
       set((current) => ({
         messages: upsertLiveSessionMessage(current.messages, message),
       }));
@@ -418,16 +610,43 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     }
     const cached = sessionTranscriptCache.get(sessionId);
     if (cached) {
-      sessionTranscriptCache.set(
-        sessionId,
-        upsertLiveSessionMessage(cached, message),
-      );
+      // A pending optimistic row is not-yet-durable write state: pin the
+      // entry with live provenance until the persisted reconciliation
+      // (and a durable read covering it) settles it, and account the
+      // row's bytes through the same settlement as every other writer.
+      const wasLive = liveSessionTranscripts.has(sessionId);
+      const selecting = state.selectingSessionId === sessionId;
+      liveSessionTranscripts.add(sessionId);
+      const next = upsertLiveSessionMessage(cached, message);
+      rememberCachedTranscript(sessionId, next, { touch: false });
+      // Rollback claim only for a pin this insert itself added: the
+      // session was neither live nor being selected before, and the
+      // upsert appended exactly this one row. Anything else keeps the
+      // pin under the ordinary durable-cover settlement.
+      const revisionAfterAdd = liveRevisionBySession.get(sessionId);
+      if (
+        !wasLive &&
+        !selecting &&
+        revisionAfterAdd !== undefined &&
+        next.length === cached.length + 1
+      ) {
+        optimisticLiveClaims.set(message, {
+          sessionId,
+          revisionAfterAdd,
+          cachedAfterInsert: next,
+          retainedAfterInsert: state.retainedTranscripts[sessionId],
+        });
+      } else {
+        optimisticLiveClaims.delete(message);
+      }
+      trimSessionTranscriptCache();
     }
   }
 
   function retractOptimisticUserMessage(sessionId: string, message: UiMessage): void {
     const state = get();
     if (state.activeSessionId === sessionId) {
+      optimisticLiveClaims.delete(message);
       set((current) =>
         current.messages.includes(message)
           ? { messages: removeLiveSessionMessage(current.messages, message.id) }
@@ -437,10 +656,33 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     }
     const cached = sessionTranscriptCache.get(sessionId);
     if (cached?.includes(message)) {
-      sessionTranscriptCache.set(
+      // Roll the live pin back only when this exact row provably added
+      // it and nothing has touched the session since: the provenance
+      // revision is still the one recorded right after this insert's
+      // own add (any intervening add — even a membership no-op — any
+      // delete, or a clear moves it), the cached array is still the
+      // exact array that insert produced (any cache writer replaces
+      // it), and no selection or retained-pane transition intervened.
+      // Every other case — preexisting pin, unknown or absent claim,
+      // concurrent writers, persisted-object replacement — keeps the
+      // pin for the ordinary durable-cover settlement.
+      const claim = optimisticLiveClaims.get(message);
+      optimisticLiveClaims.delete(message);
+      const releasesSelfPin =
+        claim !== undefined &&
+        claim.sessionId === sessionId &&
+        claim.cachedAfterInsert === cached &&
+        claim.revisionAfterAdd === liveRevisionBySession.get(sessionId) &&
+        state.selectingSessionId !== sessionId &&
+        state.retainedTranscripts[sessionId] === claim.retainedAfterInsert &&
+        liveSessionTranscripts.has(sessionId);
+      rememberCachedTranscript(
         sessionId,
         removeLiveSessionMessage(cached, message.id),
+        { touch: false },
       );
+      if (releasesSelfPin) liveSessionTranscripts.delete(sessionId);
+      trimSessionTranscriptCache();
     }
   }
 
@@ -650,6 +892,8 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           state.retainedTranscripts[id]?.length ??
           0,
     cacheSessionTranscript,
+    deleteCachedSessionTranscript,
+    trimSessionTranscriptCache,
     loadSessionDetail,
     loadFullSessionMessages,
     insertOptimisticUserMessage,
@@ -702,6 +946,21 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
         entries: sessionTranscriptCache.size,
         rows,
         includesSession: sessionId ? sessionTranscriptCache.has(sessionId) : null,
+        estimatedBytes: sessionTranscriptCacheEstimatedBytes,
+        byteBudget: SESSION_TRANSCRIPT_CACHE_BYTE_BUDGET,
+        sessionEstimatedBytes: sessionId
+          ? sessionTranscriptCacheBytes.get(sessionId) ?? null
+          : null,
+        protectedEstimatedBytes: (() => {
+          let total = 0;
+          for (const [id, bytes] of sessionTranscriptCacheBytes) {
+            if (cachedTranscriptIsProtected(id)) total += bytes;
+          }
+          return total;
+        })(),
+        entryEstimatedBytesDesc: [...sessionTranscriptCacheBytes.values()].sort(
+          (a, b) => b - a,
+        ),
       };
     },
   };

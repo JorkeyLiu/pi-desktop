@@ -233,9 +233,9 @@ function clearLocalSessionState(
 ): void {
   forgetTranscriptReadingState(id);
   runtime.pendingSessionConfigurations.delete(id);
-  runtime.sessionTranscriptCache.delete(id);
-  runtime.sessionHistoryCache.delete(id);
-  runtime.liveSessionTranscripts.delete(id);
+  // One purge owns the cached transcript, its paired history/live
+  // provenance, and its byte accounting, so deletion cannot drift.
+  runtime.deleteCachedSessionTranscript(id);
   if (get().activeSessionId === id) get().resetWorkPanelContext();
   set((state) => {
     const sessionMeta = { ...state.sessionMeta };

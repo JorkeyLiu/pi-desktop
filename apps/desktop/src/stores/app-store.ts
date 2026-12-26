@@ -148,6 +148,11 @@ export function sessionTranscriptCacheScalars(sessionId?: string | null): {
   entries: number;
   rows: number;
   includesSession: boolean | null;
+  estimatedBytes: number;
+  byteBudget: number;
+  sessionEstimatedBytes: number | null;
+  protectedEstimatedBytes: number;
+  entryEstimatedBytesDesc: number[];
 } {
   return sessionRuntime.cacheScalars(sessionId);
 }

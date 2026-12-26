@@ -197,7 +197,8 @@ test("a hidden pane does no reading work off screen", () => {
 });
 
 test("reopening a running session never lets durable detail erase its live tail", () => {
-  assert.match(store, /const liveSessionTranscripts = new Set/);
+  assert.match(store, /class LiveSessionTranscriptSet extends Set<string>/);
+  assert.match(store, /const liveSessionTranscripts = new LiveSessionTranscriptSet/);
   assert.match(store, /cacheBackgroundTranscriptEvent\(envelope\)/);
   // `let`: selection refreshes it after the reload run-state restore, so a
   // session the sidecar never stopped reopens as running (see

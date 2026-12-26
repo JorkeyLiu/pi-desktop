@@ -1270,12 +1270,26 @@ export function installCaptureRig(): CaptureRig {
       if (!window.__PI_CAPTURE__ && !window.__PI_WORKING_SET__) return null;
       const state = useAppStore.getState();
       const scalars = sessionTranscriptCacheScalars(state.activeSessionId ?? null);
+      // The already-optional expected session doubles as the requested
+      // cache-membership probe: identity proof for one candidate session
+      // without exposing any id in the result.
+      const requestedScalars = expectedSessionId
+        ? sessionTranscriptCacheScalars(expectedSessionId)
+        : null;
       return readRendererWorkingSet(state, {
         expectedSessionId,
         cacheCounts: {
           entries: scalars.entries,
           rows: scalars.rows,
           includesActiveSession: scalars.includesSession,
+          estimatedBytes: scalars.estimatedBytes,
+          byteBudget: scalars.byteBudget,
+          sessionEstimatedBytes: scalars.sessionEstimatedBytes,
+          protectedEstimatedBytes: scalars.protectedEstimatedBytes,
+          entryEstimatedBytesDesc: scalars.entryEstimatedBytesDesc,
+          requestedSessionIncludes: requestedScalars?.includesSession ?? null,
+          requestedSessionEstimatedBytes:
+            requestedScalars?.sessionEstimatedBytes ?? null,
         },
       });
     },

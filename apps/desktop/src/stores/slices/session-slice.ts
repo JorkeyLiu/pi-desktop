@@ -590,7 +590,12 @@ export function createSessionSlice({
         messages: UiMessage[],
         revalidating: boolean,
         historyWindow: SessionHistoryWindow =
-          runtime.sessionHistoryCache.get(id) ?? {
+          runtime.sessionHistoryCache.get(id) ??
+          // The runtime window is an evictable mirror; the store window
+          // below it is the retained pane's own paired cursor. When a
+          // byte-evicted cache entry lost the mirror, the pane's cursor
+          // still outranks inventing a complete window for a partial page.
+          get().sessionHistory[id] ?? {
             messageStart: 0,
             hasMoreBefore: false,
           },
@@ -930,6 +935,10 @@ export function createSessionSlice({
           durableCoversLiveSessionMessages(detail.session?.messages ?? [], liveMessages)
         ) {
           runtime.liveSessionTranscripts.delete(id);
+          // The durable page now covers the live rows, so the entry's
+          // byte-budget pin is repaid at this same settlement — even
+          // though no transcript identity changes after this point.
+          runtime.trimSessionTranscriptCache();
         }
         rememberSessionCompactions(id, detail.session);
         // Opening a session is where its unanswered cards become visible again
