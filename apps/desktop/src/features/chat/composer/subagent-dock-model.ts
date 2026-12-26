@@ -24,6 +24,7 @@ import {
   delegationIsExecuting,
   resolveDelegationOutcome,
 } from "../../../lib/subagent-execution-view";
+import { subagentMetricsEqual } from "../../../lib/subagent-metrics-values";
 
 /**
  * One child agent that is still running somewhere in the open session.
@@ -542,6 +543,79 @@ export function collectDockSubagents({
   // candidate order, and let the same visited set stop the walk.
   for (const row of retainedRows) visit(row);
   return ordered.map((c) => ({ ...c, ...(c.kind === "active" ? { outcome: undefined } : {}) }));
+}
+
+/**
+ * Structural sharing for successive dock revisions.
+ *
+ * `collectDockSubagents` builds a fresh row (and a fresh metrics wrapper)
+ * on every call, so a streamed-token revision that moves no delegation
+ * fact still hands the dock all-new objects and every row re-renders and
+ * re-formats its figures. This pass restores identity where nothing
+ * changed: a successor row whose every field — counters kept strictly
+ * apart from absent, usage compared in full — matches the previous row
+ * of the same key *is* the previous row, and when the whole list matches
+ * in order the previous array itself is returned. A row that moved in
+ * any field is the fresh row `collectDockSubagents` built, except that
+ * an untouched metrics wrapper is still shared with its predecessor.
+ * Equality is by value only, so sharing can never resurrect a stale
+ * figure: a reported zero never matches an absent counter, and a usage
+ * differing in any field (not only its total) never matches.
+ */
+export function reuseDockSubagentRows(
+  previous: readonly DockSubagent[],
+  next: readonly DockSubagent[],
+): DockSubagent[] {
+  if (next.length === 0) return previous.length === 0 ? (previous as DockSubagent[]) : [];
+  const previousByKey = new Map<string, DockSubagent>();
+  for (const row of previous) previousByKey.set(row.key, row);
+  const shared = next.map((row) => {
+    const prior = previousByKey.get(row.key);
+    if (!prior) return row;
+    if (sameDockSubagent(prior, row)) return prior;
+    return prior.metrics && sameDockMetrics(prior.metrics, row.metrics)
+      ? { ...row, metrics: prior.metrics }
+      : row;
+  });
+  if (
+    shared.length === previous.length &&
+    shared.every((row, index) => row === previous[index])
+  ) {
+    return previous as DockSubagent[];
+  }
+  return shared;
+}
+
+function sameDockSubagent(a: DockSubagent, b: DockSubagent): boolean {
+  return (
+    a.key === b.key &&
+    a.delegationId === b.delegationId &&
+    a.title === b.title &&
+    a.role === b.role &&
+    a.creating === b.creating &&
+    a.parentDelegationId === b.parentDelegationId &&
+    a.depth === b.depth &&
+    a.kind === b.kind &&
+    a.outcome === b.outcome &&
+    a.completedAt === b.completedAt &&
+    a.activeDescendantCount === b.activeDescendantCount &&
+    a.startedAt === b.startedAt &&
+    sameDockMetrics(a.metrics, b.metrics)
+  );
+}
+
+function sameDockMetrics(
+  a: DockSubagentMetrics | undefined,
+  b: DockSubagentMetrics | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  // The chain fold's own equality (`subagentMetricsEqual`): compared over
+  // the wrapper's own keys, recursively through `usage`, so a reported
+  // zero never matches an absent counter and a usage differing in any
+  // field (not only its total) never matches — one comparison semantics
+  // for every surface that shares metric references.
+  return subagentMetricsEqual(a, b);
 }
 
 export function dockChildrenOf(rows: readonly DockSubagent[], delegationId: string): DockSubagent[] {

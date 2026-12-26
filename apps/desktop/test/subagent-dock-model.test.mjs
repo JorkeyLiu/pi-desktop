@@ -920,3 +920,117 @@ test("a rejected resume after the ancestor does not replace its accepted identit
     await server.close();
   }
 });
+test("an inert streamed-text revision reuses the previous dock rows and array", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const base = (streamed) => [
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", {
+        delegationId: "d1",
+        description: "Review auth flow",
+        metrics: {
+          turns: 3,
+          toolCalls: 5,
+          contextTokens: 41_200,
+          usage: { inputTokens: 8_000, outputTokens: 400, totalTokens: 8_400 },
+        },
+      }),
+      assistant("a2", streamed),
+      task("t2", "call-2", { delegationId: "d2", agent: "auditor", description: "Audit dependencies" }),
+    ];
+    const first = dock(base("typing"));
+    const second = model.reuseDockSubagentRows(first, dock(base("typing more tokens")));
+    assert.equal(second, first, "a revision that moves no dock fact returns the previous array itself");
+    assert.equal(second[0], first[0]);
+    assert.equal(second[0].metrics, first[0].metrics);
+    assert.equal(second[1], first[1]);
+    assert.equal(second[1].metrics, undefined, "an unreported child stays metrics-absent, not zero-filled");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a reported-counter change freshens only its row; siblings keep their references", async () => {
+  const { server, dock, model } = await setup();
+  try {
+    const base = (turns) => [
+      user("u1"),
+      assistant("a1", "Delegating."),
+      task("t1", "call-1", {
+        delegationId: "d1",
+        description: "Review auth flow",
+        metrics: { turns, toolCalls: 5, contextTokens: 41_200, usage: { totalTokens: 8_400 } },
+      }),
+      assistant("a2", "Delegating another."),
+      task("t2", "call-2", { delegationId: "d2", agent: "auditor", description: "Audit dependencies" }),
+    ];
+    const first = dock(base(3));
+    const second = model.reuseDockSubagentRows(first, dock(base(4)));
+    assert.notEqual(second, first);
+    assert.notEqual(second[0], first[0], "the changed row is a fresh object carrying the new figure");
+    assert.equal(second[0].metrics.turns, 4);
+    assert.equal(second[1], first[1], "the untouched sibling row keeps its reference");
+  } finally {
+    await server.close();
+  }
+});
+
+test("reuseDockSubagentRows freshens on every field change and shares the metrics wrapper when only the row moved", async () => {
+  const { server, model } = await setup();
+  try {
+    const usage = { inputTokens: 100, outputTokens: 10, totalTokens: 110 };
+    const row = (overrides = {}) => ({
+      key: "delegation:d1",
+      delegationId: "d1",
+      title: "Review auth flow",
+      role: "explorer",
+      creating: false,
+      depth: 0,
+      kind: "active",
+      activeDescendantCount: 0,
+      startedAt: 1_000,
+      metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000, usage },
+      ...overrides,
+    });
+    const previous = row();
+    const mutations = [
+      ["title", row({ title: "Other" })],
+      ["role", row({ role: "auditor" })],
+      ["creating", row({ creating: true })],
+      ["delegationId", row({ delegationId: "d2" })],
+      ["parentDelegationId", row({ parentDelegationId: "d-parent" })],
+      ["depth", row({ depth: 2 })],
+      ["kind", row({ kind: "ancestor" })],
+      ["outcome", row({ outcome: "completed" })],
+      ["completedAt", row({ completedAt: 9_000 })],
+      ["activeDescendantCount", row({ activeDescendantCount: 3 })],
+      ["startedAt", row({ startedAt: 2_000 })],
+      ["metrics.turns", row({ metrics: { turns: 2, toolCalls: 2, contextTokens: 3_000, usage } })],
+      ["metrics.toolCalls", row({ metrics: { turns: 1, toolCalls: 3, contextTokens: 3_000, usage } })],
+      ["metrics.contextTokens", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 4_000, usage } })],
+      ["metrics.contextEstimated", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000, contextEstimated: true, usage } })],
+      ["metrics absent", row({ metrics: undefined })],
+      ["usage.inputTokens", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000, usage: { ...usage, inputTokens: 101 } } })],
+      ["usage.outputTokens", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000, usage: { ...usage, outputTokens: 11 } } })],
+      ["usage.totalTokens", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000, usage: { ...usage, totalTokens: 111 } } })],
+      ["usage absent", row({ metrics: { turns: 1, toolCalls: 2, contextTokens: 3_000 } })],
+    ];
+    for (const [name, changed] of mutations) {
+      const [shared] = model.reuseDockSubagentRows([previous], [changed]);
+      assert.notEqual(shared, previous, `${name} must freshen the row`);
+    }
+    const silent = row({ metrics: { toolCalls: 2 } });
+    const zeroed = row({ metrics: { turns: 0, toolCalls: 2 } });
+    assert.notEqual(model.reuseDockSubagentRows([silent], [zeroed])[0], silent);
+    const [retitled] = model.reuseDockSubagentRows([previous], [row({ title: "Other" })]);
+    assert.equal(retitled.metrics, previous.metrics);
+    const other = row({ key: "delegation:d2", delegationId: "d2" });
+    const reordered = model.reuseDockSubagentRows([previous, other], [row({ key: "delegation:d2", delegationId: "d2" }), row()]);
+    assert.equal(reordered[0], other);
+    assert.equal(reordered[1], previous);
+    assert.notEqual(reordered, undefined);
+  } finally {
+    await server.close();
+  }
+});

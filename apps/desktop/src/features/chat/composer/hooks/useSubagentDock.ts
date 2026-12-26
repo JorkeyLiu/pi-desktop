@@ -1,9 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../../../stores/app-store";
 import { getTranscriptProjection } from "../../../../lib/transcript-projection";
 import { subagentTranscriptIndex } from "../../../../lib/subagent-index";
 import {
   collectDockSubagents,
+  reuseDockSubagentRows,
   type DockSubagent,
 } from "../subagent-dock-model";
 
@@ -43,8 +44,19 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
   // the registered source diff cannot move a delegation fact, and rebuilds
   // only when a delegation row actually changes — no local cursor here.
   const index = useMemo(() => subagentTranscriptIndex(messages), [messages]);
-  return useMemo(
-    () =>
+  // The collected rows are rebuilt from scratch on every revision, so an
+  // inert streamed-token update would otherwise hand the dock all-new row
+  // objects even when the index above was reused whole. Structural sharing
+  // against the previous revision restores identity for rows whose every
+  // field is unchanged (see `reuseDockSubagentRows`), which is what lets
+  // the memoized rows skip rendering — and their metrics formatting —
+  // until a fact actually moves. Only the previous revision is held, and
+  // sharing is by value, so a discarded render's rows can never supply a
+  // stale figure to a later one.
+  const previousRows = useRef<DockSubagent[]>([]);
+  return useMemo(() => {
+    const next = reuseDockSubagentRows(
+      previousRows.current,
       collectDockSubagents({
         messages,
         history: projection.history,
@@ -53,8 +65,10 @@ export function useSubagentDock(sessionId: string | undefined): DockSubagent[] {
         ...(executingSet ? { executingDelegationIds: executingSet } : {}),
         index,
       }),
-    [messages, projection, running, executingSet, index],
-  );
+    );
+    previousRows.current = next;
+    return next;
+  }, [messages, projection, running, executingSet, index]);
 }
 
 /**

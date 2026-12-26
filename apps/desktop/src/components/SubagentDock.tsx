@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Button } from "./ui";
 import { IconBot, IconChevronDown, IconChevronUp } from "./icons";
@@ -41,7 +42,7 @@ import { useAppStore } from "../stores/app-store";
  * child it stops, where the user can see which child it is.
  */
 export function SubagentDock({ sessionId }: { sessionId: string }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const agents = useSubagentDock(sessionId);
   const [expanded, toggleExpanded] = useSubagentDockExpansion(sessionId);
   // Only the expanded rows consume the tick (their durations); the collapsed
@@ -92,12 +93,26 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
     }
   }
   const visibleAgents = agents.filter((agent) => !hiddenKeys.has(agent.key));
-  const toggleBranch = (delegationId: string) =>
+  // Both row actions are one stable callback each, keyed only by the
+  // delegation id the row hands them at click time. A memo-skipped row
+  // therefore keeps a handler that cannot name a stale delegation or
+  // title: the row's own agent object is the one it last rendered, and
+  // any change to that object re-renders the row with a fresh closure.
+  // `openSubagentTab` is a store action; should its identity ever change,
+  // this callback changes with it and every row re-renders fresh.
+  const toggleBranch = useCallback((delegationId: string) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
       if (next.has(delegationId)) next.delete(delegationId); else next.add(delegationId);
       return next;
     });
+  }, []);
+  const openDelegation = useCallback(
+    (delegationId: string, title: string | undefined) => {
+      openSubagentTab(delegationId, title);
+    },
+    [openSubagentTab],
+  );
   return (
     <div className={`subagent-dock${expanded ? " is-expanded" : ""}`}>
       <div className="subagent-dock-header">
@@ -130,18 +145,14 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
               <SubagentDockRow
                 key={agent.key}
                 agent={agent}
-                now={now}
+                elapsed={dockSubagentDuration(agent, now)}
                 canOpen={localToolsAllowed}
                 hasChildren={agent.delegationId ? childrenOf(agent.delegationId).length > 0 : false}
                 collapsed={agent.delegationId ? collapsed.has(agent.delegationId) : false}
-                onToggleBranch={agent.delegationId ? () => toggleBranch(agent.delegationId!) : undefined}
-                onOpen={() => {
-                  if (!agent.delegationId) return;
-                  openSubagentTab(
-                    agent.delegationId,
-                    agent.title || undefined,
-                  );
-                }}
+                toggleBranch={toggleBranch}
+                t={t}
+                language={i18n.language}
+                openDelegation={openDelegation}
               />
             ))}
           </div>
@@ -151,31 +162,48 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
   );
 }
 
-function SubagentDockRow({
+/**
+ * One dock row, memoized on shallow prop equality. Every prop is chosen
+ * so equality means "nothing this row states has changed": the agent is
+ * structurally shared by `reuseDockSubagentRows`, `elapsed` is a number
+ * (constant for a settled ancestor, advancing only with the dock tick
+ * skips the row — and its localized metrics formatting — entirely,
+ * collapsed or expanded. Language is a prop, not a subscription in the
+ * row: the dock owns the one `useTranslation`, and a language change
+ * hands every row a fresh `t`/`language` pair (props a memo cannot
+ * bail past), while an unchanged pair keeps its identity. Subscribing
+ * each row itself scheduled a second render of any changed row (the
+ * hook's mount effect re-sets its translator), formatting the same
+ * figures twice.
+ */
+const SubagentDockRow = memo(function SubagentDockRow({
   agent,
-  now,
+  elapsed,
   canOpen,
-  onOpen,
   hasChildren = false,
   collapsed = false,
-  onToggleBranch,
+  toggleBranch,
+  openDelegation,
+  t,
+  language,
 }: {
   agent: DockSubagent;
-  now: number;
+  elapsed: number | undefined;
   canOpen: boolean;
-  onOpen: () => void;
   hasChildren?: boolean;
   collapsed?: boolean;
-  onToggleBranch?: () => void;
+  toggleBranch: (delegationId: string) => void;
+  openDelegation: (delegationId: string, title: string | undefined) => void;
+  t: TFunction;
+  language: string;
 }) {
-  const { t, i18n } = useTranslation();
+  const delegationId = agent.delegationId;
   const title = agent.title || t("chat.subagentUnnamed");
   const status = agent.creating
     ? t("chat.subagentCreating")
     : agent.kind === "ancestor"
       ? t(`chat.subagentStatus.${agent.outcome ?? "running"}`, { defaultValue: t("chat.subagentDock.waitingOnSubagents") })
       : t("chat.subagentStatus.running");
-  const elapsed = dockSubagentDuration(agent, now);
   const duration =
     elapsed !== undefined
       ? formatToolDuration(elapsed / 1000)
@@ -185,7 +213,7 @@ function SubagentDockRow({
   // four figures are always stated — a reported zero as a zero, an unreported
   // figure as the labelled dash — so the row keeps one height whether or not
   // the child has reported yet.
-  const metricsParts = subagentMetricsParts(agent.metrics, t, i18n.language);
+  const metricsParts = subagentMetricsParts(agent.metrics, t, language);
   const metricsLine = joinSubagentInfo(metricsParts);
   const detail = joinSubagentInfo([
     title,
@@ -195,17 +223,17 @@ function SubagentDockRow({
   ]);
   // Before the Task handle lands there is no delegation id: the row is real
   // work but neither action can target it yet.
-  const actionable = Boolean(agent.delegationId);
+  const actionable = Boolean(delegationId);
   return (
     <div className="subagent-dock-row" role="listitem" title={detail} data-depth={agent.depth} data-kind={agent.kind} data-dock-row-key={agent.key}>
-      {hasChildren && onToggleBranch ? (
+      {hasChildren && delegationId ? (
         <Button
           type="button"
           variant="ghost"
           className="subagent-dock-branch-toggle"
           aria-expanded={!collapsed}
           aria-label={t(collapsed ? "chat.subagentDock.expandBranch" : "chat.subagentDock.collapseBranch", { title })}
-          onClick={onToggleBranch}
+          onClick={() => toggleBranch(delegationId)}
         >
           {collapsed ? <IconChevronDown size={12} /> : <IconChevronUp size={12} />}
         </Button>
@@ -220,7 +248,9 @@ function SubagentDockRow({
         variant="ghost"
         className="subagent-dock-row-main"
         disabled={!actionable || !canOpen}
-        onClick={onOpen}
+        onClick={() => {
+          if (delegationId) openDelegation(delegationId, agent.title || undefined);
+        }}
       >
         <span className="subagent-dock-row-symbol" aria-hidden>
           <IconBot size={14} />
@@ -274,7 +304,7 @@ function SubagentDockRow({
       ) : null}
     </div>
   );
-}
+});
 
 /**
  * One clock for every row, running only while the rows are visible.
