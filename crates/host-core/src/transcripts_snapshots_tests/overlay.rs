@@ -131,6 +131,62 @@ fn completed_snapshot_keeps_the_runtime_checkpoint_losslessly() {
 }
 
 #[test]
+fn higher_stored_handoff_generation_keeps_its_checkpoint_over_divergent_incoming_text() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let gen1 = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "turn-one",
+        Some(json!({ "generation": 1, "summary": "gen-one" })),
+    );
+    assert_accept(dir.path(), &base, &gen1);
+    let gen2 = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "turn-two",
+        Some(json!({ "generation": 2, "summary": "gen-two" })),
+    );
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &gen2);
+    let stored = overlay_one(dir.path(), &base);
+    assert_eq!(
+        stored.blocks[0]["result"]["details"]["handoffCheckpoint"]["generation"],
+        2
+    );
+
+    // Incoming carries an older generation and divergent exact text: the
+    // text updates, the stored higher-generation checkpoint never regresses.
+    let divergent = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "divergent-turn",
+        Some(json!({ "generation": 1, "summary": "gen-one-again" })),
+    );
+    assert_accept(dir.path(), &stored, &divergent);
+    assert_eq!(snapshot_line_count(dir.path(), "s1"), 3);
+    for cold in [false, true] {
+        if cold {
+            reset_cache_for_tests();
+        }
+        let observed = overlay_one(dir.path(), &base);
+        assert_eq!(observed.blocks[0]["text"], "divergent-turn");
+        assert_eq!(
+            observed.blocks[0]["result"]["details"]["result"],
+            "divergent-turn"
+        );
+        let checkpoint = &observed.blocks[0]["result"]["details"]["handoffCheckpoint"];
+        assert_eq!(checkpoint["generation"], 2);
+        assert_eq!(checkpoint["summary"], "gen-two");
+    }
+}
+
+#[test]
 fn a_settled_delegation_never_reopens() {
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());

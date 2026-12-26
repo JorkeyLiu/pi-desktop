@@ -232,3 +232,120 @@ fn prune_computed_from_pre_swap_cache_preserves_a_late_append() {
     forget(dir.path(), "s1", &base).unwrap();
     assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "started");
 }
+
+#[test]
+fn cleanup_preserves_invalid_utf8_and_unknown_rows_through_fold_prune_and_forget() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_raw_bulky(dir.path(), "s1", "seeded", 40, 256 * 1024);
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let invalid: &[u8] = b"\xff\xfe\x80invalid-utf8\x81\n";
+    let newer = crate::transcripts::tagged(
+        "snapshot",
+        &SnapshotLine {
+            schema: SNAPSHOT_SCHEMA + 1,
+            session_id: "s1".into(),
+            saved_at: CREATED_AT.into(),
+            call_id: "call-1".into(),
+            delegation_id: "delegate-1".into(),
+            message: bulky_progress("unknown-newer", 8),
+        },
+    )
+    .unwrap();
+    let foreign = crate::transcripts::tagged(
+        "snapshot",
+        &SnapshotLine {
+            schema: SNAPSHOT_SCHEMA,
+            session_id: "other-session".into(),
+            saved_at: CREATED_AT.into(),
+            call_id: "call-1".into(),
+            delegation_id: "delegate-1".into(),
+            message: bulky_progress("unknown-foreign", 8),
+        },
+    )
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(invalid).unwrap();
+        file.write_all(format!("{newer}\n{foreign}\n").as_bytes())
+            .unwrap();
+    }
+    let occurrences = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+    };
+    let retained = |raw: &[u8]| {
+        occurrences(raw, invalid) == 1
+            && occurrences(raw, newer.as_bytes()) == 1
+            && occurrences(raw, foreign.as_bytes()) == 1
+    };
+
+    // Fold: the append-triggered fold drops the seeded superseded lines
+    // and copies every other byte, invalid and unknown rows included.
+    reset_cache_for_tests();
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    let raw = fs::read(&path).unwrap();
+    assert!(
+        retained(&raw),
+        "fold must retain invalid/unknown rows verbatim"
+    );
+    assert_eq!(
+        occurrences(&raw, b"turn-final"),
+        2,
+        "exactly the newest live line remains after the fold"
+    );
+    assert_eq!(
+        occurrences(&raw, b"seeded-39"),
+        0,
+        "the fold must have dropped superseded lines"
+    );
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-final"
+    );
+    reset_cache_for_tests();
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-final",
+        "cold overlay after fold"
+    );
+
+    // Prune: reclaims superseded lines of the retained key only.
+    let newest = seed_raw_bulky(dir.path(), "s1", "prune-seed", 8, 256 * 1024);
+    reset_cache_for_tests();
+    let retain = HashSet::from([index_key("call-1", "delegate-1")]);
+    prune_after_rewrite(dir.path(), "s1", &retain).unwrap();
+    let raw = fs::read(&path).unwrap();
+    assert!(
+        retained(&raw),
+        "prune must retain invalid/unknown rows verbatim"
+    );
+    assert_eq!(occurrences(&raw, newest.as_bytes()), 2);
+    assert_eq!(occurrences(&raw, b"prune-seed-0"), 0);
+    reset_cache_for_tests();
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        newest,
+        "cold overlay after prune"
+    );
+
+    // Forget: drops only the interpreted key's lines; what remains is
+    // exactly the invalid and unknown bytes, and the launch row is back.
+    forget(dir.path(), "s1", &base).unwrap();
+    let mut expected = invalid.to_vec();
+    expected.extend(newer.as_bytes());
+    expected.push(b'\n');
+    expected.extend(foreign.as_bytes());
+    expected.push(b'\n');
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        expected,
+        "forget must leave invalid/unknown bytes byte-for-byte"
+    );
+    reset_cache_for_tests();
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "started");
+}

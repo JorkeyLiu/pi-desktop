@@ -156,6 +156,67 @@ fn an_explicit_edit_of_the_task_row_is_not_overwritten_by_its_overlay() {
 }
 
 #[test]
+fn non_tail_update_message_slow_path_retires_overlay_across_reload() {
+    let dir = tempdir().unwrap();
+    append_message(
+        dir.path(),
+        "s1",
+        CREATED_AT,
+        &user_record("u-before", "before"),
+    )
+    .unwrap();
+    let launch = base_task(dir.path());
+    append_message(
+        dir.path(),
+        "s1",
+        CREATED_AT,
+        &user_record("u-after", "after"),
+    )
+    .unwrap();
+    let progress = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "child turn 1",
+        None,
+    );
+    assert_accept(dir.path(), &launch, &progress);
+    assert_eq!(
+        overlay_one(dir.path(), &launch).blocks[0]["text"],
+        "child turn 1"
+    );
+
+    // The Task row is not the last line, so update_message takes its
+    // whole-file rewrite path; that path must still forget the overlay.
+    let edited = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "failed",
+        "caller text",
+        None,
+    );
+    assert!(crate::transcripts::update_message(dir.path(), "s1", &edited).unwrap());
+    assert!(
+        !snapshot_path(dir.path(), "s1").unwrap().exists(),
+        "the slow-path edit must retire the overlay entry"
+    );
+
+    reset_cache_for_tests();
+    let mut read = crate::transcripts::read_transcript(dir.path(), "s1").unwrap();
+    overlay(dir.path(), "s1", &mut read).unwrap();
+    assert_eq!(read.len(), 3);
+    assert_eq!(read[0].id, "u-before");
+    assert_eq!(read[0].blocks[0]["text"], "before");
+    assert_eq!(read[1].id, "m-task");
+    assert_eq!(read[1].blocks[0]["text"], "caller text");
+    assert_eq!(read[1].blocks[0]["result"]["details"]["status"], "failed");
+    assert_eq!(read[2].id, "u-after");
+    assert_eq!(read[2].blocks[0]["text"], "after");
+}
+
+#[test]
 fn a_rewrite_that_drops_the_task_row_keeps_its_overlay_for_a_later_restore() {
     let dir = tempdir().unwrap();
     let launch = base_task(dir.path());
