@@ -827,3 +827,7 @@ fn history_scope_anchored_announce_perf_reports_work() {
         message_ids(&hot.expect("hot detail captured"))
     );
 }
+
+#[cfg(test)]
+#[path = "history_scope_top_tool_perf_tests.rs"]
+mod top_tool_perf;
