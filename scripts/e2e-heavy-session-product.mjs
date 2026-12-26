@@ -115,7 +115,6 @@ import {
   openSettingsAgents,
   openSubagentTabByTitle,
   pickAgentInComposer,
-  titleBoundaryPattern,
   probeDockRowStop,
   clickDockRowStop,
   readOrganizationParent,
@@ -954,9 +953,12 @@ async function runFull(config) {
       const tabTraceAttempted = tabTraceInstall !== null && typeof tabTraceInstall === "object";
       const tabTraceInvokeInstalled = tabTraceInstall?.invoke === true;
       const t0 = Date.now();
-      // Bounded decomposition at existing public seams only: time the
-      // same dock-row resolve-check the shared helper performs first
-      // (runner-side resolveMs), then the helper itself with an optional
+      // Bounded decomposition at existing public seams only: the shared
+      // helper performs the one dock-row resolve (title-boundary check)
+      // first and stamps resolve-start/resolve-done around it; the runner
+      // derives resolveMs/dockPresent from those stamps instead of paying
+      // for a second identical evaluate inside totalMs, then runs the
+      // helper itself with an optional
       // phase observer (additive, default behavior unchanged) so expand /
       // stable-wait / pointer-call / panel-wait durations are measured at
       // helper seams. totalMs still must never be reported as a pure
@@ -968,11 +970,6 @@ async function runFull(config) {
       // the EXPECTED worker (verified title text + not loading/error +
       // hydration), via the opt-in readyCheck; it still says nothing
       // about Host queue/store durations, which are NOT MEASURED.
-      const resolveStart = Date.now();
-      const dockPresent = await driver.evaluate(
-        `Boolean(Array.from(document.querySelectorAll(".subagent-dock-row")).find((r) => new RegExp(${JSON.stringify(titleBoundaryPattern(workerTitle(index)))}).test(r.textContent ?? "")))`,
-      ).catch(() => null);
-      const resolveMs = Date.now() - resolveStart;
       const stamps = [];
       const observer = (event) => { stamps.push(event); };
       let openResult = null;
@@ -1053,8 +1050,15 @@ async function runFull(config) {
         }
         if (validationError) finalOutcome = "error";
       }
+      // resolveMs/dockPresent are derived from the helper's own
+      // resolve stamps (the single remaining evaluate, still inside
+      // totalMs between t0 and the totalMs capture above). Missing or
+      // unknown (evaluate-failed) stamps stay null, never 0/false.
+      const resolveDoneStamp = stamps.find((s) => s.phase === "resolve-done") ?? null;
+      const resolveMs = between("resolve-start", "resolve-done");
+      const dockPresent = resolveDoneStamp?.dockRow === true ? true : resolveDoneStamp?.dockRow === false ? false : null;
       const tabProbe = {
-        atMs, workerIndex: index, totalMs: ms, resolveMs, dockPresent: dockPresent === true ? true : dockPresent === false ? false : null,
+        atMs, workerIndex: index, totalMs: ms, resolveMs, dockPresent,
         phases: {
           expandMs: between("expand-start", "expand-done"),
           stableWaitMs: between("stable-wait-start", "stable-ready"),
@@ -1092,8 +1096,11 @@ async function runFull(config) {
         startMs: t0,
         endMs: atMs,
         totalMs: ms,
-        runnerResolveStartMs: resolveStart,
-        runnerResolveEndMs: resolveStart + resolveMs,
+        // No runner-side resolve segment: the single helper resolve is
+        // the resolveStart>resolveDone segment (legacy samples that carry
+        // runner stamps keep their runnerResolve segment in the model).
+        runnerResolveStartMs: null,
+        runnerResolveEndMs: null,
         stamps,
         panelReady: openResult ? openResult.panelReady === true : null,
         sampleOutcome: finalOutcome,

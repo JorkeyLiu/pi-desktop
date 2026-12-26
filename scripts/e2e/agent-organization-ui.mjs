@@ -457,7 +457,14 @@ export async function waitResolved(driver, candidates, surface, { scopeCss = nul
  * no extra polls, no extra clicks. Default path is unchanged.
  */
 export async function clickCandidate(driver, candidates, surface, opts = {}) {
-  await waitResolved(driver, candidates, surface, opts);
+  // Opt-in: the caller resolved these exact candidates immediately before
+  // this call in the same waitResolved condition (found + in-viewport), so
+  // re-polling waitResolved here would only repeat that observation.
+  // Skipping it never skips the stability gate below: two hit-tested
+  // polls at the same rect, 25ms apart, on this call's own deadline.
+  if (opts.alreadyResolved !== true) {
+    await waitResolved(driver, candidates, surface, opts);
+  }
   let info = null;
   let prevSig = null;
   const sigTrail = [];
@@ -2426,7 +2433,13 @@ async function expandDock(driver, observer = null, titleText = null) {
     // Header missing keeps the legacy behavior exactly: clickCandidate
     // condition-waits and fails closed with its own gap if the toggle
     // never resolves. Already-expanded skips the click entirely.
-    await clickCandidate(driver, UI.dockHeaderToggle, "subagent-dock-toggle", { observer, togglePhases: true });
+    await clickCandidate(driver, UI.dockHeaderToggle, "subagent-dock-toggle", {
+      observer, togglePhases: true,
+      // Only when the header resolve immediately above already met
+      // waitResolved's exact condition (found + in-viewport) may the
+      // toggle click reuse it; a missing header keeps the condition-wait.
+      ...(headerFound && header?.inViewport !== false ? { alreadyResolved: true } : {}),
+    });
     toggleClicked = true;
   } else {
     emitPhase(observer, { phase: "toggle-skipped", surface: "dock-expand", titleText, reason: "already-expanded" });
@@ -2536,10 +2549,17 @@ export async function clickDockRowStop(driver, titleText, opts = {}) {
 export async function openSubagentTabByTitle(driver, titleText, opts = {}) {
   const observer = opts.observer ?? null;
   emitPhase(observer, { phase: "resolve-start", surface: "open-by-title", titleText });
-  const dockRow = await driver.evaluate(
+  const dockRowResult = await driver.evaluate(
     `Boolean(Array.from(document.querySelectorAll(".subagent-dock-row")).find((r) => new RegExp(${JSON.stringify(titleBoundaryPattern(titleText))}).test(r.textContent ?? "")))`,
-  ).catch(() => false);
-  emitPhase(observer, { phase: "resolve-done", surface: "open-by-title", titleText, dockRow: dockRow === true });
+  ).catch(() => null);
+  const dockRow = dockRowResult === true;
+  // Tri-state on the stamp: true/false are answers, null is unknown (the
+  // evaluate itself failed) and must never read as a measured absent.
+  // Routing below treats unknown exactly as absent, as before.
+  emitPhase(observer, {
+    phase: "resolve-done", surface: "open-by-title", titleText,
+    dockRow: dockRowResult === true ? true : dockRowResult === false ? false : null,
+  });
   const doOpenClick = async (beforePointer) => {
     if (dockRow) {
       await expandDock(driver, observer, titleText);

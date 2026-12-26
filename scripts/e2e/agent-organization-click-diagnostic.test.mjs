@@ -1702,9 +1702,103 @@ test("expandDock breakdown seam: collapsed dock emits staged phases and clicks t
   assert.equal(usable.ariaExpanded, null, "no post-click re-read evaluate inside the timed path: post-click state stays unknown, never fabricated");
   assert.equal(usable.usableTabCount, null, "usableTabCount not queried after the click");
   assert.ok(!evalScripts.some((sc) => sc.includes("usableTabCount")), "expandDock must not add a post-click evaluate to the timed path");
+  assert.equal(phases.find((p) => p.phase === "resolve-done")?.dockRow, true, "actual dock-row resolve answers true on the resolve-done stamp");
   const order = ["expand-start", "expand-dock-ready", "expand-header-resolved", "toggle-stable-ready", "toggle-click-call", "toggle-click-done", "expand-usable-ready", "expand-done"];
   const idx = order.map((n) => names.indexOf(n));
   assert.deepEqual(idx, [...idx].sort((a, b) => a - b), "phases emitted in causal order");
+});
+
+test("expandDock: header rect moving during toggle stabilization re-stabilizes before the real click (dynamic movement)", async () => {
+  let expanded = false;
+  let toggleCalls = 0;
+  const clicks = [];
+  const headerInfo = (aria, x) => ({
+    found: true, inViewport: true, hitOk: true, x, y: 60, w: 200, h: 24,
+    ariaExpanded: aria, pressDisabled: false, disabled: false,
+    rect: { left: x, top: 60, right: x + 200, bottom: 84 },
+    identity: { dockRowMain: false, dockToggle: true },
+  });
+  const driver = {
+    async evaluate(script) {
+      const s = String(script);
+      if (s.includes('{"testid":"subagent-dock-toggle"')) {
+        toggleCalls += 1;
+        // #1 expandDock header resolve and #2 first stability poll at x=40;
+        // the header then moves: every later poll reports x=70.
+        return headerInfo(expanded ? "true" : "false", toggleCalls <= 2 ? 40 : 70);
+      }
+      if (s.includes('{"testid":"subagent-dock"')) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
+      if (s.includes(".subagent-dock-row")) {
+        if (s.includes("__orgInfo")) {
+          return {
+            found: true, inViewport: true, hitOk: true, x: 50, y: 100, w: 300, h: 32,
+            pressDisabled: false, disabled: false,
+            rect: { left: 50, top: 100, right: 350, bottom: 132 },
+            identity: { dockRowMain: true, dockRowPresent: true, messageId: "hv-task-11" },
+          };
+        }
+        return true; // dock-row presence probe at open start
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, x: 40, y: 60 };
+      return null;
+    },
+    async realClick(x, y) { clicks.push({ x, y }); expanded = true; },
+  };
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  assert.equal(clicks.length, 2, "one real toggle click plus the dock-row open click");
+  assert.deepEqual([clicks[0].x, clicks[0].y], [70, 60], "toggle click lands at the MOVED rect, never the stale pre-move point");
+  const stable = phases.find((p) => p.phase === "toggle-stable-ready");
+  assert.equal(stable.sig, "70,60,200,24", "stability is earned twice at the new rect");
+  const headerResolved = phases.find((p) => p.phase === "expand-header-resolved");
+  assert.ok(stable.atMs - headerResolved.atMs >= 40, "two 25ms stability intervals elapse between header resolve and toggle-stable-ready");
+});
+
+// Controlled-driver behavior for the open-by-title resolve stamp: the one
+// dock-row evaluate answers true (dock path), false (task-card path), or
+// throws (unknown: stamp stays null, routing falls back exactly as absent).
+function openByTitleResolveDriver(mode) {
+  const clicks = [];
+  return {
+    clicks,
+    async evaluate(script) {
+      const s = String(script);
+      if (s.includes('querySelectorAll(".subagent-dock-row")') && s.includes("Boolean(") && !s.includes("__orgInfo")) {
+        if (mode === "failure") throw new Error("cdp evaluate exploded");
+        return mode === "present";
+      }
+      if (s.includes('querySelectorAll(".subagent-task")')) {
+        return {
+          found: true, inViewport: true, hitOk: true, x: 80, y: 120, w: 280, h: 36,
+          ariaExpanded: null, pressDisabled: false, disabled: false,
+          rect: { left: 80, top: 120, right: 360, bottom: 156 },
+          identity: { messageId: "hv-task-11", taskCard: true, dockRowMain: false, dockRowPresent: false, dockRowKey: null, dockDelegationId: null },
+        };
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 200, h: 24 };
+      return null;
+    },
+    async realClick(x, y) { clicks.push({ x, y }); },
+  };
+}
+
+test("open-by-title resolve: evaluate failure stamps dockRow unknown (null) and falls back to the task card", async () => {
+  const driver = openByTitleResolveDriver("failure");
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  assert.equal(phases.find((p) => p.phase === "resolve-done")?.dockRow, null, "failed evaluate is unknown, never a measured absent (false)");
+  const stable = phases.find((p) => p.phase === "stable-ready");
+  assert.equal(stable.surface, "task-card-open:Heavy worker 11", "unknown routes to the task-card surface exactly as absent did");
+  assert.deepEqual(driver.clicks, [{ x: 80, y: 120 }], "the one real pointer delivery lands on the stable task-card point");
+});
+
+test("open-by-title resolve: answered absent stamps dockRow false and falls back to the task card", async () => {
+  const driver = openByTitleResolveDriver("absent");
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  assert.equal(phases.find((p) => p.phase === "resolve-done")?.dockRow, false, "an answered absent stays false, distinct from unknown");
+  assert.equal(phases.find((p) => p.phase === "stable-ready")?.surface, "task-card-open:Heavy worker 11");
+  assert.deepEqual(driver.clicks, [{ x: 80, y: 120 }]);
 });
 
 test("expandDock breakdown seam: already-expanded dock clicks no toggle and reports the skip reason", async () => {
