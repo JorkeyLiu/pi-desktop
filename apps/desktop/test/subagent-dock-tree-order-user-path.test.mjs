@@ -108,14 +108,39 @@ const rowStop = (title) => rows().find((row) => row.querySelector(".subagent-doc
 
 window.dockTreeProbe = async () => {
   const steps = {};
+  // Clock probe: a controllable Date.now plus a live-interval census, so the
+  // collapsed-idle gating is observed on the real component path (mount,
+  // header clicks, unmount) rather than assumed. Counts are taken relative
+  // to the collapsed baseline, so unrelated timers cannot skew them.
+  const realDateNow = Date.now;
+  let fakeNow = Date.parse(AT);
+  Date.now = () => fakeNow;
+  const realSetInterval = window.setInterval.bind(window);
+  const realClearInterval = window.clearInterval.bind(window);
+  const liveIntervals = new Set();
+  const intervalCallbacks = new Map();
+  window.setInterval = (...args) => { const id = realSetInterval(...args); liveIntervals.add(id); intervalCallbacks.set(id, args[0]); return id; };
+  window.clearInterval = (id) => { liveIntervals.delete(id); intervalCallbacks.delete(id); return realClearInterval(id); };
   seed();
   mount();
   await settle();
+  steps.liveIntervalsCollapsed = liveIntervals.size;
+  const baselineIntervalIds = new Set(liveIntervals);
+  // The dock's own tick is the sole live interval beyond the collapsed
+  // baseline; invoking it directly is the explicit sync point for the tick
+  // assertion below (no waiting on real time).
+  const dockTick = () => {
+    for (const id of liveIntervals) {
+      if (!baselineIntervalIds.has(id)) return intervalCallbacks.get(id);
+    }
+    return undefined;
+  };
   steps.summary = document.querySelector(".subagent-dock-header-text")?.textContent ?? null;
   const header = document.querySelector(".subagent-dock-toggle");
   check(header, "dock disclosure did not render");
   flushSync(() => header.click());
   await settle();
+  steps.liveIntervalsExpanded = liveIntervals.size;
 
   // Five rows, one continuous tree: Nexus's subtree directly under Nexus,
   // then the remaining roots in launch order. Nothing swallowed or doubled.
@@ -182,6 +207,54 @@ window.dockTreeProbe = async () => {
     "I stop sent the wrong id: " + JSON.stringify(stopCalls));
   check(openCalls.length === 1, "stopping must not open a tab");
 
+  // Clock gating on the real path: expanding adds exactly the dock's one
+  // interval over the collapsed baseline; collapsing removes it.
+  check(steps.liveIntervalsExpanded === steps.liveIntervalsCollapsed + 1,
+    "expansion must start exactly one dock interval: " + JSON.stringify(steps));
+  flushSync(() => header.click());
+  await settle();
+  steps.liveIntervalsAfterCollapse = liveIntervals.size;
+  check(steps.liveIntervalsAfterCollapse === steps.liveIntervalsCollapsed,
+    "collapse must clear the dock interval: " + JSON.stringify(steps));
+  // Long idle while collapsed, then first expansion: the stated duration is
+  // the true elapsed time in that same expansion (startedAt is AT-1s), not a
+  // stale mount-time value repainted a tick later.
+  fakeNow = Date.parse(AT) + 3_725_000;
+  flushSync(() => header.click());
+  await settle();
+  steps.liveIntervalsAfterReexpand = liveIntervals.size;
+  check(steps.liveIntervalsAfterReexpand === steps.liveIntervalsCollapsed + 1,
+    "re-expansion must restart exactly one dock interval: " + JSON.stringify(steps));
+  steps.durationAfterLongIdle = rows()[0].querySelector(".subagent-dock-row-duration")?.textContent ?? null;
+  check(steps.durationAfterLongIdle === "1h 2m 6s",
+    "first expansion after long idle must state true elapsed: " + steps.durationAfterLongIdle);
+  // While expanded the shared tick advances the stated duration with the
+  // clock: advance the fake clock, then invoke the dock's registered tick
+  // callback directly as the explicit sync point (no real-time waiting).
+  fakeNow += 5_000;
+  const tick = dockTick();
+  check(typeof tick === "function", "expanded dock must register exactly its tick callback");
+  flushSync(() => tick());
+  await settle();
+  steps.durationAfterTick = rows()[0].querySelector(".subagent-dock-row-duration")?.textContent ?? null;
+  check(steps.durationAfterTick === "1h 2m 11s",
+    "expanded tick must advance the stated duration: " + steps.durationAfterTick);
+  // Unmount clears the interval: no timer outlives the dock.
+  flushSync(() => rootNode.unmount());
+  await settle();
+  steps.liveIntervalsAfterUnmount = liveIntervals.size;
+  check(steps.liveIntervalsAfterUnmount === steps.liveIntervalsCollapsed,
+    "unmount must clear the dock interval: " + JSON.stringify(steps));
+  Date.now = realDateNow;
+  window.setInterval = realSetInterval;
+  window.clearInterval = realClearInterval;
+
+  // Remount expanded so the harness screenshot after this probe still paints
+  // the expanded dock it expects.
+  mount();
+  await settle();
+  flushSync(() => document.querySelector(".subagent-dock-toggle")?.click());
+  await settle();
   steps.passed = true;
   return steps;
 };
@@ -282,6 +355,15 @@ test("the Nexus subgroup sits under Nexus: tree order, real indent, fold count, 
     assert.equal(result.branchExpandedAfter, "false");
     assert.deepEqual(result.openCalls, [["d-m3", "Nexus child M3"]]);
     assert.deepEqual(result.stopCalls, [{ sessionId: "s1", delegationIds: ["d-i"] }]);
+    // Clock gating: collapsed idle starts no dock interval, expansion starts
+    // exactly one, collapse and unmount clear it, and the first expansion
+    // after a long idle states the true elapsed time (then ticks with it).
+    assert.equal(result.liveIntervalsExpanded, result.liveIntervalsCollapsed + 1);
+    assert.equal(result.liveIntervalsAfterCollapse, result.liveIntervalsCollapsed);
+    assert.equal(result.liveIntervalsAfterReexpand, result.liveIntervalsCollapsed + 1);
+    assert.equal(result.liveIntervalsAfterUnmount, result.liveIntervalsCollapsed);
+    assert.equal(result.durationAfterLongIdle, "1h 2m 6s");
+    assert.equal(result.durationAfterTick, "1h 2m 11s");
     // A screenshot artifact proves the flush happened in a real window; its
     // absence fails here even if the probe passed.
     assert.match(output, /DOCK_TREE_SHOT /);

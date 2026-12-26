@@ -1,11 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "./ui";
 import { IconBot, IconChevronDown, IconChevronUp } from "./icons";
 import { SubagentStopButton } from "../features/chat/transcript/SubagentStopButton";
 import { formatToolDuration } from "../lib/tool-display";
 import {
-  dockChildrenOf,
   dockSubagentDuration,
   dockSummaryCount,
   type DockSubagent,
@@ -45,7 +44,11 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation();
   const agents = useSubagentDock(sessionId);
   const [expanded, toggleExpanded] = useSubagentDockExpansion(sessionId);
-  const now = useDockClock(agents.length > 0);
+  // Only the expanded rows consume the tick (their durations); the collapsed
+  // summary states just the active count and the head title, so the clock
+  // stays gated off while collapsed instead of re-rendering every row each
+  // second behind the clipped, aria-hidden content.
+  const now = useDockClock(expanded && agents.length > 0);
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const openSubagentTab = useAppStore((state) => state.openSubagentTab);
   // Branch collapse is dock-local view state: ancestors stay visible (and
@@ -62,15 +65,30 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
     count: activeCount,
     title: headTitle,
   });
+  // One parent→children index for this render, built in a single pass in
+  // row order: the branch-fold walk below and every row's has-children check
+  // read it instead of re-filtering the whole list per row. Sibling order is
+  // the list order, exactly as a filter per parent produced it.
+  const childrenByParent = new Map<string, DockSubagent[]>();
+  for (const agent of agents) {
+    if (!agent.parentDelegationId) continue;
+    const siblings = childrenByParent.get(agent.parentDelegationId);
+    if (siblings) siblings.push(agent);
+    else childrenByParent.set(agent.parentDelegationId, [agent]);
+  }
+  const childrenOf = (delegationId: string): readonly DockSubagent[] => {
+    const target = delegationId.trim();
+    return target ? childrenByParent.get(target) ?? [] : [];
+  };
   const hiddenKeys = new Set<string>();
   for (const agent of agents) {
     if (!agent.delegationId || !collapsed.has(agent.delegationId)) continue;
-    const stack = dockChildrenOf(agents, agent.delegationId);
+    const stack = [...childrenOf(agent.delegationId)];
     while (stack.length) {
       const child = stack.pop()!;
       if (hiddenKeys.has(child.key)) continue;
       hiddenKeys.add(child.key);
-      if (child.delegationId) stack.push(...dockChildrenOf(agents, child.delegationId));
+      if (child.delegationId) stack.push(...childrenOf(child.delegationId));
     }
   }
   const visibleAgents = agents.filter((agent) => !hiddenKeys.has(agent.key));
@@ -114,7 +132,7 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
                 agent={agent}
                 now={now}
                 canOpen={localToolsAllowed}
-                hasChildren={agent.delegationId ? dockChildrenOf(agents, agent.delegationId).length > 0 : false}
+                hasChildren={agent.delegationId ? childrenOf(agent.delegationId).length > 0 : false}
                 collapsed={agent.delegationId ? collapsed.has(agent.delegationId) : false}
                 onToggleBranch={agent.delegationId ? () => toggleBranch(agent.delegationId!) : undefined}
                 onOpen={() => {
@@ -259,15 +277,24 @@ function SubagentDockRow({
 }
 
 /**
- * One clock for every row while at least one child is running.
+ * One clock for every row, running only while the rows are visible.
  *
- * The rows share a tick instead of each owning an interval, the interval
- * exists only while the dock has work, and it belongs to this dock rather
- * than the composer's module tree — the composer itself never polls.
+ * The rows share a tick instead of each owning an interval, and the interval
+ * exists only while the dock is expanded with work to show — while collapsed
+ * the summary consumes no time value and the row durations sit behind the
+ * clipped, aria-hidden content, so ticking there only re-rendered hidden
+ * rows once a second. The interval belongs to this dock rather than the
+ * composer's module tree — the composer itself never polls.
+ *
+ * Activation refreshes the tick state in a layout effect — before the
+ * expanded rows paint — so the first visible frame after a long idle states
+ * the true elapsed time, and the interval then re-renders the rows once a
+ * second. Deactivation (or unmount) clears the interval, so no timer
+ * outlives the visible dock.
  */
 function useDockClock(active: boolean): number {
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), 1000);
