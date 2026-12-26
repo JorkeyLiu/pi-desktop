@@ -320,10 +320,10 @@ pub fn find_message_position(
     struct Identity {
         id: String,
     }
-    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut reader = LayoutLineReader::new(File::open(transcript_path(data_dir, session_id)?)?);
     let mut line = String::new();
     for (position, offset) in layout.message_offsets.iter().enumerate().rev() {
-        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        reader.read_at(*offset, "message", &mut line)?;
         let identity: Identity =
             serde_json::from_str(&line).context("decode indexed transcript message identity")?;
         if identity.id == message_id {
@@ -345,10 +345,10 @@ pub fn find_first_message_position(
     struct Identity {
         id: String,
     }
-    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut reader = LayoutLineReader::new(File::open(transcript_path(data_dir, session_id)?)?);
     let mut line = String::new();
     for (position, offset) in layout.message_offsets.iter().enumerate() {
-        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        reader.read_at(*offset, "message", &mut line)?;
         let identity: Identity =
             serde_json::from_str(&line).context("decode indexed transcript message identity")?;
         if identity.id == message_id {
@@ -374,10 +374,10 @@ pub fn find_message_offset(
         id: String,
     }
     let verbatim = is_json_verbatim(message_id);
-    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut reader = LayoutLineReader::new(File::open(transcript_path(data_dir, session_id)?)?);
     let mut line = String::new();
     for (position, offset) in layout.message_offsets.iter().enumerate().rev() {
-        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        reader.read_at(*offset, "message", &mut line)?;
         if verbatim && !line.contains(message_id) {
             continue;
         }
@@ -398,7 +398,7 @@ pub fn read_tool_call(
     layout: &TranscriptLayout,
     call_id: &str,
 ) -> Result<Option<MessageRecord>> {
-    let mut reader = BufReader::new(File::open(transcript_path(data_dir, session_id)?)?);
+    let mut reader = LayoutLineReader::new(File::open(transcript_path(data_dir, session_id)?)?);
     let mut line = String::new();
     // A provider tool-call id is an opaque token, so it appears verbatim in the
     // line that stores it. A byte scan rejects a line before serde walks its
@@ -406,7 +406,7 @@ pub fn read_tool_call(
     // that JSON would escape keeps the unfiltered path.
     let verbatim = is_json_verbatim(call_id);
     for offset in layout.message_offsets.iter().rev() {
-        read_layout_line(&mut reader, *offset, "message", &mut line)?;
+        reader.read_at(*offset, "message", &mut line)?;
         if verbatim && !line.contains(call_id) {
             continue;
         }
@@ -428,26 +428,63 @@ pub fn read_tool_call(
     Ok(None)
 }
 
-fn read_layout_line(
-    reader: &mut BufReader<File>,
-    offset: u64,
-    expected_kind: &str,
-    line: &mut String,
-) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    line.clear();
-    match reader.read_line(line) {
-        Ok(0) => return Err(layout::invalid_boundary()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-            return Err(layout::invalid_boundary())
+/// Indexed line reader for one transcript file.
+///
+/// A seek discards buffered bytes, so seeking to every indexed row re-reads
+/// the file in buffer-sized chunks even when wanted rows are physically
+/// adjacent. This reader reuses its buffer only when the requested offset
+/// is exactly the end of the previous validated complete line (tracked from
+/// that line's offset plus the bytes `read_line` actually returned);
+/// any discontinuity or error clears the tracking and the next read seeks.
+/// Buffer size is unchanged — adjacency only avoids throwing it away.
+struct LayoutLineReader {
+    inner: BufReader<File>,
+    next_offset: Option<u64>,
+}
+
+impl LayoutLineReader {
+    fn new(file: File) -> Self {
+        Self {
+            inner: BufReader::new(file),
+            next_offset: None,
         }
-        Err(error) => return Err(error.into()),
     }
-    if !line.ends_with('\n') || sniff_line_kind(line.trim_end()) != Some(expected_kind) {
-        return Err(layout::invalid_boundary());
+
+    fn read_at(&mut self, offset: u64, expected_kind: &str, line: &mut String) -> Result<()> {
+        if self.next_offset != Some(offset) {
+            self.next_offset = None;
+            #[cfg(test)]
+            read_stats::count_seek();
+            if let Err(error) = self.inner.seek(SeekFrom::Start(offset)) {
+                return Err(error.into());
+            }
+        }
+        line.clear();
+        let read = match self.inner.read_line(line) {
+            Ok(0) => {
+                self.next_offset = None;
+                return Err(layout::invalid_boundary());
+            }
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                self.next_offset = None;
+                return Err(layout::invalid_boundary());
+            }
+            Err(error) => {
+                self.next_offset = None;
+                return Err(error.into());
+            }
+        };
+        if !line.ends_with('\n') || sniff_line_kind(line.trim_end()) != Some(expected_kind) {
+            self.next_offset = None;
+            return Err(layout::invalid_boundary());
+        }
+        // `read` counts every byte of the line including its terminator
+        // (CRLF included), so the next row starts exactly here. Checked
+        // arithmetic: an overflowing end offset never claims adjacency.
+        self.next_offset = offset.checked_add(read as u64);
+        Ok(())
     }
-    Ok(())
 }
 
 /// Whether a JSON string for this value is the value itself.
@@ -1115,11 +1152,12 @@ pub fn read_transcript_window_with_layout(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = LayoutLineReader::new(file);
     let mut line = String::new();
     for (offset, is_message) in wanted {
         let kind = if is_message { "message" } else { "compaction" };
-        read_layout_line(&mut reader, offset, kind, &mut line)
+        reader
+            .read_at(offset, kind, &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
         if is_message {
@@ -1177,11 +1215,12 @@ pub fn read_transcript_indices_with_layout(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = LayoutLineReader::new(file);
     let mut line = String::new();
     for (offset, is_message) in wanted {
         let kind = if is_message { "message" } else { "compaction" };
-        read_layout_line(&mut reader, offset, kind, &mut line)
+        reader
+            .read_at(offset, kind, &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
         if is_message {
@@ -1220,6 +1259,7 @@ pub(crate) mod read_stats {
     thread_local! {
         static FULL_PARSES: Cell<usize> = const { Cell::new(0) };
         static LINES_PARSED: Cell<usize> = const { Cell::new(0) };
+        static SEEK_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn count_full_parse() {
@@ -1228,6 +1268,10 @@ pub(crate) mod read_stats {
 
     pub(crate) fn count_message_line() {
         LINES_PARSED.set(LINES_PARSED.get() + 1);
+    }
+
+    pub(crate) fn count_seek() {
+        SEEK_CALLS.set(SEEK_CALLS.get() + 1);
     }
 
     pub(crate) fn full_parses() -> usize {
@@ -1242,9 +1286,17 @@ pub(crate) mod read_stats {
         LINES_PARSED.get()
     }
 
+    /// Seeks issued by the indexed line reader on this thread. A reader
+    /// that reuses its buffer across physically adjacent rows seeks once
+    /// per run, not once per row.
+    pub(crate) fn seeks() -> usize {
+        SEEK_CALLS.get()
+    }
+
     pub(crate) fn reset() {
         FULL_PARSES.set(0);
         LINES_PARSED.set(0);
+        SEEK_CALLS.set(0);
     }
 }
 
@@ -1360,10 +1412,11 @@ pub(crate) fn chain_carries_source(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = LayoutLineReader::new(file);
     let mut line = String::new();
     for offset in &layout.compaction_offsets {
-        read_layout_line(&mut reader, *offset, "compaction", &mut line)
+        reader
+            .read_at(*offset, "compaction", &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         // The key only a proven record serializes, in the field order the record
         // is written in. A payload that repeats the word costs one parse of that
@@ -3009,3 +3062,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "transcripts_line_reader_tests.rs"]
+mod line_reader_tests;
