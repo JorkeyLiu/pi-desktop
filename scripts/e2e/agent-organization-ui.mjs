@@ -449,6 +449,26 @@ export async function waitResolved(driver, candidates, surface, { scopeCss = nul
   return info;
 }
 
+// Stability-seed reuse: the poll that just satisfied the preceding gate
+// (waitResolved / settle / final verify) already observed the target at a
+// rect+identity. Re-polling it back-to-back as the first stability sample
+// only repeats that observation over CDP. Seeding the stability pair with
+// that observation is safe only if the comparing poll still runs at the
+// original ≥25ms cadence after it (waitFor's default interval): the seed
+// wait below holds the first comparing poll until 25ms after the seed
+// result was received, so the gap between the two counted observations is
+// never shorter than the original poll-to-poll gap — it replaces the
+// duplicate evaluate, not the stability interval. A seed counts only when
+// it was itself found + in-viewport + hit-tested.
+const STABILITY_POLL_MS = 25;
+const geometrySig = (info) => `${Math.round(info.x)},${Math.round(info.y)},${Math.round(info.w ?? 0)},${Math.round(info.h ?? 0)}`;
+async function waitForSeedInterval(seedAtMs, deadlineMs) {
+  const waitMs = seedAtMs + STABILITY_POLL_MS - Date.now();
+  if (waitMs <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, Math.max(0, deadlineMs - Date.now()))));
+}
+const seedableInfo = (info) => Boolean(info?.found && info.inViewport !== false && info.hitOk === true);
+
 /**
  * Real click (CDP mouse) on the first resolved candidate.
  * Opt-in `opts.observer` + `opts.togglePhases` (dock-toggle diagnostic
@@ -462,19 +482,34 @@ export async function clickCandidate(driver, candidates, surface, opts = {}) {
   // re-polling waitResolved here would only repeat that observation.
   // Skipping it never skips the stability gate below: two hit-tested
   // polls at the same rect, 25ms apart, on this call's own deadline.
+  // The just-observed info (this call's waitResolved result, or the
+  // caller's `seedInfo` when alreadyResolved) seeds that pair instead of
+  // a back-to-back duplicate poll — see STABILITY_POLL_MS above.
+  let seedInfo = null;
   if (opts.alreadyResolved !== true) {
-    await waitResolved(driver, candidates, surface, opts);
+    const resolved = await waitResolved(driver, candidates, surface, opts);
+    if (seedableInfo(resolved)) seedInfo = resolved;
+  } else if (seedableInfo(opts.seedInfo)) {
+    seedInfo = opts.seedInfo;
   }
+  const seedAtMs = seedInfo ? Date.now() : null;
+  const stabilityDeadline = Date.now() + (opts.timeoutMs ?? UI_TIMEOUT);
+  let seedPending = seedInfo !== null;
   let info = null;
-  let prevSig = null;
+  let prevSig = seedInfo ? geometrySig(seedInfo) : null;
   const sigTrail = [];
+  if (seedInfo) sigTrail.push(prevSig);
   try {
     await waitFor(async () => {
+      if (seedPending) {
+        seedPending = false;
+        await waitForSeedInterval(seedAtMs, stabilityDeadline);
+      }
       info = await resolveInfo(driver, candidates, opts.scopeCss ?? null).catch(() => null);
       if (!info?.found || !info.hitOk) { prevSig = null; return false; }
       // Entrance animations and anchor repositioning move the rect between
       // polls; only a rect seen unchanged twice is safe to click.
-      const sig = `${Math.round(info.x)},${Math.round(info.y)},${Math.round(info.w ?? 0)},${Math.round(info.h ?? 0)}`;
+      const sig = geometrySig(info);
       if (sig === prevSig) {
         if (opts.togglePhases === true) {
           emitPhase(opts.observer ?? null, { phase: "toggle-stable-ready", surface, sig, x: info.x, y: info.y });
@@ -728,7 +763,18 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
       throw await clickGap(driver, surface, `wheel navigation blocked (${navBlockedReason}; pointer not delivered)`, info);
     }
     emitPhase(observer, { phase: "settle-done", surface, identity: info?.identity ?? null });
-    let prevIdentity = null;
+    // Seed the stability pair with settle's last observation instead of
+    // re-polling it back-to-back as sample one (see STABILITY_POLL_MS):
+    // the first comparing poll still waits out the ≥25ms cadence after
+    // this receipt, so the counted pair spans the same interval as the
+    // original two stability polls and identity is still compared exactly.
+    let seedInfo = seedableInfo(info) ? info : null;
+    let seedAtMs = seedInfo ? Date.now() : null;
+    let prevIdentity = seedInfo ? identitySig(seedInfo) : null;
+    if (seedInfo) {
+      prevSig = geometrySig(seedInfo);
+      if (sigTrail[sigTrail.length - 1] !== prevSig) { sigTrail.push(prevSig); if (sigTrail.length > 8) sigTrail.shift(); }
+    }
     // Stability -> bind -> final verify, re-entered only when verify
     // still resolves to the SAME identity at a drifted rect (a running
     // card's own status/layout updates shift it by more than the ±2px
@@ -740,7 +786,12 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
     // immediately with zero pointer delivery.
     const stabilityDeadline = Date.now() + timeoutMs;
     for (;;) {
+      let seedPending = seedInfo !== null;
       await waitFor(async () => {
+        if (seedPending) {
+          seedPending = false;
+          await waitForSeedInterval(seedAtMs, stabilityDeadline);
+        }
         info = await driver.evaluate(measureExpr).catch(() => null);
         if (info?.found && (info.inViewport === false || info.hitOk === false)) {
           // Reachability is re-earned, not inherited from settle: a card
@@ -801,8 +852,16 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
       const sameIdentityDrift = Boolean(verify?.found && verify.hitOk && verify.inViewport !== false
         && identitySig(verify) === identitySig(info));
       if (sameIdentityDrift && Date.now() < stabilityDeadline) {
-        prevSig = null;
-        prevIdentity = null;
+        // Re-seed from the verify observation itself (same identity,
+        // drifted rect, already hit-tested): verify just measured the new
+        // rect, so the re-stability pair compares its next poll against
+        // it after the same ≥25ms cadence instead of spending a duplicate
+        // back-to-back poll re-measuring the verify rect.
+        seedInfo = verify;
+        seedAtMs = Date.now();
+        prevSig = geometrySig(verify);
+        prevIdentity = identitySig(verify);
+        if (sigTrail[sigTrail.length - 1] !== prevSig) { sigTrail.push(prevSig); if (sigTrail.length > 8) sigTrail.shift(); }
         continue;
       }
       throw await clickGap(driver, surface, "target identity changed after stable-ready (no-scroll re-measure mismatch; pointer not delivered)",
@@ -2438,7 +2497,10 @@ async function expandDock(driver, observer = null, titleText = null) {
       // Only when the header resolve immediately above already met
       // waitResolved's exact condition (found + in-viewport) may the
       // toggle click reuse it; a missing header keeps the condition-wait.
-      ...(headerFound && header?.inViewport !== false ? { alreadyResolved: true } : {}),
+      // That same header observation also seeds the toggle stability
+      // pair (clickCandidate re-checks found+in-viewport+hitOk and the
+      // ≥25ms cadence before trusting it), so no duplicate poll follows.
+      ...(headerFound && header?.inViewport !== false ? { alreadyResolved: true, seedInfo: header } : {}),
     });
     toggleClicked = true;
   } else {

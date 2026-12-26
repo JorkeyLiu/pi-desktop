@@ -673,6 +673,39 @@ export async function runSustainedLoop({
 export const TAB_PROBE_UNMEASURED =
   "trusted pointer/click dispatch stamps are recorded per tab sample by the tab-timing trace (rpc.dispatch) when clean; CDP transport before the browser creates the trusted event is NOT MEASURED; totalMs is resolve+click+mount-wait combined, not a render stall; panelWaitMs measures PRESENCE of some subagent panel only (legacy seam) — not identity readiness and not Host latency; panelReadyMs measures identity-bound readiness for the EXPECTED worker (verified title + not loading/error + hydration) only when the runner supplied a readyCheck; Host queue/store/paint durations are NOT MEASURED on these seams";
 
+/**
+ * Actual clicked-surface kind for one tab probe, derived ONLY from the
+ * facts recorded at the verified stable press: the helper surface string
+ * ("dock-row-open:…" / "task-card-open:…", emitted by the realClickIn call
+ * that delivered the pointer) and the stable target identity (a task-card
+ * button inside a .subagent-task vs a dock-row main inside a
+ * .subagent-dock-row). Conflicting evidence (surface and identity
+ * disagree, or an identity that is both card and dock) is "unknown", never
+ * guessed. `dockPresent` is deliberately NOT an input here: it is the
+ * resolve-time tri-state for "a matching dock row existed when the open
+ * began" (true/false answered, null unknown) — a probe can click a task
+ * card while a dock exists for other workers, and can click a dock row
+ * after a failed/absent first resolve fell back, so dockPresent=false
+ * never means "no Dock" and dockPresent=true never proves a dock click.
+ * Returns "dock-row" | "task-card" | "unknown".
+ */
+export function clickedSurfaceKind(phaseMeta) {
+  const surface = typeof phaseMeta?.surface === "string" ? phaseMeta.surface : null;
+  const bySurface = surface?.startsWith("dock-row-open:") ? "dock-row"
+    : surface?.startsWith("task-card-open:") ? "task-card" : null;
+  const id = phaseMeta?.identity && typeof phaseMeta.identity === "object" ? phaseMeta.identity : null;
+  let byIdentity = null;
+  if (id) {
+    const card = id.taskCard === true;
+    const dock = id.dockRowMain === true || id.dockRowPresent === true;
+    if (card && dock) return "unknown";
+    if (card) byIdentity = "task-card";
+    else if (dock) byIdentity = "dock-row";
+  }
+  if (byIdentity && bySurface && byIdentity !== bySurface) return "unknown";
+  return byIdentity ?? bySurface ?? "unknown";
+}
+
 export function summarizeTabProbeTimings(samples) {
   const list = (samples ?? []).filter((s) => s && typeof s.totalMs === "number");
   const pick = (key) => list.map((s) => s[key]).filter((v) => typeof v === "number");
@@ -706,9 +739,28 @@ export function summarizeTabProbeTimings(samples) {
         outcome: s.phaseMeta?.outcome ?? null,
         identity: s.phaseMeta?.identity ?? null,
         dockPresent: s.phaseMeta?.dockPresent ?? null,
+        clickedSurface: clickedSurfaceKind(s.phaseMeta),
       };
     }
   }
+  // Actual clicked-surface distribution over ALL samples (not the tail):
+  // dock-row vs task-card vs unknown (missing/conflicting stable facts).
+  // `mixed` means the run really clicked both surfaces — the fact a slow
+  // first switch must be read against, not a dockPresent inference.
+  const clickedKinds = list.map((s) => clickedSurfaceKind(s.phaseMeta));
+  const clickedSurfaces = {
+    dockRow: clickedKinds.filter((k) => k === "dock-row").length,
+    taskCard: clickedKinds.filter((k) => k === "task-card").length,
+    unknown: clickedKinds.filter((k) => k === "unknown").length,
+    mixed: clickedKinds.includes("dock-row") && clickedKinds.includes("task-card"),
+    total: list.length,
+    basis: "per-sample clickedSurfaceKind from the verified stable surface+identity; dockPresent is a separate resolve-time tri-state (counts below) and is never used to infer the clicked surface",
+  };
+  const dockPresentCounts = {
+    answeredPresent: list.filter((s) => s.phaseMeta?.dockPresent === true).length,
+    answeredAbsent: list.filter((s) => s.phaseMeta?.dockPresent === false).length,
+    unknown: list.filter((s) => s.phaseMeta?.dockPresent !== true && s.phaseMeta?.dockPresent !== false).length,
+  };
   return {
     count: list.length,
     total: statsOf(list.map((s) => s.totalMs)),
@@ -724,6 +776,8 @@ export function summarizeTabProbeTimings(samples) {
       panelReady: statsOf(phasePick("panelReadyMs")),
     },
     panelReadyCount: list.filter((x) => x.panelReady === true).length,
+    clickedSurfaces,
+    dockPresentCounts,
     // Actual rotation targets (bounded tail): which segment each probe
     // really opened, by its own messageId/outcome/disabled facts — so a
     // same-title rejected segment can never masquerade as the worker's
@@ -736,6 +790,7 @@ export function summarizeTabProbeTimings(samples) {
       outcome: x.phaseMeta?.outcome ?? null,
       disabled: x.phaseMeta?.disabled ?? null,
       dockPresent: x.phaseMeta?.dockPresent ?? null,
+      clickedSurface: clickedSurfaceKind(x.phaseMeta),
     })),
     panelReadyMetaTail: list.slice(-8).map((x) => ({
       atMs: x.atMs ?? null,

@@ -32,6 +32,7 @@ import {
   buildPollSnapshot,
   findNewAssistantErrorRow,
   isAssistantErrorRow,
+  clickedSurfaceKind,
   summarizeTabProbeTimings,
   standardTabProbeRecord,
   terminalTurnError,
@@ -450,11 +451,47 @@ test("tab probe timings: retained targets carry the actual segment identity/outc
     { atMs: 1000, workerIndex: 11, totalMs: 240, resolveMs: 12, phases: {}, phaseMeta: { surface: "task-card-open:Heavy worker 11", identity: { messageId: "hv-task-11-2" }, outcome: "completed", disabled: false, dockPresent: false } },
     { atMs: 2000, workerIndex: 12, totalMs: 300, resolveMs: 9, phases: {}, phaseMeta: { surface: "dock-row-open:Heavy worker 12", identity: { messageId: null }, outcome: null, disabled: false, dockPresent: true } },
   ]);
-  assert.deepEqual(sum.targets[0], { atMs: 1000, workerIndex: 11, surface: "task-card-open:Heavy worker 11", messageId: "hv-task-11-2", outcome: "completed", disabled: false, dockPresent: false });
+  assert.deepEqual(sum.targets[0], { atMs: 1000, workerIndex: 11, surface: "task-card-open:Heavy worker 11", messageId: "hv-task-11-2", outcome: "completed", disabled: false, dockPresent: false, clickedSurface: "task-card" });
   assert.equal(sum.targets[1].messageId, null);
   assert.equal(sum.maxSample.identity.messageId, null);
   assert.equal(sum.maxSample.outcome, null);
   assert.equal(sum.maxSample.disabled, false);
+});
+
+test("tab probe timings: clicked surface is derived from the actual stable press, never inferred from dockPresent (mixed/unknown/conflict)", () => {
+  // dockPresent is the resolve-time tri-state only: a task-card click with
+  // dockPresent=false does NOT mean "no Dock", and a dock-row click is not
+  // proven by dockPresent=true. Kinds come from surface+identity at the
+  // verified press; conflicting or missing facts stay unknown.
+  assert.equal(clickedSurfaceKind({ surface: "task-card-open:W11", identity: { taskCard: true, dockRowPresent: false }, dockPresent: false }), "task-card");
+  assert.equal(clickedSurfaceKind({ surface: "dock-row-open:W12", identity: { dockRowMain: true, dockRowKey: "delegation:w12" }, dockPresent: true }), "dock-row");
+  assert.equal(clickedSurfaceKind({ surface: "task-card-open:W11", dockPresent: true }), "task-card", "dockPresent=true never overrides the clicked card");
+  assert.equal(clickedSurfaceKind({ surface: "dock-row-open:W12", dockPresent: false }), "dock-row", "dockPresent=false never reads as no-dock-click");
+  assert.equal(clickedSurfaceKind({ identity: { taskCard: true } }), "task-card", "identity alone (legacy sample without surface) still classifies");
+  assert.equal(clickedSurfaceKind({ surface: "dock-row-open:W12", identity: { taskCard: true } }), "unknown", "surface/identity conflict is unknown, never guessed");
+  assert.equal(clickedSurfaceKind({ identity: { taskCard: true, dockRowMain: true } }), "unknown", "both-surface identity is unknown");
+  assert.equal(clickedSurfaceKind({}), "unknown");
+  assert.equal(clickedSurfaceKind(null), "unknown");
+  assert.equal(clickedSurfaceKind(undefined), "unknown");
+  const sum = summarizeTabProbeTimings([
+    { atMs: 1000, workerIndex: 1, totalMs: 900, phaseMeta: { surface: "dock-row-open:W1", identity: { dockRowMain: true }, dockPresent: true } },
+    { atMs: 2000, workerIndex: 2, totalMs: 200, phaseMeta: { surface: "task-card-open:W2", identity: { taskCard: true, dockRowPresent: false }, dockPresent: false } },
+    { atMs: 3000, workerIndex: 3, totalMs: 150, phaseMeta: { dockPresent: null } },
+    { atMs: 4000, workerIndex: 4, totalMs: 100, phaseMeta: { surface: "task-card-open:W4", identity: { dockRowMain: true }, dockPresent: true } },
+  ]);
+  assert.deepEqual(
+    { dockRow: sum.clickedSurfaces.dockRow, taskCard: sum.clickedSurfaces.taskCard, unknown: sum.clickedSurfaces.unknown, mixed: sum.clickedSurfaces.mixed, total: sum.clickedSurfaces.total },
+    { dockRow: 1, taskCard: 1, unknown: 2, mixed: true, total: 4 },
+    "run clicked both surfaces (mixed) plus unknown/conflict samples, counted separately",
+  );
+  assert.deepEqual(sum.dockPresentCounts, { answeredPresent: 2, answeredAbsent: 1, unknown: 1 }, "dockPresent tri-state counted on its own axis, never merged into clicked surfaces");
+  assert.equal(sum.maxSample.clickedSurface, "dock-row");
+  assert.deepEqual(sum.targets.map((t) => t.clickedSurface), ["dock-row", "task-card", "unknown", "unknown"]);
+  const empty = summarizeTabProbeTimings([]);
+  assert.deepEqual(
+    { dockRow: empty.clickedSurfaces.dockRow, taskCard: empty.clickedSurfaces.taskCard, unknown: empty.clickedSurfaces.unknown, mixed: empty.clickedSurfaces.mixed, total: empty.clickedSurfaces.total },
+    { dockRow: 0, taskCard: 0, unknown: 0, mixed: false, total: 0 },
+  );
 });
 
 test("tab probe timings: bounded summary, capped tail, unmeasured sub-times stated", () => {

@@ -226,9 +226,9 @@ test("realClickIn: measurement polls are no-scroll; verify mismatch fails explic
         const isMeasure = s.includes("__orgNoScroll = true");
         if (isMeasure) {
           measureCalls += 1;
-          // Settle measure (1) + two stable measurement polls (2, 3),
-          // then the final verify read (4) flips identity.
-          return measureCalls <= 3 ? { ...stable } : { ...flipped };
+          // Settle measure (1) seeds stability; the comparing poll (2)
+          // still matches it, then the final verify read (3) flips identity.
+          return measureCalls <= 2 ? { ...stable } : { ...flipped };
         }
         return { ...stable };
       }
@@ -264,11 +264,12 @@ test("realClickIn: same-identity coordinate drift past ±2px re-stabilizes and c
       if (s.includes("__orgInfo") && s.includes(".subagent-task-card")) {
         if (s.includes("__orgNoScroll = true")) {
           measureCalls += 1;
-          // Settle(1) + stable polls (2,3) at y=10; verify(4) drifts to
-          // y=40 with the SAME identity (running card layout update
-          // during the bind await); re-stabilization polls (5,6) and
-          // verify(7) must re-earn exact coordinates at y=40.
-          return measureCalls <= 3 ? { ...stable } : { ...drifted };
+          // Settle(1) seeds stability and the comparing poll (2) at y=10
+          // matches it; verify(3) drifts to y=40 with the SAME identity
+          // (running card layout update during the bind await);
+          // re-stabilization compares poll(4) against the verify seed and
+          // verify(5) must re-earn exact coordinates at y=40.
+          return measureCalls <= 2 ? { ...stable } : { ...drifted };
         }
         return { ...stable };
       }
@@ -293,6 +294,64 @@ test("realClickIn: stable identity+rect under no-scroll measurement delivers exa
   assert.equal(pointerDeliveries, 1);
   assert.ok(phases.some((p) => p.phase === "verify-ok"), "final no-scroll verify passed before pointer");
   assert.ok(phases.some((p) => p.phase === "settle-done"), "settle phase precedes measurement");
+});
+// Seeded-stability regression: settle's last observation seeds the
+// stability pair, so an already-stable target costs settle (1) + seeded
+// comparing poll (2) + final verify (3) measure evaluates — one fewer CDP
+// trip than the old settle + two stability polls + verify — while the
+// comparing poll still runs ≥25ms after the seed receipt (the original
+// poll cadence), so the counted observations span no shorter interval.
+// A moved rect mismatches the seed and re-earns a fresh pair; a detached
+// (not-found) sample resets the pair exactly as before. Real CDP pointer
+// delivery and the final verify are unchanged in every case.
+test("realClickIn seeded stability: stable target spends 3 measure evaluates over >=25ms; moved/detached samples reset the pair", async () => {
+  const base = { found: true, x: 10, y: 10, w: 100, h: 40, hitOk: true, inViewport: true, disabled: false, identity: STABLE_IDENTITY, hitChain: [] };
+  const seededDriver = (infoForCall, clicks) => {
+    let measureCalls = 0;
+    return {
+      get measureCalls() { return measureCalls; },
+      async realClick(x, y) { clicks.push({ x, y }); },
+      async realWheel() {},
+      async evaluate(script) {
+        const s = String(script);
+        if (s.startsWith("Boolean(Array.from(document.querySelectorAll(\".subagent-dock-row\"))")) return false;
+        if (s.includes("__orgInfo") && s.includes(".subagent-task-card")) {
+          if (s.includes("__orgNoScroll = true")) {
+            measureCalls += 1;
+            return infoForCall(measureCalls);
+          }
+          return { ...base };
+        }
+        if (s.includes("__orgResolve")) return { found: true, inViewport: true, hitOk: true };
+        return null;
+      },
+    };
+  };
+  // Already stable: settle seeds, one comparing poll earns stability.
+  const clicksStable = [];
+  const phasesStable = [];
+  const stableDriver = seededDriver(() => ({ ...base }), clicksStable);
+  await openSubagentTabByTitle(stableDriver, "Heavy worker 11", { observer: (e) => phasesStable.push(e) });
+  assert.equal(stableDriver.measureCalls, 3, "settle + seeded comparing poll + verify: the duplicate back-to-back stability poll is gone");
+  assert.deepEqual(clicksStable, [{ x: 10, y: 10 }], "exactly one real pointer delivery at the verified point");
+  const settleDone = phasesStable.find((p) => p.phase === "settle-done");
+  const stableReady = phasesStable.find((p) => p.phase === "stable-ready");
+  assert.ok(settleDone && stableReady, "settle and stable phases both emitted");
+  assert.ok(stableReady.atMs - settleDone.atMs >= 24, `seeded pair still spans the >=25ms cadence (saw ${stableReady.atMs - settleDone.atMs}ms)`);
+  // Moved after settle: compare poll at the new rect mismatches the seed,
+  // so stability is re-earned by a second poll at the new rect (4 calls).
+  const clicksMoved = [];
+  const movedDriver = seededDriver((n) => (n === 1 ? { ...base } : { ...base, y: 40 }), clicksMoved);
+  await openSubagentTabByTitle(movedDriver, "Heavy worker 11");
+  assert.equal(movedDriver.measureCalls, 4, "settle + seed-mismatch poll + re-earned poll + verify");
+  assert.deepEqual(clicksMoved, [{ x: 10, y: 40 }], "pointer lands at the moved, re-verified rect, never the seed rect");
+  // Detached for one sample: the pair resets, so stability needs two
+  // fresh agreeing polls after the gap (5 calls incl. verify).
+  const clicksDetached = [];
+  const detachedDriver = seededDriver((n) => (n === 2 ? { found: false } : { ...base }), clicksDetached);
+  await openSubagentTabByTitle(detachedDriver, "Heavy worker 11");
+  assert.equal(detachedDriver.measureCalls, 5, "settle + detached sample + two fresh polls + verify");
+  assert.deepEqual(clicksDetached, [{ x: 10, y: 10 }], "pointer delivered once stability is re-earned after detachment");
 });
 // Success-path sigTrail retention (inspector a67f3 shape): the stability
 // signature is exactly the ROUNDED press x/y + button w/h, compared beside
@@ -339,7 +398,7 @@ test("realClickIn: text/counter churn at same rounded geometry+identity clicks o
   const phasesA = [];
   const driverA = measureDriver((n) => ({ ...base, ...(churnA[n - 1] ?? churnA[churnA.length - 1]) }), clicksA);
   await openSubagentTabByTitle(driverA, "Heavy worker 11", { observer: (e) => phasesA.push(e) });
-  assert.equal(driverA.measureCalls, 4, "settle + two stability polls + verify: text churn never reset stability");
+  assert.equal(driverA.measureCalls, 3, "settle seeds stability: seeded comparing poll + verify (no duplicate back-to-back poll); text churn at the seed never reset stability");
   assert.equal(clicksA.length, 1, "pointer delivered exactly once");
   assert.deepEqual([Math.round(clicksA[0].x), Math.round(clicksA[0].y)], [10, 10]);
   const stableA = phasesA.find((p) => p.phase === "stable-ready");
@@ -1094,7 +1153,10 @@ test("dock identity: single row reused for another chain at same coordinates aft
 test("dock identity: chain swap during bind is caught by final verify with zero pointer delivery", async () => {
   const driver = dockDriver([{ ...DOCK_W7 }], {
     mutateAfterPolls: {
-      after: 3,
+      // Seeded stability completes at info poll 2 (settle poll 1 seeds,
+      // poll 2 compares); the swap therefore takes effect at the verify
+      // poll (3), exactly the bind-window flip this test claims to catch.
+      after: 2,
       mutate: (dom) => {
         dom.rows[0].textContent = "Heavy worker 10 running";
         dom.rows[0].getAttribute = (a) => (a === "data-dock-row-key" ? "delegation:w10" : null);
@@ -1711,12 +1773,13 @@ test("expandDock breakdown seam: collapsed dock emits staged phases and clicks t
 test("expandDock: header rect moving during toggle stabilization re-stabilizes before the real click (dynamic movement)", async () => {
   let expanded = false;
   // Movement is keyed to the expand-header-resolved PHASE, not to a global
-  // evaluate count: the header resolve itself reports x=40, the first
-  // stability sample after that stamp still reports x=40, and every
-  // stability sample after it reports the moved x=70. Extra evaluates
-  // anywhere else in the run cannot shift the move point.
+  // evaluate count: the header resolve itself reports x=40, and every
+  // stability sample after that stamp reports the moved x=70. The header
+  // resolve seeds toggle stability, so the first comparing sample (x=70)
+  // must mismatch the seed (x=40) and re-earn stability at the moved rect
+  // before any pointer delivery. Extra evaluates anywhere else in the run
+  // cannot shift the move point.
   let headerResolveStampSeen = false;
-  let firstStabilitySampleSeen = false;
   const clicks = [];
   const headerInfo = (aria, x) => ({
     found: true, inViewport: true, hitOk: true, x, y: 60, w: 200, h: 24,
@@ -1729,9 +1792,7 @@ test("expandDock: header rect moving during toggle stabilization re-stabilizes b
       const s = String(script);
       if (s.includes('{"testid":"subagent-dock-toggle"')) {
         if (!headerResolveStampSeen) return headerInfo(expanded ? "true" : "false", 40);
-        const x = firstStabilitySampleSeen ? 70 : 40;
-        firstStabilitySampleSeen = true;
-        return headerInfo(expanded ? "true" : "false", x);
+        return headerInfo(expanded ? "true" : "false", 70);
       }
       if (s.includes('{"testid":"subagent-dock"')) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
       if (s.includes(".subagent-dock-row")) {
