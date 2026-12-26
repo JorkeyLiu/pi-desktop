@@ -211,8 +211,10 @@ export function toolRow(id, toolName, toolCallId, toolArgs, toolResult) {
 export async function seedSession({ hostBinary, ...paths }) {
   const { dataDir, projectDir, modelBaseUrl, title, rows, contextWindow } = paths;
   const host = new Host(hostBinary, dataDir, { quiet: true });
-  await host.start();
+  // `start()` is inside the try: a handshake failure after spawn must
+  // still reach `host.stop()` in the finally, never leak the child.
   try {
+    await host.start();
     const { provider } = await host.call("providers.create", {
       name: `${title} fixture`,
       vendorKey: "custom",

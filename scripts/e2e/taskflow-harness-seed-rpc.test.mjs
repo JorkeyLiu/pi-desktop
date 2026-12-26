@@ -9,13 +9,14 @@
 //   PI_SEED_RPC_TEST=1 node --test scripts/e2e/taskflow-harness-seed-rpc.test.mjs
 //   node scripts/e2e/taskflow-harness-seed-rpc.test.mjs --go
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { Host, resolveHostBinary } from "./host.mjs";
 import { seedSessionRows } from "./session-seed.mjs";
+import { seedSession } from "./taskflow-harness.mjs";
 
 const ENABLED = process.env.PI_SEED_RPC_TEST === "1" || process.argv.includes("--go");
 const AT = "2026-01-01T00:00:00.000Z";
@@ -125,4 +126,59 @@ test("seed RPC equivalence: import-all vs prefix+append on isolated hosts", { sk
       canonicalCoord: detail.messages.map((m) => m.canonicalCoord ?? null),
     })),
   }));
+});
+// Ungated regression test (fake binary, no real host): when `host.start()`
+// fails after spawn (here: handshake protocol mismatch), `seedSession`
+// must still stop the spawned child via its finally — never leak it.
+test("seedSession stops the seed host when start() fails after spawn", async () => {
+  const root = mkdtempSync(join(tmpdir(), "seed-start-failure-"));
+  const dataDir = join(root, "data");
+  mkdirSync(dataDir, { recursive: true });
+  const pidPath = join(dataDir, "host.pid");
+  const fakeHost = join(root, "fake-host.mjs");
+  const script = [
+    "#!/usr/bin/env node",
+    'import { writeFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'writeFileSync(join(process.env.PI_DESKTOP_DATA_DIR, "host.pid"), String(process.pid));',
+    'let buffer = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", (chunk) => {',
+    "  buffer += chunk;",
+    "  let index;",
+    '  while ((index = buffer.indexOf("\\n")) >= 0) {',
+    "    const line = buffer.slice(0, index);",
+    "    buffer = buffer.slice(index + 1);",
+    "    let message;",
+    "    try { message = JSON.parse(line); } catch { continue; }",
+    '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 999 } }) + "\\n");',
+    "  }",
+    "});",
+    "setInterval(() => {}, 1000);",
+  ].join("\n") + "\n";
+  writeFileSync(fakeHost, script, { mode: 0o755 });
+  const pidAlive = (pid) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  let pid = null;
+  try {
+    await assert.rejects(
+      seedSession({
+        hostBinary: fakeHost, dataDir, projectDir: dataDir,
+        modelBaseUrl: "http://127.0.0.1:1/v1", title: "start failure", rows: [],
+      }),
+      /handshake protocol mismatch/,
+    );
+    pid = Number(readFileSync(pidPath, "utf8").trim());
+    const deadline = Date.now() + 5_000;
+    while (pidAlive(pid) && Date.now() < deadline) {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    }
+    assert.equal(pidAlive(pid), false, "seed host must be stopped after a failed start");
+  } finally {
+    if (pid !== null && pidAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
