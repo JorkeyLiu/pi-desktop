@@ -137,7 +137,8 @@ to an absolute path before it reaches host-core as a child-process variable.
 │    ├── <sessionId>.jsonl           # live transcript (header + messages)
 │    ├── <sessionId>.jsonl.layout    # disposable, versioned byte-offset cache
 │    ├── <sessionId>.revisions.jsonl # regenerate branches, append-only
-│    ├── <sessionId>.snapshots.jsonl # append-only delegation Task snapshots (ADR 0335, schema 1)
+│    ├── <sessionId>.snapshots.jsonl # delegation Task snapshots (ADR 0335, schema 1; append + amortized fold)
+│    ├── .snapshots.lock             # one shared stable cross-process sidecar write lock (never renamed/replaced/unlinked)
 │    └── <sessionId>.inflight.json   # streaming reply checkpoint (D299), transient
  ├── secrets/             # encrypted secret blobs + .machine-key (unchanged)
  ├── config-sync/         # encrypted sync base/pending bundles — host-core only
@@ -1253,7 +1254,55 @@ row an explicit single-line edit already changed is not overridden by its
 overlay — the caller's content wins and the entry is dropped with that rewrite —
 while entries whose launch row the rewrite drops survive for a later revision
 restore until the row is seen again or the session is deleted. There is no
-time-based sweep. A torn tail, another session's line, or a `schema` this build
+time-based sweep.
+Append-triggered convergence is separate from that prune: once an append is
+durable, if the read cache records at least 8 MiB of superseded bytes —
+counted exactly, as the bytes of fully accepted schema-1 lines a newer
+accepted line for the same key replaced, and never counting foreign,
+malformed, newer-schema, or torn bytes — and those bytes are at least half
+the live bytes, the writer may fold the sidecar in one streaming pass. The
+fold drops precisely the byte ranges recorded for superseded lines at read
+time and copies every other byte verbatim (it never re-parses a line to
+decide keep/drop, so a line lacking `message`/`savedAt` survives); only the
+newest line per key can be superseded, never the live one. To bound the
+synchronous spike on the append path (there is no wall-clock budget), a
+fold is skipped entirely when the whole sidecar exceeds 32 MiB: such a
+pre-existing oversized file stays append-only on this path — at the cost
+of not reclaiming its dead bytes until a transcript rewrite prunes it —
+and is never truncated; past that ceiling the reader also releases its
+superseded-range tracking (latest-per-key reads continue) until the cache
+entry is rebuilt for a shrunken or replaced file, so an oversized sidecar
+does not grow cache memory without bound. A failed fold warns only, keeps the parsed cache,
+and retries only after obsolete bytes grow a further 8 MiB past the amount
+recorded at the failure, instead of re-scanning on every append. Output
+goes to the usual temp file, is synced, and is swapped atomically; a
+failure before the swap leaves the sidecar untouched and removes the temp.
+All sidecar writes — append, fold, rewrite/prune, forget, and discard —
+are serialized across processes by one shared, persistent lock file
+(`sessions/.snapshots.lock`, created lazily on first sidecar write and
+never renamed, replaced, or unlinked, so its inode is stable across sidecar
+atomic renames and no per-session lock residue exists to race on delete).
+An operation on a session with no sidecar (a rewrite, forget, or discard
+during session deletion) creates no lock file at all; an existing lock
+file is never unlinked, and a session's own leftover fold temp is disposed
+of only under the lock when that session is actually deleted.
+Writers take it with blocking `File::lock` (stable since Rust 1.89; the
+repo carries no `rust-version` pin and CI floats on current stable) and
+hold one acquisition through the append, cache refresh, and any fold —
+helpers under a held guard never re-acquire. A mandatory write (append,
+rewrite/forget, discard) that cannot take the lock fails explicitly; it
+never skips silently and never writes unprotected, so an explicit edit's
+`forget` cannot report success while its old entry survives to resurrect.
+A file-identity/length check alone is not cross-process exclusion and is
+never used as one. Concurrent writers on one data directory remain an
+unsupported deployment (see the single-writer invariant in
+`packages/shared/src/announcement-order.ts`); the lock only removes the
+lost-append window for the desktop/pi-host overlap and orphan-restart
+races that deployment can still produce, without changing startup or
+adding an application-wide lock. The fold never changes which line a
+reader resolves, never touches the newest line for a key, and never
+drops an entry whose launch row a rewrite dropped.
+A torn tail, another session's line, or a `schema` this build
 cannot interpret is skipped on read and copied back verbatim by that prune, so a
 newer build still finds its data; such a line is never presented as a recovered
 delegation. Sessions that never had a sidecar read exactly as before. No SQLite

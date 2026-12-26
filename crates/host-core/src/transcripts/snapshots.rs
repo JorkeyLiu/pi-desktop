@@ -15,11 +15,24 @@
 //! after the new transcript is durable. A line this build cannot interpret —
 //! a torn tail, another session, or a newer `schema` — is copied back verbatim
 //! instead of deleted, so a newer build still finds its data.
+//! Superseded schema-1 lines for a key are dead bytes once a newer accepted
+//! line for the same key exists. When those bytes reach a threshold, an
+//! append folds them away by streaming the sidecar once and atomically
+//! replacing it, dropping exactly the byte ranges recorded for superseded
+//! lines at read time — never editing a line in place, never re-deciding
+//! keep/drop by re-parsing, and copying every other line (including any
+//! torn tail) back verbatim. All sidecar writes — append, fold, rewrite,
+//! forget, discard — are serialized across processes by one shared,
+//! persistent lock file in the sessions directory (see
+//! [`snapshot_write_guard`]); a writer that cannot take it waits, and a
+//! mandatory write that cannot take it fails loudly instead of skipping.
+//! The lock file is never renamed, replaced, or unlinked, so its inode is
+//! stable across sidecar atomic renames.
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -33,6 +46,25 @@ use super::MessageRecord;
 
 /// Bumped when the sidecar line shape changes incompatibly.
 pub const SNAPSHOT_SCHEMA: i64 = 1;
+
+/// Dead-byte budget for one append-triggered fold, and the minimum obsolete
+/// bytes before a fold is worth its rewrite at all. The fold also requires
+/// obsolete bytes to be at least half of the live bytes it leaves behind, so
+/// a rewrite always reclaims at least as much as it rewrites. Absolute floor:
+/// a small file never pays a full rewrite for a handful of stale lines.
+const COMPACT_MIN_OBSOLETE_BYTES: u64 = 8 * 1024 * 1024;
+/// Ceiling on the total sidecar bytes one append-triggered fold will scan
+/// (copied or dropped) while holding the write lock. A file past this is
+/// left append-only rather than charging one append a whole-file pass;
+/// pre-existing oversized files are skipped, not truncated, and a later
+/// transcript rewrite still prunes through the existing path. Bounds the
+/// synchronous spike an append can be charged with — no wall-clock budget.
+const COMPACT_MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+/// After a failed fold, retry only once obsolete bytes have grown by at
+/// least this much past the amount recorded at the failure. Bounds repeated
+/// full scans against a persistently failing fold (e.g. an occupied temp
+/// path) while keeping the parsed cache instead of rebuilding it per append.
+const COMPACT_RETRY_INCREMENT_BYTES: u64 = COMPACT_MIN_OBSOLETE_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,13 +82,32 @@ struct CacheKey {
     data_dir: PathBuf,
     session_id: String,
 }
-
 #[derive(Debug, Clone, Default)]
 struct SnapshotCache {
     identity: FileIdentity,
     file_len: u64,
     /// `(callId, delegationId)` -> newest accepted Task record.
     by_key: HashMap<String, MessageRecord>,
+    /// key -> (newest line start, newest line end, live line bytes), for
+    /// schema-1 lines this session actually reads. The live bytes are the
+    /// sum of the third component; foreign/malformed/newer lines never
+    /// enter either map.
+    spans: HashMap<String, (u64, u64, u64)>,
+    /// Exact `(start, end)` ranges of accepted lines a newer accepted line
+    /// for the same key superseded, recorded at read time. A fold drops
+    /// precisely these ranges and copies everything else verbatim — it
+    /// never re-parses to decide keep/drop. Each range is charged once.
+    superseded: HashSet<(u64, u64)>,
+    /// Total bytes of superseded accepted lines (sum over `superseded`).
+    obsolete_bytes_total: u64,
+    /// True once the sidecar exceeded the scan ceiling: superseded
+    /// tracking is released and stopped (latest-per-key reads continue)
+    /// until the identity/length reset rebuilds the entry for a
+    /// shrunken or replaced file.
+    superseded_overflowed: bool,
+    /// Fold backoff floor: after a failed fold, do not retry until
+    /// `obsolete_bytes_total` reaches this value.
+    next_fold_obsolete: u64,
 }
 
 static SNAPSHOT_CACHE: OnceLock<Mutex<HashMap<CacheKey, SnapshotCache>>> = OnceLock::new();
@@ -169,6 +220,20 @@ fn with_cache<R>(
         };
     }
     let mut by_key = std::mem::take(&mut entry.by_key);
+    let mut spans = std::mem::take(&mut entry.spans);
+    let mut superseded = std::mem::take(&mut entry.superseded);
+    let mut obsolete_bytes_total = entry.obsolete_bytes_total;
+    // A sidecar past the scan ceiling will never fold on the append path,
+    // so stop paying memory to track its superseded ranges: release the
+    // set (capacity included) and charge nothing further, while
+    // latest-per-key reads continue. Tracking resumes when the reset
+    // above rebuilds the entry (identity change or shrunken file) for a
+    // file back under the ceiling.
+    let mut tracking = !entry.superseded_overflowed && metadata.len() <= COMPACT_MAX_SCAN_BYTES;
+    if !tracking {
+        superseded = HashSet::new();
+        obsolete_bytes_total = 0;
+    }
     let mut file_len = entry.file_len;
     if file_len < metadata.len() {
         let file = File::open(&path)?;
@@ -192,21 +257,208 @@ fn with_cache<R>(
             if !line.ends_with('\n') {
                 break;
             }
+            let line_start = file_len;
             file_len += read as u64;
             if let Ok(record) = serde_json::from_str::<SnapshotLine>(line.trim()) {
                 if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
-                    by_key.insert(
-                        index_key(&record.call_id, &record.delegation_id),
-                        record.message,
-                    );
+                    let key = index_key(&record.call_id, &record.delegation_id);
+                    // The previously accepted line for this key is now
+                    // superseded: record its exact range and charge its
+                    // bytes once. Only a fully accepted line (this parse,
+                    // schema 1, this session) can supersede or be charged —
+                    // foreign/malformed/newer lines never enter the maps.
+                    if tracking && file_len > COMPACT_MAX_SCAN_BYTES {
+                        // Ceiling crossed mid-pass: drop what was collected
+                        // and stop tracking the rest of this pass.
+                        tracking = false;
+                        superseded = HashSet::new();
+                        obsolete_bytes_total = 0;
+                    }
+                    if let Some((prev_start, prev_end, prev_len)) =
+                        spans.insert(key.clone(), (line_start, file_len, read as u64))
+                    {
+                        if tracking && superseded.insert((prev_start, prev_end)) {
+                            obsolete_bytes_total += prev_len;
+                        }
+                    }
+                    by_key.insert(key, record.message);
                 }
             }
         }
     }
     entry.by_key = by_key;
+    entry.spans = spans;
+    entry.superseded = superseded;
+    entry.obsolete_bytes_total = obsolete_bytes_total;
+    entry.superseded_overflowed = !tracking;
     entry.file_len = file_len;
     entry.identity = identity;
     Ok(f(&*entry))
+}
+
+/// Path of the one shared, persistent sidecar write lock.
+///
+/// It lives in the sessions directory (`base_dir`) beside every sidecar —
+/// not per session — so it is created once, carries no per-session residue
+/// to clean up, and a session's discard never unlinks/recreates it (which
+/// would split old and new waiters across two inodes).
+fn shared_lock_path(data_dir: &Path) -> PathBuf {
+    super::base_dir(data_dir).join(".snapshots.lock")
+}
+
+/// Take the shared cross-process sidecar write lock, blocking until any
+/// current writer finishes, and return the held file as the guard.
+///
+/// The lock file is never renamed, replaced, or unlinked, so its inode is
+/// stable across sidecar atomic renames and every writer queues on the
+/// same object. `File::lock` is stable since Rust 1.89 (the repo has no
+/// `rust-version` pin and CI floats on current stable), so no dependency
+/// is needed. Callers that must write propagate an error instead of
+/// skipping; the optional fold is the only caller allowed to degrade, and
+/// it degrades by keeping the already-durable append, never by writing
+/// unprotected. Exactly one acquisition per top-level write: helpers that
+/// run under a held guard must not re-acquire (a second fd in the same
+/// process would deadlock against itself).
+fn snapshot_write_guard(data_dir: &Path) -> Result<File> {
+    let path = shared_lock_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// Live bytes the reader accepts for this session.
+fn live_bytes(cache: &SnapshotCache) -> u64 {
+    cache.spans.values().map(|&(_, _, len)| len).sum()
+}
+
+/// Record a fold failure's backoff floor without dropping the cache.
+///
+/// Called with the cache mutex only (never while holding the file lock
+/// acquisition path): sets `next_fold_obsolete` to the obsolete total at
+/// failure plus [`COMPACT_RETRY_INCREMENT_BYTES`], so the next appends keep
+/// the parsed cache and only a further increment of dead bytes retries.
+fn note_fold_failure(data_dir: &Path, session_id: &str, obsolete_at_failure: u64) {
+    if let Ok(mut guard) = snapshot_cache().lock() {
+        if let Some(entry) = guard.get_mut(&cache_key(data_dir, session_id)) {
+            entry.next_fold_obsolete = obsolete_at_failure
+                .saturating_add(COMPACT_RETRY_INCREMENT_BYTES)
+                .max(entry.obsolete_bytes_total);
+        }
+    }
+}
+
+/// Snapshot of the superseded ranges to fold, when the trigger fires.
+///
+/// Trigger: exact obsolete bytes (accepted superseded lines only) clear the
+/// floor and the backoff threshold, obsolete is at least half the live
+/// bytes, and the whole file stays within the scan ceiling. A file past
+/// the ceiling is safely skipped: it stays append-only and a later
+/// transcript rewrite still prunes it — at the cost of not reclaiming
+/// dead bytes on the append path for very large pre-existing sidecars.
+fn fold_plan(cache: &SnapshotCache) -> Option<HashSet<(u64, u64)>> {
+    if cache.spans.is_empty() || cache.superseded.is_empty() {
+        return None;
+    }
+    let obsolete = cache.obsolete_bytes_total;
+    let live = live_bytes(cache);
+    if obsolete >= COMPACT_MIN_OBSOLETE_BYTES
+        && obsolete >= cache.next_fold_obsolete
+        && obsolete * 2 >= live
+        && cache.file_len <= COMPACT_MAX_SCAN_BYTES
+    {
+        Some(cache.superseded.clone())
+    } else {
+        None
+    }
+}
+
+/// Fold superseded lines away in one streaming pass, dropping exactly the
+/// `(start, end)` ranges recorded at read time; every other byte — live,
+/// foreign, malformed, newer-schema, torn tail — is copied verbatim. No
+/// line is re-parsed here, so a line the full parser never accepted cannot
+/// be dropped by an envelope-only probe. Caller holds
+/// [`snapshot_write_guard`] and refreshed the cache under it.
+///
+/// On success the caller clears the cache (offsets moved). On failure the
+/// sidecar is untouched, the temp file is removed, and the cache is kept
+/// with backoff recorded (see [`note_fold_failure`]) so later appends do
+/// not re-scan or re-parse from scratch on every append.
+fn fold_superseded(
+    data_dir: &Path,
+    session_id: &str,
+    superseded: &HashSet<(u64, u64)>,
+    obsolete_at_skip: u64,
+) -> Result<()> {
+    let path = snapshot_path(data_dir, session_id)?;
+    let tmp = path.with_extension("snapshots.tmp");
+    let outcome: Result<()> = (|| {
+        let input = File::open(&path)?;
+        let mut reader = BufReader::new(input);
+        let mut writer = BufWriter::new(File::create(&tmp)?);
+        let mut offset: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let read = reader.read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let start = offset;
+            let end = offset + read as u64;
+            offset = end;
+            if !superseded.contains(&(start, end)) {
+                writer.write_all(&buf)?;
+            }
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        drop(writer);
+        super::swap_into_place(&tmp, &path)?;
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            clear_cache(data_dir, session_id);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            note_fold_failure(data_dir, session_id, obsolete_at_skip);
+            Err(error)
+        }
+    }
+}
+
+/// Maybe fold after an append, under the caller's already-held guard.
+///
+/// The append is durable before this runs, so a fold failure (I/O, scan
+/// ceiling, backoff) is warn-only and leaves the appended line as the
+/// newest overlay; it never writes unprotected and never re-acquires the
+/// lock. Any failure is already backoff-recorded by the fold; bail-outs
+/// before the fold (cache read, ceiling) record the same backoff by
+/// returning through the caller's warn path after noting the floor here.
+fn maybe_fold_after_append(data_dir: &Path, session_id: &str) {
+    let run = || -> Result<()> {
+        let plan = with_cache(data_dir, session_id, |cache| {
+            fold_plan(cache).map(|ranges| (ranges, cache.obsolete_bytes_total))
+        })?;
+        if let Some((ranges, obsolete)) = plan {
+            fold_superseded(data_dir, session_id, &ranges, obsolete)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = run() {
+        tracing::warn!(%error, "snapshot fold after append failed; sidecar left append-only");
+    }
 }
 
 /// Replace records with the newest accepted Task snapshot for their call.
@@ -346,7 +598,38 @@ pub(crate) fn plan_rewrite(
 /// [`SNAPSHOT_SCHEMA`] — is copied back verbatim. Those lines are data for a
 /// newer build to recover and this build cannot judge them, so a cleanup path
 /// must not delete them.
+/// Mandatory rewrite entry point: takes the shared write lock (blocking)
+/// and delegates to [`rewrite_sidecar_locked`]. A lock failure is an
+/// explicit `Err` — never a silent `Ok` skip — so `forget` cannot report
+/// success while the old entry survives to resurrect over an explicit
+/// edit. `prune_after_rewrite`'s caller already treats `Err` as a warning
+/// because the rewritten transcript is durable before this runs.
 fn rewrite_sidecar(
+    data_dir: &Path,
+    session_id: &str,
+    keep: impl Fn(&SnapshotLine) -> bool,
+) -> Result<()> {
+    let path = snapshot_path(data_dir, session_id)?;
+    // No sidecar: a mandatory rewrite of nothing must not create the
+    // shared lock file as a side effect (normal no-sidecar operations
+    // leave no new files behind). Existence is re-checked under the lock
+    // by the read below.
+    match fs::metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            clear_cache(data_dir, session_id);
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("stat {}", path.display()));
+        }
+    }
+    let _guard = snapshot_write_guard(data_dir)?;
+    rewrite_sidecar_locked(data_dir, session_id, keep)
+}
+
+/// [`rewrite_sidecar`] impl; caller already holds the shared write lock.
+fn rewrite_sidecar_locked(
     data_dir: &Path,
     session_id: &str,
     keep: impl Fn(&SnapshotLine) -> bool,
@@ -378,18 +661,25 @@ fn rewrite_sidecar(
         }
     }
     if kept.is_empty() {
-        return discard(data_dir, session_id);
+        return discard_locked(data_dir, session_id);
     }
     let rewritten = kept != raw.trim_end();
     if rewritten {
         let tmp = path.with_extension("snapshots.tmp");
-        {
-            let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
-            writer.write_all(kept.as_bytes())?;
-            writer.flush()?;
-            writer.get_ref().sync_data()?;
+        let outcome: Result<()> = (|| {
+            {
+                let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
+                writer.write_all(kept.as_bytes())?;
+                writer.flush()?;
+                writer.get_ref().sync_data()?;
+            }
+            super::swap_into_place(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
         }
-        super::swap_into_place(&tmp, &path)?;
     }
     clear_cache(data_dir, session_id);
     Ok(())
@@ -501,15 +791,43 @@ pub(crate) fn accept(
             schema: SNAPSHOT_SCHEMA,
             session_id: session_id.to_string(),
             saved_at: saved_at.to_string(),
-            call_id,
-            delegation_id,
+            call_id: call_id.clone(),
+            delegation_id: delegation_id.clone(),
             message: candidate,
         },
     )?;
+    // Serialize the append against every other sidecar writer (fold,
+    // rewrite, forget, discard) in any process, and hold the same guard
+    // through the cache refresh and the optional fold below: an append
+    // that landed unprotected could be swallowed when a concurrent fold
+    // or rewrite swapped its snapshot of the file into place. Acquired
+    // before the append and never re-acquired; a lock failure is an
+    // explicit error, not an unprotected append.
+    let _guard = snapshot_write_guard(data_dir)?;
+    // `existing` was read before the lock (single-writer contract: the
+    // caller passes the latest overlay it observed). Under the lock,
+    // refresh the cache and refuse to reopen a delegation that a
+    // settlement arriving while we waited has already closed — cheap
+    // insurance, not a multi-instance promise.
+    let settled = with_cache(data_dir, session_id, |cache| {
+        cache
+            .by_key
+            .get(&index_key(&call_id, &delegation_id))
+            .and_then(record_status)
+            .map(|status| status != "running")
+            .unwrap_or(false)
+    })?;
+    if settled {
+        return Ok(());
+    }
     super::append_line(&snapshot_path(data_dir, session_id)?, None, line)
         .with_context(|| "append delegation snapshot")?;
     // Fold this append into the cache so the next read parses only its line.
     with_cache(data_dir, session_id, |_| ())?;
+    // The append above is durable, so any fold below is cleanup only: it
+    // converges superseded lines when the cache spans show enough dead
+    // bytes, and its failure changes nothing the caller can observe.
+    maybe_fold_after_append(data_dir, session_id);
     Ok(())
 }
 
@@ -521,8 +839,40 @@ pub(crate) fn accept(
 /// per entry (see [`plan_rewrite`] / [`prune_after_rewrite`]), because a
 /// snapshot may be the only copy of a settled report.
 pub(crate) fn discard(data_dir: &Path, session_id: &str) -> Result<()> {
+    // No sidecar and no cache entry: deleting a session that never had
+    // snapshots must not create the shared lock file (or its parent
+    // directory) as a side effect. A leftover fold temp for this session,
+    // if one exists, is session-owned residue handled under the lock in
+    // [`discard_locked`]; when neither exists there is nothing to do.
+    let path = snapshot_path(data_dir, session_id)?;
+    let tmp = path.with_extension("snapshots.tmp");
+    if !path.exists() && !tmp.exists() {
+        clear_cache(data_dir, session_id);
+        return Ok(());
+    }
+    // Mandatory write: wait for the shared lock (or fail explicitly) so a
+    // concurrent fold/rewrite cannot resurrect the sidecar after removal.
+    let _guard = snapshot_write_guard(data_dir)?;
+    discard_locked(data_dir, session_id)
+}
+
+/// [`discard`] impl; caller already holds the shared write lock. The
+/// shared lock file itself is never removed here (or anywhere): unlinking
+/// it while another writer waits on the old inode would let a third
+/// writer lock a fresh inode underneath them. This session's own fold
+/// temp is removed here — the only place, and only under the lock, where
+/// a leftover temp is disposed of.
+fn discard_locked(data_dir: &Path, session_id: &str) -> Result<()> {
     clear_cache(data_dir, session_id);
     let path = snapshot_path(data_dir, session_id)?;
+    let tmp = path.with_extension("snapshots.tmp");
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("remove {}", tmp.display()));
+        }
+    }
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -638,3 +638,731 @@ fn a_newer_schema_line_survives_a_rewrite_it_cannot_be_applied_by() {
         "completed"
     );
 }
+
+/// Pad a progress snapshot with a large checkpoint-sized text so superseded
+/// lines add up to real bytes, the way child turns accumulate in a long run.
+fn bulky_progress(text: &str, pad: usize) -> MessageRecord {
+    task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        text,
+        Some(json!({ "generation": 1, "summary": "s", "blob": "x".repeat(pad) })),
+    )
+}
+
+fn seed_bulky_superseded(dir: &Path, base: &MessageRecord, turns: usize, pad: usize) {
+    let mut existing = base.clone();
+    for turn in 0..turns {
+        let text = format!("turn-{turn}-{}", "y".repeat(64));
+        let progress = bulky_progress(&text, pad);
+        assert_accept(dir, &existing, &progress);
+        existing = overlay_one(dir, base);
+    }
+}
+
+#[test]
+fn append_triggered_fold_converges_superseded_lines_and_keeps_the_newest() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    // Each line is ~256 KiB; 40 superseded lines clear the 8 MiB floor with
+    // room, while the trigger's live-half rule keeps firing as turns land.
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    let before_len = snapshot_file_len(dir.path(), "s1");
+    let before_lines = snapshot_line_count(dir.path(), "s1");
+    assert!(
+        before_len < 16 * 1024 * 1024,
+        "seed must stay below the fold ceiling so a fold is legal: {before_len}"
+    );
+
+    // 41 accepted bulky lines in total. Amortized folds fire during the
+    // run and after it; what must hold regardless of exactly which append
+    // crossed the 8 MiB floor is bounded convergence: far fewer lines and
+    // bytes than were ever written, never growth from a fold, and the
+    // newest overlay still reading back (hot and cold).
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    // Synthetic release measurement (run with --release --nocapture):
+    // report the converged byte/line counts and this append's duration
+    // for the record; correctness asserts stay exact below.
+    let started = std::time::Instant::now();
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    eprintln!(
+        "fold-convergence: before={before_len}B/{before_lines}L after={}B/{}L final-append={:?}",
+        snapshot_file_len(dir.path(), "s1"),
+        snapshot_line_count(dir.path(), "s1"),
+        started.elapsed()
+    );
+
+    let after_len = snapshot_file_len(dir.path(), "s1");
+    let after_lines = snapshot_line_count(dir.path(), "s1");
+    assert!(
+        after_lines <= before_lines + 1 && after_lines <= 10,
+        "41 writes must converge, not accumulate: {before_lines} -> {after_lines}"
+    );
+    assert!(
+        after_len < 4 * 1024 * 1024,
+        "41 bulky writes (~10.7 MiB raw) must not stay on disk: {after_len}"
+    );
+    assert!(
+        after_len <= before_len + 300 * 1024,
+        "a fold must never grow the sidecar beyond the new append: {before_len} -> {after_len}"
+    );
+    let observed = overlay_one(dir.path(), &base);
+    assert_eq!(observed.blocks[0]["text"], "turn-final");
+    // Cold read (cache reset) sees exactly the same newest overlay.
+    reset_cache_for_tests();
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-final"
+    );
+}
+
+#[test]
+fn fold_preserves_unknown_foreign_and_torn_lines_verbatim() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+
+    // Foreign-session and newer-schema lines are data this build cannot
+    // judge: a fold must copy them back byte for byte, never drop them
+    // and never count them as the newest line for a key.
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let foreign = crate::transcripts::tagged(
+        "snapshot",
+        &SnapshotLine {
+            schema: SNAPSHOT_SCHEMA,
+            session_id: "other-session".into(),
+            saved_at: CREATED_AT.into(),
+            call_id: "call-1".into(),
+            delegation_id: "delegate-1".into(),
+            message: bulky_progress("foreign", 8),
+        },
+    )
+    .unwrap();
+    let newer = crate::transcripts::tagged(
+        "snapshot",
+        &SnapshotLine {
+            schema: SNAPSHOT_SCHEMA + 1,
+            session_id: "s1".into(),
+            saved_at: CREATED_AT.into(),
+            call_id: "call-1".into(),
+            delegation_id: "delegate-1".into(),
+            message: bulky_progress("newer-schema", 8),
+        },
+    )
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(format!("{foreign}\n{newer}\n").as_bytes())
+            .unwrap();
+        // Torn tail: an unterminated partial line at EOF.
+        file.write_all(br#"{"type":"snapshot","schema":1,"sessionId":"s1""#)
+            .unwrap();
+    }
+    reset_cache_for_tests();
+
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains(&foreign), "foreign line must survive verbatim");
+    assert!(
+        raw.contains(&newer),
+        "newer-schema line must survive verbatim"
+    );
+    assert!(
+        raw.contains(r#"{"type":"snapshot","schema":1,"sessionId":"s1""#),
+        "torn tail must survive verbatim"
+    );
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-final"
+    );
+    // The surviving schema-1 lines for this session are exactly the newest.
+    let live: Vec<&str> = raw
+        .lines()
+        .filter(|line| line.contains("\"schema\":1") && line.contains("\"turn-final\""))
+        .collect();
+    assert_eq!(live.len(), 1);
+}
+
+#[test]
+fn accept_queues_on_the_shared_lock_instead_of_appending_unprotected() {
+    use std::time::Duration;
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    reset_cache_for_tests();
+    let before_len = snapshot_file_len(dir.path(), "s1");
+    // Another writer holds the shared sessions-directory lock: accept
+    // must queue behind it (blocking lock), not append unprotected.
+    let lock_path = crate::transcripts::base_dir(dir.path()).join(".snapshots.lock");
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+    let progress = bulky_progress("turn-held", 256 * 1024);
+    let existing = overlay_one(dir.path(), &base);
+    let child_dir = dir.path().to_path_buf();
+    let writer =
+        std::thread::spawn(move || accept(&child_dir, "s1", &existing, &progress, CREATED_AT));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !writer.is_finished(),
+        "accept must wait on the shared lock, not append unprotected"
+    );
+    assert_eq!(
+        snapshot_file_len(dir.path(), "s1"),
+        before_len,
+        "no byte may land while the lock is held"
+    );
+    drop(holder);
+    writer.join().unwrap().unwrap();
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-held"
+    );
+}
+
+#[test]
+fn a_failed_fold_tmp_creation_leaves_the_append_intact() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let before_lines = snapshot_line_count(dir.path(), "s1");
+
+    // Occupy the fold's temp path with a directory so its create fails
+    // after the append is already durable: accept still succeeds (the
+    // append is the authority), the sidecar keeps every line, and no
+    // partial replacement is swapped in.
+    let tmp = path.with_extension("snapshots.tmp");
+    fs::create_dir(&tmp).unwrap();
+    let progress = bulky_progress("turn-failfold", 256 * 1024);
+    let result = accept(
+        dir.path(),
+        "s1",
+        &overlay_one(dir.path(), &base),
+        &progress,
+        CREATED_AT,
+    );
+    assert!(
+        result.is_ok(),
+        "append durability must not depend on the fold"
+    );
+    assert_eq!(snapshot_line_count(dir.path(), "s1"), before_lines + 1);
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-failfold"
+    );
+    let _ = fs::remove_dir(&tmp);
+}
+
+#[test]
+fn explicit_edit_and_rewrite_still_win_over_a_folded_sidecar() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    assert!(
+        snapshot_line_count(dir.path(), "s1") <= 10,
+        "the seeded run must have converged through amortized folds"
+    );
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-final"
+    );
+
+    // Explicit single-line edit: forget must drop the folded entry so the
+    // caller's row is never resurrected over by the overlay.
+    let edited = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "failed",
+        "caller text",
+        None,
+    );
+    assert!(crate::transcripts::update_message(dir.path(), "s1", &edited).unwrap());
+    let mut read = crate::transcripts::read_transcript(dir.path(), "s1").unwrap();
+    overlay(dir.path(), "s1", &mut read).unwrap();
+    // `read_transcript` returns physical rows; the append fast path may
+    // leave the edited row as a second physical line that session-level
+    // keep-first-slot dedupe resolves to the caller's content. What must
+    // hold either way: the sidecar entry is gone, so no overlay can
+    // resurrect the folded snapshot over the edit, and some row carries
+    // exactly the caller's content.
+    assert!(
+        !snapshot_path(dir.path(), "s1").unwrap().exists(),
+        "forget must drop the folded entry"
+    );
+    assert!(
+        read.iter()
+            .any(|record| record.blocks[0]["text"] == "caller text"
+                && record.blocks[0]["result"]["details"]["status"] == "failed"),
+        "the explicit edit must survive verbatim"
+    );
+}
+
+/// The shared session-directory lock path the implementation must use.
+fn shared_lock_path(data_dir: &Path) -> PathBuf {
+    crate::transcripts::base_dir(data_dir).join(".snapshots.lock")
+}
+
+#[test]
+fn two_writers_queue_and_settlement_is_never_lost() {
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    let dir = Arc::new(tempdir().unwrap());
+    let base = base_task(dir.path());
+    // Seed enough superseded bytes that writer B's append would fold.
+    seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    reset_cache_for_tests();
+
+    // Writer A holds the shared lock file directly (another process).
+    let lock_path = shared_lock_path(dir.path());
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+
+    // Writer B accepts a settlement in a thread: it must queue, not
+    // append unprotected, and not error silently.
+    let barrier = Arc::new(Barrier::new(2));
+    let child_dir = dir.clone();
+    let child_base = base.clone();
+    let child_barrier = barrier.clone();
+    let writer = std::thread::spawn(move || {
+        let settled = task_record(
+            "m-task",
+            "call-1",
+            "delegate-1",
+            "completed",
+            "settled-report",
+            None,
+        );
+        child_barrier.wait();
+        accept(child_dir.path(), "s1", &child_base, &settled, CREATED_AT)
+    });
+    barrier.wait();
+    std::thread::sleep(Duration::from_millis(300));
+    // While A holds the lock, B must not have appended its line yet: the
+    // raw file must not contain the settlement text.
+    let raw_while_held = fs::read_to_string(snapshot_path(dir.path(), "s1").unwrap()).unwrap();
+    assert!(
+        !raw_while_held.contains("settled-report"),
+        "writer queued behind the lock must not append unprotected"
+    );
+    drop(holder);
+    let result = writer.join().unwrap();
+    result.unwrap();
+    // After release, B's append landed (possibly folded), the overlay is
+    // the settlement, and a cold read agrees.
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "settled-report"
+    );
+    reset_cache_for_tests();
+    let observed = overlay_one(dir.path(), &base);
+    assert_eq!(
+        observed.blocks[0]["result"]["details"]["status"],
+        "completed"
+    );
+    assert_eq!(observed.blocks[0]["text"], "settled-report");
+}
+
+#[test]
+fn forget_under_held_lock_succeeds_after_queue_and_never_resurrects() {
+    use std::time::Duration;
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let progress = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "progress-old",
+        None,
+    );
+    assert_accept(dir.path(), &base, &progress);
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "progress-old"
+    );
+
+    let lock_path = shared_lock_path(dir.path());
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    holder.lock().unwrap();
+    let edited = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "failed",
+        "caller-edit",
+        None,
+    );
+    let child_dir = dir.path().to_path_buf();
+    let child_edited = edited.clone();
+    let forgetter = std::thread::spawn(move || forget(&child_dir, "s1", &child_edited));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !forgetter.is_finished(),
+        "forget must wait for the lock, not silently skip"
+    );
+    drop(holder);
+    forgetter.join().unwrap().unwrap();
+    let raw_after =
+        fs::read_to_string(snapshot_path(dir.path(), "s1").unwrap()).unwrap_or_default();
+    assert!(
+        !raw_after.contains("progress-old"),
+        "forget must actually remove the entry before reporting success"
+    );
+    // Overlay over a running launch row after forget: no resurrection.
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "started");
+}
+
+#[test]
+fn malformed_same_key_line_without_message_is_preserved_by_fold() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    // Malformed: names the same key/session/schema but lacks message+svas.
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let malformed = r#"{"type":"snapshot","schema":1,"sessionId":"s1","callId":"call-1","delegationId":"delegate-1"}"#;
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(format!("{malformed}\n").as_bytes()).unwrap();
+    }
+    reset_cache_for_tests();
+    // Drive enough further accepted turns that a fold certainly fires.
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains(malformed),
+        "a line the full parser never accepted must survive a fold verbatim"
+    );
+    assert!(
+        overlay_one(dir.path(), &base).blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("turn-39-"),
+        "newest seeded turn still overlays after the fold"
+    );
+}
+
+#[test]
+fn foreign_bytes_are_not_counted_as_obsolete() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    // One bulky live line, plus a huge foreign line: obsolete (real
+    // superseded schema-1 bytes) is zero, so no fold may fire and the
+    // foreign line must simply stay.
+    let progress = bulky_progress("turn-0-live", 256 * 1024);
+    assert_accept(dir.path(), &base, &progress);
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let foreign = crate::transcripts::tagged(
+        "snapshot",
+        &SnapshotLine {
+            schema: SNAPSHOT_SCHEMA,
+            session_id: "other-session".into(),
+            saved_at: CREATED_AT.into(),
+            call_id: "call-1".into(),
+            delegation_id: "delegate-1".into(),
+            message: bulky_progress("foreign-bulk", 9 * 1024 * 1024),
+        },
+    )
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(format!("{foreign}\n").as_bytes()).unwrap();
+    }
+    reset_cache_for_tests();
+    let before_lines = snapshot_line_count(dir.path(), "s1");
+    let before_len = snapshot_file_len(dir.path(), "s1");
+    // Another accepted append: if foreign bytes counted as obsolete this
+    // would fold (obsolete 9 MiB > floor) and rewrite the file.
+    let progress2 = bulky_progress("turn-1-live", 256 * 1024);
+    let started = std::time::Instant::now();
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress2);
+    eprintln!("plain-append (no fold): {:?}", started.elapsed());
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains(&foreign), "foreign line preserved");
+    // Exact accounting proof: the append adds precisely one line and no
+    // fold rewrote the file (a fold counting the 9 MiB foreign line as
+    // obsolete would drop the superseded live line and keep the count
+    // flat), and the cache charges only the one real superseded line.
+    assert_eq!(
+        snapshot_line_count(dir.path(), "s1"),
+        before_lines + 1,
+        "no fold may be claimed from foreign bytes: {before_lines} lines -> {}",
+        snapshot_line_count(dir.path(), "s1")
+    );
+    assert!(
+        snapshot_file_len(dir.path(), "s1") > before_len,
+        "append must grow the file when no fold fired"
+    );
+    let (obsolete, _) = with_cache(dir.path(), "s1", |cache| {
+        (cache.obsolete_bytes_total, cache.next_fold_obsolete)
+    })
+    .unwrap();
+    assert!(
+        obsolete < 1024 * 1024,
+        "only the single superseded live line may be charged, got {obsolete}"
+    );
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "turn-1-live"
+    );
+}
+
+#[test]
+fn failed_fold_backs_off_without_rebuilding_cache_each_append() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    // Occupy the fold temp path for the whole seeding: every fold fails
+    // at creation, the appends stay durable append-only, and the cache
+    // must be retained with a backoff floor instead of being rebuilt.
+    let tmp = path.with_extension("snapshots.tmp");
+    fs::create_dir(tmp.parent().unwrap()).ok();
+    fs::create_dir(&tmp).unwrap();
+    seed_bulky_superseded(dir.path(), &base, 48, 256 * 1024);
+    let cache_state = |dir: &Path| {
+        with_cache(dir, "s1", |cache| {
+            (
+                cache.obsolete_bytes_total,
+                cache.next_fold_obsolete,
+                cache.file_len,
+                cache.by_key.len(),
+            )
+        })
+        .unwrap()
+    };
+    let (obsolete1, next1, file_len1, keys1) = cache_state(dir.path());
+    assert!(
+        next1 > obsolete1,
+        "a failed fold must record a backoff floor above current obsolete: {obsolete1} -> {next1}"
+    );
+    assert_eq!(keys1, 1, "cache entry retained, not rebuilt from scratch");
+    assert_eq!(
+        file_len1,
+        snapshot_file_len(dir.path(), "s1"),
+        "cache tracks the appended file without a clear"
+    );
+    let lines_before = snapshot_line_count(dir.path(), "s1");
+    // Further appends below the floor must not retry the fold: the floor
+    // stays exactly where the failure left it and lines only grow.
+    for turn in 0..3 {
+        let progress = bulky_progress(&format!("backoff-{turn}"), 256 * 1024);
+        assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+    }
+    let (obsolete2, next2, _, _) = cache_state(dir.path());
+    assert!(
+        next2 >= next1,
+        "backoff floor never regresses: {next1} -> {next2}"
+    );
+    assert!(
+        next2 > obsolete2,
+        "backoff stays ahead of obsolete while tmp is occupied: {obsolete2} vs {next2}"
+    );
+    assert!(obsolete2 > obsolete1, "obsolete accounting kept advancing");
+    assert_eq!(snapshot_line_count(dir.path(), "s1"), lines_before + 3);
+    // Once the temp path is free and obsolete growth crosses the floor,
+    // the fold does retry and converges the file.
+    let _ = fs::remove_dir(&tmp);
+    let mut converged = false;
+    for turn in 0..40 {
+        let progress = bulky_progress(&format!("after-{turn}"), 256 * 1024);
+        let started = std::time::Instant::now();
+        assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+        eprintln!("retry-append turn={turn}: {:?}", started.elapsed());
+        if snapshot_line_count(dir.path(), "s1") <= 10 {
+            converged = true;
+            break;
+        }
+    }
+    assert!(
+        converged,
+        "fold must retry after obsolete crosses the floor"
+    );
+    assert!(overlay_one(dir.path(), &base).blocks[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("after-"));
+}
+
+#[test]
+fn discard_without_sidecar_creates_no_lock_and_disposes_only_own_tmp() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let lock_path = crate::transcripts::base_dir(dir.path()).join(".snapshots.lock");
+    // No sidecar ever written: discard (session deletion path) and a
+    // mandatory rewrite must leave no lock file behind.
+    discard(dir.path(), "s1").unwrap();
+    assert!(
+        !lock_path.exists(),
+        "no-sidecar discard must not create the shared lock"
+    );
+    let edited = task_record("m-task", "call-1", "delegate-1", "failed", "x", None);
+    forget(dir.path(), "s1", &edited).unwrap();
+    assert!(
+        !lock_path.exists(),
+        "no-sidecar forget must not create the shared lock"
+    );
+    // A leftover fold temp for THIS session is disposed under the lock.
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    let tmp = path.with_extension("snapshots.tmp");
+    fs::write(&tmp, "partial").unwrap();
+    discard(dir.path(), "s1").unwrap();
+    assert!(!tmp.exists(), "own leftover tmp disposed on discard");
+    assert!(
+        lock_path.exists(),
+        "discard under lock may create the shared lock"
+    );
+    // Existing lock is never unlinked by a later discard.
+    discard(dir.path(), "s1").unwrap();
+    assert!(lock_path.exists(), "shared lock is never unlinked");
+    drop(base);
+}
+
+#[test]
+fn superseded_tracking_releases_past_the_scan_ceiling_and_recovers() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    // Build a sidecar past the 32 MiB scan ceiling with bulky lines.
+    // Seeding through accept will fold along the way; to exceed the
+    // ceiling, append raw accepted-shaped lines directly, then read.
+    let path = snapshot_path(dir.path(), "s1").unwrap();
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for turn in 0..140 {
+            let line = crate::transcripts::tagged(
+                "snapshot",
+                &SnapshotLine {
+                    schema: SNAPSHOT_SCHEMA,
+                    session_id: "s1".into(),
+                    saved_at: CREATED_AT.into(),
+                    call_id: "call-1".into(),
+                    delegation_id: "delegate-1".into(),
+                    message: bulky_progress(&format!("big-{turn}"), 256 * 1024),
+                },
+            )
+            .unwrap();
+            file.write_all(format!("{line}\n").as_bytes()).unwrap();
+        }
+    }
+    assert!(snapshot_file_len(dir.path(), "s1") > COMPACT_MAX_SCAN_BYTES);
+    reset_cache_for_tests();
+    let observed = overlay_one(dir.path(), &base);
+    assert!(
+        observed.blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("big-139"),
+        "latest-per-key read survives ceiling overflow"
+    );
+    let (overflowed, superseded_len, obsolete, _next) = with_cache(dir.path(), "s1", |cache| {
+        (
+            cache.superseded_overflowed,
+            cache.superseded.len(),
+            cache.obsolete_bytes_total,
+            cache.next_fold_obsolete,
+        )
+    })
+    .unwrap();
+    assert!(overflowed, "tracking must stop past the scan ceiling");
+    assert_eq!(
+        superseded_len, 0,
+        "superseded set released past the ceiling"
+    );
+    assert_eq!(obsolete, 0, "obsolete accounting released past the ceiling");
+    // Further appends stay untracked but readable.
+    let started = std::time::Instant::now();
+    let progress = bulky_progress("big-live", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+    eprintln!("overflowed-append: {:?}", started.elapsed());
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "big-live");
+    let (overflowed2, superseded2) = with_cache(dir.path(), "s1", |cache| {
+        (cache.superseded_overflowed, cache.superseded.len())
+    })
+    .unwrap();
+    assert!(
+        overflowed2 && superseded2 == 0,
+        "still untracked past the ceiling"
+    );
+    // Cache rebuild for a fresh small file (the old sidecar is discarded,
+    // as a transcript rewrite ending in discard would) restores tracking.
+    forget(dir.path(), "s1", &base).unwrap();
+    assert!(
+        !snapshot_path(dir.path(), "s1").unwrap().exists(),
+        "forget discarded the oversized sidecar"
+    );
+    let progress2 = bulky_progress("small-again", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress2);
+    let progress3 = bulky_progress("small-again-2", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress3);
+    let (overflowed3, superseded3, obsolete3) = with_cache(dir.path(), "s1", |cache| {
+        (
+            cache.superseded_overflowed,
+            cache.superseded.len(),
+            cache.obsolete_bytes_total,
+        )
+    })
+    .unwrap();
+    assert!(
+        !overflowed3,
+        "tracking resumes after identity rebuild under the ceiling"
+    );
+    assert!(
+        superseded3 >= 1 && obsolete3 > 0,
+        "superseded tracking resumed: {superseded3}/{obsolete3}"
+    );
+}
+
+#[test]
+fn accept_under_lock_refuses_to_reopen_a_settled_delegation() {
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    // Seed a running progress snapshot, then settle it.
+    let progress = bulky_progress("run-1", 8);
+    assert_accept(dir.path(), &base, &progress);
+    let settled = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "completed",
+        "done-report",
+        None,
+    );
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &settled);
+    // A stale caller still holding the old running snapshot tries to
+    // append progress: under the lock, accept must refuse.
+    let late = bulky_progress("late-progress", 8);
+    accept(dir.path(), "s1", &base, &late, CREATED_AT).unwrap();
+    assert_eq!(
+        overlay_one(dir.path(), &base).blocks[0]["text"],
+        "done-report",
+        "late progress must not reopen the settled delegation"
+    );
+}
