@@ -2,6 +2,63 @@
 
 Status: original diagnosis and phased plan. P0/P1 implementation and current verification are tracked in [heavy-session-validation.md](heavy-session-validation.md) and [heavy-session-product-validation.md](heavy-session-product-validation.md); those two documents are the latest evidence entry points. The overall remediation is not complete and this note is not a release verdict. P2 (deletion), P3 (hot/cold history), and P4 (storage) have no delivery evidence recorded here.
 
+## Measured checkpoint: `8cef87a81` vs frozen `b205cc281`
+
+**Status of this checkpoint.** Historical evidence below is retained
+unchanged, not replaced. Delivery review froze `b205cc281` against
+`113950dbf` (52 commits, 266 files). The commits since `b205cc281`
+are slices, not independent landings: do not isolate the first
+chain-membership checkpoint. The `childRunFacts` Host/IPC/renderer
+contract pieces and the cache-correctness fences (`63044da0f` rebuild
+when child-run facts move; `8cef87a81` proves parent acceptance,
+including per-row duplicates) must stay together within their
+respective slices. This is V1 scope only and is **not** a release
+approval.
+
+**Test source and environment.** `8cef87a81` measured against
+`b205cc281`. Synthetic fixture, macOS arm64, Node 24.12, Electron
+43.6, release Host binary, under heavy unrelated background
+contention (load average ~100). Absolute values are therefore
+contention-inflated and not clean-machine comparable. Rotation
+figures are standard, unprofiled; do not mix in CPU-profiler runs.
+
+### Renderer rotation (`l3-lifecycle`, 2,000 events at 80/s, 25 s)
+
+| Measure (P95 unless noted) | `b205cc281` | `8cef87a81` |
+| --- | --- | --- |
+| Effective pooled DOM proxy | 635 / 850 ms | **220 / 243 ms** (budget 250) |
+| Handler duration | 61.8 / 62.3 ms | 18.6 / 18.5 ms |
+| Queue peak depth | 37 / 57 | 9 / 10 |
+
+Both runs at `8cef87a81` handled 2,003 events across 12 boundaries;
+all 406 child checks were correct and no eligible event was
+uncovered. The correction in `8cef87a81` was needed because reused
+chain membership could otherwise stand in for proof that the parent
+`Task` call was actually accepted; duplicates are checked per row.
+
+### Product E2E (`standard`, 22 MB and 300 MB, `--assert-budgets`)
+
+Both runs exit 2 with functionality/correctness **PASS**; the exit is
+the budget assertion, not a correctness failure. Full tab-switch
+samples (budget 500 ms): 22 MB `[884, 246, 166]`, 300 MB
+`[846, 325, 365]`. The first sample is card-clicked at 22 MB and
+dock-clicked at 300 MB; trusted click-to-ready on those first
+samples is 56.4 ms and 95.2 ms (6/6 ready overall) — a DOM
+present/ready span, not paint and not IPC. Input feedback is
+31 ms / 123 ms at n=1 each (budget 100 ms). Receipt-to-visible is
+61 ms / 111 ms but **inconclusive** in both runs (one exposure-only
+baseline chunk uncovered each), so it is not a PASS. No sustained
+soak was run.
+
+Reproduce (see also Running in [heavy-session-product-validation.md](heavy-session-product-validation.md)):
+
+```bash
+node scripts/e2e-heavy-session.mjs --mode l3-lifecycle --main-message-deltas 100 --delta-bytes 128 --events 2000 --duration-ms 25000 --rate 80 --assert-budgets
+node scripts/e2e-heavy-session-product.mjs --mode standard --go --assert-budgets --seed-target-bytes 22000000
+node scripts/e2e-heavy-session-product.mjs --mode standard --go --assert-budgets --seed-target-bytes 300000000
+```
+
+
 **Latest factual closure (2026-12-25).** Source `2b30d91d806a…` (189 dirty
 entries retained, not ours; main untouched, no commits). Current Host
 `119b0e78…` (delete-owned), JS `1db49c60…`. Release300 baseline
