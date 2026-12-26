@@ -42,9 +42,37 @@
 //! rewrite); sums are for human before/after reading, no wall-clock
 //! assertion. Assumes the current 8 MiB superseded-bytes fold floor in
 //! `snapshots.rs`. This is the Task snapshot fold, not context compaction.
+//! What-if accounting below (test-only, measurement-only — no codec, no
+//! format change): on the actual persisted sidecar lines this fixture
+//! captures, count hypothetical savings from (a) reusing prior `args`
+//! raw bytes from the same `(callId, delegationId)` identity, only when
+//! byte-identical to the last full emission (changed,
+//! semantic-only-equal, missing, or null args fall back and reset/clear
+//! the source; reconstruction asserts prior raw parses to this value),
+//! and (b) deriving `text` only when it reproduces
+//! `serde_json::to_string(result)` verbatim (noncanonical text falls
+//! back). Each eligible value is charged an illustrative 14 B overhead
+//! and counts only when its range exceeds that charge. Unparseable,
+//! invalid-identity, or shape-unrecognized lines are preserved
+//! fallbacks with no saving and no state change.
+//! Restart = fresh state rescanned from the first line (first line per
+//! identity is full). Fold/compaction: append-time bytes pre-fold only;
+//! a real reuse scheme would need the full-args source retained or
+//! materialized at fold time. Context compaction is untouched
+//! (`result` is never transformed). The synthetic fixture text is
+//! Rust-canonical by construction (`task_row` sets content via
+//! `serde_json::to_string`), so its text savings do NOT transfer
+//! directly: production text is JS `JSON.stringify(result)`
+//! (`delegation-message.ts`), whose key order differs from Rust's
+//! sorted serialization, and the snapshot `keep_stored` graft can make
+//! persisted `result` differ from the result `text` was stringified
+//! from. The production-shaped discriminator in the what-if module
+//! measures those cases separately: JS-order and graft-mismatched text
+//! fall back (zero text saving), while args reuse still applies.
 
 use super::*;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::Instant;
 
 const TS: &str = "2026-10-11T00:00:00.000Z";
@@ -376,4 +404,114 @@ fn snapshot_bytes_perf_fixture_reports_work() {
         fold_rewrite > 0,
         "fold_rewrite_bytes (incl. appended line) must be reported"
     );
+}
+
+#[cfg(test)]
+#[path = "snapshot_bytes_whatif_tests.rs"]
+mod whatif;
+use whatif::{measure_whatif, CHARGED_OVERHEAD};
+
+fn capture_lifecycle(
+    label: &str,
+    prompt_len: usize,
+    steps: usize,
+    cp_from: Option<usize>,
+) -> Vec<Vec<u8>> {
+    let db = super::tests::test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let path = transcripts::transcript_path(db.data_dir(), &session.id)
+        .unwrap()
+        .with_extension("snapshots.jsonl");
+    let call = format!("call-{label}");
+    let args = json!({ "agent": "explorer", "task": synthetic("synthetic task", prompt_len) });
+    let cp = |step: usize| {
+        cp_from.filter(|f| step >= *f).map(|_| {
+            checkpoint(
+                &call,
+                &format!("child-row-{step}"),
+                &synthetic("installed handoff summary", 96 * 1024),
+                args["task"].as_str().unwrap(),
+                &synthetic("direction", 2 * 1024),
+            )
+        })
+    };
+    let mut lines = Vec::new();
+    let launch = task_row(
+        &format!("task-{label}-msg"),
+        &call,
+        &args,
+        &summary("running", 0, None, None, false),
+    );
+    let o = append_once(&db, &session.id, &path, &call, &launch);
+    assert_eq!(o.appended, 0, "launch appends no snapshot");
+    for step in 1..=steps {
+        let msg = task_row(
+            &format!("task-{label}-msg"),
+            &call,
+            &args,
+            &summary("running", step as i64, Some("Read"), cp(step), false),
+        );
+        let o = append_once(&db, &session.id, &path, &call, &msg);
+        assert!(o.appended > 0, "progress-{step} must append");
+        lines.push(sidecar(&path).2);
+    }
+    let terminal = task_row(
+        &format!("task-{label}-msg"),
+        &call,
+        &args,
+        &summary(
+            "completed",
+            steps as i64 + 1,
+            Some("Read"),
+            cp(steps + 1),
+            true,
+        ),
+    );
+    let o = append_once(&db, &session.id, &path, &call, &terminal);
+    assert!(o.appended > 0, "terminal must append");
+    lines.push(sidecar(&path).2);
+    lines
+}
+
+#[test]
+#[ignore = "snapshot what-if measurement: run explicitly with --ignored --nocapture"]
+fn snapshot_bytes_whatif_reports_work() {
+    println!("\n== Task snapshot sidecar what-if accounting (append-time bytes pre-fold, {CHARGED_OVERHEAD} B charged per eligible value; synthetic text is Rust-canonical — production JS-order/graft cases are measured separately by snapshot_whatif_production_shape_discriminator) ==");
+    for (label, prompt_len, steps, cp_from) in [
+        ("small", 160usize, 20usize, None),
+        ("substantial", 64 * 1024, 20, None),
+        ("handoff-fold", 384 * 1024, 10, Some(2)),
+    ] {
+        let lines = capture_lifecycle(label, prompt_len, steps, cp_from);
+        let t = measure_whatif(&lines);
+        let combined_saved = t.args_saved + t.text_saved;
+        let pct = |n: usize| 100.0 * n as f64 / t.orig.max(1) as f64;
+        println!(
+            "{label}: lines={} orig={} B args_saved={} B ({:.1}%, {} eligible) text_saved={} B ({:.1}%, {} eligible) \
+             combined_hypothetical={} B combined_saved={} B ({:.1}%) preserved_fallback_lines={}",
+            lines.len(),
+            t.orig,
+            t.args_saved,
+            pct(t.args_saved),
+            t.args_eligible,
+            t.text_saved,
+            pct(t.text_saved),
+            t.text_eligible,
+            t.orig - combined_saved,
+            combined_saved,
+            pct(combined_saved),
+            t.preserved
+        );
+        assert!(t.args_saved > 0, "{label}: args reuse must save");
+        assert!(t.args_saved <= t.orig && combined_saved <= t.orig);
+        if label == "substantial" {
+            assert!(t.text_saved > 0, "canonical fixture text must be derivable");
+        }
+        if label == "handoff-fold" {
+            println!(
+                "{label}: append-time lines pre-fold only (fold rewrite_bytes excluded, as in the fixture above); \
+                 a real reuse scheme must retain/materialize the full-args source at fold time"
+            );
+        }
+    }
 }
