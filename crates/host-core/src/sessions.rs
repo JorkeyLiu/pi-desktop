@@ -7476,6 +7476,8 @@ mod bounded_checkpoint_tests;
 mod delete_scope_tests;
 #[cfg(test)]
 mod fork_tests;
+#[cfg(test)]
+mod snapshot_bytes_perf_tests;
 
 #[cfg(test)]
 mod tests {
