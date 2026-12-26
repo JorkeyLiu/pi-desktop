@@ -108,6 +108,13 @@ struct SnapshotCache {
     /// Fold backoff floor: after a failed fold, do not retry until
     /// `obsolete_bytes_total` reaches this value.
     next_fold_obsolete: u64,
+    /// True when the bytes past `file_len` form an unterminated tail that
+    /// fully parses as this session's schema-1 line. Classified during the
+    /// tail scan that already buffers that line — at any size, with no
+    /// scan-ceiling exception — so the append path can fence exactly this
+    /// shape without re-reading or re-allocating the tail to decide. The
+    /// tail is still never accepted as an overlay.
+    torn_tail_accepted: bool,
 }
 
 static SNAPSHOT_CACHE: OnceLock<Mutex<HashMap<CacheKey, SnapshotCache>>> = OnceLock::new();
@@ -223,6 +230,7 @@ fn with_cache<R>(
     let mut spans = std::mem::take(&mut entry.spans);
     let mut superseded = std::mem::take(&mut entry.superseded);
     let mut obsolete_bytes_total = entry.obsolete_bytes_total;
+    let mut torn_tail_accepted = entry.torn_tail_accepted;
     // A sidecar past the scan ceiling will never fold on the append path,
     // so stop paying memory to track its superseded ranges: release the
     // set (capacity included) and charge nothing further, while
@@ -236,61 +244,100 @@ fn with_cache<R>(
     }
     let mut file_len = entry.file_len;
     if file_len < metadata.len() {
-        let file = File::open(&path)?;
-        let mut reader = BufReader::new(file);
-        if file_len > 0 {
-            reader
-                .seek(SeekFrom::Start(file_len))
-                .with_context(|| format!("seek {}", path.display()))?;
-        }
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = reader.read_line(&mut line)?;
-            if read == 0 {
-                break;
+        // Byte-based tail read, mirroring the writers: a complete line
+        // with invalid UTF-8 is skipped (never accepted, never fatal), so
+        // one garbage line cannot poison every later read the way
+        // `read_line`'s UTF-8 error did. The maps taken out of the entry
+        // are always restored below — open/seek/read failure included —
+        // with `file_len` advanced only over complete lines actually
+        // consumed, so an I/O error cannot corrupt the cache.
+        // Reclassified from scratch by this scan: a tail only counts when
+        // this pass actually encounters it unterminated.
+        torn_tail_accepted = false;
+        let scan: Result<()> = (|| {
+            let file = File::open(&path)?;
+            let mut reader = BufReader::new(file);
+            if file_len > 0 {
+                reader
+                    .seek(SeekFrom::Start(file_len))
+                    .with_context(|| format!("seek {}", path.display()))?;
             }
-            // A torn tail is not a line yet, and a line this build cannot
-            // interpret (another session, a newer `schema`, a partial write) is
-            // not an overlay it may apply: it is skipped here and preserved by
-            // [`rewrite_sidecar`], so a newer build still finds it.
-            if !line.ends_with('\n') {
-                break;
-            }
-            let line_start = file_len;
-            file_len += read as u64;
-            if let Ok(record) = serde_json::from_str::<SnapshotLine>(line.trim()) {
-                if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
-                    let key = index_key(&record.call_id, &record.delegation_id);
-                    // The previously accepted line for this key is now
-                    // superseded: record its exact range and charge its
-                    // bytes once. Only a fully accepted line (this parse,
-                    // schema 1, this session) can supersede or be charged —
-                    // foreign/malformed/newer lines never enter the maps.
-                    if tracking && file_len > COMPACT_MAX_SCAN_BYTES {
-                        // Ceiling crossed mid-pass: drop what was collected
-                        // and stop tracking the rest of this pass.
-                        tracking = false;
-                        superseded = HashSet::new();
-                        obsolete_bytes_total = 0;
-                    }
-                    if let Some((prev_start, prev_end, prev_len)) =
-                        spans.insert(key.clone(), (line_start, file_len, read as u64))
-                    {
-                        if tracking && superseded.insert((prev_start, prev_end)) {
-                            obsolete_bytes_total += prev_len;
+            let mut line: Vec<u8> = Vec::new();
+            loop {
+                line.clear();
+                let read = reader.read_until(b'\n', &mut line)?;
+                if read == 0 {
+                    break;
+                }
+                // A torn tail is not a line yet, and a line this build cannot
+                // interpret (another session, a newer `schema`, a partial write) is
+                // not an overlay it may apply: it is skipped here and preserved by
+                // [`rewrite_sidecar`], so a newer build still finds it.
+                if line.last() != Some(&b'\n') {
+                    // Classify the tail this scan already buffered (at any
+                    // size — the scan ceiling bounds fold tracking below,
+                    // never this correctness classification): a tail fully
+                    // parsing as this session's schema-1 line must be
+                    // fenced at the next append, or the bare newline that
+                    // append writes ahead of its record would promote it
+                    // into an accepted overlay. It is never accepted here.
+                    if let Ok(text) = std::str::from_utf8(&line).map(|t| t.trim()) {
+                        if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                            torn_tail_accepted =
+                                record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id;
                         }
                     }
-                    by_key.insert(key, record.message);
+                    break;
+                }
+                let line_start = file_len;
+                file_len += read as u64;
+                if let Ok(text) = std::str::from_utf8(&line).map(|t| t.trim()) {
+                    if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                        if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
+                            let key = index_key(&record.call_id, &record.delegation_id);
+                            // The previously accepted line for this key is now
+                            // superseded: record its exact range and charge its
+                            // bytes once. Only a fully accepted line (this parse,
+                            // schema 1, this session) can supersede or be charged —
+                            // foreign/malformed/newer lines never enter the maps.
+                            if tracking && file_len > COMPACT_MAX_SCAN_BYTES {
+                                // Ceiling crossed mid-pass: drop what was collected
+                                // and stop tracking the rest of this pass.
+                                tracking = false;
+                                superseded = HashSet::new();
+                                obsolete_bytes_total = 0;
+                            }
+                            if let Some((prev_start, prev_end, prev_len)) =
+                                spans.insert(key.clone(), (line_start, file_len, read as u64))
+                            {
+                                if tracking && superseded.insert((prev_start, prev_end)) {
+                                    obsolete_bytes_total += prev_len;
+                                }
+                            }
+                            by_key.insert(key, record.message);
+                        }
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
+        entry.by_key = by_key;
+        entry.spans = spans;
+        entry.superseded = superseded;
+        entry.obsolete_bytes_total = obsolete_bytes_total;
+        entry.superseded_overflowed = !tracking;
+        entry.torn_tail_accepted = torn_tail_accepted;
+        entry.file_len = file_len;
+        entry.identity = identity;
+        scan?;
+        return Ok(f(&*entry));
     }
     entry.by_key = by_key;
     entry.spans = spans;
     entry.superseded = superseded;
     entry.obsolete_bytes_total = obsolete_bytes_total;
     entry.superseded_overflowed = !tracking;
+    entry.torn_tail_accepted = torn_tail_accepted;
     entry.file_len = file_len;
     entry.identity = identity;
     Ok(f(&*entry))
@@ -400,10 +447,15 @@ fn fold_superseded(
 ) -> Result<()> {
     let path = snapshot_path(data_dir, session_id)?;
     let tmp = path.with_extension("snapshots.tmp");
+    // Only a temp this call actually created is ours to remove on failure
+    // (swap failure included, via the closure's `?`): if creating it failed,
+    // whatever sits at that path is not ours to delete.
+    let mut created_tmp = false;
     let outcome: Result<()> = (|| {
         let input = File::open(&path)?;
         let mut reader = BufReader::new(input);
         let mut writer = BufWriter::new(File::create(&tmp)?);
+        created_tmp = true;
         let mut offset: u64 = 0;
         let mut buf: Vec<u8> = Vec::new();
         loop {
@@ -431,7 +483,9 @@ fn fold_superseded(
             Ok(())
         }
         Err(error) => {
-            let _ = fs::remove_file(&tmp);
+            if created_tmp {
+                let _ = fs::remove_file(&tmp);
+            }
             note_fold_failure(data_dir, session_id, obsolete_at_skip);
             Err(error)
         }
@@ -629,57 +683,186 @@ fn rewrite_sidecar(
 }
 
 /// [`rewrite_sidecar`] impl; caller already holds the shared write lock.
+///
+/// Two streaming passes under the lock, never a whole-file string:
+/// pass 1 records, per fully accepted schema-1 line for this session,
+/// only the newest physical `(start,end)` range for its
+/// `(callId, delegationId)` envelope key (`latest` map, one entry per
+/// key — bounded by key count, not update count); pass 2 copies bytes
+/// verbatim except accepted lines the predicate drops or that a newer
+/// session, newline-terminated): foreign, newer-schema, and malformed
+/// lines are copied byte for byte and can never supersede or be dropped.
+/// The one exception is the unterminated tail: it never supersedes and is
+/// written back without a newline, EXCEPT that a tail fully parsing as
+/// this session's schema-1 line whose key the predicate excludes is
+/// dropped like a complete excluded line — mandatory `forget` must not
+/// leave it behind, or a later append terminating it would promote it
+/// back over the explicit edit. A retained parseable tail stays verbatim
+/// here; the append path fences it (see `append_snapshot_line`) instead
+/// of promoting it by termination.
+/// Output goes to the usual temp file, is synced, and swapped atomically
+/// only when something was actually dropped (no-op rewrites write
+/// nothing); a failure leaves the original untouched and removes the temp.
 fn rewrite_sidecar_locked(
     data_dir: &Path,
     session_id: &str,
     keep: impl Fn(&SnapshotLine) -> bool,
 ) -> Result<()> {
     let path = snapshot_path(data_dir, session_id)?;
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            clear_cache(data_dir, session_id);
-            return Ok(());
-        }
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
-    let mut kept = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        let retained = match serde_json::from_str::<SnapshotLine>(line) {
-            Ok(record) if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id => {
-                keep(&record)
+    // Pass 1: newest physical range per accepted key, and whether any
+    // line would be dropped at all (predicate drop, empty line, or a
+    // retained superseded line) so a no-op rewrite creates no temp.
+    let mut latest: HashMap<String, (u64, u64, bool)> = HashMap::new();
+    let mut any_drop = false;
+    {
+        let input = match File::open(&path) {
+            Ok(f) => f,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                clear_cache(data_dir, session_id);
+                return Ok(());
             }
-            _ => true,
+            Err(error) => {
+                return Err(error).with_context(|| format!("open {}", path.display()));
+            }
         };
-        if retained {
-            kept.push_str(line);
-            kept.push('\n');
+        let mut reader = std::io::BufReader::new(input);
+        let mut offset: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let read = reader.read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let start = offset;
+            offset += read as u64;
+            if buf.last() != Some(&b'\n') {
+                // Unterminated tail: never accepted, never supersedes —
+                // but a fully parseable schema-1 own-session tail whose
+                // key the predicate excludes still counts as a drop, so
+                // pass 2 runs and removes it (tail-only files included).
+                if let Ok(text) = std::str::from_utf8(&buf).map(|t| t.trim()) {
+                    if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                        if record.schema == SNAPSHOT_SCHEMA
+                            && record.session_id == session_id
+                            && !keep(&record)
+                        {
+                            any_drop = true;
+                        }
+                    }
+                }
+                break;
+            }
+            let text = match std::str::from_utf8(&buf) {
+                Ok(t) => t.trim(),
+                Err(_) => continue,
+            };
+            if text.is_empty() {
+                any_drop = true; // old string rewrite skipped empty lines
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
+                    let kept = keep(&record);
+                    let key = index_key(&record.call_id, &record.delegation_id);
+                    // This physical line supersedes any earlier line for the
+                    // key; if that earlier line was predicate-kept, pass 2
+                    // drops it as superseded. A predicate-dropped line is
+                    // itself dropped in pass 2.
+                    if !kept || latest.get(&key).is_some_and(|previous| previous.2) {
+                        any_drop = true;
+                    }
+                    latest.insert(key, (start, offset, kept));
+                }
+            }
         }
     }
-    if kept.is_empty() {
+    if !any_drop {
+        // Nothing would change: no temp file, no write — matching the old
+        // string rewrite, which only swapped when its output differed.
+        clear_cache(data_dir, session_id);
+        return Ok(());
+    }
+    // Pass 2: copy verbatim except predicate-dropped accepted lines and
+    // superseded accepted lines of retained keys. Empty lines were
+    // skipped by the old string rewrite; keep that here too (they are
+    // not data), while every other unaccepted line is verbatim.
+    let tmp = path.with_extension("snapshots.tmp");
+    let mut kept_any = false;
+    // Only a temp this call actually created is ours to remove on failure:
+    // if creating it failed, the path's current occupant is not ours.
+    let mut created_tmp = false;
+    let outcome: Result<()> = (|| {
+        let input = File::open(&path)?;
+        let mut reader = std::io::BufReader::new(input);
+        let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
+        created_tmp = true;
+        let mut offset: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let read = reader.read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let start = offset;
+            let end = offset + read as u64;
+            offset = end;
+            let complete = buf.last() == Some(&b'\n');
+            let mut drop_line = false;
+            if complete {
+                // Non-UTF8 lines are unaccepted bytes: copied verbatim
+                // below, never treated as empty/dropped.
+                if let Ok(text) = std::str::from_utf8(&buf).map(|t| t.trim()) {
+                    if text.is_empty() {
+                        drop_line = true; // old rewrite skipped empty lines
+                    } else if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                        if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
+                            let key = index_key(&record.call_id, &record.delegation_id);
+                            if !keep(&record) {
+                                drop_line = true;
+                            } else if latest.get(&key) != Some(&(start, end, true)) {
+                                drop_line = true; // superseded by a newer physical line
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(text) = std::str::from_utf8(&buf).map(|t| t.trim()) {
+                if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
+                    if record.schema == SNAPSHOT_SCHEMA
+                        && record.session_id == session_id
+                        && !keep(&record)
+                    {
+                        // Unterminated tail the predicate excludes: drop it
+                        // like a complete excluded line (see pass 1 note).
+                        // Retained/unparseable tails fall through verbatim,
+                        // still unterminated.
+                        drop_line = true;
+                    }
+                }
+            }
+            if !drop_line {
+                kept_any = true;
+                writer.write_all(&buf)?;
+            }
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        if created_tmp {
+            let _ = fs::remove_file(&tmp);
+        }
+        return Err(error);
+    }
+    if !kept_any {
+        let _ = fs::remove_file(&tmp);
         return discard_locked(data_dir, session_id);
     }
-    let rewritten = kept != raw.trim_end();
-    if rewritten {
-        let tmp = path.with_extension("snapshots.tmp");
-        let outcome: Result<()> = (|| {
-            {
-                let mut writer = std::io::BufWriter::new(File::create(&tmp)?);
-                writer.write_all(kept.as_bytes())?;
-                writer.flush()?;
-                writer.get_ref().sync_data()?;
-            }
-            super::swap_into_place(&tmp, &path)?;
-            Ok(())
-        })();
-        if let Err(error) = outcome {
-            let _ = fs::remove_file(&tmp);
-            return Err(error);
-        }
+    if let Err(error) = super::swap_into_place(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
     clear_cache(data_dir, session_id);
     Ok(())
@@ -809,19 +992,28 @@ pub(crate) fn accept(
     // refresh the cache and refuse to reopen a delegation that a
     // settlement arriving while we waited has already closed — cheap
     // insurance, not a multi-instance promise.
-    let settled = with_cache(data_dir, session_id, |cache| {
-        cache
-            .by_key
-            .get(&index_key(&call_id, &delegation_id))
-            .and_then(record_status)
-            .map(|status| status != "running")
-            .unwrap_or(false)
+    let (settled, complete_len, fence_tail) = with_cache(data_dir, session_id, |cache| {
+        (
+            cache
+                .by_key
+                .get(&index_key(&call_id, &delegation_id))
+                .and_then(record_status)
+                .map(|status| status != "running")
+                .unwrap_or(false),
+            cache.file_len,
+            cache.torn_tail_accepted,
+        )
     })?;
     if settled {
         return Ok(());
     }
-    super::append_line(&snapshot_path(data_dir, session_id)?, None, line)
-        .with_context(|| "append delegation snapshot")?;
+    append_snapshot_line(
+        &snapshot_path(data_dir, session_id)?,
+        fence_tail,
+        complete_len,
+        line,
+    )
+    .with_context(|| "append delegation snapshot")?;
     // Fold this append into the cache so the next read parses only its line.
     with_cache(data_dir, session_id, |_| ())?;
     // The append above is durable, so any fold below is cleanup only: it
@@ -829,6 +1021,80 @@ pub(crate) fn accept(
     // bytes, and its failure changes nothing the caller can observe.
     maybe_fold_after_append(data_dir, session_id);
     Ok(())
+}
+
+/// Suffix fenced onto an unterminated tail line at the snapshot append
+/// boundary (see [`append_snapshot_line`]). Leading space keeps it visually
+/// separate; the trailing bytes make the physical line unparseable, which
+/// is the fence's whole job — no new format, the line stays one physical
+/// line and is copied verbatim by every later rewrite/fold.
+const TORN_TAIL_FENCE: &str = " #torn-tail-fenced";
+
+/// Append one snapshot line; caller holds the shared write lock and has
+/// just refreshed the cache, so `complete_len` is the offset just past the
+/// last complete line and `fence_tail` is that scan's classification of
+/// any bytes past it (see `SnapshotCache::torn_tail_accepted`). The append
+/// itself never re-reads the tail: whatever its size, the decision was
+/// already made from the line the scan buffered to find the tail.
+///
+/// The shared [`super::append_line`] terminates an unterminated tail with
+/// a bare newline before the new line. For the main transcript that is
+/// right; for the sidecar it would promote a tail that fully parses as
+/// this session's schema-1 line into an accepted overlay — resurrecting,
+/// possibly, a key a mandatory `forget` already removed from the complete
+/// lines. So a classified tail instead gets the fence suffix: its raw
+/// bytes stay verbatim as the prefix of the same physical line, the
+/// suffix makes that line unparseable, and the new record still starts
+/// on its own line. Every other tail (foreign, newer schema, malformed,
+/// invalid UTF-8) keeps the plain termination — unaccepted either way.
+///
+/// Recovery tradeoff, stated plainly: the suffix is added bytes on a line
+/// no build will ever overlay again. That is safe here only because an
+/// unterminated tail is by construction a write that never completed —
+/// its `sync_data` never returned success, so no caller was ever told
+/// that snapshot was durable, and the transcript (the authority for
+/// confirmed content) never contained it. The alternative terminations
+/// are worse: a bare newline silently promotes unconfirmed content to
+/// newest-overlay status, and truncating the tail destroys its bytes.
+/// Confirmed-complete lines are never fenced, truncated, or altered.
+fn append_snapshot_line(
+    path: &Path,
+    fence_tail: bool,
+    complete_len: u64,
+    line: String,
+) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Open first, then stat the opened file: a missing sidecar is created
+    // by the open (length 0, the normal first-append path below), and any
+    // real metadata failure propagates instead of being masked as an
+    // empty file. The length only decides whether a torn tail precedes
+    // this record; `complete_len` came from the cache scan under the lock.
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len > complete_len {
+        // Torn-tail path (rare): fence or plain termination, then the new
+        // record — assembled and written in one write.
+        let mut buf = String::with_capacity(TORN_TAIL_FENCE.len() + line.len() + 2);
+        if fence_tail {
+            buf.push_str(TORN_TAIL_FENCE);
+        }
+        buf.push('\n');
+        buf.push_str(&line);
+        buf.push('\n');
+        file.write_all(buf.as_bytes())?;
+    } else {
+        // Normal path: no extra copy — the line's own buffer gains its
+        // newline and goes out in the same single write.
+        let mut line = line;
+        line.push('\n');
+        file.write_all(line.as_bytes())?;
+    }
+    file.flush()?;
+    file.sync_data()
+        .with_context(|| format!("flush {}", path.display()))
 }
 
 /// Remove every snapshot line and the cache for this session.

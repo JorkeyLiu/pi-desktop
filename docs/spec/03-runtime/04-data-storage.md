@@ -1302,11 +1302,68 @@ races that deployment can still produce, without changing startup or
 adding an application-wide lock. The fold never changes which line a
 reader resolves, never touches the newest line for a key, and never
 drops an entry whose launch row a rewrite dropped.
-A torn tail, another session's line, or a `schema` this build
-cannot interpret is skipped on read and copied back verbatim by that prune, so a
-newer build still finds its data; such a line is never presented as a recovered
-delegation. Sessions that never had a sidecar read exactly as before. No SQLite
-table is involved, and introducing one would need a migration and its own tests.
+A torn tail, another session's line, a `schema` this build cannot
+interpret, and a complete line with invalid UTF-8 are skipped on read —
+the reader is byte-based, so one garbage line is never fatal and never
+poisons later reads — and are copied back byte-for-byte by fold and
+prune, so a newer build still finds its data; none is ever presented as
+a recovered delegation. An unterminated tail is never accepted and never
+supersedes the newest complete line, at any file size. The reader scan
+already buffers that tail line to find it, so it classifies the tail
+there — a tail that fully parses as this session's schema-1 line is
+recorded in the cache — and the next append fences exactly that shape
+using the cached classification, never by re-reading the tail: it writes
+the suffix ` #torn-tail-fenced` and a newline before its own record, so
+the tail's original bytes remain verbatim as the prefix of the same
+physical line but the line can never parse, and therefore can never be
+promoted into an overlay by that terminating newline (which is what the
+main transcript's append does, and is correct there). The 32 MiB scan
+ceiling above bounds fold tracking only; it is never an exception to
+this classification. Every other tail (foreign, newer-schema,
+malformed, invalid UTF-8) keeps the plain termination and stays
+unaccepted either way. A mandatory `forget`/prune instead removes an
+excluded parseable tail outright — a tail-only sidecar included — like a
+complete excluded line, so an explicit edit cannot be resurrected by a
+later append either.
+
+The fence suffix is added bytes on a line no build will overlay again;
+that is the deliberate recovery tradeoff for torn tails. It is safe
+because an unterminated tail is a write that never completed — its
+`sync_data` never returned success, so no caller was ever told that
+snapshot was durable, and the transcript, which is the authority for
+confirmed content, never contained it. The alternatives are worse: a
+bare newline would silently promote unconfirmed (possibly forgotten)
+content to newest-overlay status, and truncating would destroy the
+bytes. Confirmed-complete lines are never fenced, truncated, or
+altered, and a fenced line is preserved verbatim by later folds/prunes.
+Corruption liability stays with the sidecar as derived state: corrupt
+or foreign bytes are never presented as a delegation, a transcript
+rewrite folds accepted overlays into its rows before pruning so sidecar
+damage cannot lose a transcript-confirmed report, and the only content
+this recovery semantics declines to recover is the unconfirmed torn
+tail itself.
+
+Prune/rewrite runs as two streaming passes under the shared write lock.
+Pass 1 records, per fully accepted schema-1 line of this session, only
+the newest physical range for its `(callId, delegationId)` key — a map
+bounded by key count, plus one buffered line, so memory does not grow
+with file size; pass 2 then copies bytes verbatim except lines the
+predicate drops, superseded lines of retained keys, empty lines (the
+historical rewrite behaviour), and an excluded parseable tail as above.
+The cost is two logical reads and two parses of the file while holding
+the lock; that is the accepted bound in exchange for never materialising
+the whole sidecar in memory, at any file size (the append fold above
+keeps its own 32 MiB ceiling and simply does not run past it). When
+nothing would be dropped, a rewrite writes nothing and creates no temp.
+Otherwise output goes to the session temp, is synced, and is swapped
+atomically; a failure before the swap leaves the sidecar untouched and
+removes only a temp this call created. Mandatory writes (`forget`,
+`discard`, append) surface that failure as an explicit error, never a
+silent skip; a prune after an already-durable transcript rewrite is the
+one warn-only case, because the rewritten transcript no longer needs
+the sidecar to be correct. Sessions that never had a sidecar read
+exactly as before. No SQLite table is involved, and introducing one
+would need a migration and its own tests.
 
 ### 4.8 messages_fts — full-text search
 
