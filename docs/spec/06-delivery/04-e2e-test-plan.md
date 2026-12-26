@@ -24901,7 +24901,19 @@ counted nor freed by eviction. Detail and source anchors:
   read; it does not inspect the renderer's cached array directly.
   Captures remain estimates/serialized sizes, not RSS; heap samples
   are directional only.
-- **Status:** NOT RUN in this documentation sync — this entry
-  defines the acceptance caliber only and claims no pass. When run,
-  record tested source, base, result, and environment here (the
-  performance page carries the same record template).
+- **Status:** PASS — `node scripts/e2e-renderer-retention.mjs`
+  exit 0. Tested source: `f32216f00` (app JS built from
+  `e1500ca05`; only a test commit after it). Base: `2bc17c5d9`;
+  integration: `113950dbf`. Environment: macOS 15.7.3 arm64, Node
+  24.12.0, isolated Electron + Release Host, synthetic data only.
+  Result: the 24 x 12 sweep reached the cache (20) and retained-pane
+  (3) caps; in the large journey the cache dropped to 6 entries /
+  534 rows at the 7th heavy visit, with the first heavy candidate
+  reporting `requestedSessionIncludes: false` and
+  `requestedSessionEstimatedBytes: null`. Revisit restored residency
+  (`true` / 10,483,398 estimated bytes), rendered the 89-row
+  session's marker and last tool row in the visible pane, and the
+  bounded Host read verified all 84 tool results (present,
+  61,440 chars, SHA-256 + marker). Figures are estimates/serialized
+  sizes, not RSS. This record covers this retention probe only; it
+  does not claim the heavy-session interaction suites passed.
