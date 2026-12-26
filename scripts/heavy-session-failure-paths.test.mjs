@@ -72,6 +72,36 @@ test("--check --mode light passes producer probe (no window launched)", async ()
   assert.equal(payload.ok, true);
   assert.equal(payload.checks.producerProbe.ok, true);
   assert.equal(payload.checks.producerProbeError, null);
+  // No-build fallback manifest + provenance seam hashes must both cover
+  // every module extracted from heavy-session-renderer.tsx (shared
+  // RENDERER_MODULE_FILES list in the runner), plus the entry itself.
+  const rendererModules = [
+    "scripts/e2e/heavy-session-renderer.tsx",
+    "scripts/e2e/heavy-session-checks.ts",
+    "scripts/e2e/heavy-session-events.ts",
+    "scripts/e2e/heavy-session-finalize.ts",
+    "scripts/e2e/heavy-session-records.ts",
+    "scripts/e2e/heavy-session-sampler.ts",
+    "scripts/e2e/heavy-session-surface.tsx",
+    "scripts/e2e/heavy-session-visibility.ts",
+  ];
+  const seamHashes = payload.provenance?.sourceHashes ?? {};
+  for (const rel of rendererModules) {
+    assert.match(seamHashes[rel] ?? "", /^[0-9a-f]{64}$/, `provenance sourceHashes missing ${rel}`);
+  }
+  const manifestPaths = new Set((payload.sourceManifest?.files ?? []).map((f) => f.path));
+  assert.equal(payload.sourceManifest?.generatedFrom, "explicit harness entries only (no build performed, e.g. --check)");
+  assert.equal(payload.sourceManifest?.fileCount, manifestPaths.size);
+  for (const rel of rendererModules.slice(1)) {
+    assert.ok(manifestPaths.has(rel), `no-build sourceManifest missing ${rel}`);
+    const entry = payload.sourceManifest.files.find((f) => f.path === rel);
+    assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+    assert.ok(entry.bytes > 0);
+    assert.equal(entry.sha256, seamHashes[rel], `manifest/seam hash drift for ${rel}`);
+  }
+  // Built CSS identity is preserved alongside the explicit entries.
+  assert.ok(manifestPaths.has(payload.provenance?.builtCss?.path), "built CSS entry missing from manifest");
+  assert.equal(payload.provenance?.builtCss?.path, payload.checks?.builtCss?.path);
 });
 
 test("--check rejects malformed mix non-zero before Electron", async () => {

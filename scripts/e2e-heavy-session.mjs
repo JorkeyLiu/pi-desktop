@@ -491,12 +491,27 @@ function builtCssAsset() {
   };
 }
 
+// Renderer harness modules extracted from heavy-session-renderer.tsx.
+// One shared list feeds both the provenance seam hashes (SEAM_FILES) and
+// the no-build sourceManifest fallback, so the two cannot drift apart;
+// built runs additionally carry these paths via the esbuild metafile.
+const RENDERER_MODULE_FILES = [
+  "scripts/e2e/heavy-session-checks.ts",
+  "scripts/e2e/heavy-session-events.ts",
+  "scripts/e2e/heavy-session-finalize.ts",
+  "scripts/e2e/heavy-session-records.ts",
+  "scripts/e2e/heavy-session-sampler.ts",
+  "scripts/e2e/heavy-session-surface.tsx",
+  "scripts/e2e/heavy-session-visibility.ts",
+];
+
 const SEAM_FILES = [
   "scripts/e2e-heavy-session.mjs",
   "scripts/e2e/heavy-session-config.mjs",
   "scripts/e2e/heavy-session-producer.cjs",
   "scripts/e2e/heavy-session-fixture.ts",
   "scripts/e2e/heavy-session-renderer.tsx",
+  ...RENDERER_MODULE_FILES,
   "scripts/e2e/heavy-session-recorder-model.mjs",
   "apps/desktop/src/stores/slices/events-slice.ts",
   "apps/desktop/src/stores/runtime/subagent-history-runtime.ts",
@@ -537,6 +552,7 @@ function sourceManifest(buildInputs, overlayRecord = null) {
     "scripts/e2e/heavy-session-config.mjs",
     "scripts/e2e/heavy-session-producer.cjs",
     "scripts/e2e/heavy-session-fixture.ts",
+    ...RENDERER_MODULE_FILES,
     "scripts/heavy-session-failure-paths.test.mjs",
     "scripts/e2e/heavy-session-recorder-model.mjs",
     "scripts/heavy-session-recorder-model.test.mjs",
