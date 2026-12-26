@@ -1158,7 +1158,8 @@ test("panel-ready: runner selects the timeout stamp from panelReady false, never
   const runner = read("scripts/e2e-heavy-session-product.mjs");
   assert.match(runner, /openResult\?\.panelReady === true \? "panel-ready" : "panel-ready-timeout"/);
   assert.doesNotMatch(runner, /openResult \? "panel-ready" : "panel-ready-timeout"/);
-  assert.match(runner, /panelReady === false[\s\S]{0,300}throw new Error\(`panel-ready-timeout:/);
+  assert.match(runner, /panelReady === false \? new Error\(`panel-ready-timeout:/);
+  assert.match(runner, /if \(validationError\) throw validationError;/);
 });
 
 // ---------------------------------------------------------------------------

@@ -650,7 +650,7 @@ export async function runSustainedLoop({
  * present totalMs as a render stall.
  */
 export const TAB_PROBE_UNMEASURED =
-  "pointer delivery inside the CDP call is NOT MEASURED; totalMs is resolve+click+mount-wait combined, not a render stall; panelWaitMs measures PRESENCE of some subagent panel only (legacy seam) — not identity readiness and not Host latency; panelReadyMs measures identity-bound readiness for the EXPECTED worker (verified title + not loading/error + hydration) only when the runner supplied a readyCheck; Host queue/store/paint durations are NOT MEASURED on these seams";
+  "trusted pointer/click dispatch stamps are recorded per tab sample by the tab-timing trace (rpc.dispatch) when clean; CDP transport before the browser creates the trusted event is NOT MEASURED; totalMs is resolve+click+mount-wait combined, not a render stall; panelWaitMs measures PRESENCE of some subagent panel only (legacy seam) — not identity readiness and not Host latency; panelReadyMs measures identity-bound readiness for the EXPECTED worker (verified title + not loading/error + hydration) only when the runner supplied a readyCheck; Host queue/store/paint durations are NOT MEASURED on these seams";
 
 export function summarizeTabProbeTimings(samples) {
   const list = (samples ?? []).filter((s) => s && typeof s.totalMs === "number");

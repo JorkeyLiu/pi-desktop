@@ -14,8 +14,18 @@ import vm from "node:vm";
 
 import { DEFAULT_BUDGETS } from "./heavy-session-product-config.mjs";
 import {
+  assessInputDiagnostic,
+  inputDiagnosticCleanupScript,
+  inputDiagnosticClearScript,
+  inputDiagnosticFocusScript,
+  inputDiagnosticInstallScript,
+  inputDiagnosticReadScript,
+  runInputDiagnostic,
+} from "./heavy-session-input-diagnostic.mjs";
+import {
   assessTabTrace,
   buildTabSwitchTiming,
+  classifyTabAccessKind,
   summarizeTabTimingSamples,
   tabTraceCleanupScript,
   tabTraceInstallScript,
@@ -23,7 +33,7 @@ import {
 } from "./heavy-session-tab-timing.mjs";
 
 const T0 = 10_000;
-const CLEAN = { invokeRestored: true, observerDisconnected: true, remaining: false };
+const CLEAN = { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false };
 function fullStamps() {
   const at = (phase, atMs) => ({ phase, atMs });
   return [
@@ -133,7 +143,7 @@ test("panel-ready timeout path partitions to the timeout stamp and is outcome=ti
 
 test("coverageMissing always names the unmeasured seams explicitly", () => {
   const joined = fullTiming().coverageMissing.join("\n");
-  assert.match(joined, /pointer delivery inside the CDP call is NOT MEASURED/);
+  assert.match(joined, /CDP transport before the browser creates the trusted pointer\/click event is NOT MEASURED/);
   assert.match(joined, /Host-only queue\/store split.*NOT MEASURED/);
   assert.match(joined, /NOT visual paint/);
   assert.match(joined, /100ms poll/);
@@ -336,8 +346,20 @@ function fakePage({
       return curSurfaceTabId === null ? null : { id: `work-panel-surface-${curSurfaceTabId}` };
     },
   };
+  const domListeners = new Map();
   const documentFake = {
     documentElement: {},
+    addEventListener(type, fn, opts) {
+      const key = `${type}:${opts?.capture === true ? "capture" : "bubble"}`;
+      if (!domListeners.has(key)) domListeners.set(key, []);
+      domListeners.get(key).push(fn);
+    },
+    removeEventListener(type, fn, opts) {
+      const key = `${type}:${opts?.capture === true ? "capture" : "bubble"}`;
+      const arr = domListeners.get(key) ?? [];
+      const at = arr.indexOf(fn);
+      if (at >= 0) arr.splice(at, 1);
+    },
     querySelector(sel) {
       if (sel.includes("work-panel-tab-label")) {
         return curActiveTabLabel === null ? null : { textContent: curActiveTabLabel };
@@ -349,10 +371,20 @@ function fakePage({
     },
   };
   const bridge = frozenBridge ? Object.freeze({ invoke: original }) : { invoke: original };
+  class FakePerformanceObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() { this.disconnected = true; }
+    emit(entry) { this.cb({ getEntries: () => [entry] }); }
+  }
+  let rafCallbacks = [];
+  let longtaskObserver = null;
   const sandbox = {
     window: { piDesktop: bridge },
     document: documentFake,
     MutationObserver: FakeMutationObserver,
+    PerformanceObserver: class extends FakePerformanceObserver { constructor(cb) { super(cb); longtaskObserver = this; } },
+    requestAnimationFrame(cb) { rafCallbacks.push(cb); return rafCallbacks.length; },
     performance: { now: () => now },
   };
   vm.createContext(sandbox);
@@ -369,6 +401,20 @@ function fakePage({
     setLoadedCount: (v) => { curLoadedCount = v; },
     triggerObserver: () => observerCallback?.(),
     wasDisconnected: () => disconnected,
+    fireDomEvent(ev) {
+      for (const phase of ["capture", "bubble"]) {
+        for (const fn of [...(domListeners.get(`${ev.type}:${phase}`) ?? [])]) fn(ev);
+      }
+    },
+    listenerCount: () => [...domListeners.values()].reduce((a, arr) => a + arr.length, 0),
+    runFrames(upTo = Infinity) {
+      const pending = rafCallbacks;
+      rafCallbacks = [];
+      for (const cb of pending) cb(now);
+      return pending.length;
+    },
+    emitLongtask(entry) { longtaskObserver?.emit(entry); },
+    isLongtaskDisconnected: () => longtaskObserver?.disconnected === true,
   };
 }
 
@@ -404,11 +450,11 @@ test("in-page trace (vm): delegate, record, restore; errors pass through origina
   assert.ok(!JSON.stringify(read).includes("DO-NOT-RECORD-ME"), "argument payloads are never recorded");
 
   const cleaned = page.run(tabTraceCleanupScript(token));
-  assert.deepEqual({ ...cleaned }, { invokeRestored: true, observerDisconnected: true, remaining: false });
+  assert.deepEqual({ ...cleaned }, { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false });
   assert.equal(page.sandbox.window.piDesktop.invoke, page.original, "original bridge restored");
   assert.equal(page.run(tabTraceReadScript(token)), null);
   // Cleanup is idempotent: a retry after success reports clean state.
-  assert.deepEqual({ ...page.run(tabTraceCleanupScript(token)) }, { invokeRestored: true, observerDisconnected: true, remaining: false });
+  assert.deepEqual({ ...page.run(tabTraceCleanupScript(token)) }, { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false });
 });
 
 test("in-page trace (vm): FROZEN bridge — invoke wrap fails, panel marks still work", async () => {
@@ -431,7 +477,7 @@ test("in-page trace (vm): FROZEN bridge — invoke wrap fails, panel marks still
   assert.equal(read.targetReadyAtPerfMs, 2000, "panel target-ready mark recorded despite frozen bridge");
 
   const cleaned = page.run(tabTraceCleanupScript(token));
-  assert.deepEqual({ ...cleaned }, { invokeRestored: true, observerDisconnected: true, remaining: false });
+  assert.deepEqual({ ...cleaned }, { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false });
   assert.equal(page.sandbox.window.piDesktop.invoke, page.original);
 });
 
@@ -556,10 +602,368 @@ test("runner seam: trace wraps only t0..totalMs window; cleanup retried; budgets
   assert.ok(slice.includes("tabTraceAttempted"), "read/cleanup gated on a trace record existing, not on invoke wrapping");
   assert.ok(slice.includes("tabTraceInvokeInstalled = tabTraceInstall?.invoke === true"), "frozen bridge decoupled at the runner seam");
   assert.ok(slice.includes("attempt < 2") && slice.includes("remaining === false"), "cleanup retried once before flagging unconfirmed");
-  assert.ok(slice.includes('sampleOutcome: openError ? "error"'), "error/timeout samples tagged so summaries exclude them");
+  assert.ok(slice.includes("sampleOutcome: finalOutcome"), "outcome finalised after validation so error/timeout samples are tagged and excluded from success groups");
   assert.ok(slice.includes("tabProbe.timing = tabTiming;"));
   assert.ok(source.includes("tabSwitchTiming: summarizeTabTimingSamples(tabTimingSamples, { droppedCount: tabTimingDroppedCount })"), "retention drops counted into the summary");
   assert.equal(DEFAULT_BUDGETS.tabSwitchP95Ms, 500, "existing tab-switch budget preserved");
   assert.equal(DEFAULT_BUDGETS.receiptToVisibleP95Ms, 250);
   assert.equal(DEFAULT_BUDGETS.inputFeedbackP95Ms, 100);
+});
+
+test("access kind: first-attempt (order only) / first-access-other / hot-revisit; invalid stays unknown (missing)", () => {
+  assert.equal(classifyTabAccessKind({ workerIndex: 1, successfulWorkerIndexes: [] }), "first-attempt");
+  assert.equal(classifyTabAccessKind({ workerIndex: 2, successfulWorkerIndexes: [1] }), "first-access-other-worker");
+  assert.equal(classifyTabAccessKind({ workerIndex: 1, successfulWorkerIndexes: [1] }), "hot-revisit");
+  assert.equal(classifyTabAccessKind({ workerIndex: 2, successfulWorkerIndexes: [1, 1] }), "first-access-other-worker", "duplicate success entries do not fake a revisit");
+  assert.equal(classifyTabAccessKind({ workerIndex: 0, successfulWorkerIndexes: [] }), "unknown");
+  assert.equal(classifyTabAccessKind({ workerIndex: null, successfulWorkerIndexes: [] }), "unknown");
+  assert.equal(classifyTabAccessKind({ workerIndex: 1.5, successfulWorkerIndexes: [] }), "unknown");
+  const timing = buildTabSwitchTiming({
+    startMs: T0, endMs: T0 + 620, totalMs: 620, runnerResolveStartMs: T0, runnerResolveEndMs: T0 + 12,
+    stamps: fullStamps(), panelReady: true, sampleOutcome: "ready",
+    accessKind: "hot-revisit", workerIndex: 1, accessOrdinal: 2,
+  });
+  assert.equal(timing.accessKind, "hot-revisit");
+  assert.equal(timing.accessOrdinal, 2);
+  const summary = summarizeTabTimingSamples([timing]);
+  assert.equal(summary.byAccessKind["hot-revisit"].count, 1);
+  assert.equal(summary.byAccessKind["hot-revisit"].totalMs.p95, 620, "legacy totalMs caliber preserved per kind");
+  assert.equal(summary.byAccessKind["first-attempt"].count, 0);
+  const legacy = fullTiming();
+  const legacySummary = summarizeTabTimingSamples([legacy]);
+  assert.equal(legacy.accessKindMissing, true);
+  assert.equal(legacySummary.byAccessKind.unknown.count, 1, "kind-less legacy samples are missing, never merged");
+  assert.equal(legacySummary.byAccessKind["first-attempt"].count, 0);
+  assert.equal(legacy.totalMs, 620);
+});
+
+test("dispatch verdict: dominant-leg naming; no trusted event / no ready mark stays unknown-missing-data", () => {
+  const baseRead = (over) => ({
+    readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0,
+    invokeTraced: false, observerInstalled: true, observerDisconnectedAtPerfMs: 4000,
+    pointerListenersInstalled: true, rafInstalled: true, longtaskObsInstalled: true,
+    framesPerfMs: [1010, 1030, 1600, 2900, 2920],
+    longtasks: [{ startPerfMs: 1500, durationMs: 120 }],
+    ...over,
+  });
+  const win = { startMs: 16_000, endMs: 17_000 };
+  // pointerCall=16000; firstTrusted perf 1000 -> epoch 16000 (offset 15000); click perf 1100; ready perf 2900.
+  const afterDom = assessTabTrace({
+    invokeInstalled: false, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: baseRead({
+      targetReadyAtPerfMs: 2900, anyReadyAtPerfMs: 2900,
+      pointerEvents: [
+        { type: "pointerdown", trusted: true, eventTimeStampMs: 1000, captureAtPerfMs: 1002, bubbleAtPerfMs: 1005, captureDelayMs: 2, dispatchSpanMs: 3, x: 50, y: 60 },
+        { type: "click", trusted: true, eventTimeStampMs: 1100, captureAtPerfMs: 1102, bubbleAtPerfMs: 1110, captureDelayMs: 2, dispatchSpanMs: 8, x: 50, y: 60 },
+      ],
+    }),
+    activationWindowMs: { ...win, targetPoint: { x: 50, y: 60 } }, pointerDoneMs: 16_200, uncertaintyMs: 5,
+  });
+  assert.equal(afterDom.dispatch.beforeDispatchMs, 0);
+  assert.equal(afterDom.dispatch.duringDispatchMs, 108);
+  assert.equal(afterDom.dispatch.afterDispatchToReadyMs, 1790);
+  assert.equal(afterDom.dispatch.verdict, "after-dispatch-to-panel-ready");
+  assert.equal(afterDom.dispatch.clickToTargetReadyMs, 1800);
+  assert.equal(afterDom.dispatch.nextFrameAfterClickMs, 500, "next rAF after click@1100 is 1600");
+  assert.equal(afterDom.dispatch.maxFrameGapInWindowMs, 1300, "gaps 20/570/1300 inside [firstTrusted, targetReady]");
+  assert.equal(afterDom.dispatch.longtasksInWindow.count, 1);
+  assert.equal(afterDom.dispatch.longtasksInWindow.maxDurationMs, 120);
+  // No trusted events: verdict unknown, legs null, missing flagged; never zero.
+  const noTrusted = assessTabTrace({
+    invokeInstalled: false, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: baseRead({ targetReadyAtPerfMs: 2900, pointerEvents: [] }),
+    activationWindowMs: win, pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  assert.equal(noTrusted.dispatch.verdict, "unknown-missing-data");
+  assert.equal(noTrusted.dispatch.beforeDispatchMs, null);
+  assert.equal(noTrusted.dispatch.coverage, "unavailable");
+  assert.ok(noTrusted.missing.some((m) => /trusted pointer\/click dispatch NOT MEASURED/.test(m)));
+  // Timeout outcome shape: no targetReady mark -> after leg null -> unknown, never a success reading.
+  const noReady = assessTabTrace({
+    invokeInstalled: false, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: baseRead({
+      targetReadyAtPerfMs: null,
+      pointerEvents: [{ type: "click", trusted: true, eventTimeStampMs: 1100, captureAtPerfMs: 1102, bubbleAtPerfMs: 1110, captureDelayMs: 2, dispatchSpanMs: 8 }],
+    }),
+    activationWindowMs: win, pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  assert.equal(noReady.dispatch.afterDispatchToReadyMs, null);
+  assert.equal(noReady.dispatch.verdict, "unknown-missing-data");
+});
+
+const CLEAN2 = { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false };
+
+test("in-page trace (vm): trusted pointer/click stamps, untrusted counted-not-kept, cleanup removes listeners", () => {
+  const page = fakePage();
+  const token = "__hspTabTrace_dispatch1";
+  page.run(tabTraceInstallScript(token, "Heavy worker 1"));
+  assert.ok(page.listenerCount() >= 10, "capture+bubble listeners installed (5 types x 2)");
+  const target = { tagName: "BUTTON", getAttribute: () => "subagent-dock-row-main", closest: () => null };
+  page.setNow(1002);
+  page.fireDomEvent({ type: "pointerdown", isTrusted: true, timeStamp: 1000, clientX: 10, clientY: 20, target });
+  page.setNow(1006);
+  page.fireDomEvent({ type: "click", isTrusted: true, timeStamp: 1040, clientX: 10, clientY: 20, target });
+  page.setNow(1045);
+  page.fireDomEvent({ type: "click", isTrusted: false, timeStamp: 1042, clientX: 1, clientY: 1, target });
+  const read = page.run(tabTraceReadScript(token));
+  assert.equal(read.pointerListenersInstalled, true);
+  assert.equal(read.untrustedPointerCount, 2, "one untrusted click counts in both phases and is never retained");
+  const trusted = [...read.pointerEvents];
+  assert.equal(trusted.length, 2);
+  assert.equal(trusted[0].type, "pointerdown");
+  assert.equal(trusted[0].captureDelayMs, 2);
+  assert.equal(trusted[0].dispatchSpanMs, 0, "same-tick capture/bubble in the fake page");
+  assert.ok(!trusted.some((e) => e.eventTimeStampMs === 1042), "untrusted event absent from measured stamps");
+  page.setNow(1100);
+  page.runFrames();
+  const read2 = page.run(tabTraceReadScript(token));
+  assert.ok([...read2.framesPerfMs].includes(1100), "rAF frame timestamps recorded");
+  page.emitLongtask({ startTime: 1001, duration: 90 });
+  const read3 = page.run(tabTraceReadScript(token));
+  assert.deepEqual([{ ...read3.longtasks[0] }], [{ startPerfMs: 1001, durationMs: 90 }]);
+  const cleaned = page.run(tabTraceCleanupScript(token));
+  assert.equal(cleaned.listenersRemoved, true);
+  assert.equal(page.listenerCount(), 0, "all scoped listeners removed on cleanup");
+});
+
+test("assessInputDiagnostic: trusted CDP insert legs; untrusted/missing stays unknown; never poll-free claim", () => {
+  const read = {
+    readEpochMs: 21_000, readPerfMs: 6_000, installed: true, trustedSeen: true,
+    framesPerfMs: [1010, 1050, 1400],
+    events: [
+      { type: "input", trusted: true, composerMain: true, eventTimeStampMs: 1000, atPerfMs: 1004, inputType: "insertText", dataLength: 12 },
+      { type: "input", trusted: false, eventTimeStampMs: 900, atPerfMs: 900, inputType: "insertText", dataLength: 7 },
+    ],
+  };
+  const out = assessInputDiagnostic({ read, sentAtEpochMs: 15_990, textVisibleAtEpochMs: 16_090, uncertaintyMs: 4, cleaned: { listenersRemoved: true, remaining: false } });
+  assert.equal(out.coverage, "measured");
+  assert.match(out.kind, /cdp-insertText-trusted-batch/);
+  assert.match(out.kind, /NOT physical per-key/);
+  assert.match(out.legacyKind, /execCommand.*untrusted/);
+  assert.equal(out.browserEventAtPerfMs, 1000);
+  assert.equal(out.runnerToBrowserEventMs, 10, "16000-15990 via paired bracket (offset 15000)");
+  assert.equal(out.browserEventToNextFrameMs, 10, "next frame 1010");
+  assert.equal(out.sentToNextFrameMs, 20);
+  assert.equal(out.textVisibleMs, 100, "legacy poll leg kept separately");
+  assert.equal(out.untrustedEventCount, 1);
+  assert.equal(out.verdict, "no-single-dominant-segment", "equal 10ms legs: neither dominates at the >=100ms/2x rule");
+  const missing = assessInputDiagnostic({ read: null, sentAtEpochMs: 1, cleaned: null });
+  assert.equal(missing.verdict, "unknown-missing-data");
+  assert.equal(missing.browserEventToNextFrameMs, null);
+  const untrustedOnly = assessInputDiagnostic({
+    read: { ...read, events: [{ type: "input", trusted: false, eventTimeStampMs: 1000, atPerfMs: 1000 }], trustedSeen: false },
+    sentAtEpochMs: 15_990, cleaned: { listenersRemoved: true, remaining: false },
+  });
+  assert.equal(untrustedOnly.coverage, "unavailable", "execCommand-shape (untrusted) input is never credited as trusted");
+  assert.equal(untrustedOnly.verdict, "unknown-missing-data");
+});
+
+test("runner seam: dispatched legs + access kind + input diagnostic stay outside every budget", () => {
+  const source = readFileSync(new URL("../../scripts/e2e-heavy-session-product.mjs", import.meta.url), "utf8");
+  assert.ok(source.includes("accessKind,\n        workerIndex: index,\n        accessOrdinal,"), "access kind attached at the timing seam");
+  assert.ok(source.includes("tabProbe.dispatch = tabTiming.rpc?.dispatch ?? null;"), "dispatch verdict attached to the probe (diagnostic only)");
+  assert.ok(source.includes("targetPoint: stableReady?.rect ? { x: stableReady.rect.x, y: stableReady.rect.y } : null"), "verified press point passed as the only accepted click identity");
+  const validationAt = source.indexOf("let finalOutcome");
+  const timingAt = source.indexOf("const tabTiming = buildTabSwitchTiming({");
+  const pushAt = source.indexOf("tabSwitchMs.push(ms);", validationAt);
+  assert.ok(validationAt > 0 && validationAt < timingAt, "identity/tab-id validation finalises outcome BEFORE the timing sample is built");
+  assert.ok(pushAt > timingAt && source.slice(timingAt, pushAt).includes("if (validationError) throw validationError;"), "budget push only after validation passed");
+  assert.ok(source.includes("successfulOpenCountsByWorker.set(index, (successfulOpenCountsByWorker.get(index) ?? 0) + 1);"), "ordinal advances only on recorded success");
+  assert.ok(source.includes('from "./e2e/heavy-session-input-diagnostic.mjs"'), "input diagnostic logic lives in its own module");
+  const idleAt = source.indexOf('await driver.waitForIdle(sessionId, "root turn idle");');
+  const diagCallAt = source.indexOf("await probeInputDiagnosticOnce().catch(() => null);", idleAt);
+  assert.ok(idleAt > 0 && diagCallAt > idleAt, "diagnostic runs in the idle tail after root turn idle, not during streaming");
+  const legacyCallAt = source.indexOf("await probeInputOnce();");
+  assert.ok(legacyCallAt > 0 && legacyCallAt < idleAt, "legacy budget probe stays in the standard flow before idle");
+  assert.ok(source.includes("await probeInputOnce();") && source.includes("await probeInputDiagnosticOnce().catch(() => null);"), "legacy probe runs first and is retained; diagnostic is additional");
+  const probeAt = source.indexOf("const probeInputOnce = async () => {");
+  const diagAt = source.indexOf("const probeInputDiagnosticOnce = async () => {");
+  const legacyPushAt = source.indexOf("inputMs.push(ms);", probeAt);
+  assert.ok(probeAt > 0 && diagAt > probeAt && legacyPushAt > probeAt && legacyPushAt < diagAt, "legacy inputMs push untouched and before the diagnostic definition");
+  assert.ok(!source.slice(diagAt, diagAt + 2500).includes("inputMs.push"), "diagnostic wrapper never enters the budget sample array");
+  assert.ok(source.includes("const inputDiagnosticSamples = [];"), "diagnostic samples declared at runFull scope");
+  const diagModule = readFileSync(new URL("./heavy-session-input-diagnostic.mjs", import.meta.url), "utf8");
+  const cleanAt = diagModule.indexOf("inputDiagnosticCleanupScript(token)");
+  const clearAt = diagModule.indexOf("inputDiagnosticClearScript()");
+  assert.ok(cleanAt > 0 && clearAt > cleanAt, "in the diagnostic module, listener cleanup precedes draft clearing");
+  assert.ok(diagModule.includes("INPUT_DIAGNOSTIC_TIMEOUT_MS = 5_000"), "bounded short timeout");
+  assert.ok(diagModule.includes("main-composer-not-empty"), "non-empty draft refusal is explicit");
+  assert.ok(diagModule.includes("error.sample = sample") || diagModule.includes("err.sample = sample"), "failures carry the assessed sample, never swallowed");
+});
+
+test("dispatch: first open with TWO trusted clicks — header toggle rejected, target click accepted", () => {
+  // Review F1 shape: the trace window contains the dock-expand header
+  // click (earlier, different coordinates) AND the verified target
+  // click inside pointerCall->pointerDone. Only the target click may
+  // anchor the legs.
+  const out = assessTabTrace({
+    invokeInstalled: false, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: {
+      readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0,
+      invokeTraced: false, observerInstalled: true, observerDisconnectedAtPerfMs: 4000,
+      pointerListenersInstalled: true, rafInstalled: true, longtaskObsInstalled: true,
+      targetReadyAtPerfMs: 2900, anyReadyAtPerfMs: 2900,
+      framesPerfMs: [1010, 1610, 2910], longtasks: [],
+      pointerEvents: [
+        // header toggle: epoch 15500 (before pointerCall 16000), wrong coords
+        { type: "click", trusted: true, eventTimeStampMs: 500, captureAtPerfMs: 502, bubbleAtPerfMs: 508, captureDelayMs: 2, dispatchSpanMs: 6, x: 9, y: 9 },
+        { type: "pointerdown", trusted: true, eventTimeStampMs: 1000, captureAtPerfMs: 1001, bubbleAtPerfMs: 1003, captureDelayMs: 1, dispatchSpanMs: 2, x: 50, y: 60 },
+        { type: "click", trusted: true, eventTimeStampMs: 1020, captureAtPerfMs: 1021, bubbleAtPerfMs: 1030, captureDelayMs: 1, dispatchSpanMs: 9, x: 50, y: 60 },
+      ],
+    },
+    activationWindowMs: { startMs: 16_000, endMs: 17_000, targetPoint: { x: 50, y: 60 } },
+    pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  assert.equal(out.dispatch.acceptedEventCount, 2, "only target-point events inside the pointer window are accepted");
+  assert.equal(out.dispatch.rejectedTrustedEventCount, 1, "header-toggle click counted as rejected, never as the press");
+  assert.equal(out.dispatch.firstTrustedAtPerfMs, 1000, "anchored on the target press, not the header click at 500");
+  assert.equal(out.dispatch.clickAtPerfMs, 1020);
+  assert.equal(out.dispatch.beforeDispatchMs, 0);
+  assert.equal(out.dispatch.coverage, "measured");
+  // Without a target point the same trace manufactures nothing.
+  const noPoint = assessTabTrace({
+    invokeInstalled: false, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: {
+      readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0, invokeTraced: false,
+      observerInstalled: true, targetReadyAtPerfMs: 2900, framesPerfMs: [2910], longtasks: [],
+      pointerEvents: [{ type: "click", trusted: true, eventTimeStampMs: 1020, captureAtPerfMs: 1021, bubbleAtPerfMs: 1030, captureDelayMs: 1, dispatchSpanMs: 9, x: 50, y: 60 }],
+    },
+    activationWindowMs: { startMs: 16_000, endMs: 17_000 }, pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  assert.equal(noPoint.dispatch.acceptedEventCount, 0);
+  assert.equal(noPoint.dispatch.beforeDispatchMs, null);
+  assert.equal(noPoint.dispatch.coverage, "unavailable");
+  assert.equal(noPoint.dispatch.verdict, "unknown-missing-data");
+  // Unconfirmed cleanup (listenersRemoved absent) manufactures no legs.
+  const unclean = assessTabTrace({
+    invokeInstalled: false, cleaned: { invokeRestored: true, observerDisconnected: true, remaining: false }, cleanedAttempts: 1,
+    read: {
+      readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0, invokeTraced: false,
+      observerInstalled: true, targetReadyAtPerfMs: 2900, framesPerfMs: [2910], longtasks: [],
+      pointerEvents: [{ type: "click", trusted: true, eventTimeStampMs: 1020, captureAtPerfMs: 1021, bubbleAtPerfMs: 1030, captureDelayMs: 1, dispatchSpanMs: 9, x: 50, y: 60 }],
+    },
+    activationWindowMs: { startMs: 16_000, endMs: 17_000, targetPoint: { x: 50, y: 60 } }, pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  assert.equal(unclean.dispatch.beforeDispatchMs, null, "listenersRemoved absent (not ===true) -> cleanup unconfirmed -> no legs");
+  assert.equal(unclean.dispatch.coverage, "unavailable");
+  assert.equal(unclean.dispatch.cleanupConfirmed, false);
+  assert.equal(unclean.dispatch.pressToClickMs, null, "derived durations are also nulled when cleanup is unconfirmed");
+  assert.equal(unclean.dispatch.clickToTargetReadyMs, null);
+  assert.equal(unclean.dispatch.nextFrameAfterClickMs, null);
+  assert.equal(unclean.dispatch.nextFrameAfterTargetReadyMs, null);
+  assert.equal(unclean.dispatch.maxFrameGapInWindowMs, null);
+  assert.equal(unclean.dispatch.clickCaptureDelayMs, null);
+  assert.equal(unclean.dispatch.clickDispatchSpanMs, null);
+  assert.equal(unclean.dispatch.longtasksInWindow.count, null);
+  assert.equal(unclean.dispatch.longtasksInWindow.maxDurationMs, null);
+  assert.ok(unclean.missing.some((m) => /listeners removal unconfirmed/.test(m)));
+});
+
+test("input diagnostic runner: refuses non-empty draft, binds main composer, confirms cleanup", async () => {
+  const makeDriver = ({ draft = "", focusOk = true, trustedMain = true } = {}) => {
+    let composerText = draft;
+    let listeners = 0;
+    const calls = [];
+    return {
+      calls,
+      listenerCount: () => listeners,
+      composerText: () => composerText,
+      async evaluate(script) {
+        calls.push(script);
+        if (script.includes("rec.events.push")) { listeners += 1; return { installed: true }; }
+        if (script.includes("main-composer-not-empty")) {
+          return focusOk && draft === ""
+            ? { focused: true, empty: true, reason: null }
+            : { focused: false, empty: draft === "", reason: draft !== "" ? "main-composer-not-empty" : "focus-not-verified" };
+        }
+        if (script.includes("draft-changed-since-probe")) {
+          if (composerText !== "hvprobeDiag") return { cleared: false, reason: "draft-changed-since-probe" };
+          composerText = "";
+          return { cleared: true, reason: null };
+        }
+        if (script.includes("readPerfMs")) {
+          return {
+            readEpochMs: Date.now(), readPerfMs: performance.now(), installed: true,
+            framesPerfMs: [performance.now() + 5],
+            events: trustedMain
+              ? [{ type: "input", trusted: true, composerMain: true, eventTimeStampMs: performance.now(), atPerfMs: performance.now(), inputType: "insertText", dataLength: 11 }]
+              : [{ type: "input", trusted: true, composerMain: false, eventTimeStampMs: performance.now(), atPerfMs: performance.now(), inputType: "insertText", dataLength: 11 }],
+          };
+        }
+        if (script.includes("listenersRemoved")) { listeners = 0; return { listenersRemoved: true, remaining: false }; }
+        if (script.includes("textContent ??")) return composerText;
+        return null;
+      },
+      async insertText(text) { calls.push(`insertText:${text}`); composerText = text; },
+    };
+  };
+  // Happy path: empty verified composer, trusted main-target event.
+  const okDriver = makeDriver();
+  const sample = await runInputDiagnostic(okDriver, { token: "__hspInputDiag_ok" });
+  assert.equal(sample.coverage, "measured");
+  assert.equal(okDriver.composerText(), "", "probe draft cleared after success");
+  assert.equal(okDriver.listenerCount(), 0, "listeners removed");
+  assert.ok(okDriver.calls.some((c) => String(c).startsWith("insertText:hvprobeDiag")), "real CDP insertText used");
+  // Non-empty user draft: refused BEFORE any insertion, draft untouched.
+  const busy = makeDriver({ draft: "user draft" });
+  await assert.rejects(() => runInputDiagnostic(busy, { token: "__hspInputDiag_busy" }), /main-composer-not-empty/);
+  assert.equal(busy.composerText(), "user draft", "user draft never overwritten or cleared");
+  assert.ok(!busy.calls.some((c) => String(c).startsWith("insertText")), "no insertion attempted against a user draft");
+  // Trusted event on a DIFFERENT composer: not credited.
+  const other = makeDriver({ trustedMain: false });
+  const otherSample = await runInputDiagnostic(other, { token: "__hspInputDiag_other" }).catch((e) => e.sample ?? Promise.reject(e));
+  assert.equal(otherSample.coverage, "unavailable");
+  assert.equal(otherSample.trustedOtherTargetCount, 1);
+});
+
+test("summary RPC: frozen-bridge observer-only samples are NOT traced (real frozen shape)", () => {
+  // Review calibration shape: invoke wrapping refused (frozen
+  // contextBridge) but the panel observer installed. Those samples
+  // carry panel marks, yet must count traced=0 / missing=N for RPC.
+  const frozenSample = (readyPerf) => assessTabTrace({
+    invokeInstalled: false,
+    cleaned: CLEAN2,
+    cleanedAttempts: 1,
+    read: {
+      readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0, invokeTraced: false,
+      observerInstalled: true, observerDisconnectedAtPerfMs: readyPerf,
+      targetPresentAtPerfMs: readyPerf - 100, targetReadyAtPerfMs: readyPerf,
+      pointerListenersInstalled: true, rafInstalled: true, longtaskObsInstalled: true,
+      framesPerfMs: [readyPerf], longtasks: [],
+      pointerEvents: [{ type: "click", trusted: true, eventTimeStampMs: readyPerf - 200, captureAtPerfMs: readyPerf - 199, bubbleAtPerfMs: readyPerf - 190, captureDelayMs: 1, dispatchSpanMs: 9, x: 50, y: 60 }],
+    },
+    activationWindowMs: { startMs: 16_000, endMs: 19_000, targetPoint: { x: 50, y: 60 } },
+    pointerDoneMs: 16_050, uncertaintyMs: 5,
+  });
+  for (const rp of [1700, 1800, 1900]) {
+    const a = frozenSample(rp);
+    assert.equal(a.invokeInstalled, false);
+    assert.equal(a.observerInstalled, true);
+    assert.equal(a.coverage, "partial", "observer-only is partial dispatch/panel evidence");
+  }
+  const t1 = fullTiming(); t1.rpc = frozenSample(1700);
+  const t2 = fullTiming(); t2.rpc = frozenSample(1800);
+  const t3 = fullTiming(); t3.rpc = frozenSample(1900);
+  const summary = summarizeTabTimingSamples([t1, t2, t3]);
+  assert.equal(summary.rpc.tracedSamples, 0, "observer-only never counts as RPC-traced");
+  assert.equal(summary.rpc.observerOnlySamples, 3);
+  assert.equal(summary.rpc.unavailableSamples, 0);
+  assert.equal(summary.rpc.missing, 3, "RPC missing counts observer-only samples too");
+  assert.deepEqual(summary.rpc.channels, {}, "no fabricated RPC channel spans from observer-only samples");
+  // A genuinely traced sample still counts exactly once.
+  const tracedSample = assessTabTrace({
+    invokeInstalled: true, cleaned: CLEAN2, cleanedAttempts: 1,
+    read: {
+      readEpochMs: 20_000, readPerfMs: 5_000, callCount: 1, droppedCount: 0, invokeTraced: true,
+      observerInstalled: true,
+      requests: [{ seq: 1, channel: "pi-desktop/session/get", startedPerfMs: 1000, durationMs: 300, outcome: "resolved" }],
+    },
+    activationWindowMs: { startMs: 16_000, endMs: 17_000 }, pointerDoneMs: 16_000, uncertaintyMs: 0,
+  });
+  const t4 = fullTiming(); t4.rpc = tracedSample;
+  const mixed = summarizeTabTimingSamples([t4, t1]);
+  assert.equal(mixed.rpc.tracedSamples, 1);
+  assert.equal(mixed.rpc.observerOnlySamples, 1);
+  assert.equal(mixed.rpc.missing, 1);
+  assert.equal(mixed.rpc.channels["pi-desktop/session/get"].count, 1);
 });

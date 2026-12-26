@@ -90,11 +90,13 @@ import {
   TAB_TRACE_PREFIX,
   assessTabTrace,
   buildTabSwitchTiming,
+  classifyTabAccessKind,
   summarizeTabTimingSamples,
   tabTraceCleanupScript,
   tabTraceInstallScript,
   tabTraceReadScript,
 } from "./e2e/heavy-session-tab-timing.mjs";
+import { runInputDiagnostic } from "./e2e/heavy-session-input-diagnostic.mjs";
 import {
   buildSeed,
   historicalChainTargets,
@@ -502,6 +504,10 @@ async function runFull(config) {
   // failure and dropping all result evidence.
   const tabTimingSamples = [];
   let tabTimingDroppedCount = 0;
+  // Trusted-input diagnostic samples (separate from the legacy inputMs
+  // budget array). Also runFull scope: the failure path serializes them
+  // exactly like tabTimingSamples above.
+  const inputDiagnosticSamples = [];
   let rotatorRef = null;
   const saveFailureArtifacts = async (error) => {
     result.failure = String(error?.stack ?? error).slice(0, 6000);
@@ -906,6 +912,12 @@ async function runFull(config) {
     // helper stamps after a real open). Only a non-failed, enabled segment
     // counts; this map feeds the all-worker terminal gate.
     const successfulOpensByWorker = new Map();
+    // Successful-open count per worker, for access-kind classification
+    // (first-expand / first-access-other-worker / hot-revisit). Read at
+    // openWorkerTab entry BEFORE this attempt and incremented only
+    // where successfulOpensByWorker is recorded below; a failed or
+    // timeout attempt never advances it (missing stays missing).
+    const successfulOpenCountsByWorker = new Map();
     const lastReadinessByWorker = new Map();
     // Sole readiness source for the rotator: DOM segment facts assessed by
     // the pure recorder assessor, bound to this worker's title. A worker
@@ -923,6 +935,11 @@ async function runFull(config) {
       return result;
     };
     const openWorkerTab = async (index) => {
+      const accessKind = classifyTabAccessKind({
+        workerIndex: index,
+        successfulWorkerIndexes: [...successfulOpensByWorker.keys()],
+      });
+      const accessOrdinal = successfulOpenCountsByWorker.get(index) ?? 0;
       // Scoped test-only invoke/panel trace for THIS switch only. Install
       // precedes t0 so its CDP cost never lands in totalMs; read/cleanup
       // below follow the totalMs capture. Failure to install only marks
@@ -1006,6 +1023,35 @@ async function runFull(config) {
         return from !== null && to !== null && to >= from ? to - from : null;
       };
       const stableReady = stamps.find((s) => s.phase === "stable-ready") ?? null;
+      // Final outcome is decided AFTER identity validation: a
+      // panel-ready sample whose opened identity mismatches the
+      // expected segment, or whose post-open probe yields no frozen
+      // tab id, is an ERROR sample — it must never enter the success
+      // timing groups or the tabSwitchMs budget array. All of this
+      // still runs after the totalMs capture above, so legacy totalMs
+      // caliber is unchanged; only outcome finalisation moves here.
+      let finalOutcome = openError ? "error" : openResult ? (openResult.panelReady === true ? "ready" : "timeout") : "unknown";
+      let validationError = openError ?? (openResult?.panelReady === false ? new Error(`panel-ready-timeout:${workerTitle(index)} tabLabel=${openResult?.panelState?.tabLabel ?? "null"}`) : null);
+      const openedIdentity = stableReady?.identity ?? null;
+      const readySegment = lastReadinessByWorker.get(index)?.segment ?? null;
+      let frozenTabId = null;
+      if (!validationError && finalOutcome === "ready") {
+        if (openedIdentity && readySegment) {
+          const messageMismatch = openedIdentity.messageId && readySegment.messageId && openedIdentity.messageId !== readySegment.messageId;
+          const dockMismatch = openedIdentity.dockRowKey && readySegment.dockRowKey && openedIdentity.dockRowKey !== readySegment.dockRowKey;
+          if (messageMismatch || dockMismatch) {
+            validationError = new Error(`open-identity-mismatch:${workerTitle(index)} expected segment ${JSON.stringify(readySegment)} opened ${JSON.stringify({ messageId: openedIdentity.messageId ?? null, dockRowKey: openedIdentity.dockRowKey ?? null })}`);
+          }
+        }
+        if (!validationError) {
+          const postOpenState = await driver.evaluate(workerPanelProbeExpression()).catch(() => null);
+          frozenTabId = postOpenState?.activeTabId ?? openResult?.panelState?.activeTabId ?? null;
+          if (!frozenTabId) {
+            validationError = new Error(`open-tab-id-unverified:${workerTitle(index)} panel reported no active tab id after ready`);
+          }
+        }
+        if (validationError) finalOutcome = "error";
+      }
       const tabProbe = {
         atMs, workerIndex: index, totalMs: ms, resolveMs, dockPresent: dockPresent === true ? true : dockPresent === false ? false : null,
         phases: {
@@ -1034,7 +1080,7 @@ async function runFull(config) {
           clickDiagnostic: openResult?.clickDiagnostic ?? stamps.find((s) => s.phase === "click-diagnostic")?.clickDiagnostic ?? null,
           dockPresent: dockPresent === true ? true : dockPresent === false ? false : null,
         },
-          error: openError ? String(openError?.message ?? openError).slice(0, 400) : openResult?.panelReady === false ? "panel-ready-timeout" : null,
+          error: validationError ? String(validationError?.message ?? validationError).slice(0, 400) : openResult?.panelReady === false ? "panel-ready-timeout" : null,
       };
       // P0 decomposition (diagnostic only; legacy phases/totalMs above and
       // the tabSwitchMs budget push below are untouched). Segments are
@@ -1049,19 +1095,25 @@ async function runFull(config) {
         runnerResolveEndMs: resolveStart + resolveMs,
         stamps,
         panelReady: openResult ? openResult.panelReady === true : null,
-        sampleOutcome: openError ? "error" : openResult ? (openResult.panelReady === true ? "ready" : "timeout") : "unknown",
+        sampleOutcome: finalOutcome,
         clickDiagnosticEnabled: config.clickDiagnostic === true,
+        accessKind,
+        workerIndex: index,
+        accessOrdinal,
       });
       tabTiming.rpc = assessTabTrace({
         invokeInstalled: tabTraceInvokeInstalled,
         cleaned: tabTraceCleaned,
         cleanedAttempts: tabTraceCleanedAttempts,
         read: tabTraceRead,
-        activationWindowMs: { startMs: tabTiming.landmarks.pointerCall, endMs: tabTiming.landmarks.panelReadyEnd },
+        activationWindowMs: { startMs: tabTiming.landmarks.pointerCall, endMs: tabTiming.landmarks.panelReadyEnd, targetPoint: stableReady?.rect ? { x: stableReady.rect.x, y: stableReady.rect.y } : null },
         pointerDoneMs: tabTiming.landmarks.pointerDone,
         uncertaintyMs: tabTraceUncertaintyMs,
       });
       tabProbe.timing = tabTiming;
+      tabProbe.accessKind = tabTiming.accessKind;
+      tabProbe.accessOrdinal = tabTiming.accessOrdinal;
+      tabProbe.dispatch = tabTiming.rpc?.dispatch ?? null;
       retainTabTiming(tabTiming);
       // One exact payload, two sinks: sustained accumulation (unchanged)
       // or the standard-mode list serialized into the existing
@@ -1069,37 +1121,12 @@ async function runFull(config) {
       if (sustainedStateRef?.acc) sustainedStateRef.acc.recordTabProbe(atMs, tabProbe);
       else standardTabProbes.push(tabProbe);
       retainClickDiagnostic(`rotation-worker-${index}`, openResult?.clickDiagnostic ?? stamps.find((s) => s.phase === "click-diagnostic")?.clickDiagnostic ?? null);
-      if (openError) throw openError;
-      if (openResult?.panelReady === false) throw new Error(`panel-ready-timeout:${workerTitle(index)} tabLabel=${openResult?.panelState?.tabLabel ?? "null"}`);
+      // Throw only AFTER the sample/probe above are retained with
+      // their final outcome (validationError covers helper error,
+      // panel-ready timeout, identity mismatch and unverified tab
+      // id); exposure/success evidence below runs only on ready.
+      if (validationError) throw validationError;
       tabSwitchMs.push(ms);
-      // Freeze the execution identity at open success from the seams
-      // that already proved it (helper stamp identity, else the
-      // readiness segment; tab id from the ready panel). When both a
-      // readiness segment and a helper identity exist, a comparable
-      // field mismatch means the click opened a different generation
-      // than the expected segment — fail before any exposure/success
-      // evidence is recorded (same-title old tab must not pass).
-      const openedIdentity = stableReady?.identity ?? null;
-      const readySegment = lastReadinessByWorker.get(index)?.segment ?? null;
-      if (openedIdentity && readySegment) {
-        const messageMismatch = openedIdentity.messageId && readySegment.messageId && openedIdentity.messageId !== readySegment.messageId;
-        const dockMismatch = openedIdentity.dockRowKey && readySegment.dockRowKey && openedIdentity.dockRowKey !== readySegment.dockRowKey;
-        if (messageMismatch || dockMismatch) {
-          throw new Error(`open-identity-mismatch:${workerTitle(index)} expected segment ${JSON.stringify(readySegment)} opened ${JSON.stringify({ messageId: openedIdentity.messageId ?? null, dockRowKey: openedIdentity.dockRowKey ?? null })}`);
-        }
-      }
-      // The helper's returned panelState predates the active-tab
-      // element in practice (activeTabId null live, stageP), so read
-      // the ready panel's tab id with the existing probe AFTER the
-      // tab-timing sample above; failure keeps the returned value.
-      const postOpenState = await driver.evaluate(workerPanelProbeExpression()).catch(() => null);
-      const frozenTabId = postOpenState?.activeTabId ?? openResult?.panelState?.activeTabId ?? null;
-      if (!frozenTabId) {
-        // Title+hydration readiness alone must never freeze a null
-        // identity (an old same-title generation would pass): fail
-        // fast here, before exposure/success evidence exists.
-        throw new Error(`open-tab-id-unverified:${workerTitle(index)} panel reported no active tab id after ready`);
-      }
       panelExposureTracker.open(workerKey(index), Date.now(), {
         turn: currentExposureTurn,
         messageId: openedIdentity?.messageId ?? readySegment?.messageId ?? null,
@@ -1128,6 +1155,7 @@ async function runFull(config) {
         };
         if (evidence.outcome !== "failed" && evidence.disabled !== true) {
           successfulOpensByWorker.set(index, evidence);
+          successfulOpenCountsByWorker.set(index, (successfulOpenCountsByWorker.get(index) ?? 0) + 1);
           // Single settlement entry: EVERY successful open (rotation or
           // terminal sweep via this shared path) clears rotator pending
           // immediately; the returned snapshot mirrors into sustainedState.
@@ -1167,6 +1195,31 @@ async function runFull(config) {
         return true;
       })()`).catch(() => null);
       return ms;
+    };
+
+    // Trusted-input DIAGNOSTIC wrapper (standard mode only, called
+    // ONCE in the idle tail after root turn idle — see call site).
+    // The probe itself lives in heavy-session-input-diagnostic.mjs:
+    // it refuses unless the main composer is verified focused and
+    // empty, binds that element as the only accepted input target,
+    // sends real CDP Input.insertText under a short timeout, and
+    // throws (sample attached) unless listener + draft cleanup are
+    // confirmed. This wrapper records the sample either way and
+    // re-surfaces the error in result.phases — never swallowed, and
+    // never touching inputMs / the legacy 100ms budget sample.
+    // Sustained mode never calls this (its probeInputOnce stays the
+    // only per-rotation input sample; sustained load unchanged).
+    const probeInputDiagnosticOnce = async () => {
+      const token = `${TAB_TRACE_PREFIX}inputDiag_${Date.now()}_${++tabTraceSeq}`;
+      try {
+        const sample = await runInputDiagnostic(driver, { token });
+        inputDiagnosticSamples.push(sample);
+        return sample;
+      } catch (error) {
+        if (error?.sample) inputDiagnosticSamples.push(error.sample);
+        result.phases.inputDiagnosticError = String(error?.message ?? error).slice(0, 400);
+        throw error;
+      }
     };
 
     // ---- sustained state (inert unless config.sustained) ----
@@ -1449,6 +1502,12 @@ async function runFull(config) {
         await openWorkerTab(1).catch(() => null);
       }
       await driver.waitForIdle(sessionId, "root turn idle");
+      // Trusted-input diagnostic in the idle tail: the turn is over
+      // and workers are done, so this insertion cannot perturb any
+      // measured streaming/load phase. Error is already recorded in
+      // result.phases.inputDiagnosticError by the wrapper; the run's
+      // own verdict/budgets are unaffected (diagnostic only).
+      await probeInputDiagnosticOnce().catch(() => null);
     } else {
       // Active-duration clock starts at loop entry (after seed/rebuild),
       // so the planned sustainedMs is ACTIVE streaming time, not setup.
@@ -2146,6 +2205,7 @@ async function runFull(config) {
       tabSwitchMs: sustained ? { samples: tabSwitchMs.length, ...statsOf(tabSwitchMs), bounded: "stats-only in sustained mode (raw arrays not retained in result)" } : tabSwitchMs,
       inputMs: sustained ? { samples: inputMs.length, ...statsOf(inputMs), bounded: "stats-only in sustained mode (raw arrays not retained in result)" } : inputMs,
       tabSwitchTiming: summarizeTabTimingSamples(tabTimingSamples, { droppedCount: tabTimingDroppedCount }),
+      inputDiagnostic: inputDiagnosticSamples,
       settlePhaseMs,
       retiredFields: { drainMs: "retired: lastWrite->finalize settle cost (see settlePhaseMs); not comparable to streamReceiptCatchUpMs" },
       streamReceiptCatchUp: receiptCatchUp,
@@ -2246,6 +2306,7 @@ async function runFull(config) {
     result.performance = { ...(result.performance ?? {}), clickDiagnosticRecords };
     if (!sustainedStateRef) result.performance.panelSamples = standardTabProbeRecord(standardTabProbes, actualSessionId);
     result.performance.tabSwitchTiming = summarizeTabTimingSamples(tabTimingSamples, { droppedCount: tabTimingDroppedCount });
+    result.performance.inputDiagnostic = inputDiagnosticSamples;
     // Preserve this run's temp profile/workspace for trace-back; the
     // runner's own processes are still stopped in `finally` below.
     if (paths) { paths.keep = true; result.preservedTempRoot = paths.tempRoot; }

@@ -24345,6 +24345,78 @@ Contract, presets, clocks, budgets, and full baseline numbers:
   (n=1). Header carries no worker title, so correct-resource evidence
   is panel content. Earlier failures retained.
 
+  **Tab-switch/input diagnostic decomposition (code+tests only, base
+  `221886185`; Electron/product verification NOT RUN in this slice — no
+  build/install/Electron was started here, a parallel JS build owns that
+  tree):** the legacy standard flow, load shape, functional assertions
+  and gates are unchanged (`tabSwitchP95Ms` 500, `inputFeedbackP95Ms`
+  100, `receiptToVisibleP95Ms` 250; `totalMs` still spans runner resolve
+  through identity-bound panel-ready). Each tab sample now also carries
+  an access kind from the runner's successful-open set BEFORE the
+  attempt — `first-attempt` (no prior successful open; ORDER only — it never
+  claims a dock expansion was measured),
+  `first-access-other-worker` (another worker opened first; this worker
+  first time), `hot-revisit` (this worker already opened successfully) —
+  plus an ordinal; a failed/timeout attempt never advances the set, and
+  a missing/invalid kind is counted `unknown` (missing), never merged
+  or zeroed. `performance.tabSwitchTiming.byAccessKind` reports the
+  unchanged legacy `totalMs` per kind (success samples only; timeout/
+  error stay in `nonSuccess`/`outcomes`, never in success stats).
+  Within the existing scoped in-page trace (install before `t0`, read/
+  cleanup after the `totalMs` capture, frozen-bridge safe), trusted
+  `pointerdown`/`pointerup`/`mousedown`/`mouseup`/`click` events are
+  stamped at capture and bubble (`event.timeStamp`, `isTrusted`;
+  untrusted events are counted and discarded). Only events inside
+  `pointerCall`->`pointerDone` (within the bracket uncertainty) whose
+  coordinates match the verified stable-ready press point (±2px, the
+  helper's own tolerance) are accepted as the target press — on a
+  first open the trace also contains the dock-expand header click,
+  which is counted as rejected, never anchored on (regression-tested
+  with both clicks present); missing target point or unconfirmed
+  cleanup manufactures no legs. A stop-at-target-ready rAF timestamp
+  chain plus a scoped longtask observer record frames/longtasks for
+  the window — no polling layout reads are added. Identity/tab-id
+  validation now finalises the sample outcome BEFORE the timing
+  sample is built, so an identity-mismatch or unverified-tab-id
+  sample is `error`, never a success-group member.
+  `rpc.dispatch` splits activation (accepted target events only)
+  into `beforeDispatchMs`
+  (pointer-call -> first trusted event, bracket-converted to the
+  harness clock), `duringDispatchMs` (first-trusted capture -> click
+  bubble) and `afterDispatchToReadyMs` (click bubble -> panel-ready
+  mark), with `nextFrameAfterClickMs`/`nextFrameAfterTargetReadyMs`
+  from rAF timestamps (frame-callback time, NOT paint) and the window's
+  longtask count/max/total. `verdict` is diagnostic only (never a
+  gate): a leg is named only when >=100ms and >=2x the next leg;
+  `coverage: "measured"` requires all three legs AND confirmed
+  cleanup (`listenersRemoved === true`; absent is unconfirmed, never
+  defaulted), otherwise `unavailable`/`unknown-missing-data` with the
+  gap in `missing[]`. Input diagnosis is a SEPARATE standard-mode
+  sample in the idle tail after root turn idle (never instead of or
+  during the load phases, and never touching the unchanged legacy
+  `execCommand` probe/`inputMs`/100ms budget): real CDP
+  `Input.insertText` (`driver.insertText`, exposing the harness's
+  existing CDP send) observed by a scoped trusted `input` listener
+  bound to the verified main composer — the probe refuses unless
+  that composer is focused AND empty (a user draft is never
+  overwritten), runs under a 5s bound, and throws visibly (sample
+  attached) unless listener and draft cleanup are confirmed; batch
+  insertion with trusted events, explicitly NOT physical per-key
+  typing and NOT the legacy `execCommand` path;
+  `performance.inputDiagnostic[]` reports runner->browser-event,
+  browser-event->next-frame and the bounded poll-based text-visible
+  leg separately (sustained mode does not run it, so sustained load
+  is unchanged; the probe logic lives in
+  `scripts/e2e/heavy-session-input-diagnostic.mjs`, split out so the
+  tab-timing module stays focused). Standard multi-sample evidence comes from subsequent
+  independent standard runs; this slice neither lengthens the standard
+  flow nor creates samples. Verification: `node --test
+  scripts/e2e/heavy-session-tab-timing.test.mjs` (28/28) plus the
+  product/sustained/click-diagnostic targeted suites (217/217 in
+  total); `--check` smoke PASS. No
+  production/Rust/app/package code changed; `/--help` pre-existing file
+  untouched.
+
 #### E2E-heavy-session failure-path verification (closeout follow-up)
 
 - **What:** `scripts/heavy-session-failure-paths.test.mjs`

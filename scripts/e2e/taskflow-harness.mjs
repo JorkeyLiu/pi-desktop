@@ -796,6 +796,21 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
   }
 
   /**
+   * Raw CDP `Input.insertText` at the CURRENT focus, with no focus
+   * management of its own. Callers that must target a specific editor
+   * (e.g. the main composer rather than a panel composer) focus it
+   * themselves first; `typeInComposer` above remains the focusing path.
+   * The resulting input events are trusted (isTrusted=true) but are a
+   * single batch insertion, NOT physical per-key input (no synthesized
+   * keydown/keyup sequence) — callers must not label it per-key typing.
+   */
+  async function insertText(text) {
+    const send = cdp.current?.send;
+    if (!send) throw new Error("desktop is not running");
+    await send("Input.insertText", { text });
+  }
+
+  /**
    * The documented user path: type a slash command in the composer. The first
    * Enter belongs to the slash menu (it accepts the palette entry), so the
    * submit is the second one — a composer that already submitted ignores an
@@ -955,6 +970,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     realKey,
     setViewport,
     captureScreenshot,
+    insertText,
     agentStatus,
     agentStatusOrNull,
     waitForIdle,

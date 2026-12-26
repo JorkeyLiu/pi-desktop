@@ -38,7 +38,7 @@
 export const TAB_TRACE_PREFIX = "__hspTabTrace_";
 export const TAB_TRACE_MAX_RECORDS = 96;
 export const TAB_TRACE_IN_SAMPLE_OVERHEAD =
-  "trace wrapper/observer active inside the activation window: invoke wrapper adds two performance.now() calls per invoke; panel observer is throttled to one full DOM check per 50ms and disconnects on target-ready; one trailing forced check may run at read time (after totalMs capture); overhead itself NOT MEASURED";
+  "trace wrapper/observer active inside the activation window: invoke wrapper adds two performance.now() calls per invoke; panel observer is throttled to one full DOM check per 50ms and disconnects on target-ready; one trailing forced check may run at read time (after totalMs capture); pointer/click capture listeners only stamp performance.now() for trusted events matching the switch window; one next-frame rAF counter runs until target-ready; overhead itself NOT MEASURED";
 
 export const TAB_TIMING_CLOCK_DOMAINS = Object.freeze({
   harness: "node-Date.now (runner process, epoch ms); all observer stamps share this clock",
@@ -72,14 +72,14 @@ const SEGMENT_DEFS = {
   "expandStart>expandDone": { name: "dockExpand", klass: "harness-preparation", note: "dock waitResolved polls + header resolve + at most one real header-toggle click (clickCandidate emits no stamps); sub-split NOT MEASURED" },
   "stableWaitStart>settleDone": { name: "settlePoll", klass: "harness-stabilization", note: "settle condition polls at 25ms cadence (waitFor default); may include real wheel navigation ticks (50ms pacing each) — poll vs wheel sub-split NOT MEASURED" },
   "settleDone>stableReady": { name: "rectStabilization", klass: "harness-stabilization", note: "two-identical-rect polls at 25ms cadence + final no-scroll verify (+ optional click-diagnostic bind evaluate); harness rect stability, NOT renderer paint stability" },
-  "pointerCall>pointerDone": { name: "pointerCdp", klass: "harness-cdp-transport", note: "CDP realClick round-trip until the driver call resolves; actual browser input dispatch inside the CDP call is NOT MEASURED and overlaps this span" },
+  "pointerCall>pointerDone": { name: "pointerCdp", klass: "harness-cdp-transport", note: "CDP realClick round-trip until the driver call resolves; in-page trusted-event stamps (assessTabTrace.dispatch) measure from the browser event timeStamp onward, so the sub-span before event creation inside this round-trip is bounded by, not equal to, this segment" },
   "pointerDone>panelWaitStart:diagnostic": { name: "diagnosticPostWait", klass: "harness-diagnostic", note: "click-diagnostic post-wait polling after pointer delivery and before panel wait; present only when clickDiagnostic is opted in" },
   "panelWaitStart>panelFound": { name: "panelPresentPoll", klass: "renderer-visible-presence", note: "polls at 25ms cadence for SOME subagent panel (legacy seam); if a previous panel is already mounted this is ~0 and does NOT prove the target panel became visible" },
   "panelReadyStart>panelReadyEnd": { name: "panelReadyPoll", klass: "renderer-readiness", note: "identity-bound readiness polls at 100ms cadence (title text + not loading/error + hydration); true ready time lies in (duration-100ms-eval-cost, duration]" },
 };
 
 export const TAB_TIMING_NOT_MEASURED = Object.freeze([
-  "pointer delivery inside the CDP call is NOT MEASURED (pointerCdp is the CDP round-trip upper bound for dispatch)",
+  "CDP transport before the browser creates the trusted pointer/click event is NOT MEASURED directly (pointerCall -> trusted event timeStamp is bracket-converted; browser-internal queueing before the event timeStamp is NOT MEASURED)",
   "dockExpand sub-split (polls vs the optional real header-toggle click) is NOT MEASURED: clickCandidate emits no phase stamps",
   "settlePoll sub-split (condition polls vs real wheel navigation ticks) is NOT MEASURED",
   "panelPresentPoll measures presence of ANY subagent panel, not target-panel visibility; target present/ready marks come only from the scoped in-page observer and are absent when it cannot install",
@@ -87,6 +87,31 @@ export const TAB_TIMING_NOT_MEASURED = Object.freeze([
   "invoke durations aggregate renderer -> preload -> Electron main -> Host; the Host-only queue/store split inside an invoke is NOT MEASURED",
   "panelReadyPoll true-ready instant is quantized by the 100ms poll cadence (see segment note)",
 ]);
+
+export const TAB_ACCESS_KINDS = Object.freeze(["first-attempt", "first-access-other-worker", "hot-revisit"]);
+
+/**
+ * Classify a tab switch by what the renderer has already paid for, from
+ * the runner's successful-open set BEFORE this call:
+ * - "hot-revisit": this worker was already opened successfully.
+ * - "first-attempt": no worker has been opened successfully yet in
+ *   this run, so this is the run's first access attempt (it may still
+ *   fail/timeout). This names ORDER only: it does not claim the dock
+ *   was expanded — on the task-card surface no expand stamps exist,
+ *   and the dockExpand segment coverageMissing says so per sample.
+ * - "first-access-other-worker": another worker opened successfully
+ *   first; this worker is opened for the first time.
+ * Invalid worker indexes classify "unknown" (counted missing by
+ * summarizeTabTimingSamples, never merged into a real kind).
+ */
+export function classifyTabAccessKind({ workerIndex = null, successfulWorkerIndexes = [] } = {}) {
+  const idx = Number(workerIndex);
+  if (!Number.isInteger(idx) || idx < 1) return "unknown";
+  const done = new Set((successfulWorkerIndexes ?? []).map((v) => Number(v)).filter((v) => Number.isInteger(v) && v >= 1));
+  if (done.has(idx)) return "hot-revisit";
+  if (done.size === 0) return "first-attempt";
+  return "first-access-other-worker";
+}
 
 /**
  * Partition one tab-switch sample. All inputs are harness-clock epoch ms.
@@ -102,7 +127,11 @@ export function buildTabSwitchTiming({
   panelReady = null,
   clickDiagnosticEnabled = false,
   sampleOutcome = null,
+  accessKind = null,
+  workerIndex = null,
+  accessOrdinal = null,
 } = {}) {
+  const kind = TAB_ACCESS_KINDS.includes(accessKind) ? accessKind : "unknown";
   const outcome = ["ready", "timeout", "error", "unknown"].includes(sampleOutcome)
     ? sampleOutcome
     : panelReady === true ? "ready" : panelReady === false ? "timeout" : "unknown";
@@ -162,6 +191,7 @@ export function buildTabSwitchTiming({
   if (landmarks.pointerCall === null) coverageMissing.push("pointerCall stamp absent: activation window start is missing, not zero");
   if (outcome === "timeout") coverageMissing.push("timeout sample: panelReadyPoll/activationMs are truncated at the readyCheck deadline (30s), not true ready latency; excluded from success summaries");
   if (outcome === "error") coverageMissing.push("error sample: derived values describe elapsed-to-failure only; excluded from success summaries");
+  if (kind === "unknown") coverageMissing.push("access kind unknown/missing: sample is counted under byAccessKind.unknown (missing), never merged into a real access kind and never zeroed");
   return {
     clockDomain: TAB_TIMING_CLOCK_DOMAINS.harness,
     startMs: landmarks.start,
@@ -183,11 +213,24 @@ export function buildTabSwitchTiming({
     },
     coverageMissing,
     sampleOutcome: outcome,
+    accessKind: kind,
+    accessKindMissing: kind === "unknown",
+    workerIndex: num(workerIndex),
+    // Successful-open ordinal for this worker before this sample
+    // (0 = first successful access attempt context); null when unknown.
+    accessOrdinal: num(accessOrdinal),
     isSuccessSample: outcome === "ready",
     budgetBasis: "legacy totalMs and the tabSwitchP95Ms budget gate are unchanged; this decomposition is diagnostic only",
   };
 }
 
+export const TAB_DISPATCH_VERDICTS = Object.freeze([
+  "before-trusted-dispatch",
+  "during-dispatch-handlers",
+  "after-dispatch-to-panel-ready",
+  "no-single-dominant-segment",
+  "unknown-missing-data",
+]);
 const SEGMENT_NAMES = [
   "runnerResolve", "helperResolve", "dockExpand", "settlePoll", "rectStabilization",
   "pointerCdp", "diagnosticPostWait", "panelPresentPoll", "panelReadyPoll", "unattributedGap",
@@ -230,10 +273,19 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
   // Samples without a traced assessment count as missing coverage, never 0.
   const byChannel = new Map();
   let traced = 0;
+  let observerOnly = 0;
   let unavailable = 0;
   for (const s of list) {
     const rpc = s.rpc;
-    if (!rpc || rpc.coverage === "unavailable") { unavailable += 1; continue; }
+    // RPC-traced STRICTLY means the invoke wrapper was installed
+    // (invokeInstalled === true). A frozen-bridge sample whose panel
+    // observer installed is observer-only evidence: counted below,
+    // never as RPC-traced, and still missing for RPC coverage.
+    if (!rpc || rpc.invokeInstalled !== true) {
+      if (rpc && rpc.observerInstalled === true) observerOnly += 1;
+      else unavailable += 1;
+      continue;
+    }
     traced += 1;
     for (const span of rpc.spans ?? []) {
       const ch = span.channel ?? "non-string-channel";
@@ -249,13 +301,34 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
   const rpcSummary = {
     samples: list.length,
     tracedSamples: traced,
+    observerOnlySamples: observerOnly,
     unavailableSamples: unavailable,
     missing: list.length - traced,
+    missingBasis: "RPC coverage missing = samples - traced (invokeInstalled===true); observer-only samples (frozen bridge, panel marks usable) are listed separately and never counted as RPC-traced",
     channels: Object.fromEntries([...byChannel.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 32).map(([ch, row]) => [ch, {
       count: row.count, rejected: row.rejected, unsettled: row.unsettled, provenOverlap: row.provenOverlap, duration: statsOf(row.durations),
     }])),
     scope: "invoke durations aggregate renderer->preload->main->Host; Host-only split NOT MEASURED; see per-sample rpc assessment",
   };
+  const byAccessKind = {};
+  for (const kind of [...TAB_ACCESS_KINDS, "unknown"]) {
+    const ks = list.filter((x) => (TAB_ACCESS_KINDS.includes(x.accessKind) ? x.accessKind : "unknown") === kind);
+    const kSuccess = ks.filter((x) => outcomeOf(x) === "ready");
+    byAccessKind[kind] = {
+      count: ks.length,
+      successCount: kSuccess.length,
+      missingTotalMs: kSuccess.filter((x) => num(x.totalMs) === null).length,
+      totalMs: statsOf(kSuccess.map((x) => num(x.totalMs)).filter((v) => v !== null)),
+      activationMs: statsOf(kSuccess.map((x) => num(x.derived?.activationMs)).filter((v) => v !== null)),
+    };
+  }
+  const dispatchVerdictCounts = {};
+  let dispatchMissing = 0;
+  for (const x of successList) {
+    const v = x.rpc?.dispatch?.verdict;
+    if (TAB_DISPATCH_VERDICTS.includes(v)) dispatchVerdictCounts[v] = (dispatchVerdictCounts[v] ?? 0) + 1;
+    else dispatchMissing += 1;
+  }
   const outcomes = { ready: 0, timeout: 0, error: 0, unknown: 0 };
   for (const s of list) outcomes[outcomeOf(s)] += 1;
   const dropped = Math.max(0, Math.floor(num(droppedCount) ?? 0));
@@ -280,6 +353,13 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
       missing: successList.filter((s) => num(s.derived?.activationMs) === null).length,
     },
     rpc: rpcSummary,
+    byAccessKind,
+    accessKindMissing: byAccessKind.unknown.count,
+    dispatch: {
+      verdictCounts: dispatchVerdictCounts,
+      missing: dispatchMissing,
+      basis: "success samples only; missing = no measured trusted-dispatch verdict (never counted as a fast verdict, never zero)",
+    },
     clockDomains: TAB_TIMING_CLOCK_DOMAINS,
     notMeasured: [...TAB_TIMING_NOT_MEASURED],
   };
@@ -333,6 +413,14 @@ export function tabTraceInstallScript(token, titleText) {
       targetPresentAtPerfMs: null,
       anyReadyAtPerfMs: null,
       targetReadyAtPerfMs: null,
+      pointerEvents: [],
+      pointerDroppedCount: 0,
+      untrustedPointerCount: 0,
+      framesPerfMs: [],
+      rafInstalled: false,
+      rafStoppedAtPerfMs: null,
+      longtasks: [],
+      longtaskObsInstalled: false,
     };
     // Store the record FIRST: panel marks must remain available even when
     // the bridge cannot be wrapped (frozen contextBridge).
@@ -341,6 +429,12 @@ export function tabTraceInstallScript(token, titleText) {
       if (rec.observer && rec.observerDisconnectedAtPerfMs === null) {
         try { rec.observer.disconnect(); } catch { /* cleanup confirms */ }
         rec.observerDisconnectedAtPerfMs = performance.now();
+      }
+      // Scoped frame/longtask observers ride the same lifetime: stop
+      // them at target-ready so they never outlive the activation
+      // window; cleanup stops anything still running on other paths.
+      if (rec.longtaskObs && rec.observerDisconnectedAtPerfMs !== null) {
+        try { rec.longtaskObs.disconnect(); } catch { /* diagnostic only */ }
       }
     };
     const doCheck = (force) => {
@@ -416,6 +510,97 @@ export function tabTraceInstallScript(token, titleText) {
     rec.check = check;
     rec.forceCheck = () => doCheck(true);
     rec.disconnectOnce = disconnectOnce;
+    // Trusted-dispatch / frame / longtask instrumentation (same scoped
+    // record, same install-before-t0 / read-after-totalMs lifetime).
+    // Capture listeners stamp each event as it enters document
+    // propagation; bubble listeners stamp it again after target/bubble
+    // handlers have run, so capture->bubble approximates the in-page
+    // dispatch span a real CDP press produced. Only isTrusted events
+    // are retained for the verdict (synthetic .click()/dispatchEvent
+    // stamps are counted and discarded). Listeners are passive and
+    // never preventDefault, so the switch path is unchanged. The rAF
+    // chain only timestamps frames (no layout reads); it stops at
+    // target-ready or cleanup. The longtask observer reuses the same
+    // PerformanceObserver mechanism as the recorder's global one, but
+    // scoped to this window and disconnected at target-ready.
+    try {
+      const stamp = (ev, phase) => {
+        try {
+          const at = performance.now();
+          const ts = typeof ev.timeStamp === "number" && Number.isFinite(ev.timeStamp) ? ev.timeStamp : null;
+          const type = typeof ev.type === "string" ? ev.type : "";
+          if (ev.isTrusted !== true) { rec.untrustedPointerCount += 1; return; }
+          let entry = ts !== null ? rec.pointerEvents.find((e) => e.type === type && e.eventTimeStampMs === ts) : undefined;
+          if (!entry) {
+            entry = {
+              type,
+              trusted: true,
+              eventTimeStampMs: ts,
+              x: typeof ev.clientX === "number" ? ev.clientX : null,
+              y: typeof ev.clientY === "number" ? ev.clientY : null,
+              captureAtPerfMs: phase === "capture" ? at : null,
+              bubbleAtPerfMs: phase === "bubble" ? at : null,
+              _phase: phase,
+            };
+            const t = ev.target;
+            try {
+              entry.targetDesc = t ? String(t.tagName ?? "?").toLowerCase() + "." + String(t.getAttribute?.("class") ?? "").trim().split(/\s+/).slice(0, 3).join(".") : null;
+            } catch { entry.targetDesc = null; }
+            if (rec.pointerEvents.length < 64) rec.pointerEvents.push(entry);
+            else rec.pointerDroppedCount += 1;
+          } else if (phase === "capture") {
+            entry.captureAtPerfMs = at;
+            entry._phase = "both";
+          } else {
+            entry.bubbleAtPerfMs = at;
+            entry._phase = "both";
+          }
+          if (entry._phase === "capture" && phase === "bubble") entry._phase = "both";
+        } catch { /* dispatch stamps are diagnostic only */ }
+      };
+      const onCapture = (ev) => stamp(ev, "capture");
+      const onBubble = (ev) => stamp(ev, "bubble");
+      rec._onPointerCapture = onCapture;
+      rec._onPointerBubble = onBubble;
+      if (typeof document.addEventListener === "function") {
+        for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click"]) {
+          document.addEventListener(type, onCapture, { capture: true, passive: true });
+          document.addEventListener(type, onBubble, { capture: false, passive: true });
+        }
+        rec.pointerListenersInstalled = true;
+      }
+    } catch { rec.pointerListenersInstalled = false; }
+    try {
+      if (typeof PerformanceObserver === "function") {
+        rec.longtaskObs = new PerformanceObserver((list) => {
+          try {
+            for (const e of list.getEntries()) {
+              if (rec.longtasks.length < 32) rec.longtasks.push({ startPerfMs: e.startTime, durationMs: e.duration });
+            }
+          } catch { /* diagnostic only */ }
+        });
+        rec.longtaskObs.observe({ entryTypes: ["longtask"] });
+        rec.longtaskObsInstalled = true;
+      }
+    } catch { rec.longtaskObsInstalled = false; }
+    try {
+      if (typeof requestAnimationFrame === "function") {
+        const rafStep = (t) => {
+          try {
+            if (typeof t === "number") rec.framesPerfMs.push(t);
+            if (rec.framesPerfMs.length > 600) rec.framesPerfMs.splice(0, rec.framesPerfMs.length - 600);
+            if (rec._rafStopped === true || rec.targetReadyAtPerfMs !== null) {
+              if (rec.rafStoppedAtPerfMs === null) rec.rafStoppedAtPerfMs = performance.now();
+              return;
+            }
+            requestAnimationFrame(rafStep);
+          } catch { /* diagnostic only */ }
+        };
+        rec._rafStep = rafStep;
+        requestAnimationFrame(rafStep);
+        rec.rafInstalled = true;
+      }
+    } catch { rec.rafInstalled = false; }
     // Invoke wrapping is opportunistic and verified: only claim coverage
     // when the assignment actually stuck. A frozen contextBridge makes
     // this fail silently; panel marks above remain fully usable.
@@ -496,6 +681,28 @@ export function tabTraceReadScript(token) {
       targetPresentAtPerfMs: rec.targetPresentAtPerfMs ?? null,
       anyReadyAtPerfMs: rec.anyReadyAtPerfMs ?? null,
       targetReadyAtPerfMs: rec.targetReadyAtPerfMs ?? null,
+      pointerEvents: (rec.pointerEvents ?? []).map((e) => ({
+        type: e.type ?? null,
+        trusted: e.trusted === true,
+        eventTimeStampMs: e.eventTimeStampMs ?? null,
+        captureAtPerfMs: e.captureAtPerfMs ?? null,
+        bubbleAtPerfMs: e.bubbleAtPerfMs ?? null,
+        captureDelayMs: e.eventTimeStampMs !== null && e.eventTimeStampMs !== undefined && e.captureAtPerfMs !== null && e.captureAtPerfMs !== undefined
+          ? Math.round((e.captureAtPerfMs - e.eventTimeStampMs) * 1000) / 1000 : null,
+        dispatchSpanMs: e.captureAtPerfMs !== null && e.captureAtPerfMs !== undefined && e.bubbleAtPerfMs !== null && e.bubbleAtPerfMs !== undefined
+          ? Math.round((e.bubbleAtPerfMs - e.captureAtPerfMs) * 1000) / 1000 : null,
+        x: e.x ?? null,
+        y: e.y ?? null,
+        targetDesc: e.targetDesc ?? null,
+      })),
+      pointerDroppedCount: rec.pointerDroppedCount ?? 0,
+      untrustedPointerCount: rec.untrustedPointerCount ?? 0,
+      pointerListenersInstalled: rec.pointerListenersInstalled === true,
+      framesPerfMs: (rec.framesPerfMs ?? []).slice(),
+      rafInstalled: rec.rafInstalled === true,
+      rafStoppedAtPerfMs: rec.rafStoppedAtPerfMs ?? null,
+      longtasks: (rec.longtasks ?? []).slice(0, 32).map((t) => ({ startPerfMs: t.startPerfMs ?? null, durationMs: t.durationMs ?? null })),
+      longtaskObsInstalled: rec.longtaskObsInstalled === true,
     };
   })()`;
 }
@@ -504,10 +711,22 @@ export function tabTraceCleanupScript(token) {
   return `(() => {
     const tok = ${JSON.stringify(String(token))};
     const rec = window[tok];
-    if (!rec) return { invokeRestored: true, observerDisconnected: true, remaining: false };
+    if (!rec) return { invokeRestored: true, observerDisconnected: true, listenersRemoved: true, remaining: false };
     let observerDisconnected = false;
     try { rec.observer?.disconnect?.(); observerDisconnected = true; } catch { observerDisconnected = rec.observerDisconnectedAtPerfMs !== null; }
     if (!rec.observer) observerDisconnected = true;
+    let listenersRemoved = false;
+    try {
+      rec._rafStopped = true;
+      try { rec.longtaskObs?.disconnect?.(); } catch { /* reported below via remaining */ }
+      if (typeof document.removeEventListener === "function" && rec._onPointerCapture) {
+        for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click"]) {
+          document.removeEventListener(type, rec._onPointerCapture, { capture: true });
+          document.removeEventListener(type, rec._onPointerBubble, { capture: false });
+        }
+      }
+      listenersRemoved = true;
+    } catch { listenersRemoved = false; }
     let invokeRestored = true;
     if (rec.invokeTraced) {
       const bridge = window.piDesktop;
@@ -520,7 +739,7 @@ export function tabTraceCleanupScript(token) {
       }
     }
     delete window[tok];
-    return { invokeRestored, observerDisconnected, remaining: Boolean(window[tok]) };
+    return { invokeRestored, observerDisconnected, listenersRemoved, remaining: Boolean(window[tok]) };
   })()`;
 }
 
@@ -557,6 +776,7 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     ? {
         invokeRestored: (cleaned.invokeRestored ?? cleaned.restored) === true,
         observerDisconnected: cleaned.observerDisconnected === true,
+        listenersRemoved: cleaned.listenersRemoved === true,
         remaining: cleaned.remaining === true,
       }
     : null;
@@ -580,6 +800,7 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     unsettledCount: 0,
     droppedCount: 0,
     panelMarks: null,
+    dispatch: null,
     missing,
   };
   if (!read || typeof read !== "object") {
@@ -647,6 +868,145 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
   if (!win) missing.push("activation window stamps absent: invoke overlap class is unknown");
   if (invokeOk && (read.droppedCount ?? 0) > 0) missing.push(`invoke trace dropped ${(read.droppedCount ?? 0)} record(s) over capacity`);
   if (spans.some((s) => s.unsettled)) missing.push("one or more invokes unsettled at read time; excluded from provenOverlapWallMs (true end unknown) and span end shown is the read instant");
+  // Trusted-dispatch decomposition (perf-domain deltas; only the
+  // before-dispatch leg crosses clocks via the paired-read bracket).
+  const rawPointerEvents = Array.isArray(read.pointerEvents) ? read.pointerEvents : null;
+  const trustedEvents = (rawPointerEvents ?? [])
+    .filter((e) => e && e.trusted === true && num(e.eventTimeStampMs) !== null)
+    .sort((a, b) => num(a.eventTimeStampMs) - num(b.eventTimeStampMs));
+  // Target identity for the press: the helper's stable-ready stamp
+  // carries the exact verified press point (rect.x/rect.y = the
+  // coordinates realClick received). The runner passes it via
+  // targetPointMs below; events are accepted only when their
+  // coordinates match it. When no target point is known, NO event is
+  // accepted as the target click (legs stay null) — a first trusted
+  // click in the trace window may be the dock-expand header toggle.
+  const targetPoint = activationWindowMs && activationWindowMs.targetPoint && num(activationWindowMs.targetPoint.x) !== null && num(activationWindowMs.targetPoint.y) !== null
+    ? { x: activationWindowMs.targetPoint.x, y: activationWindowMs.targetPoint.y }
+    : null;
+  const inPointerWindow = (e) => {
+    if (!win || offset === null || num(e.eventTimeStampMs) === null) return false;
+    const atEpochMs = e.eventTimeStampMs + offset;
+    return atEpochMs >= win.startMs - unc && (pointerDoneMs === null || num(pointerDoneMs) === null || atEpochMs <= num(pointerDoneMs) + unc);
+  };
+  const matchesTarget = (e) => {
+    if (!targetPoint || num(e.x) === null || num(e.y) === null) return false;
+    return Math.abs(num(e.x) - targetPoint.x) <= 2 && Math.abs(num(e.y) - targetPoint.y) <= 2;
+  };
+  const targetTrustedEvents = trustedEvents.filter((e) => inPointerWindow(e) && matchesTarget(e));
+  const firstTrusted = targetTrustedEvents[0] ?? null;
+  const clickTrusted = targetTrustedEvents.find((e) => e.type === "click") ?? null;
+  const targetRejection = trustedEvents.length === 0
+    ? "trusted pointer/click dispatch NOT MEASURED for this sample (no isTrusted events in the trace window; listeners unavailable, installed late, or the press never reached the page)"
+    : trustedEvents.some((e) => e.type === "click") && trustedEvents.length > targetTrustedEvents.length
+      ? "trusted click(s) observed but none accepted as the target press (outside pointerCall->pointerDone window within uncertainty, or coordinates do not match the verified stable-ready press point): target dispatch NOT MEASURED, no leg inferred"
+      : "no trusted target click accepted (missing target point, outside the pointer window, or coordinates do not match the verified press point): target dispatch NOT MEASURED, no leg inferred";
+  const targetReadyPerf = num(read.targetReadyAtPerfMs);
+  const pointerCallMs = win ? win.startMs : null;
+  let beforeDispatchMs = null;
+  if (firstTrusted && pointerCallMs !== null && offset !== null) {
+    const raw = Math.round((firstTrusted.eventTimeStampMs + offset - pointerCallMs) * 1000) / 1000;
+    if (raw >= 0) beforeDispatchMs = raw;
+    else missing.push("trusted dispatch timestamps precede pointerCall by " + (-raw) + "ms (outside the " + unc + "ms bracket): before-dispatch leg NOT MEASURED for this sample");
+  }
+  const spanFrom = (a, b) => (num(a) !== null && num(b) !== null ? Math.round((num(b) - num(a)) * 1000) / 1000 : null);
+  let duringDispatchMs = clickTrusted && firstTrusted
+    ? (num(clickTrusted.bubbleAtPerfMs) !== null && num(firstTrusted.captureAtPerfMs) !== null
+      ? spanFrom(firstTrusted.captureAtPerfMs, clickTrusted.bubbleAtPerfMs)
+      : num(clickTrusted.dispatchSpanMs))
+    : null;
+  let afterDispatchToReadyMs = targetReadyPerf !== null && clickTrusted
+    ? (num(clickTrusted.bubbleAtPerfMs) !== null ? spanFrom(clickTrusted.bubbleAtPerfMs, targetReadyPerf) : spanFrom(clickTrusted.eventTimeStampMs, targetReadyPerf))
+    : null;
+  const framesSorted = (Array.isArray(read.framesPerfMs) ? read.framesPerfMs.map(num).filter((v) => v !== null) : []).sort((a, b) => a - b);
+  const nextFrameAfterMs = (refPerf) => {
+    const ref = num(refPerf);
+    if (ref === null || !framesSorted.length) return null;
+    const hit = framesSorted.find((f) => f >= ref);
+    return hit === undefined ? null : Math.round((hit - ref) * 1000) / 1000;
+  };
+  const windowEndPerf = targetReadyPerf ?? num(read.readPerfMs);
+  let maxFrameGapInWindowMs = null;
+  if (firstTrusted && windowEndPerf !== null) {
+    const inWin = framesSorted.filter((f) => f >= firstTrusted.eventTimeStampMs && f <= windowEndPerf);
+    for (let i = 1; i < inWin.length; i += 1) {
+      const gap = Math.round((inWin[i] - inWin[i - 1]) * 1000) / 1000;
+      if (maxFrameGapInWindowMs === null || gap > maxFrameGapInWindowMs) maxFrameGapInWindowMs = gap;
+    }
+  }
+  const longtasksInWindow = (Array.isArray(read.longtasks) ? read.longtasks : [])
+    .filter((t) => t && num(t.startPerfMs) !== null && firstTrusted && num(t.startPerfMs) >= firstTrusted.eventTimeStampMs && (windowEndPerf === null || num(t.startPerfMs) <= windowEndPerf));
+  const cleanupConfirmed = cleanedNorm !== null && cleanedNorm.listenersRemoved === true && cleanedNorm.remaining === false;
+  if (!cleanupConfirmed) {
+    // Unconfirmed cleanup: the trace may still be installed and its
+    // stamps are not a sealed measurement — manufacture no legs.
+    beforeDispatchMs = null;
+    duringDispatchMs = null;
+    afterDispatchToReadyMs = null;
+  }
+  const legs = [
+    { key: "before-trusted-dispatch", ms: beforeDispatchMs },
+    { key: "during-dispatch-handlers", ms: duringDispatchMs },
+    { key: "after-dispatch-to-panel-ready", ms: afterDispatchToReadyMs },
+  ];
+  let dispatchVerdict = "unknown-missing-data";
+  if (legs.every((l) => l.ms !== null)) {
+    const sortedLegs = [...legs].sort((a, b) => b.ms - a.ms);
+    const dominant = sortedLegs[0];
+    const second = sortedLegs[1];
+    if (dominant.ms >= 100 && dominant.ms >= 2 * Math.max(0, second.ms)) dispatchVerdict = dominant.key;
+    else dispatchVerdict = "no-single-dominant-segment";
+  }
+  const allLegsPresent = legs.every((l) => l.ms !== null);
+  const dispatchCoverage = allLegsPresent ? "measured" : "unavailable";
+  if (!allLegsPresent) {
+    missing.push(targetRejection + " (before=" + beforeDispatchMs + " during=" + duringDispatchMs + " after=" + afterDispatchToReadyMs + "): verdict unknown-missing-data, never inferred");
+  }
+  if (cleanedNorm && cleanedNorm.listenersRemoved !== true) missing.push("cleanup incomplete: pointer/click listeners removal unconfirmed");
+  if ((read.pointerDroppedCount ?? 0) > 0) missing.push("pointer/click trace dropped " + read.pointerDroppedCount + " stamp(s) over capacity");
+  const pressToClickMs = !cleanupConfirmed ? null : (clickTrusted && firstTrusted ? spanFrom(firstTrusted.eventTimeStampMs, clickTrusted.eventTimeStampMs) : null);
+  const clickToTargetReadyMs = !cleanupConfirmed ? null : (targetReadyPerf !== null && clickTrusted ? spanFrom(clickTrusted.eventTimeStampMs, targetReadyPerf) : null);
+  const derivedOrNull = (v) => (!cleanupConfirmed ? null : v);
+  const dispatch = {
+    coverage: dispatchCoverage,
+    cleanupConfirmed,
+    targetPoint: targetPoint,
+    acceptedEventCount: targetTrustedEvents.length,
+    rejectedTrustedEventCount: trustedEvents.length - targetTrustedEvents.length,
+    acceptedEventTypes: targetTrustedEvents.map((e) => e.type),
+    listenersInstalled: read.pointerListenersInstalled === true,
+    untrustedCount: num(read.untrustedPointerCount),
+    droppedCount: num(read.pointerDroppedCount),
+    eventTypes: trustedEvents.map((e) => e.type),
+    firstTrustedType: firstTrusted?.type ?? null,
+    firstTrustedAtPerfMs: num(firstTrusted?.eventTimeStampMs),
+    clickAtPerfMs: num(clickTrusted?.eventTimeStampMs),
+    clickCaptureDelayMs: derivedOrNull(num(clickTrusted?.captureDelayMs) ?? spanFrom(clickTrusted?.eventTimeStampMs, clickTrusted?.captureAtPerfMs)),
+    clickDispatchSpanMs: derivedOrNull(num(clickTrusted?.dispatchSpanMs)),
+    beforeDispatchMs,
+    pressToClickMs,
+    duringDispatchMs,
+    afterDispatchToReadyMs,
+    clickToTargetReadyMs,
+    nextFrameAfterClickMs: derivedOrNull(clickTrusted ? nextFrameAfterMs(clickTrusted.eventTimeStampMs) : null),
+    nextFrameAfterTargetReadyMs: derivedOrNull(nextFrameAfterMs(targetReadyPerf)),
+    maxFrameGapInWindowMs: derivedOrNull(maxFrameGapInWindowMs),
+    frameCountInTrace: framesSorted.length,
+    longtasksInWindow: cleanupConfirmed ? {
+      count: longtasksInWindow.length,
+      maxDurationMs: longtasksInWindow.length ? Math.max(...longtasksInWindow.map((t) => num(t.durationMs) ?? 0)) : null,
+      totalDurationMs: longtasksInWindow.length ? Math.round(longtasksInWindow.reduce((a, t) => a + (num(t.durationMs) ?? 0), 0) * 1000) / 1000 : null,
+      observerInstalled: read.longtaskObsInstalled === true,
+    } : {
+      count: null,
+      maxDurationMs: null,
+      totalDurationMs: null,
+      observerInstalled: read.longtaskObsInstalled === true,
+    },
+    verdict: dispatchVerdict,
+    verdictBasis: "diagnostic only (not a budget gate): a leg dominates only when >=100ms and >=2x the next leg; any missing leg -> unknown-missing-data; next-frame values are rAF timestamps (frame callback time), NOT paint/compositor output",
+    uncertaintyMs: unc,
+  };
   const coverage = missing.length === 0 ? "measured"
     : (invokeOk || read.observerInstalled === true) ? "partial"
     : "unavailable";
@@ -664,6 +1024,7 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     unsettledCount: spans.filter((s) => s.unsettled).length,
     droppedCount: invokeOk ? (read.droppedCount ?? 0) : 0,
     panelMarks,
+    dispatch,
     missing,
   };
 }

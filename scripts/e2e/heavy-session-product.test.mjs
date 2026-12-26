@@ -1420,7 +1420,7 @@ test("runner seam: exposure identity frozen at open; turn boundary closes before
   assert.ok(!lateSlice.includes("successfulOpensByWorker.get"), "late settlement must use the chunk's frozen interval identity, not the current ledger");
   assert.ok(lateSlice.includes("frozenTabIdOf(interval)"), "late settlement reads the frozen interval tab id via the shared helper");
   assert.ok(source.includes("panelExposureTracker.open(workerKey(index), Date.now(),"), "exposure opens with the execution identity frozen at open success");
-  assert.ok(source.includes("const frozenTabId = postOpenState?.activeTabId"), "frozen tab id is read from the ready panel probe after open (helper-returned panelState predates the tab element)");
+  assert.ok(source.includes("frozenTabId = postOpenState?.activeTabId"), "frozen tab id is read from the ready panel probe after open (helper-returned panelState predates the tab element)");
 });
 
 // ---- strict capacity contract + frozen-null fail-closed (stageQ audit
