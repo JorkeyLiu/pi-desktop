@@ -359,3 +359,132 @@ test("an uncaught plugin exception is logged without killing the host process", 
   );
   assert.equal(await host.call("tool.execute", { name: "ping", args: {} }), "pong");
 });
+
+test("plugin host fork child exits on IPC disconnect despite an open handle after init", async (t) => {
+  const { dir, manifest } = writePlugin(`
+    async function onLoad() {
+      setInterval(() => {}, 1000);
+      await pi.agent.registerTool({
+        name: "ping",
+        description: "ping",
+        execute: async () => "pong",
+      });
+    }
+    module.exports = { onLoad };
+  `);
+
+  const host = startHostProcess(dir, manifest, {});
+  t.after(async () => teardownChild(host.child));
+
+  try {
+    await host.init();
+    assert.equal(await host.call("tool.execute", { name: "ping", args: {} }), "pong");
+
+    const exited = waitForChildExit(host.child, 3000);
+    host.child.disconnect();
+    const result = await exited;
+    assert.ok(result, "plugin host must exit after its fork IPC disconnects, despite the plugin open handle");
+    assert.equal(result.code, 0);
+  } finally {
+    await teardownChild(host.child);
+  }
+});
+
+test("plugin host fork child exits on IPC disconnect during init despite an open handle", async (t) => {
+  let signalRegistered;
+  const registered = new Promise((resolve) => {
+    signalRegistered = resolve;
+  });
+  const { dir, manifest } = writePlugin(`
+    async function onLoad() {
+      setInterval(() => {}, 1000);
+      await pi.commands.register({ id: "iso.slow-load", title: "Slow Load", run: async () => {} });
+      await new Promise((resolve) => setTimeout(resolve, 10000));
+    }
+    module.exports = { onLoad };
+  `);
+
+  const host = startHostProcess(dir, manifest, {
+    "commands.register": () => {
+      setImmediate(signalRegistered);
+      return { ok: true };
+    },
+  });
+  t.after(async () => teardownChild(host.child));
+
+  try {
+    host.child.send({
+      t: "init",
+      id: "init-disconnect",
+      pluginId: manifest.id,
+      pluginPath: dir,
+      main: manifest.main,
+      manifest,
+    });
+    await waitForRegistered(host.child, registered, 3000);
+
+    const exited = waitForChildExit(host.child, 3000);
+    host.child.disconnect();
+    const result = await exited;
+    assert.ok(result, "plugin host must exit after its fork IPC disconnects during init, despite the plugin open handle");
+    assert.equal(result.code, 0);
+  } finally {
+    await teardownChild(host.child);
+  }
+});
+
+function waitForChildExit(child, timeoutMs = 3000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
+  }
+  return new Promise((resolve) => {
+    const onExit = (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    };
+    const timer = setTimeout(() => {
+      child.off("exit", onExit);
+      resolve(null);
+    }, timeoutMs);
+    child.on("exit", onExit);
+  });
+}
+
+async function teardownChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGKILL");
+  await waitForChildExit(child, 3000);
+}
+
+function waitForRegistered(child, registered, timeoutMs = 3000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.reject(
+      new Error(`plugin host exited (${child.exitCode ?? child.signalCode}) before registering`),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("exit", onExit);
+    };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`plugin host exited (${code ?? signal}) before registering`));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("timeout waiting for plugin host to signal registration"));
+    }, timeoutMs);
+    child.on("exit", onExit);
+    registered.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}

@@ -27,8 +27,23 @@ const parentPort = process.parentPort;
 
 /** Electron utilityProcess and node:child_process disagree on the transport. */
 function send(message) {
-  if (parentPort) parentPort.postMessage(message);
-  else process.send?.(message);
+  if (parentPort) {
+    parentPort.postMessage(message);
+    return;
+  }
+  if (!process.connected) {
+    throw Object.assign(new Error("IPC channel closed"), { code: "ERR_IPC_CHANNEL_CLOSED" });
+  }
+  process.send?.(message);
+}
+
+/** Fire-and-forget sends (logs and replies): a closed channel drops silently. */
+function sendOrDropClosed(message) {
+  try {
+    send(message);
+  } catch (error) {
+    if (error?.code !== "ERR_IPC_CHANNEL_CLOSED") throw error;
+  }
 }
 
 function onHostMessage(handler) {
@@ -36,8 +51,16 @@ function onHostMessage(handler) {
   else process.on("message", handler);
 }
 
+// Node fork transport only: once the parent IPC channel is gone there is no
+// broker left to unload or kill this process, so exit even if plugin code
+// holds the event loop open. Registered at startup so a disconnect during
+// init is covered too. The Electron parentPort branch keeps its lifecycle.
+if (!parentPort) {
+  process.on("disconnect", () => process.exit(0));
+}
+
 function log(level, message) {
-  send({ t: "log", level, message: String(message) });
+  sendOrDropClosed({ t: "log", level, message: String(message) });
 }
 
 let pluginId = "";
@@ -712,9 +735,9 @@ onHostMessage((message) => {
   }
   if (message.t === "init") {
     void handleInit(message)
-      .then((value) => send({ t: "res", id: message.id, ok: true, value }))
+      .then((value) => sendOrDropClosed({ t: "res", id: message.id, ok: true, value }))
       .catch((error) =>
-        send({
+        sendOrDropClosed({
           t: "res",
           id: message.id,
           ok: false,
@@ -728,9 +751,9 @@ onHostMessage((message) => {
   }
   if (message.t === "call") {
     void invocationContext.run(undefined, () => handleParentCall(message.method, message.payload, message.invocationId, message.id))
-      .then((value) => send({ t: "res", id: message.id, ok: true, value: value ?? null }))
+      .then((value) => sendOrDropClosed({ t: "res", id: message.id, ok: true, value: value ?? null }))
       .catch((error) =>
-        send({
+        sendOrDropClosed({
           t: "res",
           id: message.id,
           ok: false,
