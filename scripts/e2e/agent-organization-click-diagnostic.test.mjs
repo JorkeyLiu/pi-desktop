@@ -1710,7 +1710,13 @@ test("expandDock breakdown seam: collapsed dock emits staged phases and clicks t
 
 test("expandDock: header rect moving during toggle stabilization re-stabilizes before the real click (dynamic movement)", async () => {
   let expanded = false;
-  let toggleCalls = 0;
+  // Movement is keyed to the expand-header-resolved PHASE, not to a global
+  // evaluate count: the header resolve itself reports x=40, the first
+  // stability sample after that stamp still reports x=40, and every
+  // stability sample after it reports the moved x=70. Extra evaluates
+  // anywhere else in the run cannot shift the move point.
+  let headerResolveStampSeen = false;
+  let firstStabilitySampleSeen = false;
   const clicks = [];
   const headerInfo = (aria, x) => ({
     found: true, inViewport: true, hitOk: true, x, y: 60, w: 200, h: 24,
@@ -1722,10 +1728,10 @@ test("expandDock: header rect moving during toggle stabilization re-stabilizes b
     async evaluate(script) {
       const s = String(script);
       if (s.includes('{"testid":"subagent-dock-toggle"')) {
-        toggleCalls += 1;
-        // #1 expandDock header resolve and #2 first stability poll at x=40;
-        // the header then moves: every later poll reports x=70.
-        return headerInfo(expanded ? "true" : "false", toggleCalls <= 2 ? 40 : 70);
+        if (!headerResolveStampSeen) return headerInfo(expanded ? "true" : "false", 40);
+        const x = firstStabilitySampleSeen ? 70 : 40;
+        firstStabilitySampleSeen = true;
+        return headerInfo(expanded ? "true" : "false", x);
       }
       if (s.includes('{"testid":"subagent-dock"')) return { found: true, inViewport: true, hitOk: true, x: 40, y: 60, w: 320, h: 200 };
       if (s.includes(".subagent-dock-row")) {
@@ -1745,7 +1751,11 @@ test("expandDock: header rect moving during toggle stabilization re-stabilizes b
     async realClick(x, y) { clicks.push({ x, y }); expanded = true; },
   };
   const phases = [];
-  await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  // The stamp is emitted synchronously after the header resolve returns, so
+  // every toggle evaluate from here on is a stability sample.
+  await openSubagentTabByTitle(driver, "Heavy worker 11", {
+    observer: (e) => { phases.push(e); if (e.phase === "expand-header-resolved") headerResolveStampSeen = true; },
+  });
   assert.equal(clicks.length, 2, "one real toggle click plus the dock-row open click");
   assert.deepEqual([clicks[0].x, clicks[0].y], [70, 60], "toggle click lands at the MOVED rect, never the stale pre-move point");
   const stable = phases.find((p) => p.phase === "toggle-stable-ready");
@@ -1759,11 +1769,13 @@ test("expandDock: header rect moving during toggle stabilization re-stabilizes b
 // throws (unknown: stamp stays null, routing falls back exactly as absent).
 function openByTitleResolveDriver(mode) {
   const clicks = [];
-  return {
+  const driver = {
     clicks,
+    resolveAttempts: 0,
     async evaluate(script) {
       const s = String(script);
       if (s.includes('querySelectorAll(".subagent-dock-row")') && s.includes("Boolean(") && !s.includes("__orgInfo")) {
+        driver.resolveAttempts += 1;
         if (mode === "failure") throw new Error("cdp evaluate exploded");
         return mode === "present";
       }
@@ -1780,12 +1792,14 @@ function openByTitleResolveDriver(mode) {
     },
     async realClick(x, y) { clicks.push({ x, y }); },
   };
+  return driver;
 }
 
 test("open-by-title resolve: evaluate failure stamps dockRow unknown (null) and falls back to the task card", async () => {
   const driver = openByTitleResolveDriver("failure");
   const phases = [];
   await openSubagentTabByTitle(driver, "Heavy worker 11", { observer: (e) => phases.push(e) });
+  assert.equal(driver.resolveAttempts, 1, "the throwing resolve branch actually ran (exactly one presence-probe attempt)");
   assert.equal(phases.find((p) => p.phase === "resolve-done")?.dockRow, null, "failed evaluate is unknown, never a measured absent (false)");
   const stable = phases.find((p) => p.phase === "stable-ready");
   assert.equal(stable.surface, "task-card-open:Heavy worker 11", "unknown routes to the task-card surface exactly as absent did");
