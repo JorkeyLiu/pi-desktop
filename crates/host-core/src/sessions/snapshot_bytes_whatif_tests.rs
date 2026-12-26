@@ -12,6 +12,8 @@ use super::*;
 /// Illustrative per-value charge included in every hypothetical saving.
 pub(super) const CHARGED_OVERHEAD: usize = 14;
 
+const _: () = assert!(CHARGED_OVERHEAD > 0);
+
 #[derive(Default)]
 pub(super) struct LineWhatIf {
     pub(super) args_eligible: bool,
@@ -213,7 +215,6 @@ fn crafted_reversed_args(call: &str, task: &str, text: &str, result: &Value) -> 
 
 #[test]
 fn snapshot_whatif_eligibility_and_fallbacks() {
-    assert!(CHARGED_OVERHEAD > 0);
     let canon = |r: &Value| serde_json::to_string(r).unwrap();
     let task_a = "synthetic task alpha ".repeat(4);
     let args_a = json!({ "agent": "explorer", "task": task_a });
