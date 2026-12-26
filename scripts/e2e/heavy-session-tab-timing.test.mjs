@@ -24,6 +24,8 @@ import {
 } from "./heavy-session-input-diagnostic.mjs";
 import {
   assessTabTrace,
+  assessTargetTiming,
+  classifyTabClickSurface,
   buildTabSwitchTiming,
   classifyTabAccessKind,
   summarizeTabTimingSamples,
@@ -1080,4 +1082,194 @@ test("expandBreakdown summary: success-only sub-leg stats with missing counts an
   assert.equal(eb.segments.dockPresentWaitMs.count, 2);
   assert.deepEqual(eb.headerStateCounts, { collapsed: 1, expanded: 1, missing: 0, unknown: 1 });
   assert.deepEqual(eb.usableTabCount, { count: 2, min: 3, p50: 3, p95: 12, max: 12, mean: 7.5 });
+});
+
+// ---- bounded target timing: trusted click -> present / ready (diagnostic) ----
+function targetTrace({ clickAt = 1100, present = 1180, ready = 1300, cleaned = CLEAN2, events = null, dispatch = null, observerInstalled = true } = {}) {
+  const read = {
+    readEpochMs: 20_000, readPerfMs: 5_000, callCount: 0, droppedCount: 0, invokeTraced: false,
+    observerInstalled, observerDisconnectedAtPerfMs: 4000,
+    targetPresentAtPerfMs: present, targetReadyAtPerfMs: ready,
+    pointerListenersInstalled: true, rafInstalled: true, longtaskObsInstalled: true,
+    framesPerfMs: [], longtasks: [],
+    pointerEvents: events ?? [
+      { type: "pointerdown", trusted: true, eventTimeStampMs: clickAt - 100, captureAtPerfMs: clickAt - 99, bubbleAtPerfMs: clickAt - 95, captureDelayMs: 1, dispatchSpanMs: 4, x: 50, y: 60 },
+      { type: "click", trusted: true, eventTimeStampMs: clickAt, captureAtPerfMs: clickAt + 2, bubbleAtPerfMs: clickAt + 10, captureDelayMs: 2, dispatchSpanMs: 8, x: 50, y: 60 },
+    ],
+  };
+  const trace = assessTabTrace({
+    invokeInstalled: false, cleaned, cleanedAttempts: 1, read,
+    activationWindowMs: { startMs: 16_000, endMs: 17_000, targetPoint: { x: 50, y: 60 } },
+    pointerDoneMs: 16_200, uncertaintyMs: 5,
+  });
+  if (dispatch) trace.dispatch = { ...trace.dispatch, ...dispatch };
+  return { trace, read };
+}
+function targetSample(surface, traceOver) {
+  const { trace, read } = targetTrace(traceOver);
+  const stamps = fullStamps().map((s) => (s.phase === "stable-ready" ? { ...s, surface } : s));
+  const timing = buildTabSwitchTiming({
+    startMs: T0, endMs: T0 + 620, totalMs: 620, runnerResolveStartMs: T0, runnerResolveEndMs: T0 + 12,
+    stamps, panelReady: true, sampleOutcome: "ready",
+  });
+  timing.rpc = trace;
+  timing.rpc.targetTiming = assessTargetTiming({ trace, read });
+  return timing;
+}
+
+test("targetTiming: trusted click -> present/ready perf spans, independent of the full journey", () => {
+  const { trace, read } = targetTrace({});
+  const tt = assessTargetTiming({ trace, read });
+  assert.equal(tt.coverage, "measured");
+  assert.equal(tt.clickAtPerfMs, 1100, "accepted trusted click anchors the spans");
+  assert.equal(tt.clickToTargetPresentMs, 80, "1180-1100 target DOM presence, not paint/React commit");
+  assert.equal(tt.clickToTargetReadyMs, 200, "1300-1100 target hydration ready");
+  assert.deepEqual(tt.rejectedReasons, []);
+  // Equality boundary: a mark at the click instant is a valid zero span.
+  // Equality boundary: a present mark at the click instant is a valid
+  // zero span (ready sits at the click bubble instant so no derived
+  // ready leg goes negative).
+  const zero = targetTrace({ present: 1100, ready: 1110 });
+  assert.equal(assessTargetTiming(zero).clickToTargetPresentMs, 0);
+  assert.equal(assessTargetTiming(zero).clickToTargetReadyMs, 10);
+});
+
+test("targetTiming: pre-activated/pre-click stamps and negative derived values reject to null, never clamped", () => {
+  // Target already present/ready BEFORE the click (pre-activated panel).
+  const pre = targetTrace({ present: 900, ready: 1050 });
+  const tt = assessTargetTiming(pre);
+  assert.equal(tt.clickToTargetPresentMs, null);
+  assert.equal(tt.clickToTargetReadyMs, null, "ready before the click is not click latency");
+  assert.ok(tt.rejectedReasons.some((r) => /precedes accepted trusted click/.test(r)));
+  // Existing negative derived value refuses its leg even when raw marks order fine.
+  const neg = targetTrace({ dispatch: { clickToTargetReadyMs: -12 } });
+  const ntt = assessTargetTiming(neg);
+  assert.equal(ntt.clickToTargetReadyMs, null, "negative derived ready value rejected, never reported");
+  assert.equal(ntt.clickToTargetPresentMs, 80, "present leg unaffected by a ready-only negative");
+  assert.ok(ntt.rejectedReasons.some((r) => /negative derived/.test(r)));
+  const negP = targetTrace({ dispatch: { afterDispatchToReadyMs: -3 } });
+  assert.equal(assessTargetTiming(negP).clickToTargetReadyMs, null, "negative afterDispatchToReadyMs also refuses the ready leg");
+});
+
+test("targetTiming: missing/unconfirmed/toggle-only/timeout shapes manufacture no spans", () => {
+  // Missing ready mark.
+  const noReady = targetTrace({ ready: null });
+  const a = assessTargetTiming(noReady);
+  assert.equal(a.clickToTargetReadyMs, null);
+  assert.equal(a.clickToTargetPresentMs, 80, "present leg still measured independently");
+  // Missing observer.
+  const noObs = targetTrace({ observerInstalled: false });
+  assert.equal(assessTargetTiming(noObs).clickToTargetPresentMs, null);
+  assert.equal(assessTargetTiming(noObs).coverage, "unavailable");
+  // Unconfirmed cleanup (listenersRemoved absent) rejects both legs.
+  const unclean = targetTrace({ cleaned: { invokeRestored: true, observerDisconnected: true, remaining: false } });
+  const u = assessTargetTiming(unclean);
+  assert.equal(u.clickToTargetPresentMs, null);
+  assert.equal(u.clickToTargetReadyMs, null);
+  assert.ok(u.rejectedReasons.some((r) => /cleanup unconfirmed/.test(r)));
+  // Toggle-only trace: the only trusted click is the dock header toggle
+  // (wrong coords / before the pointer window) -> no accepted target click.
+  const toggle = targetTrace({
+    events: [
+      { type: "click", trusted: true, eventTimeStampMs: 500, captureAtPerfMs: 502, bubbleAtPerfMs: 508, captureDelayMs: 2, dispatchSpanMs: 6, x: 9, y: 9 },
+    ],
+  });
+  const t = assessTargetTiming(toggle);
+  assert.equal(t.clickToTargetPresentMs, null);
+  assert.equal(t.clickToTargetReadyMs, null);
+  assert.ok(t.rejectedReasons.some((r) => /no accepted trusted/.test(r)), "header toggle never anchors target timing");
+  // Timeout shape: no ready mark and no accepted click -> unavailable.
+  const timeout = targetTrace({ ready: null, events: [] });
+  assert.equal(assessTargetTiming(timeout).coverage, "unavailable");
+  // Absent trace/read inputs.
+  assert.equal(assessTargetTiming({ trace: null, read: null }).clickToTargetReadyMs, null);
+  assert.equal(assessTargetTiming({ trace: targetTrace({}).trace, read: null }).clickToTargetPresentMs, null);
+});
+
+test("click surface: verified phase labels split dock vs card; anything else unknown, no title retained", () => {
+  assert.equal(classifyTabClickSurface("dock-row-open:Heavy worker 1"), "dock");
+  assert.equal(classifyTabClickSurface("task-card-open:Heavy worker 1"), "card");
+  assert.equal(classifyTabClickSurface("dock"), "dock");
+  assert.equal(classifyTabClickSurface("card"), "card");
+  assert.equal(classifyTabClickSurface("open-by-title"), "unknown");
+  assert.equal(classifyTabClickSurface("dock-row-opened:Heavy worker 1"), "unknown", "prefix-sharing longer label is not the dock surface (delimiter-exact)");
+  assert.equal(classifyTabClickSurface("dock-row-open:"), "unknown", "empty title after delimiter does not classify");
+  assert.equal(classifyTabClickSurface("task-card-opened:Heavy worker 1"), "unknown");
+  assert.equal(classifyTabClickSurface("task-card-open:"), "unknown");
+  assert.equal(classifyTabClickSurface(null), "unknown");
+  assert.equal(classifyTabClickSurface("subagent-panel"), "unknown");
+  const dock = targetSample("dock-row-open:Heavy worker 1", {});
+  assert.equal(dock.clickSurface, "dock");
+  assert.ok(!JSON.stringify(dock.clickSurface).includes("Heavy"), "surface kind carries no private title text");
+  const card = targetSample("task-card-open:Heavy worker 1", {});
+  assert.equal(card.clickSurface, "card");
+  const unknown = fullTiming();
+  assert.equal(unknown.clickSurface, "unknown", "legacy stamps without a stable-ready surface stay unknown");
+});
+
+test("targetTiming summary: success-only, dock/card split, dropped+timeout counted missing, budget untouched", () => {
+  const dockOk = targetSample("dock-row-open:Heavy worker 1", {});
+  const cardOk = targetSample("task-card-open:Heavy worker 1", { present: 1200, ready: 1400 });
+  const dockPre = targetSample("dock-row-open:Heavy worker 1", { present: 900, ready: 1050 });
+  const unknownOk = targetSample("open-by-title", { present: 1150, ready: 1250 });
+  // Timeout sample carrying a would-be span must never enter success stats.
+  const timeout = targetSample("dock-row-open:Heavy worker 1", { present: 1200, ready: 1500 });
+  timeout.sampleOutcome = "timeout";
+  timeout.isSuccessSample = false;
+  const summary = summarizeTabTimingSamples([dockOk, cardOk, dockPre, unknownOk, timeout]);
+  const tt = summary.targetTiming;
+  assert.equal(tt.successSamples, 4);
+  assert.equal(tt.nonSuccessExcluded, 1, "timeout excluded from target-timing stats");
+  assert.equal(tt.clickToTargetReadyMs.count, 3, "pre-click ready span dropped, not zero/clamped");
+  assert.equal(tt.clickToTargetReadyMs.missing, 1);
+  assert.equal(tt.clickToTargetReadyMs.p95, 300, "success ready spans only (200/300/150)");
+  assert.equal(tt.clickToTargetPresentMs.count, 3);
+  assert.equal(tt.byClickSurface.dock.samples, 2, "dock group: measured + pre-click dropped");
+  assert.equal(tt.byClickSurface.dock.clickToTargetReadyMs.count, 1);
+  assert.equal(tt.byClickSurface.dock.clickToTargetReadyMs.missing, 1);
+  assert.equal(tt.byClickSurface.dock.clickToTargetReadyMs.p95, 200);
+  assert.equal(tt.byClickSurface.card.clickToTargetReadyMs.p95, 300);
+  assert.equal(tt.byClickSurface.unknown.samples, 1, "unknown surface counted missing-side, never merged into dock/card");
+  assert.equal(tt.surfaceMissing, 1);
+  assert.equal(tt.rejectedSamples, 1, "only the pre-click sample rejected");
+  assert.equal(tt.rejectionKindCounts["pre-click-stamp"], 2, "present+ready both pre-click at source; legacy ready spans already null in dispatch");
+  assert.equal(tt.rejectionKindCounts["negative-derived"], undefined, "no retained negative derived reaches the summary from real traces");
+  assert.equal(DEFAULT_BUDGETS.tabSwitchP95Ms, 500, "existing 500ms tab-switch budget untouched by diagnostic target timing");
+  assert.equal(summary.derived.activationMs.p95, 133, "legacy derived/segments unchanged");
+});
+
+test("runner seam: targetTiming rides the same trace, no new CDP call, budget push untouched", () => {
+  const source = readFileSync(new URL("../../scripts/e2e-heavy-session-product.mjs", import.meta.url), "utf8");
+  const traceAt = source.indexOf("tabTiming.rpc = assessTabTrace({");
+  const targetAt = source.indexOf("tabTiming.rpc.targetTiming = assessTargetTiming({ trace: tabTiming.rpc, read: tabTraceRead });");
+  const probeAt = source.indexOf("tabProbe.timing = tabTiming;", targetAt);
+  assert.ok(traceAt > 0 && targetAt > traceAt && probeAt > targetAt, "targetTiming derived from the existing trace result+read at the same seam");
+  assert.ok(source.slice(traceAt, probeAt).includes("tabTraceRead"), "reuses the already-read trace; adds no evaluate/CDP call");
+  const slice = source.slice(targetAt, probeAt);
+  assert.ok(!slice.includes("driver.evaluate") && !slice.includes("realClick"), "no new CDP/instrumentation in the target-timing seam");
+  assert.ok(source.includes("tabProbe.clickSurface = tabTiming.clickSurface;"), "actual click surface attached to the probe");
+  assert.ok(source.includes("tabSwitchMs.push(ms);"), "legacy budget sample push preserved");
+  assert.equal(DEFAULT_BUDGETS.tabSwitchP95Ms, 500);
+});
+
+test("assessTabTrace (actual): pre-click ready rejects legacy spans at source, evidence retained, coverage never measured", () => {
+  // Real assessTabTrace path (not a hand-built dispatch override): the
+  // ready mark (1050) precedes the accepted trusted click (1100), so
+  // afterDispatchToReadyMs / clickToTargetReadyMs would be negative.
+  const { trace, read } = targetTrace({ present: 900, ready: 1050 });
+  assert.equal(trace.dispatch.clickAtPerfMs, 1100, "trusted click still identified");
+  assert.equal(trace.dispatch.clickToTargetReadyMs, null, "negative legacy click->ready rejected at source, not retained");
+  assert.equal(trace.dispatch.afterDispatchToReadyMs, null, "negative legacy after-dispatch rejected at source, not retained");
+  assert.equal(trace.dispatch.coverage, "unavailable", "coverage never measured off a negative leg");
+  assert.equal(trace.dispatch.verdict, "unknown-missing-data");
+  assert.ok(trace.missing.some((m) => /invalid legacy dispatch span\(s\) rejected at source/.test(m)), "rejection named in missing[] as diagnostic evidence");
+  // Original observation evidence retained: raw marks + panelMarks.
+  assert.equal(read.targetReadyAtPerfMs, 1050, "raw ready mark retained in the read");
+  assert.equal(trace.panelMarks.observerInstalled, true);
+  assert.ok(trace.panelMarks.targetReadyAfterPointerMs < 0, "pointer-anchored derived value retained as evidence (not a click rejection)");
+  // Downstream target timing likewise rejects both pre-click spans.
+  const tt = assessTargetTiming({ trace, read });
+  assert.equal(tt.clickToTargetPresentMs, null);
+  assert.equal(tt.clickToTargetReadyMs, null);
+  assert.ok(tt.rejectedReasons.every((r) => /precedes accepted trusted click/.test(r)));
 });

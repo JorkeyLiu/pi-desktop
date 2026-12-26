@@ -90,6 +90,7 @@ import {
 import {
   TAB_TRACE_PREFIX,
   assessTabTrace,
+  assessTargetTiming,
   buildTabSwitchTiming,
   classifyTabAccessKind,
   summarizeTabTimingSamples,
@@ -1118,10 +1119,19 @@ async function runFull(config) {
         pointerDoneMs: tabTiming.landmarks.pointerDone,
         uncertaintyMs: tabTraceUncertaintyMs,
       });
+      // Bounded diagnostic-only click -> target-present/ready spans from
+      // the SAME trace (no new CDP call, no new instrumentation): the
+      // accepted trusted click is assessTabTrace's dispatch identity and
+      // the marks are its observer stamps. Pre-click/negative/missing/
+      // unconfirmed-cleanup spans reject to null inside assessTargetTiming.
+      // Independent of the full journey/500ms gate; neither span is a
+      // React commit nor paint.
+      tabTiming.rpc.targetTiming = assessTargetTiming({ trace: tabTiming.rpc, read: tabTraceRead });
       tabProbe.timing = tabTiming;
       tabProbe.accessKind = tabTiming.accessKind;
       tabProbe.accessOrdinal = tabTiming.accessOrdinal;
       tabProbe.dispatch = tabTiming.rpc?.dispatch ?? null;
+      tabProbe.clickSurface = tabTiming.clickSurface;
       retainTabTiming(tabTiming);
       // One exact payload, two sinks: sustained accumulation (unchanged)
       // or the standard-mode list serialized into the existing

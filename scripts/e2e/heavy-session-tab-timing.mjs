@@ -28,7 +28,18 @@
 // of settle-poll + rect-stabilization (+ any inter-landmark gap inside
 // it); the legacy phase fields are unchanged. Invoke spans DO overlap
 // each other and the activation window; wall time is reported as a union
-// of intervals, and the per-call duration sum is reported separately so
+// concurrent calls are never silently double-counted as wall time.
+// Bounded diagnostic-only target timing: from the SAME scoped trace the
+// runner assigns `rpc.targetTiming` (assessTargetTiming below) — perf-domain
+// spans from the accepted trusted target click (assessTabTrace dispatch
+// identity: trusted, inside pointerCall->pointerDone, at the verified press
+// point) to the observer's targetPresentAtPerfMs / targetReadyAtPerfMs
+// marks. Independent of the full journey: neither span is a React commit
+// nor a paint instant. Pre-click stamps (incl. negative derived values),
+// missing observer/click stamps and unconfirmed cleanup are rejected to
+// null + rejectedReasons, never clamped/coerced. Diagnostic only: the
+// legacy totalMs, tabSwitchP95Ms 500ms gate and success populations are
+// untouched.
 // concurrent calls are never silently double-counted as wall time.
 //
 // This module is measurement-only: it installs nothing on any default or
@@ -82,6 +93,7 @@ export const TAB_TIMING_NOT_MEASURED = Object.freeze([
   "CDP transport before the browser creates the trusted pointer/click event is NOT MEASURED directly (pointerCall -> trusted event timeStamp is bracket-converted; browser-internal queueing before the event timeStamp is NOT MEASURED)",
   "dockExpand sub-split (dock-present polls vs header resolve vs toggle stabilization vs the optional real header-toggle CDP click vs the usable-state stamp) is measured ONLY when expandBreakdown sub-stamps are present; samples without them keep the aggregate dockExpand segment and report the sub-split missing, not zero. No evaluate is added inside the timed expand path: the usable stamp reuses already-resolved header evidence or reports post-click fields null; none of these legs are renderer/React/paint timing",
   "settlePoll sub-split (condition polls vs real wheel navigation ticks) is NOT MEASURED",
+  "targetTiming click->present/ready DOM marks are NOT a React commit and NOT paint; observer marks carry the 50ms throttle quantization plus the paired-read bracket uncertainty, and a mark stamped before the accepted trusted click (incl. any negative derived span) is rejected to null, never clamped",
   "panelPresentPoll measures presence of ANY subagent panel, not target-panel visibility; target present/ready marks come only from the scoped in-page observer and are absent when it cannot install",
   "DOM presence/hydration-ready is NOT visual paint (no rAF/paint timing is taken here)",
   "invoke durations aggregate renderer -> preload -> Electron main -> Host; the Host-only queue/store split inside an invoke is NOT MEASURED",
@@ -255,6 +267,7 @@ export function buildTabSwitchTiming({
   accessKind = null,
   workerIndex = null,
   accessOrdinal = null,
+  clickSurface = null,
 } = {}) {
   const kind = TAB_ACCESS_KINDS.includes(accessKind) ? accessKind : "unknown";
   const outcome = ["ready", "timeout", "error", "unknown"].includes(sampleOutcome)
@@ -321,6 +334,14 @@ export function buildTabSwitchTiming({
   if (!expandBreakdown.present && landmarks.expandStart !== null) {
     coverageMissing.push("expandBreakdown sub-stamps absent: dockExpand sub-split missing (aggregate segment measured), not zero");
   }
+  // Click surface from verified phases only: the stable-ready stamp's
+  // surface is the helper's realClickIn label (dock-row-open:<title> on
+  // the dock path, task-card-open:<title> on the card path). A runner-
+  // supplied value wins when present; anything else stays unknown and
+  // is counted missing downstream, never merged into a real surface.
+  const resolvedClickSurface = classifyTabClickSurface(
+    clickSurface ?? (stamps ?? []).find((s) => s && s.phase === "stable-ready")?.surface ?? null,
+  );
   return {
     clockDomain: TAB_TIMING_CLOCK_DOMAINS.harness,
     startMs: landmarks.start,
@@ -349,6 +370,7 @@ export function buildTabSwitchTiming({
     // Successful-open ordinal for this worker before this sample
     // (0 = first successful access attempt context); null when unknown.
     accessOrdinal: num(accessOrdinal),
+    clickSurface: resolvedClickSurface,
     isSuccessSample: outcome === "ready",
     budgetBasis: "legacy totalMs and the tabSwitchP95Ms budget gate are unchanged; this decomposition is diagnostic only",
   };
@@ -522,6 +544,7 @@ export function summarizeTabTimingSamples(samples, { droppedCount = 0 } = {}) {
       basis: "success samples only; missing = no measured trusted-dispatch verdict (never counted as a fast verdict, never zero)",
     },
     expandBreakdown: expandBreakdownSummary,
+    targetTiming: summarizeTargetTiming(list, outcomeOf),
     clockDomains: TAB_TIMING_CLOCK_DOMAINS,
     notMeasured: [...TAB_TIMING_NOT_MEASURED],
   };
@@ -1077,9 +1100,22 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
       ? spanFrom(firstTrusted.captureAtPerfMs, clickTrusted.bubbleAtPerfMs)
       : num(clickTrusted.dispatchSpanMs))
     : null;
+  // Invalid legacy values reject AT SOURCE: a negative span (e.g. the
+  // ready mark stamped before the click) is not a duration. The
+  // observation is kept as evidence — the raw marks stay in the read /
+  // panelMarks and the rejection is named in missing[] — but no leg is
+  // manufactured from it, so coverage/verdict can never read "measured"
+  // off a negative. Same guard for the derived click->ready span below.
+  const invalidLegacySpans = [];
+  const nonNegative = (name, v) => {
+    if (v !== null && v < 0) { invalidLegacySpans.push(`${name}=${v}ms`); return null; }
+    return v;
+  };
+  duringDispatchMs = nonNegative("duringDispatchMs", duringDispatchMs);
   let afterDispatchToReadyMs = targetReadyPerf !== null && clickTrusted
     ? (num(clickTrusted.bubbleAtPerfMs) !== null ? spanFrom(clickTrusted.bubbleAtPerfMs, targetReadyPerf) : spanFrom(clickTrusted.eventTimeStampMs, targetReadyPerf))
     : null;
+  afterDispatchToReadyMs = nonNegative("afterDispatchToReadyMs", afterDispatchToReadyMs);
   const framesSorted = (Array.isArray(read.framesPerfMs) ? read.framesPerfMs.map(num).filter((v) => v !== null) : []).sort((a, b) => a - b);
   const nextFrameAfterMs = (refPerf) => {
     const ref = num(refPerf);
@@ -1127,7 +1163,7 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
   if (cleanedNorm && cleanedNorm.listenersRemoved !== true) missing.push("cleanup incomplete: pointer/click listeners removal unconfirmed");
   if ((read.pointerDroppedCount ?? 0) > 0) missing.push("pointer/click trace dropped " + read.pointerDroppedCount + " stamp(s) over capacity");
   const pressToClickMs = !cleanupConfirmed ? null : (clickTrusted && firstTrusted ? spanFrom(firstTrusted.eventTimeStampMs, clickTrusted.eventTimeStampMs) : null);
-  const clickToTargetReadyMs = !cleanupConfirmed ? null : (targetReadyPerf !== null && clickTrusted ? spanFrom(clickTrusted.eventTimeStampMs, targetReadyPerf) : null);
+  const clickToTargetReadyMs = !cleanupConfirmed ? null : nonNegative("clickToTargetReadyMs", targetReadyPerf !== null && clickTrusted ? spanFrom(clickTrusted.eventTimeStampMs, targetReadyPerf) : null);
   const derivedOrNull = (v) => (!cleanupConfirmed ? null : v);
   const dispatch = {
     coverage: dispatchCoverage,
@@ -1169,6 +1205,9 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     verdictBasis: "diagnostic only (not a budget gate): a leg dominates only when >=100ms and >=2x the next leg; any missing leg -> unknown-missing-data; next-frame values are rAF timestamps (frame callback time), NOT paint/compositor output",
     uncertaintyMs: unc,
   };
+  if (invalidLegacySpans.length) {
+    missing.push(`invalid legacy dispatch span(s) rejected at source (${invalidLegacySpans.join(", ")}): negative duration is not a leg; raw marks retained as evidence, coverage/verdict never measured off it`);
+  }
   const coverage = missing.length === 0 ? "measured"
     : (invokeOk || read.observerInstalled === true) ? "partial"
     : "unavailable";
@@ -1188,5 +1227,170 @@ export function assessTabTrace({ invokeInstalled = null, installed = null, clean
     panelMarks,
     dispatch,
     missing,
+  };
+}
+
+/**
+ * Actual click surface from verified helper phases only. The helper's
+ * realClickIn label on the stable-ready stamp is "dock-row-open:<title>"
+ * (dock path) or "task-card-open:<title>" (card path); a runner may pass
+ * the same label or the bare "dock"/"card" kind. Title text is never
+ * retained — only the kind is returned. Anything else is "unknown"
+ * (counted missing downstream, never merged into a real surface).
+ */
+export const TAB_CLICK_SURFACES = Object.freeze(["dock", "card"]);
+export function classifyTabClickSurface(surface) {
+  if (typeof surface !== "string") return "unknown";
+  const s = surface.trim();
+  // Delimiter-exact: the helper label is "<kind>-open:<title>", so a
+  // bare kind or "<kind>-open:" followed by a non-empty title only.
+  // A longer unrelated label sharing the prefix ("dock-row-opened…")
+  // must not classify as the dock surface.
+  if (s === "dock" || (s.startsWith("dock-row-open:") && s.length > "dock-row-open:".length)) return "dock";
+  if (s === "card" || (s.startsWith("task-card-open:") && s.length > "task-card-open:".length)) return "card";
+  return "unknown";
+}
+// Perf-domain span from the accepted trusted target click to an
+// observer mark. Rejects (to null + reason, never clamped) a missing
+// endpoint or a negative span: a mark stamped before the click (e.g. a
+// pre-activated target panel already mounted when the trace installed)
+// is not click-attributable latency, and any existing negative
+// click-anchored ready derived value is likewise refused rather than
+// reported as a duration.
+function perfSpanFromClick(clickAtPerfMs, markPerfMs, clickName, markName, rejectedReasons) {
+  const click = num(clickAtPerfMs);
+  const mark = num(markPerfMs);
+  if (click === null) { rejectedReasons.push(`${clickName} absent: ${markName} span NOT MEASURED`); return null; }
+  if (mark === null) { rejectedReasons.push(`${markName} absent: span NOT MEASURED for this sample`); return null; }
+  const ms = Math.round((mark - click) * 1000) / 1000;
+  if (ms < 0) {
+    rejectedReasons.push(`${markName} precedes ${clickName} by ${-ms}ms (pre-click/pre-activated stamp, incl. negative derived values): span rejected, never clamped`);
+    return null;
+  }
+  return ms;
+}
+
+/**
+ * Bounded diagnostic-only click -> target DOM timing for ONE traced
+ * switch, from the assessTabTrace result (trusted identity already
+ * verified there: isTrusted, inside pointerCall->pointerDone within
+ * the bracket, at the verified press point) plus the raw perf stamps
+ * it retained. No new collection: read fields are the existing
+ * targetPresentAtPerfMs / targetReadyAtPerfMs observer marks.
+ * - clickToTargetPresentMs: trusted click -> target DOM presence
+ * - clickToTargetReadyMs: trusted click -> target hydration ready
+ * Both are perf-domain deltas (bracket uncertainty does not enter a
+ * same-clock delta; it is carried for context). Neither is a React
+ * commit nor a paint instant. Unconfirmed cleanup (see assessTabTrace
+ * dispatch.cleanupConfirmed) rejects both spans: the trace may still
+ * be installed and its stamps are not a sealed measurement.
+ * Legacy negative ready spans are already rejected at source in
+ * assessTabTrace (null + missing[]); a negative still seen here on a
+ * foreign/hand-built trace likewise refuses the ready leg, never
+ * reported. panelMarks.*AfterPointerMs negatives are pointerDone-
+ * anchored (mark between click and pointer-done) and never refuse a
+ * click span; pre-click marks are rejected by the perf spans below.
+ */
+export function assessTargetTiming({ trace = null, read = null } = {}) {
+  const rejectedReasons = [];
+  const block = (reason) => ({ coverage: "unavailable", clickToTargetPresentMs: null, clickToTargetReadyMs: null, clickAtPerfMs: null, targetPresentAtPerfMs: null, targetReadyAtPerfMs: null, uncertaintyMs: null, rejectedReasons: [reason], basis: "diagnostic only (not a budget gate): perf-domain spans from the accepted trusted target click to observer DOM present/ready marks; neither span is a React commit or paint; pre-click stamps (incl. negative derived values), missing stamps and unconfirmed cleanup reject to null, never clamped or zeroed" });
+  if (!trace || typeof trace !== "object") return block("trace assessment absent: target timing NOT MEASURED");
+  if (!read || typeof read !== "object") return block("trace read absent: target timing NOT MEASURED");
+  const dispatch = trace.dispatch && typeof trace.dispatch === "object" ? trace.dispatch : null;
+  const cleanupConfirmed = dispatch?.cleanupConfirmed === true;
+  if (!cleanupConfirmed) return block("cleanup unconfirmed: in-page trace may remain installed, stamps are not a sealed measurement");
+  const clickAtPerfMs = num(dispatch?.clickAtPerfMs);
+  if (clickAtPerfMs === null) return block("no accepted trusted target click (isTrusted, pointer-window and press-point identity unverified): target timing NOT MEASURED");
+  const observerInstalled = read.observerInstalled === true && trace.observerInstalled === true;
+  if (!observerInstalled) return block("panel observer unavailable: target present/ready marks NOT MEASURED");
+  const targetPresentAtPerfMs = num(read.targetPresentAtPerfMs);
+  const targetReadyAtPerfMs = num(read.targetReadyAtPerfMs);
+  // Foreign/hand-built traces only (assessTabTrace now rejects these at
+  // source): a negative click-anchored ready span refuses the ready leg.
+  const negativeReadyDerived = ["afterDispatchToReadyMs", "clickToTargetReadyMs"]
+    .filter((key) => { const v = num(dispatch[key]); return v !== null && v < 0; })
+    .map((key) => `dispatch.${key}=${num(dispatch[key])}ms`);
+  const clickToTargetPresentMs = perfSpanFromClick(clickAtPerfMs, targetPresentAtPerfMs, "accepted trusted click", "targetPresentAtPerfMs", rejectedReasons);
+  let clickToTargetReadyMs = perfSpanFromClick(clickAtPerfMs, targetReadyAtPerfMs, "accepted trusted click", "targetReadyAtPerfMs", rejectedReasons);
+  if (negativeReadyDerived.length) {
+    clickToTargetReadyMs = null;
+    rejectedReasons.push(`negative derived value (${negativeReadyDerived.join(", ")}): ready span rejected, never reported`);
+  }
+  // Present must not follow ready: an out-of-order observer pair is
+  // invalid data, not a hydration story.
+  if (clickToTargetPresentMs !== null && clickToTargetReadyMs !== null && targetPresentAtPerfMs !== null && targetReadyAtPerfMs !== null && targetReadyAtPerfMs < targetPresentAtPerfMs) {
+    rejectedReasons.push("targetReadyAtPerfMs precedes targetPresentAtPerfMs: observer pair out of order, both spans rejected");
+    return { coverage: "unavailable", clickToTargetPresentMs: null, clickToTargetReadyMs: null, clickAtPerfMs, targetPresentAtPerfMs, targetReadyAtPerfMs, uncertaintyMs: num(trace.uncertaintyMs) ?? num(dispatch.uncertaintyMs), rejectedReasons, basis: "diagnostic only (not a budget gate): perf-domain spans from the accepted trusted target click to observer DOM present/ready marks; neither span is a React commit or paint; pre-click stamps (incl. negative derived values), missing stamps and unconfirmed cleanup reject to null, never clamped or zeroed" };
+  }
+  const coverage = clickToTargetPresentMs !== null || clickToTargetReadyMs !== null ? "measured" : "unavailable";
+  return {
+    coverage,
+    clickToTargetPresentMs,
+    clickToTargetReadyMs,
+    clickAtPerfMs,
+    targetPresentAtPerfMs,
+    targetReadyAtPerfMs,
+    uncertaintyMs: num(trace.uncertaintyMs) ?? num(dispatch.uncertaintyMs),
+    rejectedReasons,
+    basis: "diagnostic only (not a budget gate): perf-domain spans from the accepted trusted target click to observer DOM present/ready marks; neither span is a React commit or paint; pre-click stamps (incl. negative derived values), missing stamps and unconfirmed cleanup reject to null, never clamped or zeroed",
+  };
+}
+
+function targetTimingGroup(samples) {
+  const present = samples.map((s) => num(s?.rpc?.targetTiming?.clickToTargetPresentMs)).filter((v) => v !== null);
+  const ready = samples.map((s) => num(s?.rpc?.targetTiming?.clickToTargetReadyMs)).filter((v) => v !== null);
+  return {
+    samples: samples.length,
+    clickToTargetPresentMs: { ...statsOf(present), missing: samples.length - present.length },
+    clickToTargetReadyMs: { ...statsOf(ready), missing: samples.length - ready.length },
+  };
+}
+
+export const TAB_TARGET_TIMING_REJECTION_KINDS = Object.freeze(["pre-click-stamp", "negative-derived", "missing-click-or-read", "missing-observer-marks", "unconfirmed-cleanup", "out-of-order-marks", "other"]);
+export function classifyTargetTimingRejection(reason) {
+  const r = String(reason ?? "");
+  if (/precedes accepted trusted click|pre-click\/pre-activated/.test(r)) return "pre-click-stamp";
+  if (/negative derived/.test(r)) return "negative-derived";
+  if (/cleanup unconfirmed/.test(r)) return "unconfirmed-cleanup";
+  if (/observer unavailable|absent: span NOT MEASURED|marks NOT MEASURED/.test(r)) return "missing-observer-marks";
+  if (/no accepted trusted|trace read absent|trace assessment absent|absent: target timing/.test(r)) return "missing-click-or-read";
+  if (/out of order/.test(r)) return "out-of-order-marks";
+  return "other";
+}
+
+// Success-only target-timing aggregate, split by actual click surface
+// (verified phases; unknown counted missing, never merged). Timeout/
+// error/unknown samples and dropped (pre-click/negative/missing/
+// unconfirmed-cleanup) target spans never enter these stats: a dropped
+// span counts as missing in its group, with the reason kind tallied.
+function summarizeTargetTiming(samples, outcomeOf) {
+  const success = samples.filter((s) => outcomeOf(s) === "ready");
+  const byClickSurface = {};
+  for (const kind of [...TAB_CLICK_SURFACES, "unknown"]) {
+    const ks = success.filter((x) => (TAB_CLICK_SURFACES.includes(x.clickSurface) ? x.clickSurface : "unknown") === kind);
+    byClickSurface[kind] = targetTimingGroup(ks);
+  }
+  const overall = targetTimingGroup(success);
+  const rejectionKindCounts = {};
+  let rejectedSamples = 0;
+  for (const s of success) {
+    const reasons = s?.rpc?.targetTiming?.rejectedReasons;
+    if (Array.isArray(reasons) && reasons.length) {
+      rejectedSamples += 1;
+      for (const r of reasons) {
+        const k = classifyTargetTimingRejection(r);
+        rejectionKindCounts[k] = (rejectionKindCounts[k] ?? 0) + 1;
+      }
+    }
+  }
+  return {
+    ...overall,
+    successSamples: success.length,
+    nonSuccessExcluded: samples.length - success.length,
+    rejectedSamples,
+    rejectionKindCounts,
+    byClickSurface,
+    surfaceMissing: byClickSurface.unknown.samples,
+    basis: "success samples only (ready outcome); timeout/error/unknown excluded and counted in nonSuccessExcluded; pre-click stamps, negative derived values, missing click/observer marks and unconfirmed cleanup are dropped spans (counted missing + rejectionKindCounts), never zero, never clamped; split by actual click surface from verified helper phases (dock-row-open vs task-card-open), unknown counted missing and never merged; diagnostic only, no budget gate",
   };
 }

@@ -3120,3 +3120,81 @@ no post-click `usableTabCount` evaluate in the timed path); plus the
 sustained late-settlement verdict-refresh test (accumulator stamps,
 incl. counts) in `heavy-session-product.test.mjs`.
 Electron product runs remain centrally scheduled (NOT RUN here).
+
+### Bounded target timing: trusted click -> target present / ready (diagnostic only)
+
+Status: implemented in the heavy-session test harness only
+(`scripts/e2e/heavy-session-tab-timing.mjs`,
+`scripts/e2e-heavy-session-product.mjs`); no product, renderer, helper,
+protocol, or Rust change; no new CDP call and no new hot-path
+instrumentation. Budgets and the full 500 ms timer are untouched:
+legacy `totalMs`, the `tabSwitchMs` samples, and the
+`tabSwitchP95Ms` 500 ms gate keep their exact existing caliber, and
+nothing here gates.
+
+What it reports: `assessTargetTiming` derives two perf-domain spans
+from the SAME scoped trace the runner already installs around each
+switch (no added evaluate, no added listener): from the accepted
+trusted target click (the `assessTabTrace` dispatch identity —
+`isTrusted`, inside pointerCall->pointerDone within the bracket, at
+the verified stable-ready press point; a dock header-toggle click
+never anchors it) to the observer's existing
+`targetPresentAtPerfMs` / `targetReadyAtPerfMs` marks:
+
+- `clickToTargetPresentMs` — trusted click -> target DOM presence;
+- `clickToTargetReadyMs` — trusted click -> target hydration ready.
+
+Both are reported independently of the full journey (they exclude
+resolve/expand/settle/stabilization and the panel polls). Neither
+span is a React commit nor a paint instant: they are DOM
+presence/hydration marks, carrying the observer's existing ≤50 ms
+throttle quantization plus the paired-read bracket uncertainty
+(carried per sample as `uncertaintyMs`; the delta itself is
+same-clock perf-domain).
+
+Rejections (null + `rejectedReasons`, never clamped, never zero):
+pre-click stamps — a target mark stamped before the accepted click
+(pre-activated panel already mounted at install) — including any
+existing negative click-anchored ready derived value, rejected at
+source in `assessTabTrace` (null leg + `missing[]` reason; raw marks
+retained as evidence, dispatch coverage/verdict never `measured` off
+it; pointerDone-anchored `panelMarks.*AfterPointerMs` negatives only
+mean the mark landed between click and pointer-done and are not click
+rejections);
+missing accepted click/read/observer marks; and unconfirmed cleanup
+(`dispatch.cleanupConfirmed !== true` — the trace may still be
+installed, so its stamps are not a sealed measurement). An
+out-of-order present/ready pair rejects both spans.
+
+Aggregation: `performance.tabSwitchTiming.targetTiming` covers
+SUCCESS (`ready`) samples only, with per-leg missing counts,
+`nonSuccessExcluded`, `rejectedSamples` + `rejectionKindCounts`
+(pre-click-stamp / negative-derived / missing-* / unconfirmed-cleanup
+/ out-of-order-marks), and a split by actual click surface
+(`byClickSurface.dock` vs `.card`) taken from the verified helper
+phases (`stable-ready` surface label `dock-row-open:*` vs
+`task-card-open:*`, classified by `classifyTabClickSurface`; title
+text is never retained). Unknown surfaces are counted under
+`byClickSurface.unknown` / `surfaceMissing`, never merged into a real
+surface. Timeout/error samples never enter these stats, so an invalid
+timeout sample cannot pollute a success p95.
+
+How to parse a real run: per-sample fields live at
+`performance.panelSamples.tabProbes[].timing.rpc.targetTiming`
+(standard) or the sustained window probes' `timing.rpc.targetTiming`,
+plus `tabProbes[].clickSurface`; aggregates live at
+`performance.tabSwitchTiming.targetTiming`.
+Caveats: DOM marks are not paint/React-commit; the 50 ms observer
+throttle and read bracket bound precision; pre-activated panels
+measure nothing (rejected) rather than a fast click; frozen-bridge
+runs still yield observer marks (dispatch/panel evidence) without
+invoke spans.
+
+Tests (no Electron): `node --test
+scripts/e2e/heavy-session-tab-timing.test.mjs` (trusted click ->
+present/ready, equality boundary, pre-activated + negative-derived
+rejection, missing/unconfirmed/toggle-only/timeout shapes, dock vs
+card classification, success-only summary with dropped/timeout
+counting, runner seam/budget preservation) and
+`node scripts/e2e-heavy-session-product.mjs --check`. Electron
+product runs remain parent-coordinated (NOT RUN here).
