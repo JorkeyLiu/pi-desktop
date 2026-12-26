@@ -29,6 +29,11 @@ const { build } = createRequire(join(root, "packages/agent-runtime/package.json"
  * 4. The shared tick advances both durations; collapsing stops it and
  *    the first re-expansion after a long idle states the true elapsed
  *    time, then ticks with the clock.
+ *    Clock activation is not a second prepaint commit: expanding after
+ *    a sub-second clock advance (stated durations unchanged) executes
+ *    no row and commits the dock subtree once, and re-expanding after
+ *    a long idle (stated durations moved) re-executes each row exactly
+ *    once in that same single commit.
  * 5. Real row actions keep working after inert revisions: opening B's
  *    row opens only B's chain, and A's stop sends only A's id.
  * 6. The same mounted dock survives emptiness transitions — mounted with
@@ -131,6 +136,7 @@ function check(condition, message) { if (!condition) throw new Error(message); }
 
 const metricsCalls = () => window.__dockMetricsCalls ?? 0;
 const metricsCallsA = () => window.__dockMetricsCallsA ?? 0;
+const dockCommits = () => window.__dockCommits ?? 0;
 const rowEl = (key) => document.querySelector('[data-dock-row-key="' + key + '"]');
 const metricsText = (key) => rowEl(key)?.querySelector(".subagent-dock-row-metrics")?.textContent ?? null;
 const durationText = (key) => rowEl(key)?.querySelector(".subagent-dock-row-duration")?.textContent ?? null;
@@ -147,7 +153,10 @@ function mount() {
   flushSync(() => rootNode.render(
     React.createElement(I18nextProvider, { i18n },
       React.createElement(SlotSessionProvider, { sessionId: "s1" },
-        React.createElement(SubagentDock, { sessionId: "s1" })))));
+        React.createElement(React.Profiler, {
+          id: "dock",
+          onRender: () => { window.__dockCommits = (window.__dockCommits ?? 0) + 1; },
+        }, React.createElement(SubagentDock, { sessionId: "s1" }))))));
 }
 
 window.dockIsolationProbe = async () => {
@@ -178,6 +187,7 @@ window.dockIsolationProbe = async () => {
   const snapshot = (label) => {
     steps[label] = {
       calls: metricsCalls(),
+      commits: dockCommits(),
       callsA: metricsCallsA(),
       textA: metricsText("delegation:d1"),
       textB: metricsText("delegation:d2"),
@@ -196,12 +206,18 @@ window.dockIsolationProbe = async () => {
   await settle();
   snapshot("afterInertCollapsed");
 
-  // Expansion itself (frozen clock, unchanged elapsed) re-executes no row.
+  // Expansion after a sub-second clock advance: the stated durations
+  // (whole seconds) are unchanged, so expansion itself must execute no
+  // row and must commit the dock subtree exactly once — the clock
+  // activation must not schedule a second, prepaint update whose only
+  // effect is a millisecond elapsed change no label can state.
+  fakeNow += 500;
   const header = document.querySelector(".subagent-dock-toggle");
   check(header, "dock disclosure did not render");
   flushSync(() => header.click());
   await settle();
   snapshot("afterExpand");
+  steps.expandCommits = steps.afterExpand.commits - steps.afterInertCollapsed.commits;
 
   // 1b) Inert revisions while expanded: still no row re-executes.
   applyNext([...current, rootText("bg3", "background prose three")]);
@@ -248,11 +264,13 @@ window.dockIsolationProbe = async () => {
   flushSync(() => header.click());
   await settle();
   steps.liveIntervalsCollapsed = liveIntervals.size;
+  snapshot("afterCollapse");
   fakeNow = Date.parse(AT) + 3_725_000;
   flushSync(() => header.click());
   await settle();
   snapshot("afterReopen");
   const tick2 = dockTick();
+  steps.reopenCommits = steps.afterReopen.commits - steps.afterCollapse.commits;
   check(typeof tick2 === "function", "re-expanded dock must register its tick callback again");
   fakeNow += 5_000;
   flushSync(() => tick2());
@@ -275,8 +293,11 @@ window.dockIsolationProbe = async () => {
     // 1a) inert while collapsed: zero new executions, figures unchanged.
     steps.afterInertCollapsed.calls === steps.mount.calls &&
     steps.afterInertCollapsed.textA === A_EN &&
-    // expansion alone (elapsed unchanged) executes no row.
-    steps.afterExpand.calls === steps.mount.calls &&
+    // Expansion after +500ms (same stated second): duration text is
+    // unchanged, no row executes, and the commit is a single one.
+    steps.afterExpand.durationA === steps.mount.durationA &&
+    steps.afterExpand.calls === steps.afterInertCollapsed.calls &&
+    steps.expandCommits === 1 &&
     // 1b) inert while expanded: zero new executions.
     steps.afterInertExpanded.calls === steps.mount.calls &&
     steps.afterInertExpanded.textA === A_EN &&
@@ -303,7 +324,10 @@ window.dockIsolationProbe = async () => {
     JSON.stringify(steps.afterOpenB) === JSON.stringify([["d2", "Audit dependencies"]]) &&
     JSON.stringify(steps.afterStopA) === JSON.stringify([["d1"]]) &&
     JSON.stringify(steps.openCallsAfterStop) === JSON.stringify([["d2", "Audit dependencies"]]) &&
-    // 4b) reopen after long idle states true elapsed, then ticks.
+    // 4b) reopen after long idle states true elapsed in the single
+    // expanding commit (each row executes exactly once there), then ticks.
+    steps.afterReopen.calls === steps.afterCollapse.calls + 2 &&
+    steps.reopenCommits === 1 &&
     steps.afterReopen.durationA === "1h 2m 35s" &&
     steps.afterReopenTick.durationA === "1h 2m 40s" &&
     steps.liveIntervalsCollapsed === steps.baselineIntervalCount &&
@@ -481,6 +505,11 @@ test("inert token revisions execute no dock row; relevant, language and tick cha
     assert.equal(result.liveIntervalsCollapsed, result.baselineIntervalCount);
     assert.equal(result.liveIntervalsAfterUnmount, result.baselineIntervalCount);
     assert.equal(result.afterReopen.durationA, "1h 2m 35s");
+    assert.equal(result.afterExpand.durationA, result.mount.durationA);
+    assert.equal(result.afterExpand.calls, result.afterInertCollapsed.calls);
+    assert.equal(result.expandCommits, 1);
+    assert.equal(result.afterReopen.calls, result.afterCollapse.calls + 2);
+    assert.equal(result.reopenCommits, 1);
     assert.equal(result.afterReopenTick.durationA, "1h 2m 40s");
   } finally { await rm(temp, { recursive: true, force: true }); }
 });

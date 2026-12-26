@@ -148,7 +148,7 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
               <SubagentDockRow
                 key={agent.key}
                 agent={agent}
-                elapsed={dockSubagentDuration(agent, now)}
+                elapsed={displayedElapsed(agent, now)}
                 canOpen={localToolsAllowed}
                 hasChildren={agent.delegationId ? childrenOf(agent.delegationId).length > 0 : false}
                 collapsed={agent.delegationId ? collapsed.has(agent.delegationId) : false}
@@ -319,19 +319,43 @@ const SubagentDockRow = memo(function SubagentDockRow({
  * rows once a second. The interval belongs to this dock rather than the
  * composer's module tree — the composer itself never polls.
  *
- * Activation refreshes the tick state in a layout effect — before the
- * expanded rows paint — so the first visible frame after a long idle states
- * the true elapsed time, and the interval then re-renders the rows once a
- * second. Deactivation (or unmount) clears the interval, so no timer
- * outlives the visible dock.
+ * Activation captures the fresh tick during render: the render-phase
+ * adjustment below re-renders this component before anything commits,
+ * so the first visible frame after a long idle already states the true
+ * elapsed time — never a stale frame — and no layout-effect update
+ * schedules a second, prepaint commit for that same frame. The
+ * interval itself registers and clears in a layout effect, as it
+ * always has, and re-renders the rows once a second; deactivation
+ * (or unmount) clears it, so no timer outlives the visible dock.
  */
 function useDockClock(active: boolean): number {
   const [now, setNow] = useState(Date.now);
+  const [wasActive, setWasActive] = useState(active);
+  if (active !== wasActive) {
+    setWasActive(active);
+    if (active) setNow(Date.now());
+  }
   useLayoutEffect(() => {
     if (!active) return;
-    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [active]);
   return now;
+}
+
+/**
+ * The elapsed a row states, quantized to the whole second its label
+ * shows (`formatToolDuration` floors to seconds). The quantized value
+ * is the row's memo key, so a clock advance that lands inside the same
+ * stated second — an expansion 500ms after the last tick, say — changes
+ * no prop and re-executes no row (and none of its metrics formatting),
+ * while the row's own start keeps the second boundary exactly where
+ * the unquantized label put it.
+ */
+function displayedElapsed(
+  agent: DockSubagent,
+  now: number,
+): number | undefined {
+  const elapsed = dockSubagentDuration(agent, now);
+  return elapsed === undefined ? undefined : Math.floor(elapsed / 1000) * 1000;
 }
