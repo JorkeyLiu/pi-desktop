@@ -7,8 +7,10 @@ import {
   normalizeSessionHistoryScope,
   projectChildFactsForRead,
   projectChildPayloadsForRead,
+  runtimeProjectionForRead,
   sameHistoryScope,
 } from "./session-history.js";
+import { isProjectedChildMessage } from "./types.js";
 
 const message = (id: string, extra: Partial<UiMessage> = {}): UiMessage => ({
   id,
@@ -201,4 +203,50 @@ test("a child-run-facts detail carries the applied projection discriminant", () 
   assert.equal(detail.messages[0]?.childRunFacts?.latestUsage?.operationId, "op-1");
   const legacy: SessionDetail = { ...detail, mainDisplayProjection: undefined };
   assert.equal(legacy.mainDisplayProjection, undefined);
+});
+
+test("runtime projection is eligible only on the unbounded unscoped cold read", () => {
+  assert.equal(runtimeProjectionForRead({ runtimeProjection: true }), true);
+  assert.equal(runtimeProjectionForRead({}), undefined);
+  assert.equal(runtimeProjectionForRead({ runtimeProjection: false }), undefined);
+  assert.equal(runtimeProjectionForRead({ runtimeProjection: "true" }), undefined);
+  for (const extra of [
+    { historyScope: { kind: "main" } },
+    { historyScope: { kind: "delegation", id: "d1" } },
+    { messageLimit: 10 },
+    { messageBefore: 3 },
+    { messageAround: "row-1" },
+    { announceOrder: true },
+    { contentLimit: 100 },
+  ]) {
+    assert.equal(runtimeProjectionForRead({ runtimeProjection: true, ...extra }), undefined);
+  }
+});
+
+test("a projected child summary validates with or without readResultLineCount", () => {
+  // Rows projected before the line-count carrier existed keep validating:
+  // descendants already marked in stored transcripts must stay recognisable.
+  assert.equal(
+    isProjectedChildMessage({
+      childPayloadSummary: { hasContent: true, hasThinking: false },
+    }),
+    true,
+  );
+  assert.equal(
+    isProjectedChildMessage({
+      childPayloadSummary: {
+        hasContent: true,
+        hasThinking: false,
+        readResultLineCount: 42,
+      },
+    }),
+    true,
+  );
+  assert.equal(isProjectedChildMessage({}), false);
+  assert.equal(
+    isProjectedChildMessage({
+      childPayloadSummary: { hasContent: true } as never,
+    }),
+    false,
+  );
 });

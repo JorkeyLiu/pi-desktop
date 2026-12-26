@@ -1,0 +1,471 @@
+/**
+ * Cold-start runtime projection + lazy resume fetch, through the real
+ * `DesktopAgentRuntime` and its real `Task` tool (only the delegate loop is
+ * replaced by a recorder, as in `runtime.test.ts`).
+ *
+ * The cold seed carries a delegate's `Read` as a marked shell
+ * (`childPayloadSummary`, body excluded, `readResultLineCount` preserved).
+ * Everything that reads preserved facts keeps working from that seed with
+ * no host fetch: the resumable listing's read statistics, the recovered
+ * report (final assistant row), and the visible parent history a nested
+ * delegate's `ReadParentConversation` serves. Resuming the chain is the
+ * consumer that needs the body: it must fetch the chain's full rows over
+ * the scoped `session.get` wire before seeding, and a failed fetch must
+ * refuse the resume instead of seeding from the stripped shell.
+ */
+import { describe, expect, it, vi } from "vitest";
+import type {
+  AgentDefinition,
+  CommandShellOption,
+  UiMessage,
+} from "@pi-desktop/shared";
+import { DesktopAgentRuntime, type RuntimeProviderConfig } from "./runtime.js";
+import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
+
+const subagentRuns = vi.hoisted(() => ({
+  calls: [] as any[],
+  deferred: false,
+  instances: [] as Array<{ resolve: (r: unknown) => void; settled: boolean }>,
+  resolveRun: undefined as ((result: unknown) => void) | undefined,
+}));
+vi.mock("./subagent.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./subagent.js")>();
+  return {
+    ...actual,
+    SubagentRun: class {
+      private signal?: AbortSignal;
+      constructor(options: unknown) {
+        subagentRuns.calls.push(options);
+        this.signal = (options as { signal?: AbortSignal }).signal;
+      }
+      progress() {
+        return { toolCalls: 0, turns: 0 };
+      }
+      isSettled() {
+        return false;
+      }
+      steer() {}
+      run() {
+        if (subagentRuns.deferred) {
+          return new Promise((resolve) => {
+            const instance = { resolve, settled: false };
+            subagentRuns.instances.push(instance);
+            subagentRuns.resolveRun = (result: unknown) => {
+              const next = subagentRuns.instances.find((entry) => !entry.settled);
+              if (next) {
+                next.settled = true;
+                next.resolve(result);
+              }
+            };
+          });
+        }
+        return Promise.resolve({
+          agentName: "explorer",
+          status: "completed",
+          report: "done",
+          turns: 1,
+          toolCalls: 0,
+        });
+      }
+    },
+  };
+});
+
+const provider: RuntimeProviderConfig = {
+  id: "local",
+  name: "Local",
+  baseUrl: "http://127.0.0.1:11434/v1",
+  modelId: "local-model",
+  apiKey: "",
+  authKind: "none",
+  supportsReasoning: true,
+  supportedThinkingLevels: ["off", "low", "medium", "high"],
+  modelConfig: {
+    source: "generic",
+    name: "Local Catalog Model",
+    baseUrl: "https://catalog.invalid/v1",
+    reasoning: true,
+    thinkingLevelMap: { minimal: null, xhigh: null, max: null },
+    input: ["text", "image"],
+    cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
+    contextWindow: 256_000,
+    maxTokens: 32_000,
+  },
+};
+
+const commandShell: CommandShellOption = {
+  id: "bash",
+  label: "Bash",
+  dialect: "posix",
+  available: true,
+  isDefault: true,
+};
+
+const explorer: AgentDefinition = {
+  id: "explorer",
+  name: "explorer",
+  description: "Search the workspace and report findings.",
+  tools: ["Read", "Glob", "Grep"],
+  prompt: "Report file paths and line numbers.",
+  scope: "global",
+};
+
+const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}.000Z`;
+
+function parentUser(): UiMessage {
+  return {
+    id: "p-user",
+    role: "user",
+    content: "Explore the parser, please.",
+    createdAt: at(0),
+    status: "complete",
+  };
+}
+
+function parentAssistant(): UiMessage {
+  return {
+    id: "p-assistant",
+    role: "assistant",
+    content: "Delegating the exploration now.",
+    createdAt: at(1),
+    status: "complete",
+  };
+}
+
+function taskRow(): UiMessage {
+  return {
+    id: "task-row-1",
+    role: "tool",
+    content: "",
+    createdAt: at(2),
+    toolCallId: "task-1",
+    toolName: "Task",
+    toolArgs: { agent: "explorer", task: "Explore the parser." },
+    toolResult: {
+      details: { delegationId: "del-1", agent: "explorer", status: "completed" },
+    },
+    toolStatus: "success",
+  };
+}
+
+function childAssistant(id: string, content: string, second: number): UiMessage {
+  return {
+    id,
+    role: "assistant",
+    content,
+    createdAt: at(second),
+    status: "complete",
+    parentToolCallId: "task-1",
+    agentName: "explorer",
+  };
+}
+
+function fullReadRow(): UiMessage {
+  return {
+    id: "read-row",
+    role: "tool",
+    content: "",
+    createdAt: at(4),
+    toolCallId: "read-1",
+    toolName: "Read",
+    toolArgs: { path: "src/app.ts" },
+    toolResult: { content: [{ type: "text", text: "one\ntwo" }] },
+    toolStatus: "success",
+    parentToolCallId: "task-1",
+    agentName: "explorer",
+  };
+}
+
+function projectedReadRow(): UiMessage {
+  return {
+    ...fullReadRow(),
+    toolResult: undefined,
+    childPayloadSummary: {
+      hasContent: true,
+      hasThinking: false,
+      readResultLineCount: 2,
+    },
+  };
+}
+
+function coldHistory(projected: boolean): UiMessage[] {
+  return [
+    parentUser(),
+    parentAssistant(),
+    taskRow(),
+    childAssistant("a-1", "reading src/app.ts", 3),
+    projected ? projectedReadRow() : fullReadRow(),
+    childAssistant("a-final", "final report body", 5),
+  ];
+}
+
+type HostScript = {
+  /** Answer for the delegation-scoped session.get, or undefined to throw. */
+  scoped?: unknown | Error;
+};
+
+function createRuntime(history: UiMessage[], script: HostScript) {
+  const durable = compactionSourceResponder({ messages: history, compactions: [] });
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    calls.push({ method, params });
+    if (method === COMPACTION_SOURCE_METHOD) return durable(method, params);
+    if (method === "session.get") {
+      if (script.scoped instanceof Error) throw script.scoped;
+      return script.scoped;
+    }
+    return undefined;
+  });
+  const runtime = new DesktopAgentRuntime({
+    host: {
+      call,
+      onNotification: vi.fn(() => () => {}),
+    } as never,
+    sessionId: "session-1",
+    agentCatalog: {
+      agents: [
+        {
+          id: "default",
+          name: "default",
+          description: "root",
+          tools: ["Read"],
+          prompt: "root",
+          scope: "global",
+        } as AgentDefinition,
+        explorer,
+      ],
+      organization: { parents: { explorer: "default" } },
+      diagnostics: [],
+    },
+    provider,
+    commandShell,
+    thinkingLevel: "medium",
+    history,
+    onEvent: vi.fn(),
+  });
+  (runtime as any).mintMainRunControl();
+  return { runtime, calls };
+}
+
+function taskTool(runtime: DesktopAgentRuntime) {
+  return (runtime as any).agent.state.tools.find(
+    (tool: any) => tool.name === "Task",
+  );
+}
+
+function scopedCalls(calls: Array<{ method: string; params: Record<string, unknown> }>) {
+  return calls.filter(
+    (entry) =>
+      entry.method === "session.get" &&
+      (entry.params.historyScope as { kind?: unknown } | undefined)?.kind ===
+        "delegation",
+  );
+}
+
+const fullScopedAnswer = () => ({
+  session: {
+    messages: [
+      childAssistant("a-1", "reading src/app.ts", 3),
+      fullReadRow(),
+      childAssistant("a-final", "final report body", 5),
+    ],
+    historyScope: { kind: "delegation", id: "del-1" },
+    historyContext: [taskRow()],
+  },
+});
+
+describe("runtime projection cold seed", () => {
+  it("preserves read stats, the recovered report, and parent history with no fetch", async () => {
+    const { runtime, calls } = createRuntime(coldHistory(true), {});
+    const internals = runtime as any;
+
+    const chain = internals.delegationChains.lookup("del-1");
+    expect(chain.readFiles).toEqual(["src/app.ts"]);
+    expect(chain.readLineCount).toBe(2);
+
+    const recovered = internals.recoveredDelegations.lookup("del-1");
+    expect(recovered.report).toBe("final report body");
+    expect(recovered.reportSource).toBe("delegate-message");
+
+    // The parent assistant before the Task row is turn progress, retired by
+    // the Task tool activity under the shared turn-response rule; the user
+    // ask is the visible parent entry, and no child row leaks into it.
+    expect(
+      internals.visibleParentHistory.snapshot().map((entry: any) => entry.content),
+    ).toEqual(["Explore the parser, please."]);
+
+    expect(scopedCalls(calls)).toHaveLength(0);
+    await runtime.dispose();
+  });
+
+  it("fetches the full chain on resume and seeds the real tool pair", async () => {
+    const { runtime, calls } = createRuntime(coldHistory(true), {
+      scoped: fullScopedAnswer(),
+    });
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-2", {
+        agent: "explorer",
+        task: "Now cover the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      expect((started.details as any).resumedFrom).toBe("del-1");
+    } finally {
+      subagentRuns.deferred = false;
+    }
+
+    expect(scopedCalls(calls)).toEqual([
+      {
+        method: "session.get",
+        params: {
+          id: "session-1",
+          historyScope: { kind: "delegation", id: "del-1" },
+        },
+      },
+    ]);
+
+    expect(subagentRuns.calls).toHaveLength(1);
+    const initial = subagentRuns.calls[0].initialMessages as any[];
+    const toolResult = initial.find((message) => message.role === "toolResult");
+    expect(toolResult?.content).toEqual([{ type: "text", text: "one\ntwo" }]);
+    expect(
+      initial.some(
+        (message) =>
+          message.role === "assistant" &&
+          message.content.some(
+            (block: any) => block.type === "toolCall" && block.name === "Read",
+          ),
+      ),
+    ).toBe(true);
+
+    // The merge upgraded the in-memory transcript: shells are gone.
+    const internals = runtime as any;
+    expect(
+      internals.transcriptHistory
+        .filter((row: UiMessage) => row.parentToolCallId === "task-1")
+        .every((row: UiMessage) => row.childPayloadSummary === undefined),
+    ).toBe(true);
+
+    await runtime.dispose();
+  });
+
+  it("shares one fetch across parallel resumes and never overwrites live rows", async () => {
+    // Controlled promise: both resumes are in flight when the host answer
+    // is released, and the transcript moves underneath the fetch — a row
+    // settles to newer live wording and a new live row is appended (the
+    // host snapshot therefore predates both). Exactly one resume may
+    // spawn; the other must refuse as still-running, and the merge must
+    // keep the live rows while upgrading the projected shell.
+    let resolveFetch!: (value: unknown) => void;
+    const fetchPromise = new Promise<unknown>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const { runtime, calls } = createRuntime(coldHistory(true), {
+      scoped: fetchPromise,
+    });
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    const tool = taskTool(runtime);
+    const first = tool.execute("task-2", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    const second = tool.execute("task-3", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    let results: any[];
+    try {
+      await vi.waitFor(() => {
+        expect(scopedCalls(calls)).toHaveLength(1);
+      });
+      const internals = runtime as any;
+      const index = internals.transcriptHistory.findIndex(
+        (row: UiMessage) => row.id === "a-1",
+      );
+      internals.transcriptHistory[index] = {
+        ...internals.transcriptHistory[index],
+        content: "live newest wording",
+      };
+      internals.transcriptHistory.push(
+        childAssistant("a-live", "appended live during fetch", 6),
+      );
+      resolveFetch(fullScopedAnswer());
+      results = await Promise.all([first, second]);
+    } finally {
+      subagentRuns.deferred = false;
+    }
+
+    // One fetch (single-flight), one spawn, one still-running refusal.
+    expect(scopedCalls(calls)).toHaveLength(1);
+    expect(subagentRuns.calls).toHaveLength(1);
+    const errors = results!.map((result) => (result.details as any).error as string | undefined);
+    expect(errors.filter((error) => error === undefined)).toHaveLength(1);
+    expect(errors.filter((error) => error?.includes("still running"))).toHaveLength(1);
+
+    // The merge upgraded the shell but preserved both live mutations.
+    const internals = runtime as any;
+    const byId = new Map<string, UiMessage>(
+      internals.transcriptHistory.map((row: UiMessage) => [row.id, row]),
+    );
+    expect(byId.get("a-1")?.content).toBe("live newest wording");
+    expect(byId.get("a-live")?.content).toBe("appended live during fetch");
+    expect(byId.get("read-row")?.childPayloadSummary).toBeUndefined();
+    expect(byId.get("read-row")?.toolResult).toEqual({
+      content: [{ type: "text", text: "one\ntwo" }],
+    });
+
+    // The winner seeded from the live transcript, not the older snapshot.
+    const seeded = JSON.stringify(subagentRuns.calls[0].initialMessages);
+    expect(seeded).toContain("live newest wording");
+    expect(seeded).toContain("appended live during fetch");
+    expect(seeded).not.toContain("reading src/app.ts");
+
+    await runtime.dispose();
+  });
+
+  it("refuses the resume when the full history cannot be loaded, keeping the chain", async () => {
+    const { runtime } = createRuntime(coldHistory(true), {
+      scoped: new Error("disk unavailable"),
+    });
+    subagentRuns.calls.length = 0;
+    const result = await taskTool(runtime).execute("task-2", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    const error = String((result.details as any).error);
+    expect(error).toContain("cannot be resumed yet");
+    expect(error).toContain("full recorded history could not be loaded");
+    expect(subagentRuns.calls).toHaveLength(0);
+    // Not dropped: the chain stays resumable once the host recovers.
+    expect((runtime as any).delegationChains.lookup("del-1")).toBeDefined();
+    await runtime.dispose();
+  });
+
+  it("never fetches for a full (legacy-host) seed", async () => {
+    const { runtime, calls } = createRuntime(coldHistory(false), {
+      scoped: new Error("must not be called"),
+    });
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-2", {
+        agent: "explorer",
+        task: "Now cover the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+    } finally {
+      subagentRuns.deferred = false;
+    }
+    expect(scopedCalls(calls)).toHaveLength(0);
+    expect(subagentRuns.calls).toHaveLength(1);
+    await runtime.dispose();
+  });
+});

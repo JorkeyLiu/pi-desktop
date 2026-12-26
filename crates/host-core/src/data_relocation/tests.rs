@@ -1,6 +1,9 @@
 use super::*;
 use crate::{db::Database, secrets::SecretStore, sessions};
 use serde_json::json;
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::transcripts::child_pack::sha256_hex(bytes)
+}
 
 fn copy_directory(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).unwrap();
@@ -388,4 +391,230 @@ fn refuses_colliding_project_capability_keys_without_losing_an_override() {
     let before = fs::read(&file).unwrap();
     assert!(relocate(&source, &destination).is_err());
     assert_eq!(fs::read(file).unwrap(), before);
+}
+
+/// Build a schema-2 owner (`s1`) whose two child rows live as frames in
+/// `s1.children.gen1.pack`, plus a snapshots sidecar. Returns the pasted
+/// attachment path under `root`.
+fn child_pack_fixture(root: &Path) -> PathBuf {
+    let pasted = root.join("scratch/chat/pasted/input.txt");
+    let frame1 = json!({"type":"message","id":"c1","role":"tool","toolName":"Read","isError":false,"createdAt":"2026-01-01T00:00:00Z","meta":{"parentToolCallId":"call-task"},"blocks":[{"type":"tool_call","callId":"call-c1","name":"Read","args":{"path":pasted},"result":{"text":"file body"}}]});
+    let frame2 = json!({"type":"message","id":"c2","role":"assistant","createdAt":"2026-01-01T00:00:01Z","meta":{"parentToolCallId":"call-task"},"blocks":[{"type":"attachment","ref":pasted},{"type":"text","text":"done"}]});
+    let frame1_bytes = serde_json::to_vec(&frame1).unwrap();
+    let frame2_bytes = serde_json::to_vec(&frame2).unwrap();
+    let mut pack = frame1_bytes.clone();
+    pack.extend_from_slice(&frame2_bytes);
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(sessions.join("s1.children.gen1.pack"), &pack).unwrap();
+    let header =
+        json!({"type":"session","schema":2,"sessionId":"s1","createdAt":"2026-01-01T00:00:00Z"});
+    let parent = json!({"type":"message","id":"p1","role":"user","createdAt":"2026-01-01T00:00:00Z","blocks":[{"type":"attachment","ref":pasted}]});
+    let ref1 = json!({"type":"child_ref","v":1,"gen":1,"off":0,"len":frame1_bytes.len(),"pay":sha256_hex(&frame1_bytes),"id":"c1","role":"tool","toolName":"Read","isError":false,"createdAt":"2026-01-01T00:00:00Z","parentToolCallId":"call-task","toolArgs":{"path":pasted},"hasContent":true,"hasThinking":false});
+    let ref2 = json!({"type":"child_ref","v":1,"gen":1,"off":frame1_bytes.len(),"len":frame2_bytes.len(),"pay":sha256_hex(&frame2_bytes),"id":"c2","role":"assistant","isError":false,"createdAt":"2026-01-01T00:00:01Z","parentToolCallId":"call-task","hasContent":true,"hasThinking":false});
+    let parent2 = json!({"type":"message","id":"p2","role":"assistant","createdAt":"2026-01-01T00:00:02Z","blocks":[{"type":"text","text":"answer"}]});
+    let owner = [header, parent, ref1, ref2, parent2]
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(sessions.join("s1.jsonl"), &owner).unwrap();
+    fs::write(
+        sessions.join("s1.snapshots.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"message","id":"snap","blocks":[{"ref":pasted}]})
+        ),
+    )
+    .unwrap();
+    pasted
+}
+
+/// Fresh-from-disk resolution of every owner line: child refs are resolved
+/// against their pack generation with sha256 verification, exactly the
+/// contract a full read must honor after a restart.
+fn resolve_owner(owner: &Path, session_id: &str) -> Vec<Value> {
+    let dir = owner.parent().unwrap();
+    fs::read_to_string(owner)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: Value = serde_json::from_str(line).unwrap();
+            if value["type"] != "child_ref" {
+                return value;
+            }
+            let pack = dir.join(format!(
+                "{session_id}.children.gen{}.pack",
+                value["gen"].as_u64().unwrap()
+            ));
+            let bytes = fs::read(&pack).unwrap();
+            let off = value["off"].as_u64().unwrap() as usize;
+            let frame = &bytes[off..off + value["len"].as_u64().unwrap() as usize];
+            assert_eq!(sha256_hex(frame), value["pay"].as_str().unwrap());
+            serde_json::from_slice(frame).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn relocates_child_pack_with_coherent_refs_after_size_change() {
+    let temporary = tempfile::tempdir().unwrap();
+    // The destination root is shorter than the source root, so every remapped
+    // frame shrinks and the second frame's offset must move.
+    let source = temporary
+        .path()
+        .join("a-very-long-old-root-for-size-change");
+    let destination = temporary.path().join("new");
+    let pasted = child_pack_fixture(&source);
+    copy_directory(&source, &destination);
+    let original_owner = fs::read(source.join("sessions/s1.jsonl")).unwrap();
+    let original_pack = fs::read(source.join("sessions/s1.children.gen1.pack")).unwrap();
+    relocate(&source, &destination).unwrap();
+    let moved = destination.join("scratch/chat/pasted/input.txt");
+    let sessions = destination.join("sessions");
+    assert!(!sessions.join("s1.children.gen1.pack").exists());
+    assert!(sessions.join("s1.children.gen2.pack").exists());
+    let resolved = resolve_owner(&sessions.join("s1.jsonl"), "s1");
+    assert_eq!(resolved.len(), 5);
+    assert_eq!(resolved[1]["blocks"][0]["ref"], json!(moved));
+    assert_eq!(resolved[2]["id"], json!("c1"));
+    assert_eq!(resolved[2]["blocks"][0]["args"]["path"], json!(moved));
+    assert_eq!(
+        resolved[2]["blocks"][0]["result"]["text"],
+        json!("file body")
+    );
+    assert_eq!(resolved[3]["id"], json!("c2"));
+    assert_eq!(resolved[3]["blocks"][0]["ref"], json!(moved));
+    assert_eq!(resolved[4]["id"], json!("p2"));
+    // Ref metadata stayed coherent against the repacked generation.
+    let owner_lines: Vec<Value> = fs::read_to_string(sessions.join("s1.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let pack = fs::read(sessions.join("s1.children.gen2.pack")).unwrap();
+    assert_eq!(owner_lines[2]["gen"], json!(2));
+    assert_eq!(owner_lines[2]["toolArgs"]["path"], json!(moved));
+    assert_eq!(owner_lines[3]["off"], owner_lines[2]["len"]);
+    assert_eq!(
+        pack.len() as u64,
+        owner_lines[3]["off"].as_u64().unwrap() + owner_lines[3]["len"].as_u64().unwrap()
+    );
+    // The snapshots sidecar follows the same remap.
+    let snapshot: Value = serde_json::from_str(
+        fs::read_to_string(sessions.join("s1.snapshots.jsonl"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(snapshot["blocks"][0]["ref"], json!(moved));
+    // Source untouched; a retry is a no-op (no third generation).
+    assert_eq!(
+        fs::read(source.join("sessions/s1.jsonl")).unwrap(),
+        original_owner
+    );
+    assert_eq!(
+        fs::read(source.join("sessions/s1.children.gen1.pack")).unwrap(),
+        original_pack
+    );
+    // Restart/full read through the real transcript reader resolves the
+    // repacked child payloads at the moved root.
+    let full = crate::transcripts::read_transcript_with_compactions(&destination, "s1").unwrap();
+    assert_eq!(full.messages.len(), 4);
+    let child1 = full.messages.iter().find(|m| m.id == "c1").unwrap();
+    assert_eq!(child1.blocks[0]["args"]["path"], json!(moved));
+    let child2 = full.messages.iter().find(|m| m.id == "c2").unwrap();
+    assert_eq!(child2.blocks[0]["ref"], json!(moved));
+    let _ = pasted;
+    relocate(&source, &destination).unwrap();
+    assert!(sessions.join("s1.children.gen2.pack").exists());
+    assert!(!sessions.join("s1.children.gen3.pack").exists());
+}
+
+#[test]
+fn corrupt_child_refs_fail_closed_without_publishing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    child_pack_fixture(&source);
+    copy_directory(&source, &destination);
+    let sessions = destination.join("sessions");
+    let owner_path = sessions.join("s1.jsonl");
+    let mut owner = fs::read_to_string(&owner_path).unwrap();
+    let start = owner.find("\"pay\":\"").unwrap() + "\"pay\":\"".len();
+    let mut tampered = owner.clone();
+    tampered.replace_range(
+        start..start + 1,
+        if &tampered[start..start + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    fs::write(&owner_path, &tampered).unwrap();
+    owner = tampered;
+    let pack_before = fs::read(sessions.join("s1.children.gen1.pack")).unwrap();
+    assert!(relocate(&source, &destination).is_err());
+    assert_eq!(fs::read_to_string(&owner_path).unwrap(), owner);
+    assert_eq!(
+        fs::read(sessions.join("s1.children.gen1.pack")).unwrap(),
+        pack_before
+    );
+    assert!(!sessions.join("s1.children.gen2.pack").exists());
+    // A missing pack behind a live ref is likewise refused, owner untouched.
+    fs::remove_file(sessions.join("s1.children.gen1.pack")).unwrap();
+    let start = owner.find("\"pay\":\"").unwrap() + "\"pay\":\"".len();
+    let mut restored = owner.clone();
+    restored.replace_range(
+        start..start + 1,
+        if &restored[start..start + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    fs::write(&owner_path, &restored).unwrap();
+    assert!(relocate(&source, &destination).is_err());
+    assert_eq!(fs::read_to_string(&owner_path).unwrap(), restored);
+    assert!(!sessions.join("s1.children.gen2.pack").exists());
+}
+
+#[test]
+fn pack_files_are_excluded_from_owner_scan() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    let pasted = source.join("scratch/chat/pasted/input.txt");
+    let sessions = source.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("plain.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"message","id":"m1","blocks":[{"ref":pasted}]})
+        ),
+    )
+    .unwrap();
+    // An owner-less pack whose bytes mention the old root: never served and
+    // never treated as a transcript owner, so it stays byte-identical.
+    let orphan = format!("{{\"type\":\"message\",\"ref\":\"{}\"}}", pasted.display());
+    fs::write(sessions.join("orphan.children.gen7.pack"), &orphan).unwrap();
+    copy_directory(&source, &destination);
+    relocate(&source, &destination).unwrap();
+    let moved = destination.join("scratch/chat/pasted/input.txt");
+    let plain: Value = serde_json::from_str(
+        fs::read_to_string(destination.join("sessions/plain.jsonl"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(plain["blocks"][0]["ref"], json!(moved));
+    assert_eq!(
+        fs::read_to_string(destination.join("sessions/orphan.children.gen7.pack")).unwrap(),
+        orphan
+    );
+    assert!(!destination
+        .join("sessions/plain.children.gen1.pack")
+        .exists());
 }

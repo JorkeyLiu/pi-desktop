@@ -1,11 +1,12 @@
 //! Offline relocation of host-owned structured paths in a verified profile copy.
 //! The source remains untouched. No schema migration, recovery, or sweep runs.
 
+use crate::transcripts::{child_pack, MessageRecord};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
@@ -238,6 +239,171 @@ fn rewrite_capability_state(path: &Path, roots: &Roots) -> Result<()> {
     Ok(())
 }
 
+/// `<id>.children.gen<N>.pack` -> (id, Some(N)); legacy `<id>.children.pack`
+/// -> (id, None). Pack files are owner-scoped payload stores, never owners.
+fn pack_file_id(file_name: &str) -> Option<(&str, Option<u64>)> {
+    let stem = file_name.strip_suffix(".pack")?;
+    if let Some(id) = stem.strip_suffix(".children") {
+        return Some((id, None));
+    }
+    let (id, generation) = stem.rsplit_once(".children.gen")?;
+    let generation: u64 = generation.parse().ok()?;
+    Some((id, Some(generation)))
+}
+
+fn contains_child_ref(path: &Path) -> Result<bool> {
+    if !regular_file(path)? {
+        return Ok(false);
+    }
+    let bytes = fs::read(path)?;
+    Ok(bytes
+        .windows(b"\"child_ref\"".len())
+        .any(|window| window == b"\"child_ref\""))
+}
+
+fn tagged_value(tag: &str, mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("type".into(), Value::String(tag.into()));
+    }
+    value
+}
+
+/// Rewrite one schema-2 owner transcript plus its detached child packs through
+/// the shared pack primitives in `transcripts::child_pack`, the single
+/// authority for ref parsing, frame resolution and verification, ref
+/// construction, generation choice, and publish ordering (pack rename, dir
+/// sync, owner swap, dir sync, superseded-gen removal, layout invalidate).
+/// The full transcript rewrite funnel is deliberately not used: it emits all
+/// messages before all compactions, which would rearrange inline lines that
+/// relocation must preserve in place. Lines keep their physical order and
+/// unchanged lines stay byte-verbatim. Any corrupt ref fails the whole
+/// relocation before anything is published. When nothing remaps, the temp
+/// pair is discarded and nothing is written.
+fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result<()> {
+    if !regular_file(owner)? {
+        return Ok(());
+    }
+    let data_dir = &roots.destination;
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    let generation = child_pack::rewrite_gen(data_dir, session_id);
+    let pack_tmp = child_pack::rewrite_pack_tmp(data_dir, session_id, generation)?;
+    let owner_tmp = owner.with_extension("jsonl.tmp");
+    let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
+    let rewritten = (|| {
+        let mut pack_writer = BufWriter::new(fs::File::create(&pack_tmp)?);
+        let mut owner_writer = BufWriter::new(fs::File::create(&owner_tmp)?);
+        let mut input = BufReader::new(fs::File::open(owner)?);
+        let mut changed = false;
+        let mut saw_ref = false;
+        let mut pack_off: u64 = 0;
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            line.clear();
+            if input.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            let has_newline = line.ends_with(b"\n");
+            let body = if has_newline {
+                &line[..line.len() - 1]
+            } else {
+                &line
+            };
+            let mut value: Value = match serde_json::from_slice(body) {
+                Ok(value) => value,
+                Err(_) if !has_newline => {
+                    owner_writer.write_all(&line)?;
+                    continue;
+                }
+                Err(error) => return Err(error).context("parse relocation transcript"),
+            };
+            if value.get("type").and_then(Value::as_str) != Some("child_ref") {
+                if roots.structured(&mut value) {
+                    changed = true;
+                    serde_json::to_writer(&mut owner_writer, &value)?;
+                    if has_newline {
+                        owner_writer.write_all(b"\n")?;
+                    }
+                } else {
+                    owner_writer.write_all(&line)?;
+                }
+                continue;
+            }
+            saw_ref = true;
+            let line_text =
+                std::str::from_utf8(body).context("relocation child_ref line is not UTF-8")?;
+            let reference = child_pack::parse_ref_line(line_text)?;
+            let meta = reference.meta_index();
+            let record = pack_reader.read_record(&meta, &reference.id)?;
+            let original_frame: Value = serde_json::from_str(&pack_reader.read_frame_bytes(&meta)?)
+                .context("parse relocation child frame")?;
+            let mut frame_value = tagged_value("message", serde_json::to_value(&record)?);
+            let structured_changed = roots.structured(&mut frame_value);
+            let remapped: MessageRecord = serde_json::from_value(frame_value.clone())?;
+            child_pack::refuse_shell(&remapped)?;
+            if structured_changed || frame_value != original_frame {
+                changed = true;
+            }
+            let frame = frame_value.to_string();
+            pack_writer.write_all(frame.as_bytes())?;
+            let rebuilt = child_pack::build_ref(
+                &remapped,
+                generation,
+                pack_off,
+                frame.len() as u64,
+                &child_pack::sha256_hex(frame.as_bytes()),
+            );
+            pack_off = pack_off
+                .checked_add(frame.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("relocation pack offset overflow"))?;
+            let ref_value = tagged_value("child_ref", serde_json::to_value(&rebuilt)?);
+            // Compare ignoring gen: the rebuilt ref always carries the next
+            // generation, which alone must not count as a change on retry.
+            let mut rebuilt_cmp = ref_value.clone();
+            let mut original_cmp = value.clone();
+            if let Some(object) = rebuilt_cmp.as_object_mut() {
+                object.remove("gen");
+            }
+            if let Some(object) = original_cmp.as_object_mut() {
+                object.remove("gen");
+            }
+            if rebuilt_cmp != original_cmp {
+                changed = true;
+            }
+            serde_json::to_writer(&mut owner_writer, &ref_value)?;
+            if has_newline {
+                owner_writer.write_all(b"\n")?;
+            }
+        }
+        pack_writer.flush()?;
+        pack_writer.get_ref().sync_data()?;
+        owner_writer.flush()?;
+        owner_writer.get_ref().sync_data()?;
+        Ok((changed, saw_ref))
+    })();
+    let (changed, saw_ref) = match rewritten {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_file(&pack_tmp);
+            let _ = fs::remove_file(&owner_tmp);
+            return Err(error);
+        }
+    };
+    if !changed {
+        let _ = fs::remove_file(&pack_tmp);
+        let _ = fs::remove_file(&owner_tmp);
+        return Ok(());
+    }
+    if saw_ref {
+        child_pack::publish_rewrite(
+            data_dir, session_id, generation, true, &pack_tmp, &owner_tmp,
+        )?;
+    } else {
+        let _ = fs::remove_file(&pack_tmp);
+        fs::rename(&owner_tmp, owner)?;
+    }
+    Ok(())
+}
+
 /// Called only after every writer has exited and the complete copy was verified.
 /// Failure leaves an unpublished destination; the bootstrap keeps the old root.
 pub fn relocate(source: &Path, destination: &Path) -> Result<()> {
@@ -261,19 +427,57 @@ pub fn relocate(source: &Path, destination: &Path) -> Result<()> {
     };
     let sessions = roots.destination.join("sessions");
     if regular_directory(&sessions)? {
-        for entry in fs::read_dir(sessions)? {
+        // Snapshot the listing before writing anything: child packs are
+        // excluded from the owner scan, and packs published during this
+        // relocation must not be revisited.
+        let mut packs: Vec<(String, Option<u64>, PathBuf)> = Vec::new();
+        let mut owners: Vec<PathBuf> = Vec::new();
+        let mut sidecars: Vec<PathBuf> = Vec::new();
+        let mut inflights: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&sessions)? {
             let path = entry?.path();
-            match path.extension().and_then(|extension| extension.to_str()) {
-                Some("jsonl") => rewrite_transcript(&path, &roots)?,
-                Some("json")
-                    if path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().ends_with(".inflight.json")) =>
-                {
-                    rewrite_json(&path, |value| roots.structured(value))?;
-                }
-                _ => {}
+            let Some(file_name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if let Some((id, generation)) = pack_file_id(&file_name) {
+                packs.push((id.to_owned(), generation, path));
+            } else if file_name.ends_with(".inflight.json") {
+                inflights.push(path);
+            } else if file_name.ends_with(".revisions.jsonl")
+                || file_name.ends_with(".snapshots.jsonl")
+            {
+                sidecars.push(path);
+            } else if file_name.ends_with(".jsonl") {
+                owners.push(path);
             }
+        }
+        for owner in &owners {
+            let session_id = owner
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".jsonl"))
+                .unwrap_or_default()
+                .to_owned();
+            let session_packs: Vec<(&str, Option<u64>, &Path)> = packs
+                .iter()
+                .filter(|(id, _, _)| id == &session_id)
+                .map(|(id, generation, path)| (id.as_str(), *generation, path.as_path()))
+                .collect();
+            if !session_packs.is_empty() || contains_child_ref(owner)? {
+                rewrite_pack_session(owner, &session_id, &roots)?;
+            } else {
+                rewrite_transcript(owner, &roots)?;
+            }
+        }
+        for sidecar in &sidecars {
+            rewrite_transcript(sidecar, &roots)?;
+        }
+        for inflight in &inflights {
+            rewrite_json(inflight, |value| roots.structured(value))?;
         }
     }
     rewrite_json(

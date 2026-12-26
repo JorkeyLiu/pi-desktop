@@ -145,6 +145,17 @@ export type ToolTokenUsage = {
 export type ChildPayloadSummary = {
   hasContent: boolean;
   hasThinking: boolean;
+  /**
+   * Line count of the original read-tool result text, preserved on a
+   * projected `Read`/`Glob`/`Grep`/`BrowserPreview` child row whose result
+   * body was excluded (the runtime-projection cold read): the count the
+   * full row's text would contribute to the chain's read statistics
+   * (`text.split("\n").length` for non-empty text, `0` for empty). Readers
+   * that only need statistics use this count in place of the missing text;
+   * it never substitutes for the body itself, and rows projected before
+   * this field existed simply omit it. Absent on every non-read-tool row.
+   */
+  readResultLineCount?: number;
 };
 
 /**

@@ -2593,6 +2593,41 @@ the execution id), `throughRowId` boundaries, and delivery receipts.
   this rule have no `providerToolCallId` and rebuild exactly as before —
   no legacy-data migration.
 
+### 5f.6 Cold-start projection and lazy hydration (ADR session-storage-delegated-histories)
+
+Delegated history is stored in its owner session (04-data-storage §2.1):
+one stable owner session id and, per chain, one stable root delegation id
+across the root launch and every resume. It is not an independent session,
+and an independent user continuation of a settled leaf continues that same
+chain — it never mints a new root and never wakes ancestors (above).
+
+Cold start asks for exactly one host read: `session.get { id,
+runtimeProjection: true }`, with no scope, window, or content limit
+(06-host-rpc-protocol). The answer keeps today's shape, physical order,
+counts, and validated compaction chain; parent and child non-tool rows are
+full, structural child tool rows (`Task`/`TaskWait`/delegation-start,
+referenced-parent, duplicated-call) are full, read-tool children
+(`Read`/`Glob`/`Grep`/`BrowserPreview`) keep `toolArgs` plus
+`readResultLineCount` on their `childPayloadSummary` marker, and remaining
+child tool rows are marked shells — never omitted, so indices and pairing
+are unchanged. The runtime never persists a shelled row, and no other
+`session.get` call site sends the flag; an older host answers the legacy
+full read.
+
+Bodies the compact seed lacks are hydrated lazily, only when a consumer
+needs them: `Task(resume)` seeding (the primary path, including
+user-continue resume), a `ReadParentConversation` that must serve a shelled
+parent row, and delegation recovery when its report evidence is shelled
+(normally the kept final-assistant/`Task`/`TaskWait` rows suffice). The
+fetch is the existing unbounded `historyScope: { kind: "delegation", id }`
+read — whole connected chain in physical order with `historyContext` and
+`historyRuns`, resolved from any delegation or Task call id in the chain.
+Fetched rows replace seeded rows by id in place, live rows stay after the
+seed, and attachment hydration runs as for cold rows. A fetch failure,
+`session: null`, or scope-echo mismatch is a hard error for that resume —
+never a degraded or empty seed, and never a silent empty history on cold
+start. No chain is prefetched.
+
 ## 6. Providers & models
 
 > Full policy: `11-provider-model-system.md`, `12-provider-config-schema.md`, `13-model-catalog-and-selection.md`.

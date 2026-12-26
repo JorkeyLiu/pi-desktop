@@ -1214,6 +1214,18 @@ The minimum selection is:
   table, the A–H coverage map, representative user paths, and the
   evidence record (baseline `fd87aba32` results and the final-source
   gate).
+- Session-storage split (ADR session-storage-delegated-histories; owner
+  payload pack, schema-28 gate, lazy hydration, main-only vs legacy
+  checkpoint proofs): scenarios SS1–SS8 in
+  `docs/spec/03-runtime/23-nested-delegation-e2e.md` § "Session-storage
+  scenarios — evidence record". Result on base `366e3eb70` (host sha
+  `c4956c6b…`, darwin-arm64, node v24.12.0, isolated Electron): 8 suites
+  passed and a dedicated storage drill passed 13/13 assertions (SS1,
+  SS2, SS5, SS6, SS8 passed in the forms recorded there; SS3/SS4/SS7 partial
+  — corruption beyond two drill cases, resume-from-shells equivalence,
+  and product-path fork/rewrite/delete rest on in-tree tests).
+  Every run uses an isolated temporary data directory, never a real
+  profile; `verify:ui:*` is not required for these scenarios.
 - Subagent execution settings (parent wake-up and self-handoff cards, k-token
   fields, trigger labels and units): `node --test
   apps/desktop/test/subagent-wake-kind-user-path.test.mjs

@@ -1,4 +1,4 @@
-# 04. Data Storage (Schema v23)
+# 04. Data Storage (Schema v28)
 
 > **Supersession note (D670 / ADR 0343):** Plan and Goal are removed as modes, tools, approval workflows, settings, and product entry points. Schema v25 renames `sessions.mode` to `agent_id` (plan/goal/chat migrate to ordinary agent sessions) and scheduled `mode`/`operatingMode` to `agentId`; `plan_approvals` tables remain inert for non-destructive upgrade and no user artifact files are deleted. The mode / contract-mode / approval write paths below are the pre-removal historical record.
 
@@ -339,7 +339,10 @@ Rules:
 - Timestamps in files are RFC3339 wire spellings (readability); the DB index
   keeps integer ms.
 - Readers skip unknown `type` lines and a torn trailing line: new line kinds
-  need no migration, and a crash mid-append cannot poison the file.
+  need no migration, and a crash mid-append cannot poison the file. This
+  tolerance is exactly why transcript schema v2 (§2.1 below) requires the
+  database schema-28 gate: a pre-gate build would skip
+  `child_ref` lines and silently drop delegated rows on any rewrite.
 - A `revision_live` line is meaningful only while its branch is the live
   transcript suffix. Three writers keep that true: `archive_live_branch`
   (revision switch) and `archive_discarded_regenerate_branch` (regenerate,
@@ -489,6 +492,84 @@ Rules:
   keep-last.
 - Transcript files are user data: removed only when their session is deleted,
   never by an age or orphan sweep (unlike `scratch/`).
+
+#### Delegated histories: compact references and the owner payload pack (ADR session-storage-delegated-histories)
+
+> Decision record: [ADR session-storage-delegated-histories](/adr/session-storage-delegated-histories).
+> Requires database schema 28 (§7), which gates older builds off schema-v2
+> files at open. A session with no child rows has no pack file.
+
+A child row is a message whose `meta.parentToolCallId` is present and
+non-empty — the same rule the layout probe uses today. In transcript
+schema v2 the owner file `sessions/<id>.jsonl` (header `schema:2`) keeps
+parent message lines and compaction lines inline, and each child line is
+replaced at its exact physical position by a compact reference:
+
+```jsonl
+{"type":"child_ref","v":1,"gen":<u64>,"pay":"<sha256hex>","off":<u64>,"len":<u64>,"id":"<msg id>","role":"tool","toolName":"Read","isError":false,"parentToolCallId":"<call id>","delegationId":"<opt>","resume":"<opt>","toolArgs":<read tools only>,"hasContent":true,"hasThinking":false,"readResultLineCount":<read tools only>,"announceOrder":<opt>,"contextAnchor":<opt>,"createdAt":"…","meta":{…}}
+```
+
+The reference carries identity and ancestry/Task metadata plus the shell
+facts computed once at write time (`hasContent`/`hasThinking`, read-tool
+`toolArgs`/`readResultLineCount`, original `meta`) — no content blocks.
+Full child bodies live in append-only, owner-scoped pack generations
+`sessions/<id>.children.gen<N>.pack`; a frame at `[off, off+len)` in
+generation `gen` is the exact bytes of the legacy
+`{"type":"message",…}` line, addressed solely by owner references.
+Appends go to the current generation. Publication order is mandatory:
+append frame, fsync pack, append reference, fsync owner. A crash between
+the steps leaves unreachable orphan pack bytes, never a dangling
+reference; an incomplete final reference line is a torn tail, truncated
+before the next append and dropped at migration. Migration and rewrites
+build a fresh generation (temp, fsync), repack every live frame into it,
+rename pack before owner, then delete superseded generations, so obsolete
+frames are reclaimed by construction and owner references never point at
+an unpublished or deleted generation. `session.delete` removes every
+generation with the owner file; copy and data-relocation paths must carry
+them alongside the owner file.
+
+Reads select before they resolve. The derived layout treats a reference
+line like a message line for offsets, parent pool, announce/anchor facts,
+and Task-call index, and records the frame locator per child row; a
+pre-v2 layout cache is discarded. Identity-only probes read the reference
+`id` with zero pack I/O. Full, windowed, scoped, and index reads resolve
+only the child frames they selected, verify each frame's SHA-256 and id
+against its reference, and fail closed (error, never a partial transcript
+served as complete) on a missing/short pack, hash or id mismatch,
+unparseable frame, unknown reference version, or header `schema` > 2.
+The torn-trailing-line tolerance above applies to v1 inline files and to
+an incomplete final reference line only; a corrupt mid-file reference
+always errors. Delegation runs resolve from layout facts alone: one
+connected component of Task calls (resume aliases joined) keys one
+logical child session by its stable root delegation id under the owner's
+stable session id. Delegated rows are not an independent session — no
+session row, no separate file, no session-list entry — and a
+user-continued settled leaf remains a continuation of the same chain in
+the same owner file.
+
+First-use migration converts one v1 session with child rows at a time,
+under the per-session write lock, on a layout scan (identity probes may
+serve v1 inline without migrating); a failed migration fails the read and
+leaves the file untouched. The write lock is in-process only: the
+supported deployment is one host per data directory, and concurrent
+writers on one data directory are unsupported. Files with no child rows
+stay v1 until a child
+append or rewrite publishes v2. Projected rows are never written back: a
+rewrite classifies by stored metadata, and a shell lacking pack bytes
+errors instead of persisting.
+
+Checkpoint proofs follow the split without changing older records
+(`session.getCompactionSource`, §06-host-rpc-protocol): legacy
+`sha256:<hex>` digests hash the full mixed prefix (parent and child) and
+validate only against a full mixed read, forever; new captures use the
+domain-separated main-only tag `sha256-main-v1:<hex>` over the parent-only
+subsequence, anchored at the last parent row. Any chain containing a
+non-v1 record, an unknown tag, or an anchor absent from the main slice
+takes the full mixed-read slow path; purely v1 chains validate fast from
+the main slice. An unknown tag never validates on either path. Mixed
+chains validate per record against
+the last validated base; idempotent re-append and `CONFLICT` semantics are
+unchanged.
 
 ## 3. Connection bootstrap
 
@@ -1960,7 +2041,7 @@ truncating at a guessed position.
 - JSON columns are read blind on hot paths (shipped to the renderer as-is);
   anything filtered or summed is a promoted column by rule.
 
-## 7. Versioning, v7 reset, and v8-to-v23 migration
+## 7. Versioning, v7 reset, and migration history (through v28)
 
 - `PRAGMA user_version` stays the schema authority; future structural changes
   add ordered Rust migration fns again, each in one transaction, with a
@@ -1971,7 +2052,7 @@ truncating at a guessed position.
   Sessions, providers, and settings from the old file are not carried over;
   the archive remains for manual recovery. All pre-v7 migration code
   (v1 `settings.sqlite` import, v2→v6 chain) is deleted.
-- Fresh installs run the full v23 DDL directly.
+- Fresh installs run the current DDL directly and are stamped schema v28.
 - **Schema v7 first reaches v8, then uses the guarded path.** The v7→v8
   migration is followed by the same guarded v8→v15 migration; schema-v9 and
   schema-v10 databases take the same guarded path and receive an exact readable
@@ -2035,6 +2116,18 @@ truncating at a guessed position.
 - **Schema v23 is additive.** It adds `sessions.title_source` and classifies
   existing placeholder titles as `default`; every other existing title is
   preserved and classified as `manual`. The migration keeps a v22 backup.
+- **Schema v28 gates transcript schema v2** (ADR
+  session-storage-delegated-histories). The v27→v28 step is stamp-only:
+  no row changes, every row preserved, and a database-only
+  `pi.sqlite.v27.bak` migration backup precedes it (fresh databases are
+  stamped 28 directly). Because a pre-28 build skips unknown `child_ref`
+  lines and would silently drop delegated rows on rewrite, the existing
+  newer-version refusal at open fences older builds off the new format
+  before any transcript is read. Upgrading is therefore one-way for older
+  builds — recovery is a full pre-upgrade backup restore (database and
+  transcripts together; the database-only migration backup does not cover
+  transcript files), never a silent agent rollback; see
+  [Session storage upgrade and recovery](/guide/session-storage-upgrade).
 - **Schema v14 is additive.** It adds nullable `sessions.deleted_at`, the
   partial deletion index, and `session_import_origins`. Existing sessions stay
   active and have no origin rows. The migration runs in the same guarded

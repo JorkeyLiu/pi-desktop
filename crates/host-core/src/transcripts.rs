@@ -31,8 +31,10 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod child_pack;
 pub mod layout;
 pub mod prefix_digest;
+pub mod projection;
 pub mod scope;
 pub mod snapshots;
 #[cfg(test)]
@@ -40,9 +42,10 @@ use layout::refresh_layout;
 pub use layout::TranscriptLayout;
 #[cfg(test)]
 pub use prefix_digest::{prefix_digest, prefix_digest_of};
+pub use projection::{read_session_projection, SessionProjection};
 
 /// Bumped when the line format changes shape incompatibly.
-pub const TRANSCRIPT_SCHEMA: i64 = 1;
+pub const TRANSCRIPT_SCHEMA: i64 = 2;
 
 /// One persisted message: the canonical block array plus promoted fields,
 /// not the flat UiMessage projection (spec 04 §1 "lossless transcripts").
@@ -383,6 +386,16 @@ pub fn read_tool_call(
         if verbatim && !line.contains(call_id) {
             continue;
         }
+        if sniff_line_kind(line.trim_end()) == Some("child_ref") {
+            if let Ok(reference) = child_pack::parse_ref_line(&line) {
+                if reference.role == "tool" && reference.call_id.as_deref() == Some(call_id) {
+                    let meta = reference.meta_index();
+                    let mut pack = child_pack::PackReader::new(data_dir, session_id);
+                    return Ok(Some(pack.read_record(&meta, &reference.id)?));
+                }
+            }
+            continue;
+        }
         let identity: Value =
             serde_json::from_str(&line).context("decode indexed transcript tool-call identity")?;
         let matches_call = identity.get("role").and_then(Value::as_str) == Some("tool")
@@ -448,7 +461,12 @@ impl LayoutLineReader {
                 return Err(error.into());
             }
         };
-        if !line.ends_with('\n') || sniff_line_kind(line.trim_end()) != Some(expected_kind) {
+        let kind_ok = {
+            let sniffed = sniff_line_kind(line.trim_end());
+            sniffed == Some(expected_kind)
+                || (expected_kind == "message" && sniffed == Some("child_ref"))
+        };
+        if !line.ends_with('\n') || !kind_ok {
             self.next_offset = None;
             return Err(layout::invalid_boundary());
         }
@@ -499,7 +517,7 @@ pub fn transcript_contains_id(data_dir: &Path, session_id: &str, message_id: &st
             return Ok(false);
         }
         let trimmed = line.trim();
-        if sniff_line_kind(trimmed) != Some("message") {
+        if !matches!(sniff_line_kind(trimmed), Some("message" | "child_ref")) {
             continue;
         }
         if verbatim && !line.contains(message_id) {
@@ -568,6 +586,7 @@ fn sniff_line_kind(line: &str) -> Option<&'static str> {
                     b"session" => Some("session"),
                     b"revision" => Some("revision"),
                     b"revision_live" => Some("revision_live"),
+                    b"child_ref" => Some("child_ref"),
                     _ => None,
                 };
             }
@@ -958,10 +977,18 @@ fn ends_with_newline(path: &Path) -> Result<bool> {
 }
 
 fn header_line(session_id: &str, session_created_at: &str) -> Result<String> {
+    header_line_with_schema(session_id, session_created_at, TRANSCRIPT_SCHEMA)
+}
+
+fn header_line_with_schema(
+    session_id: &str,
+    session_created_at: &str,
+    schema: i64,
+) -> Result<String> {
     tagged(
         "session",
         &SessionHeader {
-            schema: TRANSCRIPT_SCHEMA,
+            schema,
             session_id: session_id.to_string(),
             created_at: session_created_at.to_string(),
         },
@@ -976,6 +1003,13 @@ pub fn append_message(
     session_created_at: &str,
     record: &MessageRecord,
 ) -> Result<()> {
+    child_pack::refuse_shell(record)?;
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    if child_pack::is_child_record(record) {
+        return child_pack::append_child_line(data_dir, session_id, session_created_at, record)
+            .with_context(|| format!("append packed child for session {session_id}"));
+    }
+    child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
     let path = transcript_path(data_dir, session_id)?;
     append_line(
         &path,
@@ -992,6 +1026,8 @@ pub fn append_compaction(
     session_created_at: &str,
     record: &CompactionRecord,
 ) -> Result<CompactionRecord> {
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
     let path = transcript_path(data_dir, session_id)?;
     append_line(
         &path,
@@ -1069,6 +1105,10 @@ pub fn read_transcript_window_with_layout(
     message_start: usize,
     message_limit: Option<usize>,
 ) -> Result<TranscriptRead> {
+    if child_pack::migrate_if_needed_with_layout(data_dir, session_id, "", layout)? {
+        // The file moved under this layout; rebuild once (recovery path).
+        return Err(layout::invalid_boundary());
+    }
     let path = transcript_path(data_dir, session_id)?;
     let mut out = TranscriptRead::default();
     let total = layout.message_count();
@@ -1107,18 +1147,23 @@ pub fn read_transcript_window_with_layout(
     };
     // Every offset that has to be visited, in ascending file order, so one
     // forward-only reader can serve both kinds without seeking backwards.
-    let mut wanted: Vec<(u64, bool)> =
+    let mut wanted: Vec<(u64, bool, Option<usize>)> =
         Vec::with_capacity(end.saturating_sub(start) + active_compactions.len());
     wanted.extend(
         layout.message_offsets[start..end]
             .iter()
-            .map(|offset| (*offset, true)),
+            .enumerate()
+            .map(|(within, offset)| (*offset, true, Some(start + within))),
     );
-    wanted.extend(active_compactions.iter().map(|offset| (*offset, false)));
+    wanted.extend(
+        active_compactions
+            .iter()
+            .map(|offset| (*offset, false, None)),
+    );
     if wanted.is_empty() {
         return Ok(out);
     }
-    wanted.sort_unstable_by_key(|(offset, _)| *offset);
+    wanted.sort_unstable_by_key(|(offset, _, _)| *offset);
 
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -1126,9 +1171,17 @@ pub fn read_transcript_window_with_layout(
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let mut reader = LayoutLineReader::new(file);
+    let mut pack = child_pack::PackReader::new(data_dir, session_id);
     let mut line = String::new();
-    for (offset, is_message) in wanted {
-        let kind = if is_message { "message" } else { "compaction" };
+    for (offset, is_message, message_index) in wanted {
+        let ref_meta = message_index.and_then(|index| layout.child_ref(index));
+        let kind = if ref_meta.is_some() {
+            "child_ref"
+        } else if is_message {
+            "message"
+        } else {
+            "compaction"
+        };
         reader
             .read_at(offset, kind, &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
@@ -1136,15 +1189,27 @@ pub fn read_transcript_window_with_layout(
         if is_message {
             #[cfg(test)]
             read_stats::count_message_line();
-            out.messages.push(
-                serde_json::from_str::<MessageRecord>(trimmed)
-                    .context("decode indexed transcript message")?,
-            );
+            if let Some(meta) = ref_meta {
+                let reference = child_pack::parse_ref_line(trimmed)?;
+                if reference.meta_index() != *meta {
+                    return Err(layout::invalid_boundary());
+                }
+                out.messages.push(pack.read_record(meta, &reference.id)?);
+            } else {
+                out.messages.push(
+                    serde_json::from_str::<MessageRecord>(trimmed)
+                        .context("decode indexed transcript message")?,
+                );
+            }
         } else {
-            out.compactions.push(
-                serde_json::from_str::<CompactionRecord>(trimmed)
-                    .context("decode indexed transcript compaction")?,
-            );
+            // Match the sequential reader: a malformed compaction line is
+            // skipped with a warning, never a hard read failure.
+            match serde_json::from_str::<CompactionRecord>(trimmed) {
+                Ok(record) => out.compactions.push(record),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping invalid compaction line");
+                }
+            }
         }
         if line.capacity() > 1024 * 1024 {
             line = String::new();
@@ -1164,24 +1229,24 @@ pub fn read_transcript_indices_with_layout(
     compaction_offsets: &[u64],
 ) -> Result<TranscriptRead> {
     let mut out = TranscriptRead::default();
-    let mut wanted: Vec<(u64, bool)> =
+    let mut wanted: Vec<(u64, bool, Option<usize>)> =
         Vec::with_capacity(message_indices.len() + compaction_offsets.len());
     for index in message_indices {
         let Some(offset) = layout.message_offsets.get(*index) else {
             return Err(layout::invalid_boundary());
         };
-        wanted.push((*offset, true));
+        wanted.push((*offset, true, Some(*index)));
     }
     for offset in compaction_offsets {
         if *offset >= layout.file_len {
             return Err(layout::invalid_boundary());
         }
-        wanted.push((*offset, false));
+        wanted.push((*offset, false, None));
     }
     if wanted.is_empty() {
         return Ok(out);
     }
-    wanted.sort_unstable_by_key(|(offset, _)| *offset);
+    wanted.sort_unstable_by_key(|(offset, _, _)| *offset);
     let path = transcript_path(data_dir, session_id)?;
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -1189,9 +1254,17 @@ pub fn read_transcript_indices_with_layout(
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let mut reader = LayoutLineReader::new(file);
+    let mut pack = child_pack::PackReader::new(data_dir, session_id);
     let mut line = String::new();
-    for (offset, is_message) in wanted {
-        let kind = if is_message { "message" } else { "compaction" };
+    for (offset, is_message, message_index) in wanted {
+        let ref_meta = message_index.and_then(|index| layout.child_ref(index));
+        let kind = if ref_meta.is_some() {
+            "child_ref"
+        } else if is_message {
+            "message"
+        } else {
+            "compaction"
+        };
         reader
             .read_at(offset, kind, &mut line)
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
@@ -1199,15 +1272,27 @@ pub fn read_transcript_indices_with_layout(
         if is_message {
             #[cfg(test)]
             read_stats::count_message_line();
-            out.messages.push(
-                serde_json::from_str::<MessageRecord>(trimmed)
-                    .context("decode indexed transcript message")?,
-            );
+            if let Some(meta) = ref_meta {
+                let reference = child_pack::parse_ref_line(trimmed)?;
+                if reference.meta_index() != *meta {
+                    return Err(layout::invalid_boundary());
+                }
+                out.messages.push(pack.read_record(meta, &reference.id)?);
+            } else {
+                out.messages.push(
+                    serde_json::from_str::<MessageRecord>(trimmed)
+                        .context("decode indexed transcript message")?,
+                );
+            }
         } else {
-            out.compactions.push(
-                serde_json::from_str::<CompactionRecord>(trimmed)
-                    .context("decode indexed transcript compaction")?,
-            );
+            // Match the sequential reader: a malformed compaction line is
+            // skipped with a warning, never a hard read failure.
+            match serde_json::from_str::<CompactionRecord>(trimmed) {
+                Ok(record) => out.compactions.push(record),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping invalid compaction line");
+                }
+            }
         }
         if line.capacity() > 1024 * 1024 {
             line = String::new();
@@ -1215,6 +1300,7 @@ pub fn read_transcript_indices_with_layout(
     }
     Ok(out)
 }
+
 /// Counts whole-file transcript parses performed by this thread.
 ///
 /// Test-only instrumentation: the bounded-update fixtures report how many
@@ -1233,6 +1319,7 @@ pub(crate) mod read_stats {
         static FULL_PARSES: Cell<usize> = const { Cell::new(0) };
         static LINES_PARSED: Cell<usize> = const { Cell::new(0) };
         static SEEK_CALLS: Cell<usize> = const { Cell::new(0) };
+        static STREAM_HAS_CHILD_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn count_full_parse() {
@@ -1245,6 +1332,10 @@ pub(crate) mod read_stats {
 
     pub(crate) fn count_seek() {
         SEEK_CALLS.set(SEEK_CALLS.get() + 1);
+    }
+
+    pub(crate) fn count_stream_has_child_scan() {
+        STREAM_HAS_CHILD_SCANS.set(STREAM_HAS_CHILD_SCANS.get() + 1);
     }
 
     pub(crate) fn full_parses() -> usize {
@@ -1266,10 +1357,18 @@ pub(crate) mod read_stats {
         SEEK_CALLS.get()
     }
 
+    /// Whole-stream `stream_has_child` probes issued on this thread. A
+    /// childless v1 file must cost at most one per distinct file stamp,
+    /// however many reads follow.
+    pub(crate) fn stream_has_child_scans() -> usize {
+        STREAM_HAS_CHILD_SCANS.get()
+    }
+
     pub(crate) fn reset() {
         FULL_PARSES.set(0);
         LINES_PARSED.set(0);
         SEEK_CALLS.set(0);
+        STREAM_HAS_CHILD_SCANS.set(0);
     }
 }
 
@@ -1283,6 +1382,7 @@ pub fn read_transcript_window(
     message_start: usize,
     message_limit: Option<usize>,
 ) -> Result<TranscriptRead> {
+    let _ = child_pack::migrate_if_needed(data_dir, session_id, "")?;
     let path = transcript_path(data_dir, session_id)?;
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -1298,6 +1398,7 @@ pub fn read_transcript_window(
     let end = message_limit.map(|limit| message_start.saturating_add(limit));
     let mut message_index = 0usize;
     let mut out = TranscriptRead::default();
+    let mut pack = child_pack::PackReader::new(data_dir, session_id);
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -1306,6 +1407,10 @@ pub fn read_transcript_window(
         // Classify by a bounded prefix scan: a full parse here walks every byte
         // of a large tool payload before the line is even selected.
         let Some(kind) = sniff_line_kind(line.trim_end()) else {
+            // Legacy tolerance, schema 2 included: an unaccounted line
+            // (unknown kind or junk bytes) is skipped, never a verdict.
+            // Fail-closed applies only to COMMITTED refs: a terminated
+            // `child_ref` line that does not parse/resolve errors below.
             tracing::warn!(path = %path.display(), "skipping unparseable transcript line");
             continue;
         };
@@ -1321,6 +1426,27 @@ pub fn read_transcript_window(
                             tracing::warn!(path = %path.display(), %error, "skipping invalid message line");
                         }
                     }
+                }
+            }
+            "session" => {}
+            "child_ref" => {
+                if !line.ends_with('\n') {
+                    // The one tolerated crash shape: an unterminated
+                    // final ref was never acknowledged (its frame synced
+                    // first; publication is the terminated line). Skip it
+                    // here — the layout scan excludes it too — and the
+                    // next append repairs it under the session lock.
+                    // A terminated corrupt ref never reaches this arm.
+                    continue;
+                }
+                let index = message_index;
+                message_index += 1;
+                let selected = index >= message_start && end.is_none_or(|limit| index < limit);
+                if selected {
+                    let reference = child_pack::parse_ref_line(line.trim())
+                        .with_context(|| format!("decode child_ref in {}", path.display()))?;
+                    let meta = reference.meta_index();
+                    out.messages.push(pack.read_record(&meta, &reference.id)?);
                 }
             }
             "compaction" => match serde_json::from_str::<CompactionRecord>(line.trim()) {
@@ -1442,23 +1568,65 @@ pub fn write_transcript_with_compactions(
     // Planning reads the launch rows of the old transcript; a failure here
     // aborts the rewrite before anything is written.
     let overlays = snapshots::plan_rewrite(data_dir, session_id, records)?;
+    for record in records {
+        child_pack::refuse_shell(record)?;
+    }
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
     let path = transcript_path(data_dir, session_id)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("jsonl.tmp");
+    let tmp = child_pack::unique_tmp_path(&path.with_extension("jsonl.tmp"));
+    let gen = child_pack::rewrite_gen(data_dir, session_id);
+    let pack_tmp = child_pack::rewrite_pack_tmp(data_dir, session_id, gen)?;
+    fn effective_of<'a>(
+        overlays: &'a Option<snapshots::RewriteOverlays>,
+        index: usize,
+        record: &'a MessageRecord,
+    ) -> &'a MessageRecord {
+        overlays
+            .as_ref()
+            .and_then(|overlays| overlays.replacements.get(&index))
+            .unwrap_or(record)
+    }
+    let has_children = records
+        .iter()
+        .enumerate()
+        .any(|(index, record)| child_pack::is_child_record(effective_of(&overlays, index, record)));
     {
-        let file = File::create(&tmp)?;
+        let mut pack_writer = BufWriter::new(child_pack::create_new_file(&pack_tmp)?);
+        let mut pack_off: u64 = 0;
+        let file = child_pack::create_new_file(&tmp)?;
         let mut writer = BufWriter::new(file);
-        writer.write_all(header_line(session_id, session_created_at)?.as_bytes())?;
+        // A rewrite carrying child refs is a schema-2 file, explicitly:
+        // the header must never claim the pre-pack schema over ref lines
+        // (a later migration would repack-and-delete under them).
+        let header_schema = if has_children {
+            child_pack::PACK_SCHEMA
+        } else {
+            TRANSCRIPT_SCHEMA
+        };
+        writer.write_all(
+            header_line_with_schema(session_id, session_created_at, header_schema)?.as_bytes(),
+        )?;
         writer.write_all(b"\n")?;
         for (index, record) in records.iter().enumerate() {
-            match overlays
-                .as_ref()
-                .and_then(|overlays| overlays.replacements.get(&index))
-            {
-                Some(effective) => writer.write_all(tagged("message", effective)?.as_bytes())?,
-                None => writer.write_all(tagged("message", record)?.as_bytes())?,
+            let effective = effective_of(&overlays, index, record);
+            child_pack::refuse_shell(effective)?;
+            if child_pack::is_child_record(effective) {
+                let frame = tagged("message", effective)?;
+                pack_writer.write_all(frame.as_bytes())?;
+                let reference = child_pack::build_ref(
+                    effective,
+                    gen,
+                    pack_off,
+                    frame.len() as u64,
+                    &child_pack::sha256_hex(frame.as_bytes()),
+                );
+                pack_off += frame.len() as u64;
+                writer.write_all(tagged("child_ref", &reference)?.as_bytes())?;
+            } else {
+                writer.write_all(tagged("message", effective)?.as_bytes())?;
             }
             writer.write_all(b"\n")?;
         }
@@ -1468,8 +1636,20 @@ pub fn write_transcript_with_compactions(
         }
         writer.flush()?;
         writer.get_ref().sync_data()?;
+        pack_writer.flush()?;
+        pack_writer.get_ref().sync_data()?;
     }
-    swap_into_place(&tmp, &path)?;
+    let published = if has_children {
+        child_pack::publish_rewrite(data_dir, session_id, gen, true, &pack_tmp, &tmp)
+    } else {
+        let _ = fs::remove_file(&pack_tmp);
+        child_pack::publish_rewrite(data_dir, session_id, gen, false, &pack_tmp, &tmp)
+    };
+    if let Err(error) = published {
+        let _ = fs::remove_file(&pack_tmp);
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     layout::invalidate(data_dir, session_id);
     // The rewritten rows now hold every accepted overlay, so their sidecar
     // entries are obsolete. Pruning only after the swap keeps the ordering
@@ -1525,6 +1705,9 @@ fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
 /// a 3.9 ms rewrite into a 1.0 ms read at 1.3 MB and a 25 ms one into 19 ms at
 /// 21 MB, measured against the always-rewrite splice on the same fixture.
 pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord) -> Result<bool> {
+    child_pack::refuse_shell(record)?;
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
     let path = transcript_path(data_dir, session_id)?;
     // First-announcement coordinates are write-once, each half of the
     // (announceOrder, contextAnchor) pair independently: a stored positive
@@ -1548,7 +1731,18 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // the device, is what bounds a reply in a session holding hundreds of MB.
     if let Some(last) = last_line.as_ref() {
         if last.as_str() != replacement.as_str() && line_carries(last, &record.id) {
-            append_line(&path, None, replacement)?;
+            if child_pack::is_child_record(effective)
+                && child_pack::file_schema_at(&path)? == Some(child_pack::PACK_SCHEMA)
+            {
+                // The replacement is the last row: append its frame to the
+                // current generation (synced) and publish the new ref.
+                child_pack::append_frame_for_splice(data_dir, session_id, effective)
+                    .and_then(|ref_line| append_line(&path, None, ref_line))?;
+            } else if child_pack::is_child_record(effective) {
+                child_pack::append_child_line(data_dir, session_id, "", effective)?;
+            } else {
+                append_line(&path, None, replacement)?;
+            }
             // This row is the caller's explicit content for its Task call, so
             // any accepted overlay for the same call is now stale.
             snapshots::forget(data_dir, session_id, record)?;
@@ -1560,19 +1754,23 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let tmp = path.with_extension("jsonl.tmp");
+    let schema_v2 = child_pack::file_schema_at(&path)? == Some(child_pack::PACK_SCHEMA);
+    let tmp = child_pack::unique_tmp_path(&path.with_extension("jsonl.tmp"));
     let mut rewrote = false;
     let mut carries_target = false;
     {
-        let file = File::create(&tmp)?;
+        let file = child_pack::create_new_file(&tmp)?;
         let mut writer = BufWriter::new(file);
         for line in raw.lines() {
             let trimmed = line.trim();
             let mut stored_pair: (Option<i64>, Option<i64>) = (None, None);
             let is_target = !trimmed.is_empty()
                 && serde_json::from_str::<Value>(trimmed).is_ok_and(|value| {
-                    let hit = value.get("type").and_then(Value::as_str) == Some("message")
-                        && value.get("id").and_then(Value::as_str) == Some(record.id.as_str());
+                    let hit = matches!(
+                        value.get("type").and_then(Value::as_str),
+                        Some("message" | "child_ref")
+                    ) && value.get("id").and_then(Value::as_str)
+                        == Some(record.id.as_str());
                     if hit {
                         stored_pair = (
                             value
@@ -1591,11 +1789,17 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
                 carries_target = true;
                 // Every copy of a retried id carries its own stored stamp
                 // pair, not whichever value that copy was written with.
-                let line_replacement: String =
-                    match preserve_stored_stamp(record, stored_pair.0, stored_pair.1) {
-                        Some(merged) => tagged("message", &merged)?,
-                        None => replacement.clone(),
-                    };
+                let merged_record = preserve_stored_stamp(record, stored_pair.0, stored_pair.1);
+                let line_replacement: String = match &merged_record {
+                    Some(merged) if schema_v2 && child_pack::is_child_record(merged) => {
+                        child_pack::append_frame_for_splice(data_dir, session_id, merged)?
+                    }
+                    Some(merged) => tagged("message", merged)?,
+                    None if schema_v2 && child_pack::is_child_record(record) => {
+                        child_pack::append_frame_for_splice(data_dir, session_id, record)?
+                    }
+                    None => replacement.clone(),
+                };
                 if line != line_replacement {
                     // A retried append can leave the same id on two lines; keep-last
                     // dedupe means every copy has to carry the new metadata.
@@ -1630,7 +1834,10 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
 /// message: `(announceOrder, contextAnchor)`, each positive-filtered.
 fn line_stamp_pair(line: &str, id: &str) -> Option<(Option<i64>, Option<i64>)> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("message") {
+    if !matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("message" | "child_ref")
+    ) {
         return None;
     }
     if value.get("id").and_then(Value::as_str) != Some(id) {
@@ -1716,8 +1923,10 @@ fn read_last_line(path: &Path) -> Result<Option<String>> {
 /// Whether one transcript line is a `message` record carrying `id`.
 fn line_carries(line: &str, id: &str) -> bool {
     serde_json::from_str::<Value>(line.trim()).is_ok_and(|value| {
-        value.get("type").and_then(Value::as_str) == Some("message")
-            && value.get("id").and_then(Value::as_str) == Some(id)
+        matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("message" | "child_ref")
+        ) && value.get("id").and_then(Value::as_str) == Some(id)
     })
 }
 
@@ -1953,6 +2162,7 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     if let Err(error) = snapshots::discard(data_dir, session_id) {
         tracing::warn!(%error, "snapshot cleanup failed");
     }
+    child_pack::remove_packs(data_dir, session_id);
     for path in [
         transcript.with_extension("jsonl.tmp"),
         transcript.with_extension("jsonl.layout"),
@@ -3039,3 +3249,7 @@ mod tests {
 #[cfg(test)]
 #[path = "transcripts_line_reader_tests.rs"]
 mod line_reader_tests;
+
+#[cfg(test)]
+#[path = "transcripts_child_pack_tests.rs"]
+mod child_pack_tests;

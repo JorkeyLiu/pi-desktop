@@ -190,6 +190,11 @@ fn probe_message(line: &str) -> MessageProbe {
 /// the ownership / Task index.
 pub(super) fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<TranscriptLayout> {
     layout.invalidate_canonical_ranks();
+    if layout.message_child.len() != layout.message_offsets.len() {
+        layout
+            .message_child
+            .resize_with(layout.message_offsets.len(), || None);
+    }
     // This scan is about to extend the layout in place (or refresh a
     // copy-on-write clone, which already starts with no proofs): any
     // proven last line from before the extension may no longer be the
@@ -248,6 +253,53 @@ pub(super) fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<T
                 if ownership.is_none() {
                     layout.top_level.push(message_index);
                 }
+                layout.message_child.push(None);
+            }
+            Some("child_ref") => {
+                let message_index = layout.message_offsets.len();
+                // A ref line is small: decode it whole. A corrupt ref falls
+                // back to the bounded probes (parentage still indexes; the
+                // resolving readers fail closed on the line itself).
+                let parsed = super::super::child_pack::parse_ref_line(trimmed).ok();
+                let (parent, announce, anchor, task, meta) = match &parsed {
+                    Some(reference) => (
+                        Some(reference.parent_tool_call_id.clone()),
+                        reference.announce_order.filter(|order| *order > 0),
+                        reference.context_anchor.filter(|anchor| *anchor > 0),
+                        (reference.tool_name.as_deref() == Some("Task"))
+                            .then(|| {
+                                reference.call_id.as_ref().map(|call_id| TaskCallIndex {
+                                    message_index,
+                                    call_id: call_id.clone(),
+                                    delegation_id: reference.delegation_id.clone(),
+                                    resume: reference.resume.clone(),
+                                })
+                            })
+                            .flatten(),
+                        Some(reference.meta_index()),
+                    ),
+                    None => (
+                        probe_string(trimmed, "\"parentToolCallId\""),
+                        probe_top_level_number(trimmed, "\"announceOrder\"")
+                            .filter(|order| *order > 0),
+                        probe_top_level_number(trimmed, "\"contextAnchor\"")
+                            .filter(|anchor| *anchor > 0),
+                        None,
+                        None,
+                    ),
+                };
+                let ownership = layout.extend_parent_call_id(parent.as_deref());
+                layout.message_offsets.push(offset);
+                layout.message_parent.push(ownership);
+                layout.message_announce.push(announce.unwrap_or(0));
+                layout.message_anchor.push(anchor.unwrap_or(0));
+                if let Some(task) = task {
+                    layout.task_calls.push(task);
+                }
+                if ownership.is_none() {
+                    layout.top_level.push(message_index);
+                }
+                layout.message_child.push(meta);
             }
             Some("compaction") => layout.compaction_offsets.push(offset),
             _ => {}

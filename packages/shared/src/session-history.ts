@@ -122,3 +122,38 @@ export function projectChildFactsForRead(options: {
   if (options.projectChildFacts !== true) return undefined;
   return isBoundedLatestMainRead(options) ? true : undefined;
 }
+
+/**
+ * The one eligibility rule for the runtime cold-start projection: only the
+ * ordinary unbounded, unscoped `session.get` read may carry it — the
+ * literal shape the sidecar cold-start load sends (an id and nothing else).
+ * A `historyScope` (either kind), any page window (`messageLimit`,
+ * `messageBefore`, `messageAround`), canonical ordering, or a content
+ * limit resolves to `undefined` (the legacy full answer): those reads
+ * either serve a bounded page whose cursors assume full rows or fetch the
+ * very bodies the projection withholds, so they must never be reduced.
+ */
+export function runtimeProjectionForRead(options: {
+  runtimeProjection?: unknown;
+  historyScope?: unknown;
+  messageLimit?: unknown;
+  messageBefore?: unknown;
+  messageAround?: unknown;
+  announceOrder?: unknown;
+  contentLimit?: unknown;
+}): true | undefined {
+  if (options.runtimeProjection !== true) return undefined;
+  if (options.historyScope !== undefined && options.historyScope !== null) return undefined;
+  if (options.messageLimit !== undefined && options.messageLimit !== null) return undefined;
+  if (options.messageBefore !== undefined && options.messageBefore !== null) return undefined;
+  if (
+    options.messageAround !== undefined &&
+    options.messageAround !== null &&
+    options.messageAround !== ""
+  ) {
+    return undefined;
+  }
+  if (options.announceOrder === true) return undefined;
+  if (options.contentLimit !== undefined && options.contentLimit !== null) return undefined;
+  return true;
+}

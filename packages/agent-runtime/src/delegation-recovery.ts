@@ -502,6 +502,18 @@ export class RecoveredDelegationCatalog {
     }
   }
 
+  /**
+   * Upsert one history-rebuilt entry, e.g. after a lazy full-history fetch
+   * merged fuller rows into the transcript. A settled live run's cached
+   * entry always wins: history rebuilding must never downgrade the exact
+   * report and throughput settlement recorded.
+   */
+  upsertRecovered(entry: RecoveredDelegation): void {
+    const existing = this.entries.get(entry.delegationId);
+    if (existing?.statusSource === "live-run") return;
+    this.entries.set(entry.delegationId, entry);
+  }
+
   lookup(delegationId: string): RecoveredDelegation | undefined {
     return this.entries.get(delegationId);
   }

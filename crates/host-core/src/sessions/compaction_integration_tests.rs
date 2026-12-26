@@ -291,7 +291,8 @@ fn context_state_without_compactions_skips_the_full_parse() {
         "context state parsed the whole transcript to prove no checkpoint"
     );
 
-    // A legacy checkpoint is not layout-invisible: the full projection runs
+    // A legacy checkpoint is not layout-invisible: the main-projection
+    // validating read runs (indexed line reads, no whole-file full parse)
     // and serves it, exactly as the uncapped read does.
     let legacy = checkpoint("ncp-legacy", "ncp-u1", "ncp-u2");
     append_compaction(&db, &session.id, &legacy).unwrap();
@@ -299,8 +300,8 @@ fn context_state_without_compactions_skips_the_full_parse() {
     let state = session_context_state(&db, &session.id).unwrap().unwrap();
     assert_eq!(state.checkpoint.as_ref().unwrap().id, "ncp-legacy");
     assert!(
-        transcripts::read_stats::full_parses() >= 1,
-        "legacy checkpoint answered without the validating read"
+        transcripts::read_stats::lines_parsed() >= 1,
+        "legacy checkpoint answered without the validating main-projection read"
     );
 }
 
@@ -339,10 +340,9 @@ fn context_state_torn_or_malformed_compaction_cannot_give_false_absence() {
         "torn compaction tail was reported as no checkpoint"
     );
     assert!(transcripts::read_stats::full_parses() >= 1);
-
     // A complete but malformed compaction line still occupies a layout
-    // compaction offset, so the skip cannot fire; the full reader skips
-    // the line and the answer stays `None` — by the validating path.
+    // compaction offset, so the skip cannot fire; the validating
+    // main-projection read skips the line and the answer stays `None`.
     let bad_session = create_session(&db, None, None, None, None, None).unwrap();
     append_rows(
         &db,
@@ -360,7 +360,7 @@ fn context_state_torn_or_malformed_compaction_cannot_give_false_absence() {
         .unwrap();
     assert!(state.checkpoint.is_none());
     assert!(
-        transcripts::read_stats::full_parses() >= 1,
+        transcripts::read_stats::lines_parsed() >= 1 || transcripts::read_stats::full_parses() >= 1,
         "malformed compaction line was answered from the layout skip"
     );
 }

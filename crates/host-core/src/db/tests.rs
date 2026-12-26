@@ -2103,7 +2103,7 @@ fn v26_database_migrates_model_selection_source_with_history_intact() {
     }
     let db = Database::open(&path).unwrap();
     assert_eq!(schema_version(db.conn()), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 27);
+    assert_eq!(SCHEMA_VERSION, 28);
     assert!(migration_backup_path(&path, 26).exists());
     assert_readable_migration_backup(&path, 26);
     let summary = crate::sessions::session_summary(&db, &session_id)
@@ -2121,8 +2121,106 @@ fn v26_database_migrates_model_selection_source_with_history_intact() {
         params![session_id],
     );
     assert!(bogus.is_err(), "bogus sources must be rejected");
-    // Idempotent: a second open at v27 is a no-op.
+    // Idempotent: a second open at the latest version is a no-op.
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(schema_version(db.conn()), SCHEMA_VERSION);
+}
+
+/// v28 is a version-only gate (no new tables or columns): a genuine v27
+/// database upgrades in place, a v27 backup is left behind, and every
+/// existing session and message row survives unchanged.
+#[test]
+fn v27_database_migrates_to_v28_preserving_sessions_and_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pi.sqlite");
+    let session_id = {
+        let db = Database::open(&path).unwrap();
+        let session = crate::sessions::create_session(
+            &db,
+            Some("v27 session".into()),
+            Some("agent".into()),
+            Some("prov".into()),
+            Some("model-a".into()),
+            None,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO messages (id, session_id, seq, role, text, created_at)
+                 VALUES ('m-v27', ?1, 1, 'user', 'legacy hello', 1000)",
+                params![session.id],
+            )
+            .unwrap();
+        session.id
+    };
+    // Downgrade in place to a genuine v27 stamp: since v28 changes no DDL,
+    // the v27 and v28 table shapes are identical.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 27;").unwrap();
+        drop(conn);
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(SCHEMA_VERSION, 28);
+    assert_eq!(schema_version(db.conn()), 28);
+    assert!(migration_backup_path(&path, 27).exists());
+    assert_readable_migration_backup(&path, 27);
+    let summary = crate::sessions::session_summary(&db, &session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.title, "v27 session");
+    assert_eq!(summary.provider_id.as_deref(), Some("prov"));
+    assert_eq!(summary.model_id.as_deref(), Some("model-a"));
+    let text: String = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND seq = 1",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(text, "legacy hello");
+    // Idempotent: a second open at v28 is a no-op that keeps the rows.
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(schema_version(db.conn()), 28);
+    let count: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+/// The downgrade gate: a database stamped with a schema newer than this
+/// build supports is refused at open, before boot maintenance or any
+/// transcript read, and the refusal leaves the stamp untouched. This is
+/// the same rejection an older build produces for a v28 database.
+#[test]
+fn database_newer_than_supported_schema_is_rejected_unmodified() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pi.sqlite");
+    {
+        let db = Database::open(&path).unwrap();
+        drop(db);
+    }
+    let future = SCHEMA_VERSION + 1;
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {future};"))
+            .unwrap();
+        drop(conn);
+    }
+    let message = match Database::open(&path) {
+        Ok(_) => panic!("a future-schema database must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        message.contains(&format!("newer than supported {SCHEMA_VERSION}")),
+        "unexpected open error: {message}"
+    );
+    // Refusal is read-only with respect to the stamp: the file still
+    // carries the future version for a build that understands it.
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&conn), future);
 }

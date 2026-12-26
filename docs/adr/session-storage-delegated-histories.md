@@ -1,0 +1,243 @@
+# ADR session-storage-delegated-histories: Independent delegated histories in the owner transcript
+
+- Status: Accepted
+- Amends: ADR 0335 (scoped reads and the delegation overlay), D119 (transcript
+  file store), ADR 0279 (resumable delegations)
+
+## Context
+
+A session transcript interleaves the owner's (main) rows with delegated
+child rows: every `Task` launch, the child's messages, and every
+`Task(resume)` continuation of the same chain. Child tool bodies (file
+contents, command output, search dumps) dominate transcript size, yet most
+reads do not need them: the main display skips child payloads, the runtime
+needs full bodies only for the chain it is about to resume, and checkpoint
+proofs over the main prefix never need child rows at all. Reading them
+inline forces every consumer to load and parse the whole interleaved file.
+
+Two compatibility facts constrain any split:
+
+- Transcript readers skip unknown line `type`s and tolerate a torn trailing
+  line. A build that predates compact child references would therefore
+  silently drop every delegated row if it ever rewrote such a file.
+- The database already refuses a schema newer than the build supports
+  (`crates/host-core/src/db/repositories.rs`, "database schema version …
+  is newer than supported"). That refusal is the only existing boundary
+  that stops an older build from opening a profile before it can damage it.
+
+## Decision
+
+### One owner file, compact references, derived layout
+
+The owner session file `sessions/<sessionId>.jsonl` remains the single
+authority for existence and physical order. In transcript schema v2:
+
+- Parent (`main`) message lines and compaction lines stay inline and
+  unchanged: `{"type":"session","schema":2,…}` header, then inline rows.
+- Each child message line is replaced, at its exact physical position, by a
+  small persisted reference line carrying identity and ancestry/Task
+  metadata only (message id, role, tool name, error flag, parent and nested
+  parent call ids, call/delegation/resume ids, announce order, context
+  anchor, creation time), the shell facts computed once at write time
+  (`hasContent`/`hasThinking`, read-tool `toolArgs` and
+  `readResultLineCount`, original `meta`), plus the frame locator
+  `gen`/`pay`/`off`/`len` (pack generation, SHA-256, offset, length). It
+  carries no content blocks.
+- Full child bodies live in append-only, owner-scoped payload pack
+  generations `sessions/<sessionId>.children.gen<N>.pack`. A frame is the
+  exact bytes of the legacy `{"type":"message",…}` line. Appends go to the
+  current generation; migration and rewrites publish a fresh generation
+  and delete superseded ones after the owner swap. Publication order is
+  mandatory: append frame, fsync pack, then append the reference line and
+  fsync the owner file. A crash between the steps leaves unreachable
+  orphan pack bytes, never a dangling reference; an incomplete final
+  reference line is a torn tail, recovered (truncated) before the next
+  append and dropped at migration — never acknowledged content.
+- The layout index is derived state only: it is rebuilt from the owner
+  file (references populate the same parallel arrays as message lines) and
+  its cache version is bumped so a pre-v2 cache is discarded. No second
+  persisted index is introduced; delegation runs are resolved from layout
+  facts on demand.
+
+A file with no child rows stays schema v1 until a child append or a rewrite
+publishes v2. First-use migration converts one session at a time under the
+per-session write lock (pack fsynced before the owner rename, existing
+references repacked into the new generation, never copied pointing at a
+deleted one); a failed migration fails the read and leaves the file
+untouched. Rewrites publish a fresh generation before the new owner file
+and reclaim superseded generations by construction. Deleting a session
+removes every pack generation with the owner file. The per-session write
+lock is in-process only: the supported deployment is one host per data
+directory (the single-writer invariant); concurrent writers on one data
+directory are unsupported.
+
+Corruption fails closed: an unknown reference version, a missing or short
+pack, a frame SHA-256 mismatch, unparseable frame JSON, or a ref/frame id
+mismatch is an error, never a truncation and never a partial transcript
+served as complete. A catalog of the exact rules is in
+`docs/spec/03-runtime/04-data-storage.md` §2.1.
+
+### Delegated ownership is not an independent session
+
+A delegated history is not a separate session: it has no session row and no
+transcript file of its own. Its rows live in the owner transcript, indexed
+per owner through the persisted compact references and the derived layout.
+All runs of one chain — the root launch and every `Task(resume)`
+continuation, including nested delegations started by the child — resolve
+to one logical child session keyed by the chain's stable root delegation
+id (the root dispatch's `delegationId`, falling back to its `Task` call
+id), under the owner's stable session id. Resuming continues that same
+chain; it never mints a new root.
+
+This preserves the existing distinction, unchanged by the storage split:
+
+- **Delegated rows** are created by a `Task` launch inside an owner
+  session, keep their `parentToolCallId` lineage, and are reported to,
+  waited on, and woken through that owner. A user-initiated continuation
+  of a settled leaf runs independently — it preserves its logical parent
+  context and never auto-wakes ancestors — but it remains a continuation
+  of the same delegation chain in the same owner file, not a new session.
+- **Independent sessions** are separate session rows with their own
+  transcript files (for example a fork or a user-opened session). They are
+  never merged into an owner's delegation chain, and an owner's chain
+  never appears as a session in the session list.
+
+### Scoped reading and lazy hydration
+
+Reads select before they resolve; only selected child rows ever touch the
+pack, and identity-only probes (`find_message_position`, layout scans)
+read the reference line alone with zero pack I/O.
+
+- **Main projection** (renderer display, checkpoint capture): parent rows
+  and the full compaction chain; `child_ref` lines are skipped from the
+  reference alone. Structurally, no child body is read.
+- **Runtime projection** (sidecar cold start, `session.get` with
+  `runtimeProjection: true` on an unbounded, unscoped read only): parent
+  rows full; child non-tool rows full (including the final assistant
+  report); child `Task`/`TaskWait`/delegation-start, referenced-parent,
+  and duplicated-call rows full; the four read tools
+  (`Read`/`Glob`/`Grep`/`BrowserPreview`) keep their exact `toolArgs` and
+  carry `readResultLineCount` on the existing `childPayloadSummary`
+  marker so read-file/line statistics survive without the body; every
+  other child tool row is a marked shell (identity and threading facts
+  kept, body removed, row never omitted). Rows are never omitted, so
+  physical order, cursors, and counts are unchanged. A projected row must
+  never be written back; writers already refuse `childPayloadSummary`
+  rows.
+- **Lazy hydration**: when a consumer needs a body the compact seed lacks
+  — `Task(resume)` seeding above all — the runtime fetches the full chain
+  through the existing unbounded `historyScope: { kind: "delegation", id }`
+  read (whole connected chain in physical order plus `historyContext` and
+  `historyRuns`, resolved from any `delegationId` or `Task` call id in the
+  chain; unknown id answers `{ session: null }`). Fetched rows replace
+  seeded rows by id in memory; order is the cold seed's physical order
+  with live rows after it. A failed fetch, `session: null`, or a scope-echo
+  mismatch is a hard error for that resume — never a degraded or empty
+  seed. There is no prefetch of all chains at cold start.
+
+### Checkpoint proofs: main-only for new records, legacy mixed forever
+
+`prefixDigest` remains an opaque string; the proof scheme is carried by
+its tag:
+
+- **Legacy (mixed)**: `sha256:<hex>` over every live row, parent and child,
+  through the anchor. Every pre-existing source-bearing checkpoint keeps
+  exactly this meaning forever. It validates only against a full mixed
+  read and is never re-interpreted as main-only.
+- **Main-only (v1)**: `sha256-main-v1:<hex>` over the parent-only
+  subsequence, domain-separated so it can never collide with a legacy
+  digest. New captures always use v1, anchored at the last parent row.
+
+Chains containing any non-v1 record, an unknown tag, or an anchor absent
+from the main slice take the full mixed-read slow path
+(`checkpoint_proof::needs_full_read`); purely v1 chains validate fast from
+the main slice alone. An unknown tag never validates on either path.
+Mixed chains validate per record, `baseCheckpointId` must name the last
+validated record, and undo/rebuild records follow the same per-record
+dispatch. No checkpoint is silently invalidated or dropped by the split —
+see `docs/spec/03-runtime/04-data-storage.md` §2.1 and
+`docs/spec/03-runtime/06-host-rpc-protocol.md` (`session.getCompactionSource`).
+
+### Database version gate 27 → 28
+
+Because a pre-gate build skips unknown `child_ref` lines and would
+silently lose delegated rows on any rewrite, the database schema version
+moved from 27 to 28 before the first schema-v2 transcript file was
+published. The v27→v28 migration is stamp-only (no row changes, every row
+preserved; fresh databases are stamped 28 directly) and keeps a
+database-only `pi.sqlite.v27.bak` migration backup — which does not cover
+transcript files and is not a substitute for the full pre-upgrade profile
+backup in the upgrade guide. An older build refuses a schema-28 profile
+at open ("database schema version 28 is newer than supported") instead of
+reading or rewriting it, and that refusal runs before any transcript is
+read.
+
+Consequences for users and support:
+
+- Downgrading after the gate is not a supported no-op: an older app will
+  refuse the profile. Recovery requires restoring a complete pre-upgrade
+  backup (database and transcript files together) — see
+  [Session storage upgrade and recovery](/guide/session-storage-upgrade).
+- Agents and tooling must never roll a user's profile back to an older
+  build silently, and must never delete or rewrite `.children.gen<N>.pack` files
+  or reference lines by hand. Any such operation needs the user's explicit
+  instruction.
+
+## Alternatives considered
+
+- **Directory at the old transcript path** (owner file becomes a directory
+  holding log and pack, so an older build fails to open it): fail-closed
+  for appends and rewrites, but not for the older build's delete path,
+  which removes the database row first and treats a failed file removal as
+  a warning — the delegated data would survive with its index row gone and
+  could later be resurrected as an orphan. It also needs the same database
+  gate, so it buys no additional safety over references plus gate, at the
+  cost of a second name to keep in sync in list/remove paths.
+- **Separate child session files**: would make delegated histories look
+  like independent sessions, breaking the ownership, wake-up, and
+  resume-chain semantics above and duplicating session bookkeeping.
+- **Keeping children inline and only projecting at RPC**: bounds the wire
+  but still parses every body on every host read; main-display and
+  checkpoint paths would keep paying for payloads they structurally do not
+  need.
+
+## Consequences
+
+- Main display, checkpoint capture, and identity/layout scans read no
+  child bodies; runtime cold start transfers shells plus the facts it
+  provably needs, and pays full bodies only for the chain actually resumed.
+- Physical order, message ids, cursors, and counts are unchanged on every
+  read shape; existing unscoped, bounded, and scoped answers are identical
+  for schema-v1 files, and schema-v2 files reproduce the exact logical
+  transcript (ids, order, blocks, metadata).
+- Storage gains pack generation files per session that has delegated rows.
+  Backup, copy, and relocation paths must treat every generation as part
+  of the session (copy/delete alongside the owner file) or delegated
+  bodies are lost while references remain — which fails closed, never
+  silently.
+- The 27 → 28 gate makes the upgrade one-way for older builds; the upgrade
+  guide and release notes say so.
+
+## Validation
+
+The invariants above are pinned by tests in the tree
+(`crates/host-core/src/transcripts_child_pack_tests.rs`,
+`crates/host-core/src/sessions/child_storage_tests.rs` — including the
+fork-through-a-packed-child regression with remapped ids —,
+`crates/host-core/src/rpc/runtime_projection_tests.rs`, and the runtime
+resume/fetch tests under `packages/agent-runtime/src/`).
+
+Product-path evidence (base `366e3eb70`; tested source: uncommitted tree,
+host sha `c4956c6b…`, rust sources `c2ed574d…`, JS aggregate
+`af9d412f…`; darwin-arm64, node v24.12.0, isolated Electron/temporary
+profiles): 8 rerun suites passed (rebuild, undo, transcript-delete,
+nested-delegation 37/37, nested-fullstack 65/65, storage,
+transcript-cache, subagents 82/82) and a dedicated storage drill passed
+13/13 assertions. Scenarios SS1–SS8 are mapped against that evidence in
+`docs/spec/03-runtime/23-nested-delegation-e2e.md` § "Session-storage
+scenarios — evidence record". Limits: the drill chain is single-level
+(no nested delegation, no `Task(resume)` model-request equivalence);
+SS3 corruption beyond truncated-pack/unknown-version, SS4
+resume-from-shells equivalence, and SS7 product-path fork/rewrite/delete
+rest on the in-tree tests above, not on drill assertions; SS5's tampered
+legacy base and SS6's pre-gate scan were not exercised by the drill.

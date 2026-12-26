@@ -615,7 +615,7 @@ await runScenario("S8", async (ctx) => {
 // S9: direct steer + completed-run resume, stale guard + idempotency, root stays idle on resume.
 await runScenario("S9", async (ctx) => {
   const leafGate = gate();
-  let parentStage = 0; let nexusStage = 0; let workerRuns = 0; let leafId = null; let parentReqsAtSettle = 0;
+  let parentStage = 0; let nexusStage = 0; let workerRuns = 0; let leafId = null; let nexusId = null; let parentReqsAtSettle = 0;
   const model = createNestedDelegationModel(async (record) => {
     if (record.model === "worker") {
       workerRuns += 1;
@@ -630,12 +630,14 @@ await runScenario("S9", async (ctx) => {
       return { text: "LEAF-RESUMED-S9" };
     }
     if (record.model === "nexus") {
+      const nexusTaskText = toolResultText(record, "Task");
+      if (nexusTaskText && !leafId) leafId = uuids(nexusTaskText).at(-1) ?? leafId;
       if (nexusStage === 0) { nexusStage = 1; return { calls: [{ id: "s9-task", name: "Task", args: { agent: "explorer", task: "investigate S9" } }] }; }
-      if (nexusStage === 1 && toolResultText(record, "Task")) { nexusStage = 2; return { calls: [{ id: "s9-wait", name: "TaskWait", args: {} }] }; }
+      if (nexusStage === 1 && nexusTaskText) { nexusStage = 2; return { calls: [{ id: "s9-wait", name: "TaskWait", args: {} }] }; }
       return { text: "nexus S9" };
     }
     const taskText = latestToolResultText(record, "Task");
-    if (taskText) leafId = leafId ?? uuids(taskText).at(-1) ?? leafId;
+    if (taskText && !nexusId) nexusId = uuids(taskText).at(-1) ?? nexusId;
     if (parentStage === 0) { parentStage = 1; return { calls: [{ id: "s9-task", name: "Task", args: { agent: "nexus", task: "coordinate S9" } }] }; }
     if (parentStage === 1 && taskText) { parentStage = 2; return { calls: [{ id: "s9-wait", name: "TaskWait", args: {} }] }; }
     parentReqsAtSettle = model.state.requests.filter((r) => r.model === "parent").length;
@@ -646,15 +648,15 @@ await runScenario("S9", async (ctx) => {
   const runtime = makeRuntime({ baseUrl, sessionId: "s9", projectPath: ctx.projectPath, catalog: catalogFor([NEXUS(), LEAF()]), hostCalls: ctx.hostCalls, events: ctx.events });
   ctx.setRuntime(runtime);
   const promptP = boundedPrompt(runtime, "Coordinate S9");
-  // Find leaf delegation id from nexus Task result harvest in any request.
-  await until(() => {
-    for (const r of model.state.requests) {
-      for (const entry of r.toolResults.values()) {
-        if (entry.name === "Task" && r.model === "nexus") leafId = uuids(entry.text).at(-1) ?? leafId;
-      }
-    }
-    return Boolean(leafId) && workerRuns >= 1;
-  }, "leaf running");
+  // leafId is set only in the nexus branch above, on the Nexus request
+  // harvesting its own Task result (Nexus->Explorer). The root branch
+  // harvests nexusId from its Task result, never leafId, so a started
+  // worker alone cannot release this wait with the Nexus delegation id.
+  // The .some() ties leafId to an actual Nexus Task-result entry.
+  const leafFromNexusTask = () => Boolean(leafId) && model.state.requests.some((r) => r.model === "nexus"
+    && [...r.toolResults.values()].some((e) => e.name === "Task" && e.text.includes(leafId)));
+  await until(() => leafFromNexusTask() && Boolean(nexusId) && leafId !== nexusId && workerRuns >= 1, "leaf running");
+  const leafIsExplorer = leafFromNexusTask() && Boolean(nexusId) && leafId !== nexusId;
   let staleRejected = false;
   try {
     await runtime.steerSubagent({ sessionId: "s9", delegationId: leafId, content: "STEER-TEXT-S9", messageId: "s9-steer-1", expectedTurnId: "stale-turn" });
@@ -666,8 +668,8 @@ await runScenario("S9", async (ctx) => {
   await until(() => model.state.requests.some((r) => r.model === "worker" && r.raw.includes("STEER-TEXT-S9")), "steered leaf request", 10_000).catch(() => {});
   const steerCountInLeaf = model.state.requests.filter((r) => r.model === "worker").map((r) => r.raw.split("STEER-TEXT-S9").length - 1).reduce((a, b) => a + b, 0);
   check("S9", "direct steer: stale expectedTurnId rejected, accepted once, duplicate messageId idempotent",
-    staleRejected && steerAccepted.accepted === true && steerAgain.accepted === true && steerCountInLeaf >= 1 && steerCountInLeaf <= 3,
-    `staleRejected=${staleRejected} accepted=${steerAccepted.accepted}/${steerAgain.accepted} steerMentions=${steerCountInLeaf} leafId=${leafId}`);
+    leafIsExplorer && staleRejected && steerAccepted.accepted === true && steerAgain.accepted === true && steerCountInLeaf >= 1 && steerCountInLeaf <= 3,
+    `leafIsExplorer=${leafIsExplorer} nexusId=${nexusId} staleRejected=${staleRejected} accepted=${steerAccepted.accepted}/${steerAgain.accepted} steerMentions=${steerCountInLeaf} leafId=${leafId}`);
   // Root-idle completed-leaf continuation.
   parentReqsAtSettle = model.state.requests.filter((r) => r.model === "parent").length;
   let resumeStaleRejected = false;
@@ -680,8 +682,8 @@ await runScenario("S9", async (ctx) => {
   await delay(300);
   const parentReqsAfter = model.state.requests.filter((r) => r.model === "parent").length;
   check("S9", "completed leaf resume: stale rejected, runs independently, Main/Nexus not auto-woken",
-    resumeStaleRejected && cont.accepted === true && workerRuns > runsBefore && parentReqsAfter === parentReqsAtSettle,
-    `stale=${resumeStaleRejected} cont=${JSON.stringify(cont).slice(0, 200)} workerRuns=${runsBefore}->${workerRuns} parentReqs=${parentReqsAtSettle}->${parentReqsAfter}`);
+    leafIsExplorer && resumeStaleRejected && cont.accepted === true && workerRuns > runsBefore && parentReqsAfter === parentReqsAtSettle,
+    `leafIsExplorer=${leafIsExplorer} stale=${resumeStaleRejected} cont=${JSON.stringify(cont).slice(0, 200)} workerRuns=${runsBefore}->${workerRuns} parentReqs=${parentReqsAtSettle}->${parentReqsAfter}`);
 });
 
 // S10: restart — interrupted leaf recovers as history, no ghost execution, no provider call to rebuild.

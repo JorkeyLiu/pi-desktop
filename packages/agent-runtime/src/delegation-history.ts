@@ -249,6 +249,19 @@ function readToolTarget(row: UiMessage): string | undefined {
 }
 
 function readToolLineCount(row: UiMessage): number {
+  // A projected read row carries the original result's line count on its
+  // summary (`readResultLineCount`) instead of the body: that count is the
+  // statistic exactly, with no text left to measure. Rows projected before
+  // the field existed omit it and fall through to whatever text survives.
+  const preserved = row.childPayloadSummary?.readResultLineCount;
+  if (
+    row.childPayloadSummary !== undefined &&
+    typeof preserved === "number" &&
+    Number.isFinite(preserved) &&
+    preserved >= 0
+  ) {
+    return preserved;
+  }
   const text = toolResultText(row);
   if (!text) return 0;
   // A line count is all this gate needs; exact accounting is not load-bearing.

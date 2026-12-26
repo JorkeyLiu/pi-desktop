@@ -1,0 +1,619 @@
+//! Checkpoint proof resolution across the two prefix-proof schemes.
+//!
+//! A filed `CompactionSource.prefixDigest` names its scheme by tag (see
+//! [`transcripts::prefix_digest`]): legacy mixed proofs (`sha256:<hex>`)
+//! hash the full live line, children included, and keep that meaning
+//! forever; main-only proofs (`sha256-main-v1:<hex>`) hash the parent-only
+//! subsequence. Resolution dispatches per record, so a chain may mix both
+//! schemes: `baseCheckpointId` must name the last *validated* record,
+//! whichever scheme validated it.
+//!
+//! Callers that hold only the main projection ask [`needs_full_read`]
+//! first. When it answers `false`, every record in the chain (and the
+//! candidate, if any) decides from the main slice alone and child rows are
+//! never consulted. When it answers `true`, the caller resolves against
+//! the full mixed line instead — a legacy proof is never silently dropped
+//! for want of a child row, and never silently re-interpreted as main-only.
+//!
+//! [`resolve_chain`] itself is scheme-complete on a full slice and filters
+//! internally for main-only proofs, so a slice carrying extra child
+//! structural rows (a runtime projection) still proves v1 records on
+//! parent rows only.
+
+use std::collections::HashSet;
+
+use anyhow::{anyhow, Result};
+
+use crate::db::Database;
+use crate::transcripts::prefix_digest::{self, PrefixDigests, PrefixProofScheme};
+use crate::transcripts::{self, CompactionRecord, CompactionSource, MessageRecord};
+
+use super::compaction_valid_for_records;
+
+/// Whether bytes exist past the layout's described prefix: a torn final
+/// line (no terminator) is excluded by the layout but included by the
+/// sequential reader, so an indexed read cannot vouch for the tail.
+fn has_unaccounted_tail(db: &Database, session_id: &str) -> bool {
+    let Ok(layout) = transcripts::layout::session_layout(db.data_dir(), session_id) else {
+        return false;
+    };
+    let Ok(path) = transcripts::transcript_path(db.data_dir(), session_id) else {
+        return false;
+    };
+    std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() != layout.file_len)
+}
+
+/// One seam read's three faces: raw parent rows, the live parent rows
+/// (dedupe + snapshot overlay, exactly as a full live read derives them),
+/// and the filed compaction chain.
+///
+/// A torn/unaccounted tail takes the sequential read instead of the
+/// indexed Main projection (filtered back to parent rows): the layout
+/// stops before a torn final compaction line, and serving the indexed
+/// chain alone would silently drop that checkpoint. A seam read that
+/// fails to decode likewise falls back to the sequential reader, which
+/// keeps the pre-split tolerance of skipping a malformed compaction
+/// line instead of failing the whole read. These are the rare paths —
+/// every terminated, layout-described, decodable file stays on the seam.
+fn sequential_main(db: &Database, session_id: &str) -> Result<transcripts::TranscriptRead> {
+    let mut read = transcripts::read_transcript_with_compactions(db.data_dir(), session_id)?;
+    read.messages.retain(prefix_digest::is_main_row);
+    Ok(read)
+}
+pub(crate) fn read_main(
+    db: &Database,
+    session_id: &str,
+) -> Result<(
+    Vec<MessageRecord>,
+    Vec<MessageRecord>,
+    Vec<CompactionRecord>,
+)> {
+    let read = if has_unaccounted_tail(db, session_id) {
+        sequential_main(db, session_id)?
+    } else {
+        match transcripts::read_session_projection(
+            db.data_dir(),
+            session_id,
+            transcripts::SessionProjection::Main,
+        ) {
+            Ok(read) => read,
+            Err(_) => sequential_main(db, session_id)?,
+        }
+    };
+    let mut live = super::dedupe_records(read.messages.clone());
+    transcripts::snapshots::overlay(db.data_dir(), session_id, &mut live)?;
+    Ok((read.messages, live, read.compactions))
+}
+
+/// Whether deciding this chain (and candidate) needs the full mixed line.
+///
+/// True when any source uses a non-main scheme (legacy or unknown tag), or
+/// any record's through/first-kept anchor is absent from the main slice —
+/// that anchor may be a child row the main projection cannot vouch for.
+/// A deleted anchor also lands here; the full read then decides validity
+/// exactly as it always has.
+pub(crate) fn needs_full_read(
+    main_records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    candidate: Option<&CompactionRecord>,
+) -> bool {
+    if let Some(source) = candidate.and_then(|record| record.source.as_ref()) {
+        if prefix_digest::proof_scheme(&source.prefix_digest) != Some(PrefixProofScheme::Main) {
+            return true;
+        }
+    }
+    let main_ids: HashSet<&str> = main_records
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    compactions.iter().any(|record| {
+        record.source.as_ref().is_some_and(|source| {
+            prefix_digest::proof_scheme(&source.prefix_digest) != Some(PrefixProofScheme::Main)
+        }) || !main_ids.contains(record.through_message_id.as_str())
+            || record
+                .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| !main_ids.contains(id.as_str()))
+    })
+}
+
+/// Digest passes for one resolution: at most one per scheme, each covering
+/// exactly the anchors filed under that scheme (plus a caller's extra).
+struct ChainProofs {
+    mixed: Option<PrefixDigests>,
+    main: Option<PrefixDigests>,
+}
+
+impl ChainProofs {
+    fn capture(
+        records: &[MessageRecord],
+        compactions: &[CompactionRecord],
+        extra: Option<(&str, PrefixProofScheme)>,
+    ) -> Result<Self> {
+        let mut mixed_anchors: Vec<&str> = Vec::new();
+        let mut main_anchors: Vec<&str> = Vec::new();
+        for record in compactions {
+            if let Some(source) = record.source.as_ref() {
+                match prefix_digest::proof_scheme(&source.prefix_digest) {
+                    Some(PrefixProofScheme::Mixed) => {
+                        mixed_anchors.push(source.through_message_id.as_str())
+                    }
+                    Some(PrefixProofScheme::Main) => {
+                        main_anchors.push(source.through_message_id.as_str())
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some((anchor, scheme)) = extra {
+            match scheme {
+                PrefixProofScheme::Mixed => mixed_anchors.push(anchor),
+                PrefixProofScheme::Main => main_anchors.push(anchor),
+            }
+        }
+        Ok(Self {
+            mixed: if mixed_anchors.is_empty() {
+                None
+            } else {
+                Some(prefix_digest::prefix_digests(
+                    records,
+                    &mixed_anchors,
+                    false,
+                )?)
+            },
+            main: if main_anchors.is_empty() {
+                None
+            } else {
+                Some(prefix_digest::prefix_digests_main(
+                    records,
+                    &main_anchors,
+                    false,
+                )?)
+            },
+        })
+    }
+
+    /// Whether the slice's digest at the source's anchor still equals the
+    /// filed digest, under the source's own scheme. Unknown schemes and
+    /// missing anchors never match.
+    fn matches(&self, source: &CompactionSource) -> bool {
+        let expected = source.prefix_digest.as_str();
+        match prefix_digest::proof_scheme(expected) {
+            Some(PrefixProofScheme::Mixed) => self
+                .mixed
+                .as_ref()
+                .and_then(|digests| digests.digest_for(&source.through_message_id))
+                .is_some_and(|digest| digest == expected),
+            Some(PrefixProofScheme::Main) => self
+                .main
+                .as_ref()
+                .and_then(|digests| digests.digest_for(&source.through_message_id))
+                .is_some_and(|digest| digest == expected),
+            None => false,
+        }
+    }
+}
+
+fn resolve_with_proofs(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    proofs: &ChainProofs,
+) -> Vec<CompactionRecord> {
+    let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
+    for record in compactions {
+        let keep = match record.source.as_ref() {
+            None => compaction_valid_for_records(record, records),
+            Some(source) => {
+                let base_matches = match &source.base_checkpoint_id {
+                    None => resolved.is_empty(),
+                    Some(id) => resolved.last().is_some_and(|base| &base.id == id),
+                };
+                base_matches
+                    && source.through_message_id == record.through_message_id
+                    && compaction_valid_for_records(record, records)
+                    && proofs.matches(source)
+            }
+        };
+        if keep {
+            resolved.push(record.clone());
+        }
+    }
+    resolved
+}
+
+/// The checkpoint chain the given live records validate, in filing order.
+///
+/// `records` is the live slice the caller decided on: the full mixed line
+/// when [`needs_full_read`] fired, the main projection otherwise. Legacy
+/// proofs hash `records` as-is; main-only proofs hash its parent
+/// subsequence (computed inside the digest pass), so extra child rows in
+/// `records` cannot move a v1 proof.
+pub(crate) fn resolve_chain(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let proofs = ChainProofs::capture(records, compactions, None)?;
+    Ok(resolve_with_proofs(records, compactions, &proofs))
+}
+
+/// Capture the boundary a new checkpoint is phrased against: the last
+/// parent row of `main_records` under a main-only proof, chained onto the
+/// last validated record. `None` when the line holds no parent row.
+pub(crate) fn capture_source(
+    main_records: &[MessageRecord],
+    resolved: &[CompactionRecord],
+) -> Result<Option<CompactionSource>> {
+    let Some(last) = main_records.last() else {
+        return Ok(None);
+    };
+    let digests = prefix_digest::prefix_digests_main(main_records, &[], true)?;
+    Ok(Some(CompactionSource {
+        through_message_id: last.id.clone(),
+        prefix_digest: digests
+            .tail()
+            .expect("tail digest was requested above")
+            .to_owned(),
+        base_checkpoint_id: resolved.last().map(|base| base.id.clone()),
+    }))
+}
+
+/// The idempotent-replay / identity-conflict check for a candidate whose id
+/// is already filed. `Ok(true)` when the filed record is the same
+/// checkpoint (same summary, boundary, and source) and the append is a
+/// no-op; a same-id record filed against anything else is a `CONFLICT`.
+/// Runs before any digest work and needs no records slice.
+pub(crate) fn replay_check(
+    compactions: &[CompactionRecord],
+    candidate: &CompactionRecord,
+) -> Result<bool> {
+    if let Some(existing) = compactions.iter().find(|record| record.id == candidate.id) {
+        if existing.summary != candidate.summary
+            || existing.through_message_id != candidate.through_message_id
+            || existing.source != candidate.source
+        {
+            return Err(anyhow!(
+                "CONFLICT: checkpoint {} is already durably filed against another boundary",
+                candidate.id
+            ));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Verify a source-bearing candidate against the live records the caller
+/// selected (full or main, per [`needs_full_read`]). Returns `true` when
+/// the candidate is already filed identically (see [`replay_check`]).
+pub(crate) fn verify_candidate(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    candidate: &CompactionRecord,
+) -> Result<bool> {
+    let Some(source) = candidate.source.as_ref() else {
+        return Ok(false);
+    };
+    if source.through_message_id != candidate.through_message_id {
+        return Err(anyhow!(
+            "CONFLICT: the checkpoint source names another boundary than the checkpoint"
+        ));
+    }
+    if replay_check(compactions, candidate)? {
+        return Ok(true);
+    }
+    let extra = prefix_digest::proof_scheme(&source.prefix_digest)
+        .map(|scheme| (source.through_message_id.as_str(), scheme));
+    let proofs = ChainProofs::capture(records, compactions, extra)?;
+    let resolved = resolve_with_proofs(records, compactions, &proofs);
+    let base_matches = match &source.base_checkpoint_id {
+        None => resolved.is_empty(),
+        Some(id) => resolved.last().is_some_and(|base| &base.id == id),
+    };
+    if !base_matches {
+        return Err(anyhow!(
+            "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
+        ));
+    }
+    if proofs.matches(source) {
+        Ok(false)
+    } else {
+        Err(anyhow!(
+            "CONFLICT: the transcript prefix this checkpoint covers changed since it was captured"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: &str, text: &str, child: bool) -> MessageRecord {
+        MessageRecord {
+            id: id.into(),
+            role: "user".into(),
+            tool_name: None,
+            is_error: false,
+            blocks: json!([{ "type": "text", "text": text }]),
+            meta: child.then(|| json!({ "parentToolCallId": "task-1" })),
+            created_at: "2026-07-26T00:00:00.000Z".into(),
+            announce_order: None,
+            context_anchor: None,
+        }
+    }
+
+    /// Parent rows with interleaved + trailing child rows.
+    fn mixed_line() -> Vec<MessageRecord> {
+        vec![
+            row("m1", "one", false),
+            row("c1", "child one", true),
+            row("m2", "two", false),
+            row("c2", "trailing child", true),
+        ]
+    }
+
+    fn main_line() -> Vec<MessageRecord> {
+        mixed_line()
+            .into_iter()
+            .filter(prefix_digest::is_main_row)
+            .collect()
+    }
+
+    fn legacy_source(
+        records: &[MessageRecord],
+        anchor: &str,
+        base: Option<&str>,
+    ) -> CompactionSource {
+        CompactionSource {
+            through_message_id: anchor.into(),
+            prefix_digest: prefix_digest::prefix_digests(records, &[anchor], false)
+                .unwrap()
+                .digest_for(anchor)
+                .unwrap()
+                .to_owned(),
+            base_checkpoint_id: base.map(str::to_owned),
+        }
+    }
+
+    fn main_source(
+        records: &[MessageRecord],
+        anchor: &str,
+        base: Option<&str>,
+    ) -> CompactionSource {
+        CompactionSource {
+            through_message_id: anchor.into(),
+            prefix_digest: prefix_digest::prefix_digests_main(records, &[anchor], false)
+                .unwrap()
+                .digest_for(anchor)
+                .unwrap()
+                .to_owned(),
+            base_checkpoint_id: base.map(str::to_owned),
+        }
+    }
+
+    fn record(id: &str, through: &str, source: Option<CompactionSource>) -> CompactionRecord {
+        CompactionRecord {
+            id: id.into(),
+            summary: format!("summary {id}"),
+            first_kept_message_id: None,
+            through_message_id: through.into(),
+            through_coord: None,
+            through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
+            tokens_before: 1,
+            usage: None,
+            retained_tail: None,
+            details: None,
+            provider_id: None,
+            model_id: None,
+            source,
+            created_at: "2026-07-26T00:00:09Z".into(),
+        }
+    }
+
+    #[test]
+    fn legacy_proofs_keep_full_mixed_semantics_and_need_the_full_read() {
+        let records = mixed_line();
+        let legacy = record("cp-legacy", "m2", Some(legacy_source(&records, "m2", None)));
+        assert_eq!(
+            resolve_chain(&records, std::slice::from_ref(&legacy))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(needs_full_read(
+            &main_line(),
+            std::slice::from_ref(&legacy),
+            None
+        ));
+        assert!(resolve_chain(&main_line(), std::slice::from_ref(&legacy))
+            .unwrap()
+            .is_empty());
+        let mut tampered = records.clone();
+        tampered[1] = row("c1", "CHANGED", true);
+        assert!(resolve_chain(&tampered, std::slice::from_ref(&legacy))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn main_proofs_ignore_child_rows_including_trailing_and_mutated() {
+        let records = mixed_line();
+        let v1 = record("cp-main", "m2", Some(main_source(&records, "m2", None)));
+        assert!(!needs_full_read(
+            &main_line(),
+            std::slice::from_ref(&v1),
+            None
+        ));
+        assert_eq!(
+            resolve_chain(&main_line(), std::slice::from_ref(&v1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            resolve_chain(&records, std::slice::from_ref(&v1))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut child_mutated = records.clone();
+        child_mutated[1] = row("c1", "CHANGED", true);
+        child_mutated[3] = row("c2", "CHANGED", true);
+        assert_eq!(
+            resolve_chain(&child_mutated, std::slice::from_ref(&v1))
+                .unwrap()
+                .len(),
+            1
+        );
+        let captured = capture_source(&main_line(), &[]).unwrap().unwrap();
+        assert_eq!(captured.through_message_id, "m2");
+        assert!(captured.prefix_digest.starts_with("sha256-main-v1:"));
+        assert_eq!(captured.base_checkpoint_id, None);
+    }
+
+    #[test]
+    fn parent_mutation_is_rejected_on_read_and_on_append() {
+        let records = mixed_line();
+        let v1 = record("cp-main", "m2", Some(main_source(&records, "m2", None)));
+        let mut tampered = main_line();
+        tampered[1] = row("m2", "CHANGED", false);
+        assert!(resolve_chain(&tampered, std::slice::from_ref(&v1))
+            .unwrap()
+            .is_empty());
+        let error = verify_candidate(&tampered, &[], &record("cp-new", "m2", v1.source.clone()))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("transcript prefix this checkpoint covers changed"),
+            "{error}"
+        );
+        assert!(!verify_candidate(&main_line(), &[], &record("cp-new", "m2", v1.source)).unwrap());
+    }
+
+    #[test]
+    fn mixed_chain_chains_across_schemes_and_falls_with_its_base() {
+        let records = mixed_line();
+        let legacy = record("cp-legacy", "m2", Some(legacy_source(&records, "m2", None)));
+        let v1 = record(
+            "cp-main",
+            "m2",
+            Some(main_source(&records, "m2", Some("cp-legacy"))),
+        );
+        let chain = vec![legacy, v1];
+        assert_eq!(resolve_chain(&records, &chain).unwrap().len(), 2);
+        let mut tampered = records.clone();
+        tampered[1] = row("c1", "CHANGED", true);
+        assert!(resolve_chain(&tampered, &chain).unwrap().is_empty());
+    }
+
+    #[test]
+    fn frozen_logical_anchor_is_placement_only_not_proof() {
+        let records = mixed_line();
+        let mut frozen = record("cp-frozen", "m2", Some(main_source(&records, "m2", None)));
+        frozen.logical_through_message_id = Some("m1".into());
+        assert_eq!(
+            resolve_chain(&main_line(), std::slice::from_ref(&frozen))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mismatched = record("cp-bad", "m2", Some(main_source(&records, "m1", None)));
+        let error = verify_candidate(&records, &[], &mismatched).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+    }
+
+    #[test]
+    fn replay_is_idempotent_and_same_id_conflicts() {
+        let records = mixed_line();
+        let filed = record("cp-1", "m2", Some(main_source(&records, "m2", None)));
+        assert!(replay_check(std::slice::from_ref(&filed), &filed).unwrap());
+        let mut repointed = filed.clone();
+        repointed.summary = "another summary".into();
+        let error = replay_check(std::slice::from_ref(&filed), &repointed).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+        assert!(!replay_check(
+            std::slice::from_ref(&filed),
+            &record("cp-2", "m2", filed.source.clone())
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn unknown_tags_never_validate_and_force_the_full_read() {
+        let record_unknown = record(
+            "cp-unknown",
+            "m2",
+            Some(CompactionSource {
+                through_message_id: "m2".into(),
+                prefix_digest: "sha256-main-v99:abc".into(),
+                base_checkpoint_id: None,
+            }),
+        );
+        assert!(needs_full_read(
+            &main_line(),
+            std::slice::from_ref(&record_unknown),
+            None
+        ));
+        assert!(
+            resolve_chain(&mixed_line(), std::slice::from_ref(&record_unknown))
+                .unwrap()
+                .is_empty()
+        );
+        let error = verify_candidate(&mixed_line(), &[], &record_unknown).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+    }
+
+    #[test]
+    fn overlay_applied_identically_on_both_sides_validates() {
+        let base = main_line();
+        let mut overlaid = base.clone();
+        overlaid[0] = row("m1", "one (snapshot)", false);
+        let source = main_source(&overlaid, "m2", None);
+        let candidate = record("cp-overlay", "m2", Some(source));
+        assert!(!verify_candidate(&overlaid, &[], &candidate).unwrap());
+        assert!(verify_candidate(&base, &[], &candidate)
+            .unwrap_err()
+            .to_string()
+            .contains("changed"));
+    }
+
+    #[test]
+    fn trailing_child_moves_neither_v1_capture_coords_nor_legacy_proof() {
+        // `mixed_line` ends with a trailing child row (c2) after m2.
+        let records = mixed_line();
+        let captured = capture_source(&main_line(), &[]).unwrap().unwrap();
+        assert_eq!(
+            captured.through_message_id, "m2",
+            "capture anchors at last parent, never the trailing child"
+        );
+        // Main-projection coords: same map whether c2 is present in the
+        // source slice or absent entirely, and only parent ids appear.
+        let with_trailing = super::super::first_position_map(&main_line());
+        let without_trailing: Vec<MessageRecord> = records[..3]
+            .iter()
+            .filter(|record| prefix_digest::is_main_row(record))
+            .cloned()
+            .collect();
+        let without = super::super::first_position_map(&without_trailing);
+        assert_eq!(with_trailing, without);
+        assert!(!with_trailing.contains_key("c2"));
+        assert!(with_trailing.contains_key("m2"));
+        // The old (legacy) proof at m2 is also unchanged by the trailing
+        // child: its prefix ends at m2 either way, and it still validates
+        // on the full mixed line via resolve_chain.
+        let legacy = record("cp-legacy", "m2", Some(legacy_source(&records, "m2", None)));
+        assert_eq!(
+            resolve_chain(&records, std::slice::from_ref(&legacy))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            legacy_source(&records[..3], "m2", None).prefix_digest,
+            legacy.source.as_ref().unwrap().prefix_digest
+        );
+    }
+}

@@ -62,60 +62,50 @@ pub(crate) fn select(layout: &TranscriptLayout, scope: &HistoryScope) -> ScopedS
         },
         HistoryScope::Delegation { id } => {
             let target = id.trim();
-            if target.is_empty() {
-                return ScopedSelection {
-                    canonical: Some(HistoryScope::Delegation { id: id.clone() }),
-                    ..ScopedSelection::default()
-                };
-            }
-            let chain = chain_call_ids(layout, target);
-            if chain.is_empty() {
+            if target.is_empty() || resolve_delegation_run(layout, target).is_none() {
                 return ScopedSelection {
                     canonical: Some(HistoryScope::Delegation {
-                        id: target.to_string(),
+                        id: if target.is_empty() {
+                            id.clone()
+                        } else {
+                            target.to_string()
+                        },
                     }),
                     ..ScopedSelection::default()
                 };
             }
-            let mut selected = Vec::new();
+            // Production consumer of the derived run index: selection,
+            // context rows and the canonical echo all come from the one
+            // layout-derived DelegationRun.
+            let run = resolve_delegation_run(layout, target).expect("resolved above");
+            let mut selected: Vec<usize> = Vec::new();
             let mut first_child = std::collections::HashMap::new();
-            let mut context_rows: Vec<(usize, String)> = Vec::new();
-            let mut canonical = None;
-            for task in layout
+            for (call_id, children) in &run.children_by_call {
+                if let Some(first) = children.first() {
+                    first_child.insert(call_id.clone(), *first);
+                }
+                selected.extend(children.iter().copied());
+            }
+            selected.sort_unstable();
+            let task_call_by_index: std::collections::HashMap<usize, String> = layout
                 .task_calls()
                 .iter()
-                .filter(|task| chain.contains(&task.call_id))
-            {
-                context_rows.push((task.message_index, task.call_id.clone()));
-                if canonical.is_none() {
-                    canonical = Some(HistoryScope::Delegation {
-                        id: task
-                            .delegation_id
-                            .clone()
-                            .unwrap_or_else(|| task.call_id.clone()),
-                    });
-                }
-            }
-            for index in 0..layout.message_count() {
-                if let Some(parent) = layout.parent_call_id(index) {
-                    if chain.contains(parent) {
-                        first_child.entry(parent.to_string()).or_insert(index);
-                        selected.push(index);
-                    }
-                }
-            }
-            context_rows.sort_unstable_by_key(|(index, _)| *index);
-            let context = context_rows.iter().map(|(index, _)| *index).collect();
-            let context_calls = context_rows.into_iter().map(|(_, call)| call).collect();
-            let canonical = canonical.unwrap_or_else(|| HistoryScope::Delegation {
-                id: target.to_string(),
-            });
+                .filter(|task| run.call_ids.contains(&task.call_id))
+                .map(|task| (task.message_index, task.call_id.clone()))
+                .collect();
+            let context_calls: Vec<String> = run
+                .task_rows
+                .iter()
+                .filter_map(|index| task_call_by_index.get(index).cloned())
+                .collect();
             ScopedSelection {
                 selected,
-                context,
+                context: run.task_rows.clone(),
                 context_calls,
                 first_child,
-                canonical: Some(canonical),
+                canonical: Some(HistoryScope::Delegation {
+                    id: run.canonical_id.clone(),
+                }),
             }
         }
     }
@@ -364,6 +354,80 @@ pub(crate) fn owning_top_level(layout: &TranscriptLayout, mut index: usize) -> O
             return None;
         }
     }
+}
+
+/// One logical child session: the connected Task-call component around a
+/// root delegation, resolved entirely from layout facts (task calls, the
+/// parent pool, per-row ownership). Resume aliases join runs into one
+/// logical session; the canonical id is the first component Task row's
+/// delegation id (or its call id when it carries none), matching the
+/// scoped-read canonical echo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegationRun {
+    /// Stable logical child-session identity.
+    pub(crate) canonical_id: String,
+    /// Every delegation id in the component, physical order, deduplicated.
+    pub(crate) delegation_ids: Vec<String>,
+    /// Every Task call id in the component, physical order, deduplicated.
+    pub(crate) call_ids: Vec<String>,
+    /// Physical indexes of the component's Task rows, ascending.
+    pub(crate) task_rows: Vec<usize>,
+    /// Child physical indexes per owning Task call id, ascending.
+    pub(crate) children_by_call: std::collections::HashMap<String, Vec<usize>>,
+}
+
+/// Resolve the logical child session containing `target` (a delegation id
+/// or any Task call id of the run). `None` when no Task row names it.
+pub(crate) fn resolve_delegation_run(
+    layout: &TranscriptLayout,
+    target: &str,
+) -> Option<DelegationRun> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let chain = chain_call_ids(layout, target);
+    if chain.is_empty() {
+        return None;
+    }
+    let mut run = DelegationRun {
+        canonical_id: String::new(),
+        delegation_ids: Vec::new(),
+        call_ids: Vec::new(),
+        task_rows: Vec::new(),
+        children_by_call: std::collections::HashMap::new(),
+    };
+    for task in layout.task_calls() {
+        if !chain.contains(&task.call_id) {
+            continue;
+        }
+        if run.canonical_id.is_empty() {
+            run.canonical_id = task
+                .delegation_id
+                .clone()
+                .unwrap_or_else(|| task.call_id.clone());
+        }
+        if !run.call_ids.contains(&task.call_id) {
+            run.call_ids.push(task.call_id.clone());
+        }
+        if let Some(delegation_id) = &task.delegation_id {
+            if !run.delegation_ids.contains(delegation_id) {
+                run.delegation_ids.push(delegation_id.clone());
+            }
+        }
+        run.task_rows.push(task.message_index);
+    }
+    for index in 0..layout.message_count() {
+        if let Some(parent) = layout.parent_call_id(index) {
+            if chain.contains(parent) {
+                run.children_by_call
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
+    Some(run)
 }
 
 #[cfg(test)]

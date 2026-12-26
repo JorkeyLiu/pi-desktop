@@ -588,6 +588,43 @@ fn rpc_err(code: i64, message: impl Into<String>, error_code: &str) -> JsonRpcEr
 /// fenced the same way — including when the marker was forged onto an
 /// ordinary row. Every RPC writer that accepts a `UiMessage` (or an array
 /// of them) rejects marked rows before anything is persisted.
+/// Inject `readResultLineCount` onto already-marked reduced read-tool
+/// rows in a decorated runtime-projection `session.get` answer (the
+/// bounded display path keeps its pre-existing summary shape). Wire-only by design:
+/// `ChildPayloadSummary` (sessions.rs) carries `hasContent`/
+/// `hasThinking` only, so the count rides the existing summary object
+/// here until that struct grows the field. A row is touched only when
+/// it is marked, its id has a counted source, and its tool is one of
+/// the four read-only tools; every other row is byte-identical.
+fn inject_read_result_line_counts(
+    session: &mut Value,
+    counts: &std::collections::HashMap<String, u64>,
+) {
+    let Some(messages) = session.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages.iter_mut() {
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(count) = counts.get(id) else {
+            continue;
+        };
+        let Some(tool_name) = message.get("toolName").and_then(Value::as_str) else {
+            continue;
+        };
+        if !sessions::runtime_projection::is_read_tool_name(tool_name) {
+            continue;
+        }
+        if let Some(summary) = message
+            .get_mut("childPayloadSummary")
+            .and_then(Value::as_object_mut)
+        {
+            summary.insert("readResultLineCount".to_string(), json!(*count));
+        }
+    }
+}
+
 fn reject_child_payload_marked(messages: &[UiMessage]) -> Result<(), JsonRpcError> {
     if messages
         .iter()
@@ -3024,6 +3061,23 @@ async fn handle_request(
                 && message_before.is_none()
                 && message_around.is_none()
                 && !announce_order;
+            // Opt-in unbounded runtime projection for sidecar cold
+            // start, parsed like the sibling opt-ins above: only
+            // boolean `true` counts, and only on the plain unbounded
+            // unscoped read (no historyScope, no window, no
+            // contentLimit, no announceOrder). Every other combination
+            // is ineffective and keeps the existing response exactly —
+            // a present scope or window always wins, never an error.
+            let runtime_projection = params
+                .get("runtimeProjection")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && history_scope.is_none()
+                && message_limit.is_none()
+                && message_before.is_none()
+                && message_around.is_none()
+                && content_limit.is_none()
+                && !announce_order;
             let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
@@ -3032,11 +3086,25 @@ async fn handle_request(
                 content_limit,
                 announce_order,
             };
-            let mut session = match history_scope {
-                Some(scope) => sessions::get_session_scoped(&st.db, id, read_options, scope),
-                None => sessions::get_session_with_options(&st.db, id, read_options),
-            }
-            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            let mut read_line_counts: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
+            let mut session = if runtime_projection {
+                match sessions::runtime_projection::get_session_runtime_projection(&st.db, id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                {
+                    Some(projected) => {
+                        read_line_counts = projected.read_result_line_counts;
+                        Some(projected.detail)
+                    }
+                    None => None,
+                }
+            } else {
+                match history_scope {
+                    Some(scope) => sessions::get_session_scoped(&st.db, id, read_options, scope),
+                    None => sessions::get_session_with_options(&st.db, id, read_options),
+                }
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            };
             // Precedence: an eligible facts request is exclusive — payload
             // redaction is skipped entirely even when the facts projection
             // omits nothing, so both flags together equal facts-alone.
@@ -3053,11 +3121,14 @@ async fn handle_request(
                     }
                 }
             }
-            let session = remote_tools::decorate_session(
+            let mut session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)
                     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
             )?;
+            if !read_line_counts.is_empty() {
+                inject_read_result_line_counts(&mut session, &read_line_counts);
+            }
             Ok(json!({ "session": session }))
         }
         "session.getSummary" => {
@@ -12813,3 +12884,6 @@ mod update_settings_tests {
 #[cfg(test)]
 #[path = "agents_rpc_tests.rs"]
 mod agents_rpc_tests;
+#[cfg(test)]
+#[path = "runtime_projection_tests.rs"]
+mod runtime_projection_tests;

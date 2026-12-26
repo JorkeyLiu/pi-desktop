@@ -63,6 +63,18 @@ export type SessionHistoryReadOptions = {
    * `projectChildFactsForRead`.
    */
   projectChildFacts?: true;
+  /**
+   * Ask the local host for the runtime cold-start projection on the
+   * ordinary unbounded, unscoped `session.get` read: parent rows and child
+   * non-tool rows (plus structural child `Task`/`TaskWait`) are returned
+   * in full, while other delegate child tool rows keep their row shells
+   * and narrow facts (read-tool targets and `readResultLineCount`) with
+   * their expensive result bodies excluded and a `childPayloadSummary`
+   * marking each stripped row. Only the sidecar cold-start load sends
+   * this; every scoped, bounded, windowed, or content-limited shape drops
+   * it and keeps the legacy full answer. See `runtimeProjectionForRead`.
+   */
+  runtimeProjection?: boolean;
 };
 
 /**
@@ -258,7 +270,13 @@ export type ContextCompactionSettings = {
 export type CompactionSource = {
   /** Last durable row the checkpoint covers; nothing after it is summarized. */
   throughMessageId: string;
-  /** Digest of the durable rows through `throughMessageId` at capture time. */
+  /**
+   * Digest of the durable rows through `throughMessageId` at capture time.
+   * The scheme is carried by a tag prefix: `sha256:` digests the mixed
+   * parent+child prefix (legacy checkpoints), while `sha256-main-v1:`
+   * digests the parent-only subsequence through the last parent row.
+   * Readers compare the string verbatim and dispatch on the tag.
+   */
   prefixDigest: string;
   /** Checkpoint the captured line was already filed against, if any. */
   baseCheckpointId: string | null;

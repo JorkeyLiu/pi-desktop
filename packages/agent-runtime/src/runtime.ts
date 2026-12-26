@@ -237,9 +237,17 @@ import {
 import { PathMutex } from "./path-lock.js";
 import { DelegationChainRegistry } from "./delegation-chain.js";
 import {
+  extractReadFiles,
   rebuildChainsFromTranscript,
+  selectChainRows,
   type DelegationChain,
   } from "./delegation-history.js";
+import {
+  chainRowsNeedFullHistory,
+  fetchFullDelegationRows,
+  mergeFetchedDelegationRows,
+  } from "./delegation-history-fetch.js";
+import { hydrateAttachmentHistory } from "./attachment-history.js";
 import {
   clampOutputToContext,
   effectiveModelContextWindow,
@@ -371,6 +379,7 @@ import {
   validateSubagentSteer,
 } from "./subagent-control.js";
 import {
+  buildRecoveredDelegations,
   mergeDelegationViews,
   recoveredWaitNote,
   RecoveredDelegationCatalog,
@@ -1768,6 +1777,10 @@ export class DesktopAgentRuntime {
    * the cap check and record registration, plus chains already claimed
    * by an in-flight resume, so parallel spawns cannot race past either. */
   private readonly spawnAdmission = createSpawnAdmissionState();
+  /** In-flight cold-seed history fetches by chain id: parallel resumes of
+   * one chain join the same fetch/merge instead of racing two snapshots
+   * into the transcript (the loser re-validates the fresh chain after). */
+  private readonly delegationHistoryFetches = new Map<string, Promise<void>>();
   /** In-flight user continues by messageId: parallel duplicates join the
    * same spawn instead of forking the chain a second time (ADR 0353). */
   private readonly pendingContinues = new Map<
@@ -4847,6 +4860,82 @@ export class DesktopAgentRuntime {
     return new Set(executingDelegationIds(this.delegations.values()));
   }
 
+  /**
+   * Single-flight front door for the fetch below: parallel resumes of one
+   * chain share one host snapshot and one merge. A joiner may hold an older
+   * chain object than the fetch used, so callers must re-validate the fresh
+   * chain after this resolves (the Task resume path does, before seeding);
+   * the entry is dropped as the fetch settles, so a later retry re-reads.
+   */
+  private ensureFullDelegationHistory(chain: DelegationChain): Promise<void> {
+    if (!chainRowsNeedFullHistory(this.transcriptHistory, chain)) {
+      return Promise.resolve();
+    }
+    const key = chain.delegateSessionId;
+    const existing = this.delegationHistoryFetches.get(key);
+    if (existing) return existing;
+    const promise = this.fetchAndMergeDelegationHistory(chain);
+    this.delegationHistoryFetches.set(key, promise);
+    const release = () => {
+      if (this.delegationHistoryFetches.get(key) === promise) {
+        this.delegationHistoryFetches.delete(key);
+      }
+    };
+    void promise.then(release, release);
+    return promise;
+  }
+
+  /**
+   * Upgrade a chain's in-memory rows from a projected cold seed to their
+   * full recorded bodies before a resume replays them. A chain whose rows
+   * are already full (live-built, or an older host that ignored the
+   * projection flag) never reaches the host. Any fetch failure throws: the
+   * caller refuses the resume rather than seeding a run from stripped tool
+   * bodies, and the chain stays registered for a later retry.
+   */
+  private async fetchAndMergeDelegationHistory(chain: DelegationChain): Promise<void> {
+    if (!chainRowsNeedFullHistory(this.transcriptHistory, chain)) return;
+    const fetched = await fetchFullDelegationRows(
+      {
+        call: (method, params) => this.host.call(method, params),
+      },
+      this.sessionId,
+      chain,
+    );
+    const hydrated = fetched.rows.some((row) => row.attachments?.length)
+      ? await hydrateAttachmentHistory(fetched.rows, {
+          scratchDir: this.scratchDir,
+          projectPath: this.remoteWorkspace ? undefined : this.projectPath,
+          attachmentsDir: this.attachmentsDir,
+        })
+      : fetched.rows;
+    mergeFetchedDelegationRows(this.transcriptHistory, hydrated, chain);
+    if (chainRowsNeedFullHistory(this.transcriptHistory, chain)) {
+      throw new Error(
+        "the host returned no full rows to replace the reduced delegation history",
+      );
+    }
+    // The merge restores the exact statistics and report evidence the
+    // compact seed could only carry in preserved form: recompute the read
+    // totals from the full rows and refresh this chain's recovered entries
+    // (live-run entries are never downgraded by the upsert).
+    const stored = this.delegationChains.getChain(chain.delegateSessionId);
+    if (stored) {
+      const reads = extractReadFiles(selectChainRows(this.transcriptHistory, stored));
+      this.delegationChains.replaceReadStats(
+        stored.delegateSessionId,
+        reads.files,
+        reads.lineCount,
+      );
+    }
+    const calls = new Set(chain.toolCallIds);
+    for (const entry of buildRecoveredDelegations(this.transcriptHistory)) {
+      if (calls.has(entry.toolCallId)) {
+        this.recoveredDelegations.upsertRecovered(entry);
+      }
+    }
+  }
+
   /** Model bindings a resumed run may keep (ADR 0279 §4). */
   private resumeModelContext(): ResumeModelContext {
     return {
@@ -5113,7 +5202,7 @@ export class DesktopAgentRuntime {
         if (resume && resumeLookup && !resumeLookup.ok) {
           return this.subagentToolError(toolCallId, resumeLookup.message);
         }
-        const resumedChain = resumeLookup?.ok ? resumeLookup.chain : undefined;
+        let resumedChain = resumeLookup?.ok ? resumeLookup.chain : undefined;
         // Direct-parent resume scope (ADR 0353), on the model path only: the
         // root resumes root-owned chains; a delegating subagent resumes its
         // own direct children. User-direct continue (any chain) is exempt
@@ -5181,6 +5270,63 @@ export class DesktopAgentRuntime {
           resumedChain?.latestModelId && !resumedProvider
             ? resumedChain.latestModelId
             : undefined;
+        if (resumedChain) {
+          // A cold-projected seed withholds the tool bodies a resume must
+          // replay: fetch this chain's full rows first (only here, never at
+          // launch). Failure refuses the resume with the chain intact —
+          // seeding from stripped bodies would silently degrade the run.
+          //
+          // The fetch awaits, and parallel resumes of the same chain share
+          // it (single-flight), so the chain resolved above may no longer
+          // be the chain in the registry when it settles: a parallel resume
+          // may have registered a running segment or extended this chain.
+          // Re-resolve immediately after the await and seed only from the
+          // fresh chain; if the fresh chain still carries projected rows
+          // (it grew during the fetch), fetch again for it. Bounded so a
+          // perpetually changing chain refuses instead of livelocking —
+          // live appends are full rows, so growth stops in practice.
+          // The atomic spawn reservation below remains the final fence:
+          // at most one parallel resume holds the chain at spawn time.
+          try {
+            for (let attempt = 0; ; attempt += 1) {
+              await this.ensureFullDelegationHistory(resumedChain);
+              if (isSpawnStale()) {
+                return this.subagentToolError(toolCallId, "The parent turn ended before delegation could resume.");
+              }
+              if (!resume) break;
+              const fresh = resolveResumeChain(
+                this.delegationChains,
+                this.runningDelegationIds(),
+                resume,
+                definition.id,
+              );
+              if (!fresh.ok) {
+                return this.subagentToolError(toolCallId, fresh.message);
+              }
+              if (fresh.chain.delegateSessionId !== resumedChain.delegateSessionId) {
+                return this.subagentToolError(
+                  toolCallId,
+                  `Delegation "${resume}" cannot be resumed yet: its recorded chain changed while its history was loading. No run was started; retry the resume.`,
+                );
+              }
+              resumedChain = fresh.chain;
+              if (!chainRowsNeedFullHistory(this.transcriptHistory, resumedChain)) break;
+              if (attempt >= 2) {
+                throw new Error(
+                  "the delegation history kept changing while it was loading",
+                );
+              }
+            }
+          } catch (error) {
+            if (isSpawnStale()) {
+              return this.subagentToolError(toolCallId, "The parent turn ended before delegation could resume.");
+            }
+            return this.subagentToolError(
+              toolCallId,
+              `Delegation "${resume}" cannot be resumed yet: its full recorded history could not be loaded (${error instanceof Error ? error.message : String(error)}). No run was started; retry the resume once the history can be loaded.`,
+            );
+          }
+        }
         const resumedContext = resumedChain
           ? await seedResumedDelegateContext(this.transcriptHistory, resumedChain, provider, {
               scratchDir: this.scratchDir,

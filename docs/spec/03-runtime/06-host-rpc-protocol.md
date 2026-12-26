@@ -478,6 +478,36 @@ to later refresh and inference; the vendor picker does not collect them.
   working set only; the Host may still parse the full span while deriving
   facts. An older Host ignores the unknown field and answers the legacy
   full span, which the renderer detects by the absent discriminant.
+  `session.get` also accepts `runtimeProjection: true` (ADR
+  session-storage-delegated-histories), the sidecar cold-start opt-in. It is
+  honoured only on the ordinary unbounded, unscoped read — literal boolean
+  `true`, no `historyScope`, no `messageLimit`/`messageBefore`/
+  `messageAround`, no effective `contentLimit`, no `announceOrder: true`.
+  Every other shape (scoped, bounded, any non-boolean value, absent)
+  ignores the flag and returns the exact legacy answer; an older Host
+  ignores the unknown field the same way, so no protocol version bump.
+  When honoured, the answer keeps the `SessionDetail` shape, physical
+  order, counts, and validated compaction chain of the uncapped read, and
+  never omits a row: parent rows and child non-tool rows (including the
+  final assistant report) stay full; child `Task`/`TaskWait`/
+  delegation-start, referenced-parent, and duplicated-call rows stay full;
+  `Read`/`Glob`/`Grep`/`BrowserPreview` child rows keep their exact
+  `toolArgs` and carry `readResultLineCount` on the existing
+  `childPayloadSummary: { hasContent, hasThinking }` marker (the result
+  text's line count under the runtime's split semantics, so read-file
+  statistics survive without the body); every other child tool row is a
+  marked shell keeping its identity/threading facts with the body removed.
+  Marking is by `childPayloadSummary`, never guessed from an empty body,
+  and writers reject such rows, so a projected answer can never be
+  persisted back. The count is computed once at write time into the stored
+  reference and injected onto the wire summary object by the RPC layer
+  (the `ChildPayloadSummary` struct itself carries only `hasContent`/
+  `hasThinking`); the bounded `main` display path keeps its pre-existing
+  summary shape and gains no count field. An eligible read serves schema-v2
+  files from their references (migrating a v1 file on first use,
+  04-data-storage §2.1/§7). Lazy completion of a chain the
+  runtime actually resumes uses the existing unbounded `delegation`
+  `historyScope` read (§ above), never this flag.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed
@@ -537,7 +567,12 @@ to later refresh and inference; the vendor picker does not collect them.
   checkpoint in force at that row, or null when none). `source` is null when
   the session holds no durable row to anchor a checkpoint to; the runtime
   refuses rather than inventing a boundary. A missing session is `NOT_FOUND`.
-  Additive read.
+  Additive read. Under ADR session-storage-delegated-histories the returned
+  snapshot is main-only (parent rows) and new captures carry the
+  `sha256-main-v1:` proof tag anchored at the last parent row; legacy
+  `sha256:` source-bearing checkpoints keep their mixed meaning and take
+  the full mixed-read slow path, never re-interpreted as main-only, and an
+  unknown tag never validates on either path.
 - `session.delete` — for an isolated session, also removes its worktree and
   branch (discarding unmerged work)
 - `session.getScratchPath` — the session's scratch directory (D114), created

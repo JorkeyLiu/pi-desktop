@@ -144,6 +144,66 @@ direct-input IPC stays with the renderer's isolated test environment
 (`scripts/e2e/subagent-direct-input*`, reserved to the renderer specialist);
 this suite does not duplicate it.
 
+## Session-storage scenarios — evidence record
+
+Status: **PASS with the limits below** (SS3/SS4/SS7 partial). Tested
+source: uncommitted tree on base `366e3eb70` (host sha `c4956c6b…`, rust
+sources `c2ed574d…`, JS aggregate `af9d412f…`); darwin-arm64, node
+v24.12.0, isolated Electron and temporary profiles only, never a real
+profile. Evidence rerun: 8 suites passed (rebuild, undo,
+transcript-delete, nested-delegation 37/37, nested-fullstack 65/65,
+storage, transcript-cache, subagents 82/82; before/after source hashes
+unchanged) plus a dedicated storage drill, 13/13 assertions passed.
+Drill labels differ from the SS numbers below; mapping is by scenario,
+not label.
+
+- **SS1 PASS (single-level form).** Legacy mixed session migrated on
+  first read; full read equals the pre-migration baseline, and the
+  legacy checkpoint chain is verbatim. The drill chain is single-level:
+  no nested delegation, no `Task(resume)` equivalence, and no stable-root
+  proof across resume aliases.
+- **SS2 PASS (truncated-pack form, partial).** With the pack truncated,
+  `getCompactionSource` succeeded from parent rows alone. The pack was
+  truncated, not removed, and main-scoped display was not asserted
+  separately from that read.
+- **SS3 PARTIAL.** Truncated pack and unknown reference version (v99)
+  fail closed on full read. Hash-flip, dangling reference, and header
+  `schema` 3 rest on in-tree unit tests only; they were not in the drill.
+- **SS4 PARTIAL.** Restart persistence is proven: after reopen, the full
+  messages and the mixed legacy+v1 checkpoint chain survive. Lazy
+  hydration and step-for-step resume-from-shells equivalence rest on
+  the in-tree runtime resume/fetch tests plus the rerun nested suites
+  above, not on a drill assertion; there was no nested chain and no
+  actual `Task(resume)` model-request equivalence check.
+- **SS5 PASS (minus tamper case).** The legacy `sha256:` proof validates
+  via the full mixed-read slow path and a chained `sha256-main-v1:`
+  proof validates after it, both across migration and restart. The
+  tampered-legacy-base case was not in the drill.
+- **SS6 PASS (refusal at open).** The pre-gate host refuses the schema-28
+  profile leaving owner, pack, and database unchanged. The separate
+  pre-gate scan claim was not exercised by the drill.
+- **SS7 PARTIAL (unit level).** Fork through a packed child with
+  remapped ids is covered by the landed regression test
+  `fork_through_a_packed_child_preserves_content_with_remapped_ids` in
+  `crates/host-core/src/sessions/child_storage_tests.rs`; rewrite
+  reclaim and delete are covered by the in-tree pack tests. No
+  product-path SS7 drill was run.
+- **SS8 PASS (automated equivalent).** A restored pre-upgrade copy is
+  readable by the pre-gate host and equals the baseline. This is an
+  automated equivalent of the restore drill, not a literal manual
+  walkthrough of the upgrade guide.
+
+| # | Scenario | Proves (acceptance) |
+|---|----------|---------------------|
+| SS1 | Legacy inline session with mixed parent/child rows, nested delegation, and a `Task(resume)` continuation; first useful read migrates it to transcript schema v2; full read afterwards | Exact logical equality with the pre-migration read (ids, physical order, blocks, metadata); one stable owner session id and one stable root delegation id across all runs; nested ancestry resolves from layout facts alone |
+| SS2 | Same migrated session: main-scoped display read and checkpoint capture with the `.children.gen<N>.pack` file removed, then restored | Main projection and main-only proof succeed with zero pack I/O; a full read with the pack missing fails closed (error, no partial transcript) |
+| SS3 | Corruption battery on a migrated session: flipped pack byte (hash mismatch), truncated pack, dangling reference, unknown reference version, header `schema` 3 | Each is a hard error; none serves a truncated or silently child-dropped transcript; the pre-corruption file is untouched |
+| SS4 | Complete run, real Host restart (cf. F3), then `Task(resume)` of a settled leaf whose cold seed carried shells | Lazy hydration fetches the full chain only at resume; the resumed model requests are step-for-step identical to a full-history seed, including read-tool targets and line counts and the final assistant report; ancestors are not woken; no other chain is prefetched |
+| SS5 | A legacy `sha256:` source-bearing checkpoint and a post-split `sha256-main-v1:` checkpoint on the same session, across migration and a rewrite | Legacy proof validates identically via the full mixed-read slow path before and after migration; v1 proof validates from the main slice alone; a tampered legacy base drops its successors exactly as before; no checkpoint is silently invalidated by the split |
+| SS6 | Schema gate: profile at database schema 28 opened by a pre-gate build; and a scan proving no schema-v2 transcript file exists until the gate has passed | The pre-gate build refuses at open ("database schema version 28 is newer than supported") before any read/write/delete; no profile can reach v2 files without passing the gate |
+| SS7 | Rewrite that drops a child row; `session.delete`; fork/copy of a migrated session | Dropped frame bytes are reclaimed and the full read stays exact; delete removes the pack with the owner file; fork/copy carries the pack and the copy's delegated history reads identically |
+| SS8 | User-facing rollback drill (manual, isolated profile copy): full pre-upgrade backup, upgrade, then restore of the backup set as one unit | Restore brings back the pre-gate profile byte-for-byte (database and transcripts together); the schema-28 profile moved aside is untouched; no step edits `user_version`, transcript headers, or pack files by hand |
+
 ## Lower-level coverage map (A–H)
 
 | Acceptance | Where it is proven for nested delegation |
@@ -153,7 +213,7 @@ this suite does not duplicate it.
 | C. Sessions and streaming chat | S1–S6, S9 above; `packages/agent-runtime/src/runtime.test.ts` "bounded nested delegation (ADR 0353)" and `delegation-recovery.test.ts` for linkage, scoping, cascade, and recovery at unit level |
 | D. Workspace | S11 host stage; F9 production-sidecar nested worktree (leaf merges to owning Nexus worktree before the Nexus merges to the session root, asserted from proxied create/settle); `crates/host-core/src/session_worktrees/delegate/tests.rs` (real git worktrees, merge-to-owner, missing-owner fail-closed) |
 | E. Tools and permissions | S7 cap, S8 exact-condition ask cap (S8-control is the explicit-ask precondition control), F2 real-Host prompt/deny on fresh + resumed leaf, F5–F8 global-default/`inherit` resolution and explicit-child cap at the real Host; shared permission-clamp tests in `nested-delegation.test.ts`; sidecar proxy projection/rejection unit tests in `agent-sidecar-host-proxy.test.ts` |
-| F. Persistence | S10 restart recovery; `delegation-recovery.test.ts` historical `TaskList`/`TaskWait` reads; host delegate lineage rows in S11 |
+| F. Persistence | S10 restart recovery; `delegation-recovery.test.ts` historical `TaskList`/`TaskWait` reads; host delegate lineage rows in S11; session-storage pack/gate scenarios SS1–SS8 above (13/13 drill assertions passed; SS3/SS4/SS7 partial as noted there) |
 | G. Plugin system | Unchanged surface; no nested-delegation scenario (plugins cannot join the chain) |
 | H. Diagnostics | S6/S7 no-deadlock and no-orphan assertions; coded tool errors recorded in scenario output |
 

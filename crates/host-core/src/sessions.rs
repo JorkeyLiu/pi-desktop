@@ -13,10 +13,12 @@ use crate::transcripts::{
 };
 
 mod bounded_compaction_memo;
+pub(crate) mod checkpoint_proof;
 pub(crate) mod child_facts;
 mod delete_options;
 mod fork_files;
 mod model_system;
+pub(crate) mod runtime_projection;
 mod scoped_delete_fast_path;
 mod usage;
 pub use usage::record_usage;
@@ -1597,6 +1599,39 @@ fn collect_tool_call_ids(records: &[MessageRecord]) -> std::collections::HashMap
 ///
 /// The caller hands over the snapshot it already read, deduplicated and
 /// overlaid; repeating that work here would parse the same rows a second time.
+/// Delegation ids carried by `Task` tool-call blocks in a record set.
+///
+/// A fork renumbers call ids but not delegation ids, and a Task `resume`
+/// argument may name either one. Production chain resolution tries the
+/// delegation id first, so a resume string that is also a known delegation
+/// id is ambiguous as a call-id link: it keeps its original spelling and
+/// resolves through the (unchanged) delegation id in the fork.
+fn collect_fork_delegation_ids(records: &[MessageRecord]) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for record in records {
+        let Some(blocks) = record.blocks.as_array() else {
+            continue;
+        };
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("tool_call")
+                || block.get("name").and_then(Value::as_str) != Some("Task")
+            {
+                continue;
+            }
+            if let Some(id) = block
+                .get("result")
+                .and_then(|result| result.get("details"))
+                .and_then(|details| details.get("delegationId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
 fn clone_records_for_fork(
     records: Vec<MessageRecord>,
 ) -> (
@@ -1605,6 +1640,7 @@ fn clone_records_for_fork(
     std::collections::HashMap<String, String>,
 ) {
     let tool_call_ids = collect_tool_call_ids(&records);
+    let delegation_ids = collect_fork_delegation_ids(&records);
     let message_ids = records
         .iter()
         .map(|record| (record.id.clone(), Uuid::new_v4().to_string()))
@@ -1628,6 +1664,16 @@ fn clone_records_for_fork(
                         } else {
                             system.remove(key);
                         }
+                    }
+                }
+                // Parent links name a producer call id in this same record
+                // set. Remap only known local ids onto the fork's renumbered
+                // producers; an unknown (external or truncated-away) parent
+                // keeps its original spelling rather than being rewired.
+                for key in ["parentToolCallId", "nestedParentToolCallId"] {
+                    let old_id = meta.get(key).and_then(Value::as_str).map(str::to_string);
+                    if let Some(new_id) = old_id.as_deref().and_then(|id| tool_call_ids.get(id)) {
+                        meta.insert(key.into(), json!(new_id));
                     }
                 }
                 meta.remove("revisionRootId");
@@ -1654,6 +1700,31 @@ fn clone_records_for_fork(
                     // workspace. Keep the copied diff evidence visible, but
                     // prevent a fork from offering a rollback against a
                     // snapshot it does not own.
+                    // A Task `resume` argument may name a delegation id
+                    // (unchanged by the fork, so it still resolves) or a
+                    // bare producer call id (renumbered above). Chain
+                    // resolution tries delegation ids first, so only a
+                    // resume that is not a known delegation id and does
+                    // name a known local call id is remapped; ambiguous
+                    // and unknown resumes keep their original spelling.
+                    if object.get("type").and_then(Value::as_str) == Some("tool_call")
+                        && object.get("name").and_then(Value::as_str) == Some("Task")
+                    {
+                        if let Some(args) = object.get_mut("args").and_then(Value::as_object_mut) {
+                            let old_resume = args
+                                .get("resume")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if let Some(old_resume) = old_resume {
+                                let target = old_resume.trim();
+                                if !target.is_empty() && !delegation_ids.contains(target) {
+                                    if let Some(new_id) = tool_call_ids.get(target) {
+                                        args.insert("resume".into(), json!(new_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if object.get("type").and_then(Value::as_str) == Some("tool_call") {
                         if let Some(review) = object
                             .get_mut("result")
@@ -2296,9 +2367,20 @@ pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionCo
             checkpoint: None,
         }));
     }
-    let preimage = TranscriptPreimage::read(db, id)?;
-    let records = preimage.live_records(db, id)?;
-    let compactions = project_compactions(&records, &preimage.records, &preimage.compactions)?;
+    // Main-fast validation decides the chain from the parent projection
+    // alone; only a chain carrying legacy proofs (or anchors the main
+    // slice cannot vouch for) takes the full mixed read, so a legacy
+    // checkpoint is never dropped for want of its child rows.
+    let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, id)?;
+    let compactions = if checkpoint_proof::needs_full_read(&main_records, &filed, None) {
+        let preimage = TranscriptPreimage::read(db, id)?;
+        let records = preimage.live_records(db, id)?;
+        project_compactions(&records, &preimage.records, &preimage.compactions)?
+    } else {
+        let mut resolved = checkpoint_proof::resolve_chain(&main_records, &filed)?;
+        reproject_compactions(&raw_main, &mut resolved);
+        resolved
+    };
     let checkpoint = compactions.last().cloned().map(|record| {
         let detail = |key: &str| {
             record
@@ -2824,18 +2906,17 @@ fn scoped_read_parts(
     // adjacent pages can never repeat a span child even when their physical
     // spans overlap) and are then ordered by rank over the returned set.
     // Unbounded MAIN reads keep the exact counting set.
-    let return_physical = if matches!(scope, HistoryScope::Main) && page.is_some() {
-        if canonical {
-            let page = page.as_ref().expect("bounded canonical page");
-            scope::main_return_indices_ranked(
+    let return_physical = if matches!(scope, HistoryScope::Main) {
+        match &page {
+            Some(page) if canonical => scope::main_return_indices_ranked(
                 layout,
                 &selected_physical,
                 ranks,
                 page.start,
                 page.end,
-            )
-        } else {
-            scope::main_return_indices(layout, &selected_physical)
+            ),
+            Some(_) => scope::main_return_indices(layout, &selected_physical),
+            None => selected_physical.clone(),
         }
     } else {
         selected_physical.clone()
@@ -4379,18 +4460,31 @@ pub fn append_compaction(
         Some((layout.effective_coord(pos), layout.canonical_position(pos)))
     };
     if compaction.source.is_some() {
-        // Read-only verification: consume the preimage instead of cloning its
-        // records into the live projection (this path never rewrites).
-        let TranscriptPreimage {
-            records: raw_records,
-            compactions: filed,
-        } = TranscriptPreimage::read(db, session_id)?;
-        let mut records = dedupe_records(raw_records);
-        transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
-        if verify_compaction_source(&records, &filed, compaction)? {
+        // Read-only verification over the parent projection when the whole
+        // chain and this candidate prove main-only; a legacy candidate or
+        // chain takes the full mixed preimage, exactly as before.
+        let (_, main_records, filed) = checkpoint_proof::read_main(db, session_id)?;
+        if checkpoint_proof::replay_check(&filed, compaction)? {
             // Idempotent re-append: return the filed record verbatim (coord as
             // filed, incl. None) so the return equals what a later read serves.
             // No write on this path; normal appends still stamp.
+            if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
+                return Ok(existing.clone());
+            }
+            return Ok(compaction.clone());
+        }
+        let replay = if checkpoint_proof::needs_full_read(&main_records, &filed, Some(compaction)) {
+            let TranscriptPreimage {
+                records: raw_records,
+                compactions: filed,
+            } = TranscriptPreimage::read(db, session_id)?;
+            let mut records = dedupe_records(raw_records);
+            transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
+            verify_compaction_source(&records, &filed, compaction)?
+        } else {
+            verify_compaction_source(&main_records, &filed, compaction)?
+        };
+        if replay {
             if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
                 return Ok(existing.clone());
             }
@@ -4423,47 +4517,7 @@ fn verify_compaction_source(
     compactions: &[CompactionRecord],
     compaction: &CompactionRecord,
 ) -> Result<bool> {
-    let Some(source) = compaction.source.as_ref() else {
-        return Ok(false);
-    };
-    if source.through_message_id != compaction.through_message_id {
-        return Err(anyhow!(
-            "CONFLICT: the checkpoint source names another boundary than the checkpoint"
-        ));
-    }
-    if let Some(existing) = compactions.iter().find(|record| record.id == compaction.id) {
-        if existing.summary != compaction.summary
-            || existing.through_message_id != compaction.through_message_id
-            || existing.source != compaction.source
-        {
-            return Err(anyhow!(
-                "CONFLICT: checkpoint {} is already durably filed against another boundary",
-                compaction.id
-            ));
-        }
-        return Ok(true);
-    }
-    // One digest pass shared by the chain resolution and the candidate's own
-    // anchor, instead of a fresh prefix hash per checkpoint.
-    let mut anchors = source_anchors(compactions);
-    anchors.push(source.through_message_id.as_str());
-    let digests = transcripts::prefix_digest::prefix_digests(records, &anchors, false)?;
-    let resolved = resolve_compactions_with_digests(records, compactions, &digests)?;
-    let base_matches = match &source.base_checkpoint_id {
-        None => resolved.is_empty(),
-        Some(id) => resolved.last().is_some_and(|base| &base.id == id),
-    };
-    if !base_matches {
-        return Err(anyhow!(
-            "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
-        ));
-    }
-    match digests.digest_for(&source.through_message_id) {
-        Some(digest) if digest == source.prefix_digest => Ok(false),
-        _ => Err(anyhow!(
-            "CONFLICT: the transcript prefix this checkpoint covers changed since it was captured"
-        )),
-    }
+    checkpoint_proof::verify_candidate(records, compactions, compaction)
 }
 
 /// One consistent read of the durable session line.
@@ -4488,28 +4542,29 @@ pub fn compaction_source_snapshot(
     if session_summary(db, session_id)?.is_none() {
         return Ok(None);
     }
-    let preimage = TranscriptPreimage::read(db, session_id)?;
-    let records = preimage.live_records(db, session_id)?;
-    // The chain anchors and the tail boundary are captured in the same
-    // single digest pass over the live rows.
-    let digests = transcripts::prefix_digest::prefix_digests(
-        &records,
-        &source_anchors(&preimage.compactions),
-        true,
-    )?;
-    let mut compactions =
-        resolve_compactions_with_digests(&records, &preimage.compactions, &digests)?;
-    reproject_compactions(&preimage.records, &mut compactions);
-    let source = records.last().map(|last| transcripts::CompactionSource {
-        through_message_id: last.id.clone(),
-        prefix_digest: digests
-            .tail()
-            .expect("tail digest was requested above")
-            .to_owned(),
-        base_checkpoint_id: compactions.last().map(|base| base.id.clone()),
-    });
-    let coords = first_position_map(&preimage.records);
-    let mut snap_messages: Vec<UiMessage> = records.into_iter().map(record_to_ui).collect();
+    // The snapshot reads the main projection: its messages are the parent
+    // rows and its source is a main-only (v1) proof at the last parent row.
+    // A chain carrying legacy proofs (or anchors the main slice cannot
+    // vouch for) is resolved against the full mixed line instead, and
+    // keeps full-line coordinates; either way no legacy checkpoint is
+    // dropped for want of child rows nor re-interpreted as main-only.
+    let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, session_id)?;
+    let needs_full = checkpoint_proof::needs_full_read(&main_records, &filed, None);
+    let (compactions, coords) = if needs_full {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let records = preimage.live_records(db, session_id)?;
+        let mut compactions = checkpoint_proof::resolve_chain(&records, &preimage.compactions)?;
+        reproject_compactions(&preimage.records, &mut compactions);
+        let coords = first_position_map(&preimage.records);
+        (compactions, coords)
+    } else {
+        let mut compactions = checkpoint_proof::resolve_chain(&main_records, &filed)?;
+        reproject_compactions(&raw_main, &mut compactions);
+        let coords = first_position_map(&raw_main);
+        (compactions, coords)
+    };
+    let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
+    let mut snap_messages: Vec<UiMessage> = main_records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
     Ok(Some(CompactionSourceSnapshot {
         messages: snap_messages,
@@ -4568,55 +4623,19 @@ fn restamp_for_rewrite(
         .collect()
 }
 
-/// The boundary anchors every source-bearing record in a chain names, for
-/// one shared [`transcripts::prefix_digest::prefix_digests`] pass. Legacy
-/// records contribute none, so an all-legacy chain hashes nothing.
-fn source_anchors(compactions: &[CompactionRecord]) -> Vec<&str> {
-    compactions
-        .iter()
-        .filter_map(|record| record.source.as_ref())
-        .map(|source| source.through_message_id.as_str())
-        .collect()
-}
-
+/// The checkpoint chain `records` validates, scheme-aware per record:
+/// legacy (`sha256:`) sources hash `records` as given (the full mixed
+/// line), main-only (`sha256-main-v1:`) sources hash its parent
+/// subsequence, and unknown tags never validate. Delegates to
+/// [`checkpoint_proof::resolve_chain`]; callers that hold only the main
+/// projection must take the full-read fallback first when
+/// [`checkpoint_proof::needs_full_read`] fires, so a legacy proof is
+/// never judged against parent rows alone.
 fn resolve_compactions(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    let digests =
-        transcripts::prefix_digest::prefix_digests(records, &source_anchors(compactions), false)?;
-    resolve_compactions_with_digests(records, compactions, &digests)
-}
-
-/// [`resolve_compactions`] against digests already captured for every
-/// source anchor in `compactions` (plus any extras the caller added).
-fn resolve_compactions_with_digests(
-    records: &[MessageRecord],
-    compactions: &[CompactionRecord],
-    digests: &transcripts::prefix_digest::PrefixDigests,
-) -> Result<Vec<CompactionRecord>> {
-    let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
-    for record in compactions {
-        let keep = match record.source.as_ref() {
-            None => compaction_valid_for_records(record, records),
-            Some(source) => {
-                let base_matches = match &source.base_checkpoint_id {
-                    None => resolved.is_empty(),
-                    Some(id) => resolved.last().is_some_and(|base| &base.id == id),
-                };
-                base_matches
-                    && source.through_message_id == record.through_message_id
-                    && compaction_valid_for_records(record, records)
-                    && digests
-                        .digest_for(&source.through_message_id)
-                        .is_some_and(|digest| digest == source.prefix_digest)
-            }
-        };
-        if keep {
-            resolved.push(record.clone());
-        }
-    }
-    Ok(resolved)
+    checkpoint_proof::resolve_chain(records, compactions)
 }
 
 /// The checkpoint chain one read may show.
@@ -5854,11 +5873,38 @@ pub fn delete_tail_from(
     }
     // Mirror the rewrite path's ordering: the file becomes the authority first,
     // then the index transaction reseats itself against it.
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(transcripts::transcript_path(data_dir, session_id)?)?;
-    file.set_len(cut_offset)?;
-    file.sync_all()?;
+    if layout.has_child_rows() {
+        // Packed-child file: a raw `set_len` would strand the dropped rows'
+        // pack frames as orphans forever. Cut through the full write funnel
+        // instead — survivor rows (child refs resolved) plus the retained
+        // checkpoint chain (the guards above already proved no compaction at
+        // or after the cut depends on the tail) are republished into a fresh
+        // pack generation, and the superseded generations holding the dropped
+        // frames are deleted, so the reclaim is exact.
+        let survivors = transcripts::read_transcript_window_with_layout(
+            data_dir,
+            session_id,
+            &layout,
+            0,
+            Some(anchor_index),
+        )?
+        .messages;
+        let session_created = session_created_at(db, session_id)?;
+        let compactions = restamp_for_rewrite(&survivors, &compactions);
+        transcripts::write_transcript_with_compactions(
+            data_dir,
+            session_id,
+            &session_created,
+            &survivors,
+            &compactions,
+        )?;
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(transcripts::transcript_path(data_dir, session_id)?)?;
+        file.set_len(cut_offset)?;
+        file.sync_all()?;
+    }
     transcripts::layout::invalidate(data_dir, session_id);
 
     let tx = db.conn().unchecked_transaction()?;
@@ -7657,6 +7703,8 @@ mod announcement_order_tests;
 #[cfg(test)]
 mod bounded_checkpoint_tests;
 #[cfg(test)]
+mod child_storage_tests;
+#[cfg(test)]
 mod compaction_integration_tests;
 #[cfg(test)]
 mod delete_fast_path_tests;
@@ -7797,7 +7845,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            transcripts::prefix_digest_of(&[record.clone()]).unwrap(),
+            transcripts::prefix_digest_of(std::slice::from_ref(&record)).unwrap(),
             transcripts::prefix_digest_of(&[legacy_record]).unwrap()
         );
         let restored = record_to_ui(record);
@@ -8717,7 +8765,11 @@ mod tests {
             .live_records(&db, &session.id)
             .unwrap();
         assert_eq!(
-            transcripts::prefix_digest(&live, "a1").unwrap().unwrap(),
+            transcripts::prefix_digest::prefix_digests_main(&live, &["a1"], false)
+                .unwrap()
+                .digest_for("a1")
+                .unwrap()
+                .to_owned(),
             captured.prefix_digest,
             "rows through the boundary are unchanged, so the digest must be"
         );
@@ -8748,7 +8800,11 @@ mod tests {
             "the durable row must carry the settled body"
         );
         assert_ne!(
-            transcripts::prefix_digest(&live, "a1").unwrap().unwrap(),
+            transcripts::prefix_digest::prefix_digests_main(&live, &["a1"], false)
+                .unwrap()
+                .digest_for("a1")
+                .unwrap()
+                .to_owned(),
             captured.prefix_digest,
             "another payload through the boundary must hash differently"
         );

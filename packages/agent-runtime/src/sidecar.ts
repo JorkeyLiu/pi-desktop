@@ -29,6 +29,7 @@ import {
 } from "./runtime.js";
 import type { PluginSkillDef } from "./plugin-skills-prompt.js";
 import type { SessionMessageOrigin, TrustedExtensionSpec } from "@pi-desktop/shared";
+import { runtimeProjectionForRead } from "@pi-desktop/shared";
 import type { ProjectInstructions } from "./project-instructions.js";
 import {
   normalizeSupportedThinkingLevels,
@@ -317,7 +318,15 @@ async function runtimeFor(
   let history: UiMessage[] = [];
   let compaction: ContextCompactionRecord | undefined;
   let compactions: ContextCompactionRecord[] | undefined;
-  try {
+  {
+    // Cold start only: this one unbounded, unscoped read asks the host for
+    // the runtime projection (child tool bodies excluded, shells marked).
+    // A host that predates the flag ignores it and answers with the full
+    // legacy transcript, which the runtime handles unchanged. There is
+    // deliberately no catch here: a failed history load (disk/host error)
+    // must surface as a failed launch, never as an empty seed a new prompt
+    // could then overwrite durable history on top of. A genuinely new
+    // session still answers `session: null` below and starts empty.
     const detail = await hostProxy.call<{
       session?: {
         messages?: UiMessage[];
@@ -325,7 +334,12 @@ async function runtimeFor(
         /** Full checkpoint chain, oldest first: undo availability depends on it. */
         compactions?: ContextCompactionRecord[];
       } | null;
-    }>("session.get", { id: sessionId });
+    }>("session.get", {
+      id: sessionId,
+      ...(runtimeProjectionForRead({ runtimeProjection: true }) === true
+        ? { runtimeProjection: true }
+        : {}),
+    });
     let restoredMessages = detail?.session?.messages ?? [];
     // The current prompt is sent separately below. Exclude its persisted row
     // before attachment hydration so it cannot consume the history byte budget.
@@ -341,8 +355,6 @@ async function runtimeFor(
     });
     compaction = detail?.session?.compaction;
     compactions = detail?.session?.compactions;
-  } catch {
-    // History restore is best-effort; a prompt can still start cleanly.
   }
   // Older callers without a stable message id retain the previous content match.
   if (currentPrompt !== undefined && !params.userMessageId) {

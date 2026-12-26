@@ -24,6 +24,56 @@ use sha2::{Digest, Sha256};
 
 use super::MessageRecord;
 
+/// Tag of the main-only (v1) proof scheme: `sha256-main-v1:<hex>`. The tag
+/// rides inside the existing `prefixDigest` string, so the wire shape of
+/// `CompactionSource` does not change; dispatch is by tag alone.
+pub const MAIN_PROOF_TAG: &str = "sha256-main-v1";
+
+/// Domain seed hashed before the first row of a main-only proof, so a v1
+/// digest can never equal a legacy digest over the same visible rows (a
+/// prefix with no child rows hashes identically under both row sequences).
+const MAIN_PROOF_DOMAIN: &[u8] = b"pi-desktop:prefix-digest:main-v1\n";
+
+/// Which row sequence a filed `prefixDigest` was computed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixProofScheme {
+    /// Legacy mixed proof (`sha256:<hex>`): every live row, children included.
+    Mixed,
+    /// Main-only proof (`sha256-main-v1:<hex>`): parent rows only.
+    Main,
+}
+
+/// The scheme a filed digest names, or `None` for a string no scheme owns.
+/// An unknown digest never validates under either scheme; callers must not
+/// fall back to treating it as legacy.
+pub fn proof_scheme(digest: &str) -> Option<PrefixProofScheme> {
+    if digest
+        .strip_prefix(MAIN_PROOF_TAG)
+        .is_some_and(|rest| rest.strip_prefix(':').is_some_and(|hex| !hex.is_empty()))
+    {
+        Some(PrefixProofScheme::Main)
+    } else if digest
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| !hex.is_empty())
+    {
+        Some(PrefixProofScheme::Mixed)
+    } else {
+        None
+    }
+}
+
+/// Whether a row belongs to the parent (main) history: its `meta` carries
+/// no string `parentToolCallId`. This is the layout's top-level definition,
+/// so a main-only physical read and this filter select the same rows.
+pub fn is_main_row(record: &MessageRecord) -> bool {
+    record
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("parentToolCallId"))
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+}
+
 /// Digests captured by one [`prefix_digests`] pass over a row list.
 #[derive(Debug, Default)]
 pub struct PrefixDigests {
@@ -104,19 +154,65 @@ pub fn prefix_digests(
     })
 }
 
+/// Capture main-only (v1) digests: the same single pass over the parent-only
+/// subsequence of `records`. `records` may be a full mixed list or an
+/// already-main-only list; child rows are filtered here either way, so a
+/// projection carrying extra child structural rows still proves on parent
+/// rows only. Anchors resolve at their first occurrence *within the main
+/// subsequence*; a child-row anchor captures `None`. Digests are tagged
+/// [`MAIN_PROOF_TAG`] and domain-seeded, so they never equal a legacy digest.
+pub fn prefix_digests_main(
+    records: &[MessageRecord],
+    anchors: &[&str],
+    include_tail: bool,
+) -> Result<PrefixDigests> {
+    prefix_digests_scheme(records, anchors, include_tail, true, |record| {
+        serde_json::to_vec(record).context("encode transcript row for prefix digest")
+    })
+}
+
 fn prefix_digests_with(
     records: &[MessageRecord],
     anchors: &[&str],
     include_tail: bool,
     encode_row: impl Fn(&MessageRecord) -> Result<Vec<u8>>,
 ) -> Result<PrefixDigests> {
+    prefix_digests_scheme(records, anchors, include_tail, false, encode_row)
+}
+
+fn prefix_digests_scheme(
+    records: &[MessageRecord],
+    anchors: &[&str],
+    include_tail: bool,
+    main_only: bool,
+    encode_row: impl Fn(&MessageRecord) -> Result<Vec<u8>>,
+) -> Result<PrefixDigests> {
+    // The row sequence this scheme hashes. Legacy keeps every row; main-only
+    // keeps the parent subsequence. Indices below are positions in this
+    // sequence, which is exactly the first-occurrence semantics each scheme
+    // was filed under.
+    let rows: Vec<&MessageRecord> = if main_only {
+        records
+            .iter()
+            .filter(|record| is_main_row(record))
+            .collect()
+    } else {
+        records.iter().collect()
+    };
+    let render = |digest: &[u8]| {
+        if main_only {
+            format!("{MAIN_PROOF_TAG}:{}", hex::encode(digest))
+        } else {
+            format!("sha256:{}", hex::encode(digest))
+        }
+    };
     // First index of each requested anchor, from one id-only scan:
     // `position` semantics, so a duplicated id anchors at its first slot.
     let mut first_index: HashMap<&str, usize> = HashMap::new();
     if !anchors.is_empty() {
         let wanted: HashSet<&str> = anchors.iter().copied().collect();
         let mut remaining = wanted.len();
-        for (index, record) in records.iter().enumerate() {
+        for (index, record) in rows.iter().enumerate() {
             if remaining == 0 {
                 break;
             }
@@ -131,7 +227,7 @@ fn prefix_digests_with(
     // Rows past the last needed capture are never serialized or hashed.
     let last_anchor_end = first_index.values().max().map(|index| index + 1);
     let needed = if include_tail {
-        records.len()
+        rows.len()
     } else {
         last_anchor_end.unwrap_or(0)
     };
@@ -154,14 +250,17 @@ fn prefix_digests_with(
     }
 
     let mut hasher = Sha256::new();
-    for (index, record) in records[..needed].iter().enumerate() {
+    if main_only {
+        hasher.update(MAIN_PROOF_DOMAIN);
+    }
+    for (index, record) in rows[..needed].iter().enumerate() {
         let row = encode_row(record)?;
         hasher.update(row);
         hasher.update(b"\n");
         if let Some(anchored) = capture_at.get(&index) {
             // Cloning the hasher snapshots the cumulative state without
             // disturbing the pass that continues to later rows.
-            let snapshot = format!("sha256:{}", hex::encode(hasher.clone().finalize()));
+            let snapshot = render(&hasher.clone().finalize());
             for anchor in anchored {
                 digests
                     .by_anchor
@@ -170,7 +269,7 @@ fn prefix_digests_with(
         }
     }
     if include_tail {
-        digests.tail = Some(format!("sha256:{}", hex::encode(hasher.finalize())));
+        digests.tail = Some(render(&hasher.finalize()));
     }
     Ok(digests)
 }
@@ -389,5 +488,87 @@ mod tests {
         let (digests, encodes) = counted(&[], &[], true);
         assert_eq!(encodes, 0);
         assert_eq!(digests.tail(), Some(EMPTY_DIGEST));
+    }
+
+    fn child_record(id: &str, text: &str) -> MessageRecord {
+        let mut record = record(id, text);
+        record.meta = Some(json!({ "parentToolCallId": "task-1" }));
+        record
+    }
+
+    /// Reference main-only digest, restated independently of the pass.
+    fn reference_main_digest(records: &[MessageRecord], anchor: &str) -> Option<String> {
+        let main: Vec<&MessageRecord> = records.iter().filter(|r| is_main_row(r)).collect();
+        let end = main.iter().position(|r| r.id == anchor)?;
+        let mut hasher = Sha256::new();
+        hasher.update(MAIN_PROOF_DOMAIN);
+        for record in &main[..=end] {
+            hasher.update(serde_json::to_vec(record).unwrap());
+            hasher.update(b"\n");
+        }
+        Some(format!(
+            "{MAIN_PROOF_TAG}:{}",
+            hex::encode(hasher.finalize())
+        ))
+    }
+
+    #[test]
+    fn main_digests_hash_only_the_parent_subsequence() {
+        let records = vec![
+            record("m1", "one"),
+            child_record("c1", "child"),
+            record("m2", "two"),
+            child_record("c2", "trailing child"),
+        ];
+        let digests = prefix_digests_main(&records, &["m1", "m2", "c1"], true).unwrap();
+        assert_eq!(
+            digests.digest_for("m2").map(str::to_owned),
+            reference_main_digest(&records, "m2")
+        );
+        assert_eq!(
+            digests.digest_for("c1"),
+            None,
+            "child anchors never resolve"
+        );
+        // Tail = last parent row, and a child mutation cannot move any digest.
+        assert_eq!(digests.digest_for("m2"), digests.tail());
+        let mut mutated = records.clone();
+        mutated[1] = child_record("c1", "CHANGED");
+        mutated[3] = child_record("c2", "CHANGED");
+        let after = prefix_digests_main(&mutated, &["m2"], true).unwrap();
+        assert_eq!(after.tail(), digests.tail());
+        // The same rows prove differently (and tagged) under the legacy scheme.
+        assert_ne!(
+            prefix_digest(&records, "m2").unwrap().unwrap(),
+            digests.digest_for("m2").unwrap()
+        );
+    }
+
+    #[test]
+    fn main_and_mixed_tags_never_cross_validate() {
+        // No children at all: row sequences coincide, tags + domain must not.
+        let records = golden_records();
+        let legacy = prefix_digest(&records, "m2").unwrap().unwrap();
+        let main = prefix_digests_main(&records, &["m2"], false)
+            .unwrap()
+            .digest_for("m2")
+            .unwrap()
+            .to_owned();
+        assert_ne!(legacy, main);
+        assert_eq!(proof_scheme(&legacy), Some(PrefixProofScheme::Mixed));
+        assert_eq!(proof_scheme(&main), Some(PrefixProofScheme::Main));
+        assert_eq!(proof_scheme("sha256-main-v2:abc"), None);
+        assert_eq!(proof_scheme("md5:abc"), None);
+        assert_eq!(proof_scheme(""), None);
+        assert_eq!(proof_scheme("sha256:"), None);
+    }
+
+    #[test]
+    fn main_tail_of_no_parent_rows_is_the_seeded_empty_digest() {
+        let records = vec![child_record("c1", "child")];
+        let digests = prefix_digests_main(&records, &["c1"], true).unwrap();
+        assert_eq!(digests.digest_for("c1"), None);
+        assert!(digests.tail().unwrap().starts_with("sha256-main-v1:"));
+        assert_ne!(digests.tail(), Some(EMPTY_DIGEST));
     }
 }

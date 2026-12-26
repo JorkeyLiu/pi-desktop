@@ -197,6 +197,73 @@ describe("captureFromSnapshot", () => {
     if (!prepared.ok) return;
     expect(prepared.value).toBeUndefined();
   });
+
+  /**
+   * Split-storage host read: `session.getCompactionSource` now returns the
+   * parent-only line with a main-only (`sha256-main-v1:`) proof tied to the
+   * last parent row, even when child rows physically follow it in the stored
+   * transcript. The capture must accept the tagged digest verbatim (the only
+   * check is `typeof string`), splice the base at its parent anchor, and
+   * count the boundary over the parent rows — the same replayable count the
+   * live transcript derives, because child rows never enter it
+   * (`session-transcript.ts` restore skips `parentToolCallId` rows).
+   */
+  it("captures a parent-only main-only-tagged snapshot at the last parent row", async () => {
+    const messages = [row(1), row(2), row(3), row(4)];
+    const base = checkpoint("row-2");
+    const snapshot = {
+      messages,
+      compactions: [base],
+      source: {
+        throughMessageId: "row-4",
+        prefixDigest: `sha256-main-v1:${"a".repeat(64)}`,
+        baseCheckpointId: base.id,
+      },
+    };
+
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) return;
+
+    expect(captured.capture.throughMessageId).toBe("row-4");
+    expect(captured.capture.source?.prefixDigest).toMatch(/^sha256-main-v1:/);
+    expect(captured.capture.boundaryOrdinal).toBe(4);
+    expect(captured.capture.entries.map((entry) => entry.id)).toEqual([
+      "row-1",
+      "row-2",
+      "base-checkpoint",
+      "row-3",
+      "row-4",
+    ]);
+  });
+
+  /**
+   * A legacy base checkpoint anchored on a child row cannot be spliced into
+   * the parent-only snapshot: the anchor row is absent by construction, and
+   * its position among the parent rows cannot be derived from this read. This
+   * is the pre-split behavior too (restore never recorded child rows, so the
+   * splice already missed), and the live path keeps its own fallback of
+   * replaying unspliced; the capture refuses rather than guessing a boundary.
+   */
+  it("refuses a legacy base anchored on a row absent from the parent-only snapshot", async () => {
+    const snapshot = durableTranscriptSnapshot({
+      messages: [row(1), row(2)],
+      compactions: [checkpoint("child-row-9")],
+    });
+    // `durableTranscriptSnapshot` only names a base in force at an anchor it
+    // holds; point the source at the child-anchored record explicitly, as a
+    // host-validated legacy chain would present it.
+    if (!snapshot.source) throw new Error("fixture must name a source");
+    snapshot.source = { ...snapshot.source, baseCheckpointId: "base-checkpoint" };
+
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
+    expect(captured.ok).toBe(false);
+    if (captured.ok) return;
+    expect(captured.message).toBe(
+      "Compaction source has no entry at its durable transcript boundary",
+    );
+    expect(captured.recoverable).toBe(false);
+  });
 });
 
 async function withTempDir(run: (path: string) => Promise<void>): Promise<void> {

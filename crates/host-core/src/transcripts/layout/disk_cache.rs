@@ -1,4 +1,4 @@
-//! The on-disk layout cache (format version 5): parsing and validating
+//! The on-disk layout cache (format version 6): parsing and validating
 //! the serialized offsets/ownership/stamps/pool/tasks, its SHA-256 digest,
 //! and the atomic store. Every validation failure is a miss, never an
 //! error: the caller falls back to a scan.
@@ -26,7 +26,7 @@ use super::{
 pub(super) const LAYOUT_CACHE_MIN_LEN: u64 = 2 * 1024 * 1024;
 pub(super) const LAYOUT_CACHE_MAX_LAG: u64 = 4 * 1024 * 1024;
 pub(super) const LAYOUT_CACHE_MAGIC: &str = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
-pub(super) const LAYOUT_CACHE_VERSION: &str = "5";
+pub(super) const LAYOUT_CACHE_VERSION: &str = "6";
 /// Ownership token for a message whose `parentToolCallId` is absent.
 const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
 
@@ -237,6 +237,52 @@ pub(super) fn load_layout_cache(
                 .map(str::to_owned),
         });
     }
+    let mut childrefs_head = cache_next!(lines).split_ascii_whitespace();
+    if childrefs_head.next() != Some("childrefs") {
+        return Ok(None);
+    }
+    let Some(childref_count) = childrefs_head.next().and_then(|n| n.parse::<usize>().ok()) else {
+        return Ok(None);
+    };
+    if childref_count > message_count {
+        return Ok(None);
+    }
+    let mut message_child: Vec<Option<super::super::child_pack::ChildRefMeta>> =
+        vec![None; message_count];
+    for _ in 0..childref_count {
+        let Some(value) = serde_json::from_str::<Value>(cache_next!(lines)).ok() else {
+            return Ok(None);
+        };
+        let (Some(message_index), Some(gen), Some(off), Some(len), Some(pay)) = (
+            value
+                .get("messageIndex")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok()),
+            value.get("gen").and_then(Value::as_u64),
+            value.get("off").and_then(Value::as_u64),
+            value.get("len").and_then(Value::as_u64),
+            value.get("pay").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        if message_index >= message_count || message_child[message_index].is_some() {
+            return Ok(None);
+        }
+        message_child[message_index] = Some(super::super::child_pack::ChildRefMeta {
+            gen,
+            off,
+            len,
+            pay: pay.to_string(),
+            call_id: value
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            tool_name: value
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    }
     let mut checksum = cache_next!(lines).split_ascii_whitespace();
     if checksum.next() != Some("checksum") {
         return Ok(None);
@@ -274,6 +320,7 @@ pub(super) fn load_layout_cache(
         coord_walk: CoordWalk::default(),
         task_calls,
         top_level: Vec::new(),
+        message_child,
         canonical_ranks_cache: OnceLock::new(),
         proven_last: Mutex::new(HashMap::new()),
     };
@@ -310,6 +357,8 @@ fn offsets_are_valid(layout: &TranscriptLayout) -> bool {
         || layout.message_parent.len() != layout.message_offsets.len()
         || layout.message_announce.len() != layout.message_offsets.len()
         || layout.message_anchor.len() != layout.message_offsets.len()
+        || (!layout.message_child.is_empty()
+            && layout.message_child.len() != layout.message_offsets.len())
     {
         return false;
     }
@@ -378,7 +427,8 @@ fn offsets_look_like_scan(path: &Path, layout: &TranscriptLayout) -> Result<bool
         let mut prefix = [0u8; 4096];
         let read = BufReader::new(file).read(&mut prefix)?;
         let text = String::from_utf8_lossy(&prefix[..read]);
-        if sniff_line_kind(text.trim_end()) != Some(kind) {
+        let sniffed = sniff_line_kind(text.trim_end());
+        if sniffed != Some(kind) && !(kind == "message" && sniffed == Some("child_ref")) {
             return Ok(false);
         }
     }
@@ -451,6 +501,34 @@ fn layout_cache_digest(layout: &TranscriptLayout) -> String {
             None => digest.update([0u8]),
         }
     }
+    digest.update((layout.message_child.len() as u64).to_le_bytes());
+    for (index, meta) in layout.message_child.iter().enumerate() {
+        digest.update((index as u64).to_le_bytes());
+        match meta {
+            Some(meta) => {
+                digest.update([1u8]);
+                digest.update(meta.gen.to_le_bytes());
+                digest.update(meta.off.to_le_bytes());
+                digest.update(meta.len.to_le_bytes());
+                hash_text(&mut digest, &meta.pay);
+                match &meta.call_id {
+                    Some(id) => {
+                        digest.update([1u8]);
+                        hash_text(&mut digest, id);
+                    }
+                    None => digest.update([0u8]),
+                }
+                match &meta.tool_name {
+                    Some(id) => {
+                        digest.update([1u8]);
+                        hash_text(&mut digest, id);
+                    }
+                    None => digest.update([0u8]),
+                }
+            }
+            None => digest.update([0u8]),
+        }
+    }
     hex::encode(digest.finalize())
 }
 
@@ -468,9 +546,11 @@ pub(super) fn store_layout_cache(
         return Ok(());
     }
     let cache = layout_cache_path(data_dir, session_id)?;
-    let tmp = cache.with_extension("layout.tmp");
+    // Unique O_EXCL temp (never a fixed name through `File::create`): a
+    // planted symlink at a predictable temp path must not redirect the write.
+    let tmp = super::super::child_pack::unique_tmp_path(&cache.with_extension("layout.tmp"));
     {
-        let mut writer = BufWriter::new(File::create(&tmp)?);
+        let mut writer = BufWriter::new(super::super::child_pack::create_new_file(&tmp)?);
         writeln!(writer, "{LAYOUT_CACHE_MAGIC} {LAYOUT_CACHE_VERSION}")?;
         layout.identity.write_tokens(&mut writer)?;
         writeln!(writer, "{}", layout.file_len)?;
@@ -542,6 +622,29 @@ pub(super) fn store_layout_cache(
                     "resume": task.resume,
                 })
             )?;
+        }
+        let childref_count = layout
+            .message_child
+            .iter()
+            .filter(|meta| meta.is_some())
+            .count();
+        writeln!(writer, "childrefs {childref_count}")?;
+        for (index, meta) in layout.message_child.iter().enumerate() {
+            if let Some(meta) = meta {
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::json!({
+                        "messageIndex": index,
+                        "gen": meta.gen,
+                        "off": meta.off,
+                        "len": meta.len,
+                        "pay": meta.pay,
+                        "callId": meta.call_id,
+                        "toolName": meta.tool_name,
+                    })
+                )?;
+            }
         }
         writeln!(writer, "checksum {}", layout_cache_digest(layout))?;
         writer.flush()?;

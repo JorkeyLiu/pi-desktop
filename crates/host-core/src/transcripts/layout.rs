@@ -105,6 +105,10 @@ pub struct TranscriptLayout {
     pub(crate) coord_walk: CoordWalk,
     /// Physical indexes of top-level messages, in file order.
     pub(crate) top_level: Vec<usize>,
+    /// Per message-line packed-child identity (`None` for inline rows).
+    /// Parallel to `message_offsets`; empty on hand-built layouts, which
+    /// readers treat as all-inline.
+    pub(crate) message_child: Vec<Option<super::child_pack::ChildRefMeta>>,
     /// Lazily derived global canonical ranks, filled only on the first
     /// canonical read of this snapshot and reused until a layout
     /// mutation invalidates it. Deliberately excluded from `Clone`:
@@ -137,6 +141,7 @@ impl Clone for TranscriptLayout {
             max_effective: self.max_effective,
             coord_walk: self.coord_walk.clone(),
             top_level: self.top_level.clone(),
+            message_child: self.message_child.clone(),
             canonical_ranks_cache: OnceLock::new(),
             proven_last: Mutex::new(HashMap::new()),
         }

@@ -39,6 +39,31 @@ impl TranscriptLayout {
         &self.top_level
     }
 
+    /// Packed-child identity of a physical row, when its owner line is a
+    /// `child_ref`. Hand-built/short layouts answer `None` (inline).
+    pub(crate) fn child_ref(
+        &self,
+        index: usize,
+    ) -> Option<&super::super::child_pack::ChildRefMeta> {
+        self.message_child.get(index).and_then(Option::as_ref)
+    }
+
+    /// The indexed call id of a packed child row, when it carries one.
+    pub(crate) fn child_call_id(&self, index: usize) -> Option<&str> {
+        self.child_ref(index)
+            .and_then(|meta| meta.call_id.as_deref())
+    }
+
+    /// Whether any row is a packed child.
+    pub(crate) fn has_child_rows(&self) -> bool {
+        self.message_child.iter().any(Option::is_some)
+    }
+
+    /// The deduplicated parent call ids referenced by packed/inline rows.
+    pub(crate) fn parent_call_pool(&self) -> &[String] {
+        &self.parent_call_ids
+    }
+
     /// First-announcement coordinate stored on a physical row (`0` = absent).
     pub(crate) fn announce_order(&self, index: usize) -> i64 {
         self.message_announce.get(index).copied().unwrap_or(0)

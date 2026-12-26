@@ -319,7 +319,9 @@ fn an_unwritable_layout_cache_does_not_block_transcript_reads() {
     )];
     write_transcript(dir.path(), "layout-regression", CREATED_AT, &messages).unwrap();
     let cache = layout_cache_path(dir.path(), "layout-regression").unwrap();
-    fs::create_dir_all(cache.with_extension("layout.tmp")).unwrap();
+    // A directory at the cache path makes the atomic store fail (the temp
+    // name is unique per write, so a fixed-name blockage no longer applies).
+    fs::create_dir_all(&cache).unwrap();
 
     let layout =
         refresh_layout(dir.path(), "layout-regression", TranscriptLayout::default()).unwrap();
@@ -328,7 +330,7 @@ fn an_unwritable_layout_cache_does_not_block_transcript_reads() {
         read_transcript_window_with_layout(dir.path(), "layout-regression", &layout, 0, None)
             .unwrap();
     assert_messages(&read.messages, &messages);
-    assert!(!cache.exists());
+    assert!(!cache.is_file());
 }
 
 #[test]

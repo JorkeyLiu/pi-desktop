@@ -1,5 +1,14 @@
 # Unreleased changes
 
+- Sessions with subagent (delegated) history now store delegated message
+  bodies more compactly, alongside the session transcript. Conversations
+  look and resume exactly as before, including after a restart. This
+  release also moves the profile database to schema 28: **make a full
+  backup (database and session files together, with the app quit) before
+  upgrading, and note that older app versions cannot open a schema-28
+  profile** — rollback requires restoring that backup as one set. See
+  [Session storage upgrade and recovery](/guide/session-storage-upgrade).
+
 - A background subagent can now look back at the conversation it was
   spawned from. On demand, it can search that conversation's visible
   user and assistant text — frozen when the run started, including text

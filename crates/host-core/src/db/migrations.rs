@@ -1009,3 +1009,29 @@ pub(crate) fn migrate_v21_to_v22(conn: &Connection, path: &Path) -> Result<()> {
     })?;
     Ok(())
 }
+
+/// v28 is a version-only gate: it adds no tables or columns. Transcript
+/// content is derived from layout files outside SQLite, and an older parser
+/// silently skips transcript references it does not understand, so a build
+/// that predates those references must refuse to open a database written by
+/// a build that produces them. Stamping v28 turns that silent misread into
+/// the existing newer-schema rejection at `Database::open`, which runs
+/// before any transcript is read. Fresh databases share the same tables and
+/// are stamped v28 directly; upgraded databases keep every row unchanged.
+pub(crate) fn migrate_v27_to_v28_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.pragma_update(None, "user_version", 28i64)?;
+    Ok(())
+}
+
+pub(crate) fn migrate_v27_to_v28(conn: &Connection, path: &Path) -> Result<()> {
+    let backup = create_migration_backup(conn, path, 27)?;
+    let tx = conn.unchecked_transaction()?;
+    migrate_v27_to_v28_tx(&tx)?;
+    tx.commit().with_context(|| {
+        format!(
+            "commit schema v27 to v28 migration; backup {} remains",
+            backup.display()
+        )
+    })?;
+    Ok(())
+}

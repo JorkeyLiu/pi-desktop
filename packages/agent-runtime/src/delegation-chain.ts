@@ -182,6 +182,28 @@ export class DelegationChainRegistry {
     });
   }
 
+  /**
+   * Replace a chain's read statistics with totals recomputed from the full
+   * transcript rows. A chain rebuilt from a projected cold seed knows its
+   * read targets but (before `readResultLineCount`) not their line counts;
+   * once the full rows are merged in, the listing must show the same totals
+   * the pre-restart runtime showed, so the recomputation replaces rather
+   * than adds.
+   */
+  replaceReadStats(
+    delegateSessionId: string,
+    files: readonly string[],
+    lineCount: number,
+  ): void {
+    const chain = this.chains.get(delegateSessionId);
+    if (!chain) return;
+    this.chains.set(delegateSessionId, {
+      ...chain,
+      readFiles: [...files],
+      readLineCount: lineCount,
+    });
+  }
+
   /** Record the binding the running delegate switched to (fallback models). */
   retarget(
     delegateSessionId: string,

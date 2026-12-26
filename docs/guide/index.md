@@ -21,6 +21,7 @@ inspectable while still making everyday coding work feel direct.
 | Trace a protocol or storage boundary | [Runtime specs](/spec/03-runtime/01-ipc-protocol) |
 | Build an extension | [Plugin development](/plugin-development) |
 | Understand why a decision exists | [ADR index](/adr/README) |
+| Back up or restore a profile around the schema-28 upgrade | [Session storage upgrade and recovery](/guide/session-storage-upgrade) |
 | Validate a user-visible change | [E2E test plan](/spec/06-delivery/04-e2e-test-plan) |
 
 The Chinese entry follows this same path: [open the bilingual guide](/zh-CN/guide/)

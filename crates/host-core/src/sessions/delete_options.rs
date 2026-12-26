@@ -166,6 +166,66 @@ fn projection_from_record(record: &MessageRecord) -> LightProjection {
     }
 }
 
+/// Light projection of a packed-child row, taken from its `child_ref` line
+/// through the transcripts-owned parser (`child_pack::parse_ref_line`); the
+/// ref field layout is never re-derived here. Meta fields read exactly as
+/// `projection_from_record` reads the resolved record's meta (the ref stores
+/// the original meta verbatim), so empty-string parentage semantics match
+/// the full-read oracle. The pack frame body is not touched.
+fn projection_from_child_ref(reference: &transcripts::child_pack::ChildRef) -> LightProjection {
+    let meta_get = |key: &str| reference.meta.as_ref().and_then(|meta| meta.get(key));
+    LightProjection {
+        id: reference.id.clone(),
+        role: reference.role.clone(),
+        parent_present: meta_get("parentToolCallId")
+            .and_then(Value::as_str)
+            .is_some(),
+        nested_present: meta_get("nestedParentToolCallId")
+            .and_then(Value::as_str)
+            .is_some(),
+        steering: meta_get("steering").and_then(Value::as_bool),
+        session_message_present: meta_get("sessionMessage").is_some(),
+        revision_root_id: meta_get("revisionRootId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        active_revision: meta_get("activeRevision").and_then(Value::as_i64),
+    }
+}
+
+/// The retained raw line for one row in the overlay-validation window.
+/// Outer `None` falls back to the full path. Inline rows retain their literal
+/// line; a packed-child row retains its resolved frame line (via the existing
+/// indexed transcript reader, the one transcripts resolver) re-serialized, so
+/// the snapshot overlay re-runs over the same record the full path sees. When
+/// no snapshot sidecar exists the overlay is a proven no-op, so a child row
+/// retains nothing and its frame is never read.
+fn retained_line(
+    db: &Database,
+    session_id: &str,
+    layout: &transcripts::TranscriptLayout,
+    index: usize,
+    is_child: bool,
+    raw_line: &str,
+    overlay_relevant: bool,
+) -> Option<Option<String>> {
+    if !is_child {
+        return Some(Some(raw_line.to_string()));
+    }
+    if !overlay_relevant {
+        return Some(None);
+    }
+    let read = transcripts::read_transcript_indices_with_layout(
+        db.data_dir(),
+        session_id,
+        layout,
+        &[index],
+        &[],
+    )
+    .ok()?;
+    let record = read.messages.first()?;
+    Some(Some(serde_json::to_string(record).ok()?))
+}
+
 /// Sequential reader over layout message offsets, reusing its buffer across
 /// physically adjacent rows the same way the indexed transcript reader
 /// does. Any read or shape failure reports `None` (fall back).
@@ -478,6 +538,7 @@ pub(super) fn try_delete_message_options(
         return None;
     }
     let mut reader = OffsetReader::new(&path)?;
+    let overlay_relevant = snapshot_sidecar_nonempty(db, session_id);
 
     let mut rows: Vec<LightRow> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -496,28 +557,56 @@ pub(super) fn try_delete_message_options(
     // Single light pass to EOF: serde sees every spelling of an id
     // (escapes, whitespace) exactly as the full reader does, so a later
     // duplicate reliably lands on its first slot below.
-    for &offset in &layout.message_offsets {
+    for (index, &offset) in layout.message_offsets.iter().enumerate() {
         reader.read_at(offset)?;
-        let light: LightLine = serde_json::from_str(reader.line.trim()).ok()?;
-        if light.kind.as_deref() != Some("message") {
-            return None;
-        }
+        // A packed-child physical row carries a `child_ref` line, not a
+        // literal message line: parse it through the transcripts-owned ref
+        // parser and take the light fields from its verbatim meta. The
+        // layout index and the ref line must agree, or fall back.
+        let child_meta = layout.child_ref(index).cloned();
+        let mut row = if let Some(meta) = &child_meta {
+            let reference = transcripts::child_pack::parse_ref_line(reader.line.trim()).ok()?;
+            if reference.meta_index() != *meta {
+                return None;
+            }
+            LightRow {
+                projection: projection_from_child_ref(&reference),
+                line: None,
+            }
+        } else {
+            let light: LightLine = serde_json::from_str(reader.line.trim()).ok()?;
+            if light.kind.as_deref() != Some("message") {
+                return None;
+            }
+            LightRow::from_light_line(&light)
+        };
         count_light_line();
-        let mut row = LightRow::from_light_line(&light);
+        let is_child = child_meta.is_some();
 
         if let Some(&slot) = by_id.get(&row.projection.id) {
             // Duplicate id: newest content at the first slot, as dedupe does.
             let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
                 && provisional_boundary.is_none_or(|boundary| slot <= boundary);
             if retain {
+                let retained = retained_line(
+                    db,
+                    session_id,
+                    &layout,
+                    index,
+                    is_child,
+                    &reader.line,
+                    overlay_relevant,
+                )?;
                 if let Some(old) = &rows[slot].line {
                     retained_bytes -= old.len();
                 }
-                retained_bytes += reader.line.len();
+                if let Some(line) = &retained {
+                    retained_bytes += line.len();
+                }
                 if retained_bytes > MAX_RETAINED_BYTES {
                     return None;
                 }
-                row.line = Some(reader.line.clone());
+                row.line = retained;
             }
             rows[slot] = row;
             reader.shrink_if_huge();
@@ -536,11 +625,22 @@ pub(super) fn try_delete_message_options(
         let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
             && provisional_boundary.is_none_or(|boundary| slot <= boundary);
         if retain {
-            retained_bytes += reader.line.len();
+            let retained = retained_line(
+                db,
+                session_id,
+                &layout,
+                index,
+                is_child,
+                &reader.line,
+                overlay_relevant,
+            )?;
+            if let Some(line) = &retained {
+                retained_bytes += line.len();
+            }
             if retained_bytes > MAX_RETAINED_BYTES {
                 return None;
             }
-            row.line = Some(reader.line.clone());
+            row.line = retained;
         }
         by_id.insert(row.projection.id.clone(), slot);
         rows.push(row);
