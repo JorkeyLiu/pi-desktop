@@ -468,6 +468,50 @@ async function waitForSeedInterval(seedAtMs, deadlineMs) {
   await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, Math.max(0, deadlineMs - Date.now()))));
 }
 const seedableInfo = (info) => Boolean(info?.found && info.inViewport !== false && info.hitOk === true);
+// Bounded identity/geometry scalars for a verify-mismatch failure: the
+// stable and verify identities must survive the truncated lastInfo dump in
+// clickGap, ahead of it, with no card text. Same id-bearing fields the
+// identity compare below already uses (messageId + full identity JSON sig).
+const identityScalars = (info) => ({
+  messageId: typeof info?.identity?.messageId === "string" && info.identity.messageId !== "" ? info.identity.messageId : null,
+  taskCard: info?.identity?.taskCard === true,
+  dockRowMain: info?.identity?.dockRowMain === true,
+  dockRowKey: typeof info?.identity?.dockRowKey === "string" && info.identity.dockRowKey !== "" ? info.identity.dockRowKey : null,
+  inViewport: info?.inViewport === true,
+  hitOk: info?.hitOk === true,
+  disabled: info?.disabled === true || info?.pressDisabled === true,
+  x: typeof info?.x === "number" ? Math.round(info.x) : null,
+  y: typeof info?.y === "number" ? Math.round(info.y) : null,
+});
+// Distinct verify-mismatch cause for the failure text (geometry/identity
+// scalars only, never card text). A messageId present on exactly one side
+// reads as missing (never a like-for-like change); surfaces that carry no
+// messageId on either side (dock rows) fall through to the sig compare.
+function verifyMismatchCause(stableInfo, verifyInfo, identitySig) {
+  if (!verifyInfo?.found) return "target-missing";
+  const hasId = (info) => typeof info?.identity?.messageId === "string" && info.identity.messageId !== "";
+  if (hasId(stableInfo) !== hasId(verifyInfo)) return "identity-missing";
+  if (identitySig(verifyInfo) !== identitySig(stableInfo)) return "identity-changed";
+  if (verifyInfo.disabled === true || verifyInfo.pressDisabled === true) return "target-disabled";
+  if (verifyInfo.inViewport === false) return "offscreen";
+  if (!verifyInfo.hitOk) return "occluded";
+  return "geometry-drift";
+}
+// The ONE eligible offscreen shape (see the stability loop comment): a Task
+// card surface only, a nonempty concrete messageId on BOTH observations,
+// the exact full identity JSON unchanged, not disabled, and FULLY out of the
+// viewport at verify (inViewport === false — an occluded in-view target is
+// never eligible). Anything else keeps the immediate fail-closed abort.
+function offscreenReacquireEligible(stableInfo, verifyInfo, identitySig) {
+  if (!verifyInfo?.found || verifyInfo.inViewport !== false) return false;
+  if (stableInfo?.identity?.taskCard !== true || verifyInfo.identity?.taskCard !== true) return false;
+  const stableId = stableInfo?.identity?.messageId;
+  if (!(typeof stableId === "string" && stableId !== "") || stableId !== verifyInfo?.identity?.messageId) return false;
+  if (identitySig(verifyInfo) !== identitySig(stableInfo)) return false;
+  if (verifyInfo.disabled === true || verifyInfo.pressDisabled === true) return false;
+  if (stableInfo.disabled === true || stableInfo.pressDisabled === true) return false;
+  return true;
+}
 
 /**
  * Real click (CDP mouse) on the first resolved candidate.
@@ -784,7 +828,20 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
     // the ±2px final-hit tolerance is unchanged, and any identity
     // change (different message/dock key, panel flip) still fails
     // immediately with zero pointer delivery.
+    // One narrow extension of the same loop: a Task card that earned
+    // stability in view and is then walked FULLY out of the viewport
+    // before verify (newly appended cards pushing it above the fold;
+    // observed live: stable hv-task-1 at 563,100, verify re-measure at
+    // y=-131) re-acquires through the same real-wheel poll path below,
+    // under this ORIGINAL deadline, with its full identity PINNED: no
+    // unverified new identity becomes the target, no stale pointer.
+    // Every other verify mismatch still fails closed immediately.
     const stabilityDeadline = Date.now() + timeoutMs;
+    // Pinned full identity/scalars of the stable Task card for the one
+    // eligible offscreen verify shape; null until that shape is seen.
+    let pinnedIdentitySig = null;
+    let pinnedStableInfo = null;
+    let pinnedMismatchInfo = null;
     for (;;) {
       let seedPending = seedInfo !== null;
       await waitFor(async () => {
@@ -811,6 +868,11 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
             return true;
           }
         }
+        // Pinned reacquisition: any poll resolving to a different identity
+        // fails closed — checked before the in-view early return so an
+        // offscreen flip is caught too, never wheeled toward. The throw
+        // after waitFor fails closed with zero pointer delivery.
+        if (pinnedIdentitySig !== null && info?.found && identitySig(info) !== pinnedIdentitySig) { pinnedMismatchInfo = info; return true; }
         if (!info?.found || info.inViewport === false || !info.hitOk) { prevSig = null; prevIdentity = null; return false; }
         const sig = `${Math.round(info.x)},${Math.round(info.y)},${Math.round(info.w ?? 0)},${Math.round(info.h ?? 0)}`;
         const ident = identitySig(info);
@@ -822,6 +884,13 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
       }, Math.max(0, stabilityDeadline - Date.now()), surface);
       if (navBlockedReason) {
         throw await clickGap(driver, surface, `wheel navigation blocked (${navBlockedReason}; pointer not delivered)`, info);
+      }
+      // Pinned offscreen reacquisition: any poll that resolves to a
+      // different identity fails closed here, before the bind/verify of
+      // this round — an unverified identity never becomes the target.
+      if (pinnedMismatchInfo) {
+        throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=identity-changed; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(pinnedStableInfo ?? info))} verifyIdentity=${JSON.stringify(identityScalars(pinnedMismatchInfo))} pinnedIdentity=${pinnedIdentitySig} sigTrail=${JSON.stringify(sigTrail)}`,
+          pinnedMismatchInfo);
       }
       // Diagnostic/CDP bind using the already-stable identity runs BEFORE
       // the final no-scroll verify, so an identity flip during the bind
@@ -860,12 +929,34 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
         seedInfo = verify;
         seedAtMs = Date.now();
         prevSig = geometrySig(verify);
-        prevIdentity = identitySig(verify);
+        // A pinned offscreen reacquisition never re-binds prevIdentity to
+        // the verify observation: the pinned sig stays the compare target.
+        prevIdentity = pinnedIdentitySig !== null ? pinnedIdentitySig : identitySig(verify);
         if (sigTrail[sigTrail.length - 1] !== prevSig) { sigTrail.push(prevSig); if (sigTrail.length > 8) sigTrail.shift(); }
         continue;
       }
-      throw await clickGap(driver, surface, "target identity changed after stable-ready (no-scroll re-measure mismatch; pointer not delivered)",
-        verify, `stableIdentity=${identitySig(info)} stableRect=${Math.round(info.x)},${Math.round(info.y)} sigTrail=${JSON.stringify(sigTrail)}`);
+      // Fully offscreen at verify, SAME pinned Task card: re-enter this
+      // same loop under the ORIGINAL deadline. The poll predicate re-engages
+      // the existing real-wheel path and re-earns a fresh two-sample pair;
+      // pinnedIdentitySig (checked there on every poll) keeps any flipped
+      // identity from becoming the target. seedInfo stays null, so the
+      // offscreen verify observation never counts as a stability sample.
+      if (offscreenReacquireEligible(info, verify, identitySig) && Date.now() < stabilityDeadline) {
+        pinnedIdentitySig = identitySig(info);
+        pinnedStableInfo = info;
+        seedInfo = null;
+        seedAtMs = null;
+        prevSig = null;
+        prevIdentity = null;
+        const offscreenSig = geometrySig(verify);
+        if (sigTrail[sigTrail.length - 1] !== offscreenSig) { sigTrail.push(offscreenSig); if (sigTrail.length > 8) sigTrail.shift(); }
+        continue;
+      }
+      const cause = offscreenReacquireEligible(info, verify, identitySig)
+        ? "offscreen-deadline-expired"
+        : verifyMismatchCause(info, verify, identitySig);
+      throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=${cause}; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(info))} verifyIdentity=${JSON.stringify(identityScalars(verify))}${pinnedIdentitySig !== null ? ` pinnedIdentity=${pinnedIdentitySig}` : ""} stableRect=${Math.round(info.x)},${Math.round(info.y)} sigTrail=${JSON.stringify(sigTrail)}`,
+        verify);
     }
   } catch (error) {
     if (error?.name === "ContractGap" || /no-scroll re-measure mismatch/.test(String(error?.message ?? ""))) throw error;

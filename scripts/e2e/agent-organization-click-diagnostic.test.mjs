@@ -282,6 +282,97 @@ test("realClickIn: same-identity coordinate drift past ±2px re-stabilizes and c
   assert.ok(phases.some((p) => p.phase === "verify-ok"), "re-stabilized verify passes before pointer");
   assert.deepEqual(clicks, [{ x: 10, y: 40 }], "pointer delivered exactly once at the re-verified coordinates, never stale ones");
 });
+// Offscreen reacquire at final verify (heavy 22MB shape): the card earned
+// stability in view (hv-task-1 at 563,100), then newly appended cards walked
+// it fully out of the viewport before the final no-scroll verify re-measured
+// it (y=-131). Only the SAME task card (nonempty concrete messageId, exact
+// full identity, not disabled, fully out of viewport) may re-acquire through
+// the existing real-wheel poll path inside the ORIGINAL stability deadline,
+// re-earning a fresh two-sample stability pair pinned to that identity.
+// Different/missing identity, disabled, occluded, surface-switched, a flip
+// during reacquisition, and an expired deadline all fail closed: zero clicks.
+function offscreenVerifyDriver({ verifyInfo, reacquireInfo = null, onVerify = null }) {
+  const stable = { found: true, x: 10, y: 10, w: 100, h: 40, hitOk: true, inViewport: true, disabled: false, pressDisabled: false, identity: STABLE_IDENTITY, hitChain: [] };
+  const clicks = [];
+  const wheels = [];
+  let measureCalls = 0;
+  const driver = {
+    clicks, wheels,
+    get measureCalls() { return measureCalls; },
+    async realClick(x, y) { clicks.push({ x, y }); },
+    async realWheel(x, y, deltaY) { wheels.push({ x, y, deltaY }); },
+    async evaluate(script) {
+      const s = String(script);
+      if (s.startsWith("Boolean(Array.from(document.querySelectorAll(\".subagent-dock-row\"))")) return false;
+      if (s.includes("__orgInfo") && s.includes(".subagent-task-card")) {
+        if (s.includes("__orgNoScroll = true")) {
+          measureCalls += 1;
+          // (1) settle seeds stability, (2) comparing poll earns it in view,
+          // (3) is the final verify read.
+          if (measureCalls === 3) { onVerify?.(); return { ...verifyInfo }; }
+          if (measureCalls > 3 && reacquireInfo) return { ...reacquireInfo };
+          return { ...stable };
+        }
+        return { ...stable };
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, hitOk: true };
+      return null;
+    },
+  };
+  return driver;
+}
+const OFFSCREEN_STABLE = { found: true, x: 10, y: -131, w: 100, h: 40, hitOk: false, inViewport: false, disabled: false, pressDisabled: false, identity: STABLE_IDENTITY, hitChain: [] };
+const offscreenRejectCases = [
+  ["different messageId at final verify", { verifyInfo: { ...OFFSCREEN_STABLE, y: 10, hitOk: true, inViewport: true, identity: { ...STABLE_IDENTITY, messageId: "hv-task-12" } } }, /cause=identity-changed/],
+  ["missing messageId offscreen at final verify", { verifyInfo: { ...OFFSCREEN_STABLE, identity: { ...STABLE_IDENTITY, messageId: null } } }, /cause=identity-missing/],
+  ["disabled same card offscreen at final verify", { verifyInfo: { ...OFFSCREEN_STABLE, disabled: true, pressDisabled: true } }, /cause=target-disabled/],
+  ["occluded same card in view at final verify", { verifyInfo: { ...OFFSCREEN_STABLE, y: 40, hitOk: false, inViewport: true } }, /cause=occluded/],
+  ["surface-switched at final verify (dock identity, same messageId)", { verifyInfo: { ...OFFSCREEN_STABLE, y: 10, hitOk: true, inViewport: true, identity: { messageId: "hv-task-11", taskCard: false, panelOpen: false, dockRowMain: true, dockRowPresent: true, dockRowKey: "delegation:w11", dockDelegationId: "w11" } } }, /cause=identity-changed/],
+];
+for (const [label, opts, causeRe] of offscreenRejectCases) {
+  test(`realClickIn offscreen reacquire: ${label} fails closed with explicit stable+verify identity, zero clicks/wheels`, async () => {
+    const driver = offscreenVerifyDriver(opts);
+    const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+    assert.ok(err instanceof Error, "final verify mismatch rejects");
+    assert.match(err.message, causeRe);
+    assert.match(err.message, /no-scroll re-measure mismatch/);
+    assert.match(err.message, /stableIdentity=/, "stable identity explicit in the failure");
+    assert.match(err.message, /verifyIdentity=/, "verify identity explicit in the failure");
+    assert.ok(err.message.indexOf("verifyIdentity=") < err.message.indexOf("lastInfo="), "identities precede the truncated lastInfo dump");
+    assert.deepEqual(driver.clicks, [], "no pointer delivery");
+    assert.deepEqual(driver.wheels, [], "no wheel toward an unverified/ineligible identity");
+  });
+}
+test("realClickIn offscreen reacquire: identity flip during reacquisition fails closed pinned to the stable identity, zero clicks/wheels", async () => {
+  const flipped = { ...OFFSCREEN_STABLE, identity: { ...STABLE_IDENTITY, messageId: "hv-task-12" } };
+  const driver = offscreenVerifyDriver({ verifyInfo: { ...OFFSCREEN_STABLE }, reacquireInfo: flipped });
+  const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+  assert.ok(err instanceof Error, "flip during reacquisition rejects");
+  assert.match(err.message, /cause=identity-changed/);
+  assert.match(err.message, /pinnedIdentity=\{[^}]*"hv-task-11"/, "pinned stable identity named in the failure");
+  assert.deepEqual(driver.clicks, [], "an unverified new identity never becomes the target");
+  assert.deepEqual(driver.wheels, [], "no wheel toward the flipped identity");
+});
+test("realClickIn offscreen reacquire: expired original stability deadline at final verify fails closed, zero clicks/wheels", async () => {
+  const realNow = Date.now;
+  let offsetMs = 0;
+  const driver = offscreenVerifyDriver({
+    verifyInfo: { ...OFFSCREEN_STABLE },
+    // Jump the clock past the ORIGINAL stability deadline at the verify read.
+    onVerify: () => { offsetMs = 120_000; },
+  });
+  Date.now = () => realNow() + offsetMs;
+  let err = null;
+  try {
+    err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+  } finally {
+    Date.now = realNow;
+  }
+  assert.ok(err instanceof Error, "expired deadline rejects");
+  assert.match(err.message, /cause=offscreen-deadline-expired/);
+  assert.deepEqual(driver.clicks, [], "no pointer delivery past the deadline");
+  assert.deepEqual(driver.wheels, [], "no reacquisition wheel past the deadline");
+});
 
 test("realClickIn: stable identity+rect under no-scroll measurement delivers exactly one real pointer click", async () => {
   let pointerDeliveries = 0;
@@ -1687,6 +1778,43 @@ test("wheel nav: card that enters view then drifts above the fold during stabili
   const stable = phases.find((p) => p.phase === "stable-ready");
   assert.equal(stable.identity.messageId, "hv-task-1");
   assert.deepEqual([stable.rect.x, stable.rect.y], [driver.clicks[0].x, driver.clicks[0].y], "stable/verify/pointer consume the same point");
+});
+
+test("wheel nav: same task card walked fully offscreen at final verify re-acquires by real wheel and clicks once (real resolver)", async () => {
+  // Heavy 22MB shape: hv-task-1 earns stability in view, then appended
+  // cards walk it above the fold before the final verify read. The wheel
+  // brings the SAME card back; a fresh two-sample pair and the final
+  // ±2px/hit/in-viewport verify re-earn the press inside the original
+  // deadline. Wheel point stays inside the host inset, never synthetic.
+  const thread = navEl({ cls: "thread-scroll", rect: { left: 275, top: 0, right: 840, bottom: 800 }, style: { overflowX: "hidden", overflowY: "auto" }, scroll: { height: 5496, top: 4696 } });
+  const cardRow = navEl({ cls: "subagent-task", rect: { left: 317, top: 63, right: 794, bottom: 136 }, attrs: { "data-message-id": "hv-task-1", "data-outcome": "completed" }, parent: thread, text: "Heavy worker 1" });
+  const btn = navEl({ cls: "subagent-task-card", tag: "BUTTON", rect: cardRow._rect, parent: cardRow, text: "Heavy worker 1" });
+  cardRow._main = btn;
+  cardRow.querySelector = (sel) => (sel === ".subagent-task-card" ? btn : null);
+  const sandbox = navSandbox({ cards: [cardRow], hitEls: [btn] });
+  let infoCount = 0;
+  const driver = navDriver(sandbox, {
+    beforeInfo: () => {
+      infoCount += 1;
+      // Infos 1-2 earn stability in view (y=100); info 3 is the final
+      // verify read, now fully above the fold (center y=-131).
+      if (infoCount === 3) { cardRow._rect.top = -168; cardRow._rect.bottom = -95; }
+    },
+    onWheel: (x, y, d) => { applyFakeWheel(thread, [cardRow, btn], d); },
+  });
+  const phases = [];
+  await openSubagentTabByTitle(driver, "Heavy worker 1", { observer: (e) => phases.push(e) });
+  assert.ok(driver.wheels.length >= 1, `fully offscreen same card must re-acquire by real wheel, got ${driver.wheels.length}`);
+  const w = driver.wheels[0];
+  assert.ok(w.y >= 200 && w.y <= 600, `wheel point must sit inside the host inset, got ${JSON.stringify(w)}`);
+  assert.ok(w.deltaY < 0 && w.deltaY >= -400, `wheel toward the above-fold card must be a bounded upward step, got ${JSON.stringify(w)}`);
+  assert.equal(btn.scrollIntoViewCalls, 0, "reacquisition stays real-wheel only, never programmatic scroll");
+  assert.equal(driver.clicks.length, 1, "exactly one verified real press after reacquisition");
+  const stable = phases.find((p) => p.phase === "stable-ready");
+  assert.equal(stable.identity.messageId, "hv-task-1", "pinned stable identity is the clicked identity");
+  assert.deepEqual([stable.rect.x, stable.rect.y], [driver.clicks[0].x, driver.clicks[0].y], "stable/verify/pointer consume the same point");
+  assert.ok(phases.filter((p) => p.phase === "verify-mismatch").length >= 1, "the offscreen verify mismatch is recorded, not hidden");
+  assert.ok(phases.some((p) => p.phase === "verify-ok"), "reacquired target re-earns the final verify before pointer");
 });
 
 test("wheel nav: denied (press-disabled) card above the fold still fails closed with zero pointer delivery (real resolver)", async () => {
