@@ -343,3 +343,154 @@ test("evidence with inserted settled-parent children reuses membership and keeps
     await server.close();
   }
 });
+
+test("child-run facts and unsettled-parent evidence never reuse a stale chain", async () => {
+  const server = await createServer({
+    root,
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    esbuild: { jsx: "automatic" },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    const { createSubagentChainCache, incrementalSubagentChainCallIds } =
+      await server.ssrLoadModule("/src/lib/subagent-index-incremental.ts");
+    const { subagentChainCallIds } = await server.ssrLoadModule("/src/lib/subagent-chain.ts");
+    const { applySubagentLiveRows, createSubagentHistoryEntry } =
+      await server.ssrLoadModule("/src/lib/subagent-history.ts");
+
+    const rejectedResume = message("t2", "tool", "", {
+      toolName: "Task",
+      toolCallId: "call-2",
+      toolStatus: "error",
+      toolArgs: { agent: "explorer", task: "brief", resume: "d1" },
+    });
+    const factsRow = (id, extra = {}) =>
+      message(id, "tool", "", {
+        toolName: "Bash",
+        toolCallId: "call-2",
+        toolStatus: "running",
+        parentToolCallId: "call-1",
+        childRunFacts: { hasRunFacts: true, hasAnswer: false },
+        ...extra,
+      });
+    const setup = () => {
+      const cache = createSubagentChainCache();
+      let chainObject;
+      const commit = (evidence, reuse) => {
+        const chain = incrementalSubagentChainCallIds(evidence, "d1", cache);
+        assert.deepEqual(
+          [...chain].sort(),
+          [...subagentChainCallIds(evidence, "d1")].sort(),
+          "incremental chain must equal the full analysis",
+        );
+        if (reuse === true) assert.equal(cache.chain, chainObject, "proven evidence must reuse");
+        if (reuse === false) assert.notEqual(cache.chain, chainObject, "unproven evidence must rebuild");
+        chainObject = cache.chain;
+        return chain;
+      };
+      return { commit };
+    };
+    const base = () => [
+      message("u1", "user", "go"),
+      task("t1", "call-1", { delegationId: "d1" }),
+      rejectedResume,
+    ];
+
+    // Inserted facts row aliasing the rejected call: its own toolCallId is
+    // child-presence evidence for call-2, so acceptance flips and the chain
+    // extends — with a settled parent present and with no parent at all.
+    for (const inserted of [factsRow("f1"), factsRow("f1", { parentToolCallId: undefined })]) {
+      const { commit } = setup();
+      let evidence = base();
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [...evidence, inserted];
+      assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
+    }
+
+    // A replaced ordinary row gaining hasRunFacts flips the same acceptance.
+    {
+      const { commit } = setup();
+      const quiet = factsRow("f1", { childRunFacts: { hasRunFacts: false, hasAnswer: false } });
+      let evidence = [...base(), quiet];
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [...evidence.slice(0, -1), factsRow("f1")];
+      assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
+    }
+    // A replaced Task row gaining hasRunFacts is accepted by its own facts.
+    {
+      const { commit } = setup();
+      let evidence = base();
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [
+        evidence[0],
+        evidence[1],
+        { ...rejectedResume, childRunFacts: { hasRunFacts: true, hasAnswer: false } },
+      ];
+      assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
+    }
+
+    // First ordinary child under the unsettled error Task rebuilds and extends.
+    {
+      const { commit } = setup();
+      let evidence = base();
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [...evidence, child("c2", "first child", { parentToolCallId: "call-2" })];
+      assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
+    }
+
+    // Settled-but-not-in-chain parent: ordinary child reuses; a facts row
+    // aliasing call-2 under it still rebuilds.
+    {
+      const { commit } = setup();
+      let evidence = [...base(), task("t3", "call-3", { delegationId: "d3" })];
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [...evidence, child("c3", "other chain child", { parentToolCallId: "call-3" })];
+      assert.deepEqual([...commit(evidence, true)].sort(), ["call-1"]);
+      evidence = [...evidence, factsRow("f3", { parentToolCallId: "call-3" })];
+      assert.deepEqual([...commit(evidence, false)].sort(), ["call-1", "call-2"]);
+    }
+
+    // Ordinary tool row aliasing call-2 (no facts) and a duplicate-id child
+    // under the settled chain parent stay membership-inert and reuse.
+    {
+      const { commit } = setup();
+      let evidence = [...base(), child("dup", "first")];
+      assert.deepEqual([...commit(evidence)].sort(), ["call-1"]);
+      evidence = [
+        ...evidence,
+        message("ct-alias", "tool", "out", {
+          toolName: "Bash",
+          toolCallId: "call-2",
+          toolStatus: "running",
+          parentToolCallId: "call-1",
+        }),
+      ];
+      assert.deepEqual([...commit(evidence, true)].sort(), ["call-1"]);
+      evidence = [...evidence, child("dup", "duplicate id child")];
+      assert.deepEqual([...commit(evidence, true)].sort(), ["call-1"]);
+    }
+
+    // Public-path ownership: the facts frame must route the rejected resume
+    // Task row into the entry context, exactly as the uncached path does.
+    const run = (useCache) => {
+      const cache = useCache ? createSubagentChainCache() : undefined;
+      let entry = createSubagentHistoryEntry("s1", "d1");
+      const frame1 = base();
+      entry = applySubagentLiveRows(entry, frame1, undefined, cache) ?? entry;
+      const frame2 = [...frame1, factsRow("f1")];
+      entry = applySubagentLiveRows(entry, frame2, undefined, cache) ?? entry;
+      return {
+        context: entry.context.map((row) => row.id),
+        messages: entry.messages.map((row) => row.id),
+      };
+    };
+    const cachedRun = run(true);
+    assert.deepEqual(cachedRun, run(false));
+    assert.deepEqual(cachedRun.context, ["t1", "t2"]);
+    assert.ok(cachedRun.messages.includes("f1"));
+  } finally {
+    await server.close();
+  }
+});

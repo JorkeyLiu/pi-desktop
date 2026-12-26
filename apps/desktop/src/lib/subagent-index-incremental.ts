@@ -1,5 +1,5 @@
-import type { UiMessage } from "@pi-desktop/shared";
-import { sameChainFacts } from "./subagent-chain-facts";
+import { isChildRunFactsMessage, type UiMessage } from "@pi-desktop/shared";
+import { sameChainFacts, sameChildRunFacts } from "./subagent-chain-facts";
 import { isSettledSubagentCall } from "./assistant-turns";
 import { subagentTranscriptIndex } from "./subagent-index";
 import { isDelegationStartTool } from "./tool-display";
@@ -42,13 +42,15 @@ export function createSubagentChainCache(): SubagentChainCache {
  * evidence array while every row keeps the facts membership reads.
  *
  * The two arrays are aligned in order rather than by position: a replaced
- * row reuses only when ids and chain facts match the row it replaces, and
- * an inserted row reuses only when it cannot seed, extend or accept a
- * chain — it is not a `Task` call, and either it carries no parent call or
- * its parent is a settled `Task` call in the previous evidence (the same
- * settled rule the registered-snapshot store applies in `isInertAppend`),
- * so for an unsettled parent its first child row still takes the full
- * analysis. Alignment, not position, is what lets a grown held segment
+ * row reuses only when ids, chain facts and credited child-run facts match
+ * the row it replaces, and an inserted row reuses only when it cannot seed,
+ * extend or accept a chain — it is not a `Task` call, carries no child-run
+ * facts (a facts row's own call id is child-presence evidence for that
+ * call), and either it carries no parent call or its parent is a settled
+ * `Task` call in the previous evidence (the same settled rule the
+ * registered-snapshot store applies in `isInertAppend`), so for an
+ * unsettled parent its first child row still takes the full analysis.
+ * Alignment, not position, is what lets a grown held segment
  * (`entry.messages` routed in between the context and the live tail) reuse
  * instead of shifting every later row into a mismatch. Anything else,
  * including a shorter array or a previous row with no match in order,
@@ -94,6 +96,11 @@ function canReuseChain(
     const prior = previous[before];
     const current = next[after];
     if (prior === current || sameChainFacts(prior, current)) {
+      // A facts-only change on a matched row can flip acceptance (its own
+      // `hasRunFacts` accepts a failed `Task`; its call id accepts the call
+      // it aliases), so it rebuilds rather than skipping the row as an
+      // insertion — the snapshot store judges replacements the same way.
+      if (!sameChildRunFacts(prior, current)) return false;
       before += 1;
       after += 1;
       continue;
@@ -130,6 +137,11 @@ function isChainInertInsertion(
   chain: ReadonlySet<string>,
 ): boolean {
   if (message.role === "tool" && isDelegationStartTool(message.toolName)) return false;
+  // Any facts-carrying row rebuilds: with `hasRunFacts` its own call id is
+  // child-presence evidence for that call (and acceptance evidence on a
+  // `Task` row), however settled its parent is. An ordinary row's own call
+  // id names no parent and accepts nothing, so it stays inert here.
+  if (isChildRunFactsMessage(message)) return false;
   const parent = message.parentToolCallId;
   if (parent === undefined) return true;
   return chain.has(parent) || settledParents().has(parent);
