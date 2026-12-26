@@ -1275,6 +1275,44 @@ entry is rebuilt for a shrunken or replaced file, so an oversized sidecar
 does not grow cache memory without bound. A failed fold warns only, keeps the parsed cache,
 and retries only after obsolete bytes grow a further 8 MiB past the amount
 recorded at the failure, instead of re-scanning on every append. Output
+The parsed overlay cache behind those reads is process-local derived
+state and is budget-managed independently of the sidecar: at most 128
+session entries and a 64 MiB estimated-charge target across them (the
+same budgets as the layout cache), evicted least-recently-used by last
+`with_cache` use, only when a publish lands over budget. The byte
+figure is only an eviction-accounting estimate — not a hard memory
+bound and not an RSS measurement — so the pinned oversize entry
+admitted alone (below) can exceed it by itself. An entry's
+charge is updated incrementally where its newly parsed lines land —
+owned string capacities and JSON bodies of each cached message, the
+index keys, the span tuples (including each live line's charge), the
+superseded-range slots, and a per-entry aside — never by re-walking
+resident messages on a read, so a cache hit stays O(1) in cache size.
+Evicting an entry drops only the in-memory copy; the sidecar is
+untouched, and the next access re-parses appended complete lines from
+the last known offset (or from zero for a cold load). One entry whose
+own charge exceeds the byte budget is admitted alone, all other
+resident entries evicted, rather than never cached: evicting the one
+hot oversize session would force a whole-sidecar re-parse on every
+append/read, which is worse than holding its live overlays; with
+several oversize sessions alternating, each switch re-parses once and
+at most one oversize entry is ever resident. Fold-failure backoff is
+not stored in the overlay entry: it lives in a separate bounded
+registry (128 entries, LRU by last failure) keyed by session and file
+identity, so overlay eviction plus reload — which re-derives the same
+obsolete total from disk — cannot by itself lose the floor and loop a
+failing fold on every append. That registry is itself bounded,
+however: once more than 128 sessions have failing folds, its LRU
+eviction can drop a floor and allow an earlier retry after reload.
+The floor is loaded into the entry on each access and is cleared
+when the sidecar itself is invalidated: session discard,
+transcript-rewrite prune/forget, a successful fold,
+the file vanishing on a load, or a load finding a different file
+identity from the recorded one. That identity check runs on every
+load, resident or not (including after overlay eviction), so a
+replaced sidecar's old floor is dropped rather than gating the new
+file. Neither budget changes the sidecar format, the write lock, or
+any read result: a cache miss is a re-parse, never different content.
 goes to the usual temp file, is synced, and is swapped atomically; a
 failure before the swap leaves the sidecar untouched and removes the temp.
 All sidecar writes — append, fold, rewrite/prune, forget, and discard —
