@@ -31,6 +31,11 @@ const { build } = createRequire(join(root, "packages/agent-runtime/package.json"
  *    time, then ticks with the clock.
  * 5. Real row actions keep working after inert revisions: opening B's
  *    row opens only B's chain, and A's stop sends only A's id.
+ * 6. The same mounted dock survives emptiness transitions — mounted with
+ *    no live workers, the first workers appear, all settle (dock gone),
+ *    workers appear again — with no render error (React #310) and with
+ *    expansion/open/stop still working afterwards. Hooks must run
+ *    unconditionally, before the empty early return.
  *
  * On the pre-fix code (1) and (2) are RED: `collectDockSubagents` built
  * fresh row and metrics objects per revision and the rows were unmemoized
@@ -85,9 +90,12 @@ const childUsage = (id, usage) => ({ id, role: "assistant", content: "child repo
   createdAt: AT, parentToolCallId: "call-t1", agentName: "explorer", usage });
 const rootText = (id, content) => ({ id, role: "assistant", content, createdAt: AT });
 
-let current = [
+const baseMessages = [
   { id: "u1", role: "user", content: "go", createdAt: AT },
   { id: "a1", role: "assistant", content: "Delegating.", createdAt: AT },
+];
+const populatedMessages = [
+  ...baseMessages,
   task("t1", "d1", "Review auth flow", "explorer", {
     turns: 3, toolCalls: 5, usage: { totalTokens: 8_400 },
   }),
@@ -97,6 +105,7 @@ let current = [
     turns: 7, toolCalls: 9, contextTokens: 12_000, usage: { totalTokens: 3_400 },
   }),
 ];
+let current = populatedMessages;
 
 function seed() {
   useAppStore.setState({
@@ -301,6 +310,68 @@ window.dockIsolationProbe = async () => {
     steps.liveIntervalsAfterUnmount === steps.baselineIntervalCount;
   return steps;
 };
+window.dockLifecycleProbe = async () => {
+  const steps = {};
+  const errors = [];
+  window.addEventListener("error", (event) => errors.push(String(event.message ?? event.error ?? "error")));
+  const dockEl = () => document.querySelector(".subagent-dock");
+  const headerText = () => document.querySelector(".subagent-dock-toggle")?.textContent ?? null;
+  // Mounted empty: no live workers, the dock renders nothing.
+  current = baseMessages;
+  seed();
+  getSessionMessageSnapshot(current);
+  mount();
+  await settle();
+  steps.emptyMount = { dock: !!dockEl(), calls: metricsCalls() };
+  check(!steps.emptyMount.dock, "dock must render nothing while no worker is live");
+
+  // First workers go live in the same mounted component.
+  applyNext(populatedMessages);
+  await settle();
+  steps.populated = { dock: !!dockEl(), header: headerText(), textA: metricsText("delegation:d1"), calls: metricsCalls() };
+  check(steps.populated.dock, "dock did not appear when the first workers went live");
+
+  // Every worker settles: the dock disappears again.
+  applyNext(baseMessages);
+  await settle();
+  steps.emptyAgain = { dock: !!dockEl(), calls: metricsCalls() };
+  check(!steps.emptyAgain.dock, "dock must disappear when the last worker settles");
+
+  // Workers go live again in the same mounted component.
+  applyNext(populatedMessages);
+  await settle();
+  steps.repopulated = { dock: !!dockEl(), header: headerText(), textA: metricsText("delegation:d1"), calls: metricsCalls() };
+  steps.repopulatedCanonicalA = canonicalLine("d1", "en");
+  check(steps.repopulated.dock, "dock did not reappear when workers went live again");
+
+  // Normal interactions still work after the emptiness transitions:
+  // expand the disclosure, open B's row only, stop A only.
+  const header = document.querySelector(".subagent-dock-toggle");
+  check(header, "dock disclosure did not render after repopulation");
+  flushSync(() => header.click());
+  await settle();
+  steps.expandedRows = document.querySelectorAll("[data-dock-row-key]").length;
+  flushSync(() => rowEl("delegation:d2")?.querySelector(".subagent-dock-row-main")?.click());
+  await settle();
+  steps.afterOpenB = [...openCalls];
+  flushSync(() => rowEl("delegation:d1")?.querySelector("button.stop-btn")?.click());
+  await settle();
+  steps.afterStopA = stopCalls.map((c) => c.delegationIds);
+  steps.errors = [...errors];
+  steps.passed =
+    !steps.emptyMount.dock &&
+    steps.populated.dock &&
+    !steps.emptyAgain.dock &&
+    steps.repopulated.dock &&
+    steps.repopulated.textA === steps.repopulatedCanonicalA &&
+    steps.repopulated.header === steps.populated.header &&
+    steps.expandedRows === 2 &&
+    JSON.stringify(steps.afterOpenB) === JSON.stringify([["d2", "Audit dependencies"]]) &&
+    JSON.stringify(steps.afterStopA) === JSON.stringify([["d1"]]) &&
+    steps.errors.length === 0 &&
+    !!dockEl();
+  return steps;
+};
 `;
 
 const main = `
@@ -411,5 +482,113 @@ test("inert token revisions execute no dock row; relevant, language and tick cha
     assert.equal(result.liveIntervalsAfterUnmount, result.baselineIntervalCount);
     assert.equal(result.afterReopen.durationA, "1h 2m 35s");
     assert.equal(result.afterReopenTick.durationA, "1h 2m 40s");
+  } finally { await rm(temp, { recursive: true, force: true }); }
+});
+
+const mainLifecycle = `
+const { app, BrowserWindow } = require("electron");
+const path = require("node:path");
+app.setPath("userData", path.join(__dirname, "profile"));
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, width: 900, height: 640,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  try {
+    await win.loadFile(path.join(__dirname, "index.html"));
+    const result = await win.webContents.executeJavaScript("window.dockLifecycleProbe()");
+    console.log("DOCK_LIFECYCLE_PROBE " + JSON.stringify(result));
+    app.exit(result && result.passed ? 0 : 1);
+  } catch (error) { console.error(error?.stack ?? error); app.exit(1); }
+});
+`;
+
+test("mounted empty -> populated -> empty -> populated dock transitions do not throw", {
+  skip: process.platform === "linux" && !process.env.DISPLAY ? "Electron requires a display" : false,
+  timeout: 180_000,
+}, async () => {
+  const temp = await mkdtemp(join(process.env.PI_SCRATCH_DIR ?? join(root, "apps/desktop"), ".subagent-dock-isolation-"));
+  try {
+    // Test-only instrumentation at the real module boundary: the rows'
+    // one formatting entry is wrapped with a counter. The source module
+    // is imported by absolute path inside the wrapper, so the counted
+    // namespace never re-enters this plugin (its path ends in `.ts`, the
+    // filter does not match), and every other export passes through.
+    // Child A is the turns-3/tool-calls-5 row, so its executions can be
+    // told apart from B's.
+    const realUiMetrics = JSON.stringify(join(root, "apps/desktop/src/lib/subagent-ui-metrics.ts"));
+    const countViewPlugin = {
+      name: "count-dock-row-formatting",
+      setup(buildApi) {
+        buildApi.onResolve({ filter: /subagent-ui-metrics$/ }, () => ({
+          path: "subagent-ui-metrics-counted",
+          namespace: "counted-dock-metrics",
+        }));
+        buildApi.onLoad({ filter: /.*/, namespace: "counted-dock-metrics" }, () => ({
+          contents: [
+            `export * from ${realUiMetrics};`,
+            `import { subagentMetricsParts as countedOriginal } from ${realUiMetrics};`,
+            "export function subagentMetricsParts(...args) {",
+            "  globalThis.__dockMetricsCalls = (globalThis.__dockMetricsCalls ?? 0) + 1;",
+            "  const m = args[0];",
+            "  if (m && m.turns === 3 && m.toolCalls === 5) {",
+            "    globalThis.__dockMetricsCallsA = (globalThis.__dockMetricsCallsA ?? 0) + 1;",
+            "  }",
+            "  return countedOriginal(...args);",
+            "}",
+          ].join("\n"),
+          loader: "js",
+          resolveDir: root,
+        }));
+      },
+    };
+    await build({
+      plugins: [countViewPlugin],
+      stdin: { contents: fixture, resolveDir: join(root, "scripts/e2e"), loader: "tsx" },
+      outfile: join(temp, "renderer.js"), bundle: true, platform: "browser", format: "esm", jsx: "automatic",
+      define: { "process.env.NODE_ENV": '"development"' },
+      loader: { ".woff": "empty", ".woff2": "empty", ".ttf": "empty", ".otf": "empty", ".css": "empty", ".svg": "empty" },
+      alias: {
+        "@pi-desktop/i18n": join(root, "packages/i18n/src"),
+        "@pi-desktop/shared": join(root, "packages/shared/src"),
+        react: join(root, "apps/desktop/node_modules/react"),
+        "react-dom": join(root, "apps/desktop/node_modules/react-dom"),
+        i18next: join(root, "apps/desktop/node_modules/i18next"),
+        "react-i18next": join(root, "apps/desktop/node_modules/react-i18next/dist/es"),
+      },
+      nodePaths: [join(root, "apps/desktop/node_modules")],
+    });
+    await writeFile(join(temp, "index.html"), '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'self\'; style-src \'self\' \'unsafe-inline\'"><div id="root"></div><script type="module" src="renderer.js"></script>');
+    await writeFile(join(temp, "main.cjs"), mainLifecycle);
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(resolveElectronBinary(root).electronBinary, [join(temp, "main.cjs")], {
+      env, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.on("data", (chunk) => { output += chunk; });
+    }
+    const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+    let code;
+    try {
+      code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+    } finally { clearTimeout(timer); }
+    assert.equal(code, 0, output.slice(-9000));
+    const line = output.split(/\r?\n/).find((item) => item.startsWith("DOCK_LIFECYCLE_PROBE "));
+    assert.ok(line, output.slice(-9000));
+    const result = JSON.parse(line.slice("DOCK_LIFECYCLE_PROBE ".length));
+    assert.equal(result.passed, true, JSON.stringify(result, null, 2));
+    // The emptiness transitions themselves, stated independently of the
+    // fixture's own `passed` conjunction: absent while empty, present
+    // with the same header and figures on both populated renders.
+    assert.equal(result.emptyMount.dock, false);
+    assert.equal(result.populated.dock, true);
+    assert.equal(result.emptyAgain.dock, false);
+    assert.equal(result.repopulated.dock, true);
+    assert.equal(result.repopulated.textA, result.repopulatedCanonicalA);
+    assert.equal(result.repopulated.header, result.populated.header);
+    assert.equal(result.expandedRows, 2);
+    assert.deepEqual(result.afterOpenB, [["d2", "Audit dependencies"]]);
+    assert.deepEqual(result.afterStopA, [["d1"]]);
+    assert.deepEqual(result.errors, []);
   } finally { await rm(temp, { recursive: true, force: true }); }
 });

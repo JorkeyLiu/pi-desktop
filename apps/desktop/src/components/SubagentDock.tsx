@@ -58,6 +58,29 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
   // the ancestor row itself, which keeps its active-below count.
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => { setCollapsed(new Set()); }, [sessionId]);
+  // Both row actions are one stable callback each, keyed only by the
+  // delegation id the row hands them at click time. A memo-skipped row
+  // therefore keeps a handler that cannot name a stale delegation or
+  // title: the row's own agent object is the one it last rendered, and
+  // any change to that object re-renders the row with a fresh closure.
+  // `openSubagentTab` is a store action; should its identity ever change,
+  // this callback changes with it and every row re-renders fresh. These
+  // hooks run unconditionally, before the empty early return below:
+  // a dock mounted empty must be able to gain its first workers (and
+  // lose them again) without the hook count changing between renders.
+  const toggleBranch = useCallback((delegationId: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(delegationId)) next.delete(delegationId); else next.add(delegationId);
+      return next;
+    });
+  }, []);
+  const openDelegation = useCallback(
+    (delegationId: string, title: string | undefined) => {
+      openSubagentTab(delegationId, title);
+    },
+    [openSubagentTab],
+  );
   if (agents.length === 0) return null;
   const activeCount = dockSummaryCount(agents);
   const head = agents.find((agent) => agent.kind === "active") ?? agents[0]!;
@@ -93,26 +116,6 @@ export function SubagentDock({ sessionId }: { sessionId: string }) {
     }
   }
   const visibleAgents = agents.filter((agent) => !hiddenKeys.has(agent.key));
-  // Both row actions are one stable callback each, keyed only by the
-  // delegation id the row hands them at click time. A memo-skipped row
-  // therefore keeps a handler that cannot name a stale delegation or
-  // title: the row's own agent object is the one it last rendered, and
-  // any change to that object re-renders the row with a fresh closure.
-  // `openSubagentTab` is a store action; should its identity ever change,
-  // this callback changes with it and every row re-renders fresh.
-  const toggleBranch = useCallback((delegationId: string) => {
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(delegationId)) next.delete(delegationId); else next.add(delegationId);
-      return next;
-    });
-  }, []);
-  const openDelegation = useCallback(
-    (delegationId: string, title: string | undefined) => {
-      openSubagentTab(delegationId, title);
-    },
-    [openSubagentTab],
-  );
   return (
     <div className={`subagent-dock${expanded ? " is-expanded" : ""}`}>
       <div className="subagent-dock-header">
