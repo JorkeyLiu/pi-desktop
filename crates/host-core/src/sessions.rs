@@ -15,6 +15,7 @@ use crate::transcripts::{
 pub(crate) mod child_facts;
 mod fork_files;
 mod model_system;
+mod scoped_delete_fast_path;
 mod usage;
 pub use usage::record_usage;
 
@@ -4907,7 +4908,15 @@ fn rewrite_transcript_from(
     messages: &[UiMessage],
     already_stored: &[String],
 ) -> Result<()> {
-    rewrite_transcript_from_retiring(db, session_id, preimage, messages, already_stored, &[])
+    rewrite_transcript_from_retiring(
+        db,
+        session_id,
+        preimage,
+        messages,
+        already_stored,
+        &[],
+        None,
+    )
 }
 
 /// Bounded scoped rewrite: like [`rewrite_transcript_from`], plus the
@@ -4922,6 +4931,7 @@ fn rewrite_transcript_from_retiring(
     messages: &[UiMessage],
     already_stored: &[String],
     retired_roots: &[String],
+    fast_discarded: Option<&[String]>,
 ) -> Result<()> {
     // The guard writes from the OLD transcript, which is the preimage read
     // before this rewrite replaces it — and it only runs when a family is
@@ -4930,7 +4940,14 @@ fn rewrite_transcript_from_retiring(
         let before = preimage.messages(db, session_id)?;
         archive_dropped_live_branches(db, session_id, &before, messages, already_stored)?;
     }
-    rewrite_transcript_body_retiring(db, session_id, preimage, messages, retired_roots)
+    rewrite_transcript_body_retiring(
+        db,
+        session_id,
+        preimage,
+        messages,
+        retired_roots,
+        fast_discarded,
+    )
 }
 
 /// The rewrite itself, with no regard for the revisions the caller drops.
@@ -4940,6 +4957,7 @@ fn rewrite_transcript_body_retiring(
     preimage: &TranscriptPreimage,
     messages: &[UiMessage],
     retired_roots: &[String],
+    fast_discarded: Option<&[String]>,
 ) -> Result<()> {
     let session_created = session_created_at(db, session_id)?;
     crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
@@ -4956,6 +4974,24 @@ fn rewrite_transcript_body_retiring(
         &compactions,
     )?;
     let conn = db.conn();
+    // Ordinary scoped turn/after deletes may keep every validated survivor
+    // row in place (see scoped_delete_fast_path). The file above is already
+    // the authoritative rewrite either way; NotEligible falls through to
+    // the full reseat below against that same file content.
+    if let Some(discarded) = fast_discarded {
+        let outcome = scoped_delete_fast_path::apply(
+            conn,
+            session_id,
+            &records,
+            &texts,
+            discarded,
+            retired_roots,
+            now_ms(),
+        )?;
+        if outcome == scoped_delete_fast_path::FastDeleteOutcome::Applied {
+            return Ok(());
+        }
+    }
     // A rewrite reseats every index row, so the turn each surviving message was
     // produced in has to be carried across it. Dropping it here cost the whole
     // session its turn/token attribution on any regenerate.
@@ -5257,7 +5293,15 @@ pub fn delete_messages_scoped(
             let discarded: Vec<UiMessage> = messages.drain(index..end).collect();
             let retired = retired_family_roots(db, session_id, &messages, &discarded)?;
             guard_retired_families(db, session_id, &retired)?;
-            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &retired)?;
+            rewrite_transcript_from_retiring(
+                db,
+                session_id,
+                &preimage,
+                &messages,
+                &[],
+                &retired,
+                Some(&deleted_ids),
+            )?;
             let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -5290,7 +5334,15 @@ pub fn delete_messages_scoped(
             // Same owned-Vec reuse as the turn scope: truncate in place
             // instead of cloning the surviving prefix into a second Vec.
             messages.truncate(turn_end);
-            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &retired)?;
+            rewrite_transcript_from_retiring(
+                db,
+                session_id,
+                &preimage,
+                &messages,
+                &[],
+                &retired,
+                Some(&deleted_ids),
+            )?;
             let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -7472,6 +7524,8 @@ mod update_performance_tests;
 mod announcement_order_tests;
 #[cfg(test)]
 mod bounded_checkpoint_tests;
+#[cfg(test)]
+mod delete_fast_path_tests;
 #[cfg(test)]
 mod delete_scope_tests;
 #[cfg(test)]
