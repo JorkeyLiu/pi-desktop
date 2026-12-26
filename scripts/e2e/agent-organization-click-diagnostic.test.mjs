@@ -373,6 +373,125 @@ test("realClickIn offscreen reacquire: expired original stability deadline at fi
   assert.deepEqual(driver.clicks, [], "no pointer delivery past the deadline");
   assert.deepEqual(driver.wheels, [], "no reacquisition wheel past the deadline");
 });
+// Audit blockers on the offscreen reacquire: (1) the pinned-identity guard
+// must fire BEFORE any wheel — a switched offscreen card carrying a real
+// scrollOwner gets no wheel, and a flip revealed by the post-wheel
+// re-evaluate gets no further wheel/click; (2) a deadline crossing inside
+// an async predicate (post-wheel re-evaluate, bind window, verify read,
+// pre-dispatch) must still stop every wheel and the pointer under the
+// ORIGINAL deadline. Sequence driver: measure call n returns seq[n-1]
+// (last repeats); onMeasure(n) runs before that read returns.
+const PINNED_OWNER = { cls: "thread-scroll", rect: { left: 0, top: 0, right: 1200, bottom: 900 }, visibleRect: { left: 0, top: 0, right: 1200, bottom: 900 }, canScrollUp: true, canScrollDown: true, overscrollContain: false };
+const PINNED_BASE = { found: true, x: 10, y: 10, w: 100, h: 40, hitOk: true, inViewport: true, disabled: false, pressDisabled: false, identity: STABLE_IDENTITY, hitChain: [] };
+const PINNED_OFFSCREEN = { ...PINNED_BASE, y: -131, hitOk: false, inViewport: false, scrollOwner: PINNED_OWNER, scrollChain: [] };
+function pinnedSequenceDriver(seq, { onMeasure = null } = {}) {
+  const clicks = [];
+  const wheels = [];
+  let measureCalls = 0;
+  return {
+    clicks, wheels,
+    get measureCalls() { return measureCalls; },
+    async realClick(x, y) { clicks.push({ x, y }); },
+    async realWheel(x, y, deltaY) { wheels.push({ x, y, deltaY }); },
+    async evaluate(script) {
+      const s = String(script);
+      if (s.startsWith("Boolean(Array.from(document.querySelectorAll(\".subagent-dock-row\"))")) return false;
+      if (s.includes("__orgInfo") && s.includes(".subagent-task-card")) {
+        if (s.includes("__orgNoScroll = true")) {
+          measureCalls += 1;
+          onMeasure?.(measureCalls);
+          return { ...(seq[Math.min(measureCalls, seq.length) - 1]) };
+        }
+        return { ...PINNED_BASE };
+      }
+      if (s.includes("__orgResolve")) return { found: true, inViewport: true, hitOk: true };
+      return null;
+    },
+  };
+}
+function withClockOffset(run) {
+  const realNow = Date.now;
+  let offsetMs = 0;
+  Date.now = () => realNow() + offsetMs;
+  const api = { expire: () => { offsetMs = 120_000; } };
+  return (async () => { try { return await run(api); } finally { Date.now = realNow; } })();
+}
+test("realClickIn pinned reacquire: switched SCROLLABLE offscreen card gets no wheel toward it and no click", async () => {
+  const flippedOff = { ...PINNED_OFFSCREEN, identity: { ...STABLE_IDENTITY, messageId: "hv-task-12" } };
+  const driver = pinnedSequenceDriver([PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, flippedOff]);
+  const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+  assert.ok(err instanceof Error, "switched identity rejects");
+  assert.match(err.message, /cause=identity-changed/);
+  assert.match(err.message, /pinnedIdentity=\{[^}]*"hv-task-11"/);
+  assert.deepEqual(driver.wheels, [], "pinned guard fires BEFORE any wheel toward the switched card");
+  assert.deepEqual(driver.clicks, []);
+});
+test("realClickIn pinned reacquire: flip revealed by post-wheel re-evaluate gets no further wheel and no click", async () => {
+  const flippedInView = { ...PINNED_BASE, y: 300, identity: { ...STABLE_IDENTITY, messageId: "hv-task-12" } };
+  const driver = pinnedSequenceDriver([PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, PINNED_OFFSCREEN, flippedInView]);
+  const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+  assert.ok(err instanceof Error, "post-wheel flip rejects");
+  assert.match(err.message, /cause=identity-changed/);
+  assert.equal(driver.wheels.length, 1, "only the one wheel begun while identity still matched");
+  assert.deepEqual(driver.clicks, []);
+});
+test("realClickIn pinned reacquire: deadline crossing in post-wheel re-evaluate stops further wheels and pointer", async () => {
+  await withClockOffset(async ({ expire }) => {
+    const reacquired = { ...PINNED_BASE, y: 300 };
+    const driver = pinnedSequenceDriver(
+      [PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, PINNED_OFFSCREEN, reacquired],
+      { onMeasure: (n) => { if (n === 5) expire(); } },
+    );
+    const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+    assert.ok(err instanceof Error, "deadline crossing rejects");
+    assert.match(err.message, /cause=offscreen-deadline-expired/);
+    assert.ok(driver.wheels.length <= 1, `no wheel begun after expiry, got ${driver.wheels.length}`);
+    assert.deepEqual(driver.clicks, [], "no pointer delivery past the original deadline");
+  });
+});
+test("realClickIn pinned reacquire: deadline crossing in the bind window (after stability earns) skips verify and pointer", async () => {
+  await withClockOffset(async ({ expire }) => {
+    const reacquired = { ...PINNED_BASE, y: 300 };
+    const driver = pinnedSequenceDriver(
+      [PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, reacquired, reacquired, reacquired],
+      { onMeasure: (n) => { if (n === 5) expire(); } },
+    );
+    const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+    assert.ok(err instanceof Error, "deadline crossing rejects");
+    assert.match(err.message, /cause=offscreen-deadline-expired/);
+    assert.equal(driver.measureCalls, 5, "no verify read begun after the deadline");
+    assert.deepEqual(driver.clicks, []);
+    assert.deepEqual(driver.wheels, []);
+  });
+});
+test("realClickIn pinned reacquire: deadline crossing at the verify read blocks an otherwise-OK verify", async () => {
+  await withClockOffset(async ({ expire }) => {
+    const reacquired = { ...PINNED_BASE, y: 300 };
+    const driver = pinnedSequenceDriver(
+      [PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, reacquired, reacquired, reacquired],
+      { onMeasure: (n) => { if (n === 6) expire(); } },
+    );
+    const err = await openSubagentTabByTitle(driver, "Heavy worker 11").catch((e) => e);
+    assert.ok(err instanceof Error, "post-deadline verifyOk must not dispatch");
+    assert.match(err.message, /cause=offscreen-deadline-expired/);
+    assert.equal(driver.measureCalls, 6, "the verify read itself is the crossing point");
+    assert.deepEqual(driver.clicks, []);
+  });
+});
+test("realClickIn pinned reacquire: deadline crossing at pre-dispatch after verifyOk blocks the pointer", async () => {
+  await withClockOffset(async ({ expire }) => {
+    const reacquired = { ...PINNED_BASE, y: 300 };
+    const driver = pinnedSequenceDriver([PINNED_BASE, PINNED_BASE, PINNED_OFFSCREEN, reacquired, reacquired, reacquired]);
+    const phases = [];
+    const err = await openSubagentTabByTitle(driver, "Heavy worker 11", {
+      observer: (e) => { phases.push(e); if (e.phase === "stable-ready") expire(); },
+    }).catch((e) => e);
+    assert.ok(phases.some((p) => p.phase === "verify-ok"), "verify passed in-deadline");
+    assert.ok(err instanceof Error, "expiry before dispatch rejects");
+    assert.match(err.message, /cause=offscreen-deadline-expired/);
+    assert.deepEqual(driver.clicks, [], "no pointer delivery after the pre-dispatch deadline check");
+  });
+});
 
 test("realClickIn: stable identity+rect under no-scroll measurement delivers exactly one real pointer click", async () => {
   let pointerDeliveries = 0;

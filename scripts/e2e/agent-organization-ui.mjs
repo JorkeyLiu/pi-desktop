@@ -775,6 +775,13 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
   const measureExpr = `(() => { ${RESOLVER} __orgNoScroll = true; return (() => { ${expression} })(); })()`;
   const identitySig = (v) => JSON.stringify(v?.identity ?? null);
   let navBlockedReason = null;
+  // Assigned at the stability phase; read by the pinned pre-dispatch gate
+  // after the try/catch, so it must outlive the try block (null until set).
+  let stabilityDeadline = null;
+  let pinnedIdentitySig = null;
+  let pinnedStableInfo = null;
+  let pinnedMismatchInfo = null;
+  let deadlineExpiredInReacquire = false;
   try {
     await waitFor(async () => {
       info = await driver.evaluate(measureExpr).catch(() => null);
@@ -836,12 +843,9 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
     // under this ORIGINAL deadline, with its full identity PINNED: no
     // unverified new identity becomes the target, no stale pointer.
     // Every other verify mismatch still fails closed immediately.
-    const stabilityDeadline = Date.now() + timeoutMs;
+    stabilityDeadline = Date.now() + timeoutMs;
     // Pinned full identity/scalars of the stable Task card for the one
     // eligible offscreen verify shape; null until that shape is seen.
-    let pinnedIdentitySig = null;
-    let pinnedStableInfo = null;
-    let pinnedMismatchInfo = null;
     for (;;) {
       let seedPending = seedInfo !== null;
       await waitFor(async () => {
@@ -850,6 +854,14 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
           await waitForSeedInterval(seedAtMs, stabilityDeadline);
         }
         info = await driver.evaluate(measureExpr).catch(() => null);
+        // Pinned reacquisition guards, BEFORE any wheel: a poll resolving
+        // to a different (or missing) identity than the pinned stable Task
+        // card, or a poll beginning past the ORIGINAL deadline, stops the
+        // wait now — the throws after waitFor fail closed with no new
+        // wheel and no pointer. (waitFor cannot see crossings inside this
+        // async predicate, so the deadline is re-checked at every await seam.)
+        if (pinnedIdentitySig !== null && info?.found && identitySig(info) !== pinnedIdentitySig) { pinnedMismatchInfo = info; return true; }
+        if (pinnedIdentitySig !== null && Date.now() >= stabilityDeadline) { deadlineExpiredInReacquire = true; return true; }
         if (info?.found && (info.inViewport === false || info.hitOk === false)) {
           // Reachability is re-earned, not inherited from settle: a card
           // that settled in view can be walked back out of it while this
@@ -863,16 +875,16 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
           const tick = await wheelTickTowardInView(driver, info);
           if (tick.ticked) {
             info = await driver.evaluate(measureExpr).catch(() => info);
+            // Post-wheel re-evaluate: a flip or a deadline crossing inside
+            // the wheel/pace/re-evaluate awaits stops the wait now — no
+            // further wheel, no stability credit, no pointer.
+            if (pinnedIdentitySig !== null && info?.found && identitySig(info) !== pinnedIdentitySig) { pinnedMismatchInfo = info; return true; }
+            if (pinnedIdentitySig !== null && Date.now() >= stabilityDeadline) { deadlineExpiredInReacquire = true; return true; }
           } else if (tick.reason !== "already-visible" && tick.reason !== "no-scrollable-ancestor" && tick.reason !== "no-wheel-seam") {
             navBlockedReason = tick.reason;
             return true;
           }
         }
-        // Pinned reacquisition: any poll resolving to a different identity
-        // fails closed — checked before the in-view early return so an
-        // offscreen flip is caught too, never wheeled toward. The throw
-        // after waitFor fails closed with zero pointer delivery.
-        if (pinnedIdentitySig !== null && info?.found && identitySig(info) !== pinnedIdentitySig) { pinnedMismatchInfo = info; return true; }
         if (!info?.found || info.inViewport === false || !info.hitOk) { prevSig = null; prevIdentity = null; return false; }
         const sig = `${Math.round(info.x)},${Math.round(info.y)},${Math.round(info.w ?? 0)},${Math.round(info.h ?? 0)}`;
         const ident = identitySig(info);
@@ -884,6 +896,14 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
       }, Math.max(0, stabilityDeadline - Date.now()), surface);
       if (navBlockedReason) {
         throw await clickGap(driver, surface, `wheel navigation blocked (${navBlockedReason}; pointer not delivered)`, info);
+      }
+      // Pinned reacquisition: the stability predicate may have earned its
+      // pair only in a post-wheel re-evaluate that landed past the ORIGINAL
+      // deadline (waitFor checks time only before each async predicate).
+      // Fail closed before any bind/verify/pointer begins.
+      if (pinnedIdentitySig !== null && (deadlineExpiredInReacquire || Date.now() >= stabilityDeadline)) {
+        throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=offscreen-deadline-expired; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(pinnedStableInfo ?? info))} verifyIdentity=${JSON.stringify(identityScalars(info))} pinnedIdentity=${pinnedIdentitySig} sigTrail=${JSON.stringify(sigTrail)}`,
+          info);
       }
       // Pinned offscreen reacquisition: any poll that resolves to a
       // different identity fails closed here, before the bind/verify of
@@ -897,6 +917,13 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
       // await is caught by verify (verify remains the last check before
       // pointer delivery; no extra verify/retry/budget).
       if (beforePointer) await beforePointer(info);
+      // Pinned reacquisition: the async bind may have crossed the ORIGINAL
+      // deadline (waitFor cannot see inside this await). No verify read or
+      // pointer may begin past it.
+      if (pinnedIdentitySig !== null && Date.now() >= stabilityDeadline) {
+        throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=offscreen-deadline-expired; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(pinnedStableInfo ?? info))} verifyIdentity=${JSON.stringify(identityScalars(info))} pinnedIdentity=${pinnedIdentitySig} sigTrail=${JSON.stringify(sigTrail)}`,
+          info);
+      }
       // Final no-scroll verification immediately before pointer delivery:
       // the element under the stable center must still resolve to the same
       // identity. A mismatch is an explicit failure, never a masked retry
@@ -917,7 +944,8 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
         rect: verify ? { x: Math.round(verify.x), y: Math.round(verify.y) } : null,
         expectedRect: { x: Math.round(info.x), y: Math.round(info.y) },
       });
-      if (verifyOk) { info = verify; break; }
+      if (verifyOk && pinnedIdentitySig !== null && Date.now() >= stabilityDeadline) { deadlineExpiredInReacquire = true; }
+      if (verifyOk && !deadlineExpiredInReacquire) { info = verify; break; }
       const sameIdentityDrift = Boolean(verify?.found && verify.hitOk && verify.inViewport !== false
         && identitySig(verify) === identitySig(info));
       if (sameIdentityDrift && Date.now() < stabilityDeadline) {
@@ -952,7 +980,7 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
         if (sigTrail[sigTrail.length - 1] !== offscreenSig) { sigTrail.push(offscreenSig); if (sigTrail.length > 8) sigTrail.shift(); }
         continue;
       }
-      const cause = offscreenReacquireEligible(info, verify, identitySig)
+      const cause = deadlineExpiredInReacquire || offscreenReacquireEligible(info, verify, identitySig)
         ? "offscreen-deadline-expired"
         : verifyMismatchCause(info, verify, identitySig);
       throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=${cause}; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(info))} verifyIdentity=${JSON.stringify(identityScalars(verify))}${pinnedIdentitySig !== null ? ` pinnedIdentity=${pinnedIdentitySig}` : ""} stableRect=${Math.round(info.x)},${Math.round(info.y)} sigTrail=${JSON.stringify(sigTrail)}`,
@@ -979,6 +1007,13 @@ async function realClickIn(driver, expression, surface, timeoutMs = UI_TIMEOUT, 
     identity: info.identity ?? null,
     sigTrail: [...sigTrail],
   });
+  // Pinned reacquisition, last gate: no pointer may BEGIN after the
+  // ORIGINAL stability deadline, even when the crossing landed between
+  // the final verify and dispatch (async bind/verify/observer windows).
+  if (pinnedIdentitySig !== null && stabilityDeadline !== null && Date.now() >= stabilityDeadline) {
+    throw await clickGap(driver, surface, `target identity changed after stable-ready (no-scroll re-measure mismatch; cause=offscreen-deadline-expired; pointer not delivered) stableIdentity=${JSON.stringify(identityScalars(pinnedStableInfo ?? info))} verifyIdentity=${JSON.stringify(identityScalars(info))} pinnedIdentity=${pinnedIdentitySig} sigTrail=${JSON.stringify(sigTrail)}`,
+      info);
+  }
   emitPhase(observer, { phase: "pointer-call", surface });
   await driver.realClick(info.x, info.y);
   emitPhase(observer, { phase: "pointer-done", surface });
