@@ -1753,6 +1753,42 @@ cached read is proportional to the requested page. Consequences:
   device and inode; Windows uses the volume serial number and file ID. If the
   filesystem cannot provide a reliable identity, the host skips the disk cache
   and scans the transcript normally.
+- The in-memory layout cache is bounded (`LAYOUT_CACHE_MAX_ENTRIES`,
+  `LAYOUT_CACHE_MAX_ESTIMATED_BYTES` in `crates/host-core/src/transcripts/layout.rs`):
+  at most 128 resident session layouts and an estimated 64 MiB across
+  them, where an entry's estimate charges every owned allocation's
+  capacity (offsets, ownership/announce/anchor/coordinate vectors,
+  both coord-walk tables including the stamp-to-coordinate run table,
+  the `Vec` storage of the pooled parent ids and Task rows -- element
+  size covering every inline header and `Option<String>` field -- and
+  each such string's heap capacity charged separately, never twice)
+  plus a reserve for the lazy canonical-ranks allocation a first
+  canonical read may grow. Publishing an append reuses the previous
+  resident charge plus only the capacity deltas and newly appended
+  strings (O(appended ids), against the O(1) pre-budget publish and
+  an O(parent ids + Task rows) full re-estimate); the full estimate
+  runs only for cold, rebuilt, or non-append publications. Recency is
+  a per-slot tick stamped on claim and publish, so a
+  hot hit is O(1) and never scans the cache; LRU eviction runs only
+  when a publish inserts, drops the cache's hold on the evicted
+  snapshot (held readers keep their snapshot, and the disk cache is
+  untouched, so the next read revalidates from disk/tail scan), and
+  never evicts a placeholder slot an append is still refreshing. An
+  evicted slot becomes a tombstone (fresh token, no layout, no
+  charge) rather than disappearing, so a publisher that observed the
+  slot vacant before a fresher insert cannot refill it after the
+  eviction, while a fresh observer claims the tombstone by its new
+  token; tombstones share the entry budget and the oldest are
+  reclaimed under entry pressure, so a vacant publisher delayed past
+  reclamation can refill -- accepted to avoid unbounded per-key
+  tombstone state, and safe because identity and file length still
+  gate every read. An
+  entry whose own estimate exceeds the byte budget is admitted alone
+  (every other resident entry evicted) rather than never cached, so
+  one hot oversize session keeps hot hits instead of rescanning on
+  every read; alternating between several oversize sessions still
+  rescans per read, but never holds more than one oversize entry at a
+  time.
 - The disk cache has an explicit format version and validates its identity,
   checksum, counts, globally increasing in-range offsets, and the complete-line
   prefix before reuse. Missing, old, unknown, corrupt, or mismatched caches are

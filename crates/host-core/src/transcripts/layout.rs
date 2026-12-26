@@ -33,6 +33,23 @@ const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
 /// An over-long key is simply never proven; its lookups keep scanning.
 const PROVEN_LAST_MAX_ENTRIES: usize = 64;
 const PROVEN_LAST_MAX_KEY_BYTES: usize = 256;
+/// Resident (in-memory) bounds for the process layout cache: at most this
+/// many session slots, and at most this many *estimated* resident bytes
+/// across them (see `estimated_resident_bytes`, which reserves the lazy
+/// canonical-ranks allocation each layout may grow on first canonical
+/// read). Eviction is LRU by last claim/publish tick, runs only when a
+/// publish inserts, and never removes the just-published entry: an
+/// entry whose own estimate exceeds the byte budget is admitted alone
+/// (all other resident entries evicted) rather than never cached, so a
+/// single hot oversize session keeps hot hits instead of rescanning on
+/// every read; alternating between several oversize sessions still
+/// rescans per read, exactly as an unbounded cache that kept evicting
+/// would, but never holds more than one oversize entry at a time.
+/// Eviction drops only the cache's hold on a snapshot: held readers
+/// keep their `Arc`, and the disk layout cache is untouched, so the
+/// next read of an evicted session revalidates from disk/tail scan.
+const LAYOUT_CACHE_MAX_ENTRIES: usize = 128;
+const LAYOUT_CACHE_MAX_ESTIMATED_BYTES: usize = 64 * 1024 * 1024;
 
 /// A stable identity available on filesystems that expose one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -638,11 +655,28 @@ struct LayoutKey {
 /// retains the slot token so that scan's publish can still claim the slot,
 /// and it is replaced on publish or removed on error/invalidate. It never
 /// accumulates: invalidate drops the whole slot and no tombstone remains.
+/// `estimated_bytes` is the resident estimate charged for this slot (0
+/// for a placeholder or tombstone); `last_used` is the eviction tick.
+/// Placeholders are pinned: eviction never removes a slot an append is
+/// refreshing, because that append must still be able to publish into it.
+/// An evicted resident instead becomes a tombstone (`evicted: true`,
+/// fresh token, no layout): a publisher that observed the slot vacant
+/// before the fresher insert can then no longer refill it after the
+/// eviction (its Vacant expectation cannot claim an occupied slot, and
+/// pre-eviction Token holders were fenced by the fresh token), while a
+/// fresh observer claims the tombstone by its new token. Tombstones
+/// occupy ordinary slots, so their number is bounded by the entry
+/// budget and the oldest are reclaimed under entry pressure; a stale
+/// vacant publisher delayed past that reclamation can refill, which is
+/// safe (the refill's identity/file-length still gate every read) and
+/// avoids unbounded per-key tombstone state.
 struct CachedLayout {
     token: u64,
     layout: Option<Arc<TranscriptLayout>>,
+    estimated_bytes: usize,
+    last_used: u64,
+    evicted: bool,
 }
-
 struct LayoutCacheState {
     slots: HashMap<LayoutKey, CachedLayout>,
     next_token: u64,
@@ -653,6 +687,15 @@ struct LayoutCacheState {
     /// had nothing to remove. One global counter: O(1) per invalidate,
     /// no per-key tombstones.
     invalidate_epoch: u64,
+    /// Monotonic LRU tick, issued on every claim and publish. Hot hits
+    /// only stamp one slot (O(1) under the cache lock, no scan), and
+    /// eviction runs only on insert, so a hot read never pays for the
+    /// entries it did not touch.
+    tick: u64,
+    /// Running sum of resident slot estimates, maintained on every
+    /// insert/replace/remove so eviction never re-estimates (rescans)
+    /// resident layouts to decide what to drop.
+    resident_bytes: usize,
 }
 
 /// What a publisher observed when its refresh started: the slot state
@@ -685,6 +728,8 @@ fn layout_cache() -> &'static Mutex<LayoutCacheState> {
             slots: HashMap::new(),
             next_token: 1,
             invalidate_epoch: 0,
+            tick: 0,
+            resident_bytes: 0,
         })
     })
 }
@@ -693,6 +738,277 @@ fn fresh_token(state: &mut LayoutCacheState) -> u64 {
     let token = state.next_token;
     state.next_token = token.wrapping_add(1);
     token
+}
+
+fn fresh_tick(state: &mut LayoutCacheState) -> u64 {
+    state.tick = state.tick.wrapping_add(1);
+    if state.tick == 0 {
+        state.tick = 1;
+    }
+    state.tick
+}
+
+/// Estimated resident bytes charged for one layout: every owned
+/// allocation's capacity (not just its length, so slack reserved for
+/// appends counts), the string bodies behind the pooled ids, the
+/// coord-walk tables, and a reserve for the lazy canonical ranks
+/// (`message_count` usizes) that a canonical read may still grow on
+/// this snapshot -- charging the allocation only after it exists
+/// would let a wave of first canonical reads blow the budget after
+/// admission. `proven_last` is bounded separately (at most 64 short
+/// keys) and excluded. This is an estimate for eviction accounting,
+/// never a correctness input: saturating arithmetic keeps a corrupt
+/// or hand-built layout chargeable but panic-free.
+fn estimated_resident_bytes(layout: &TranscriptLayout) -> usize {
+    let rows = layout.message_offsets.len();
+    let mut bytes = std::mem::size_of::<TranscriptLayout>();
+    let mut charge = |capacity: usize, elem: usize| {
+        bytes = bytes.saturating_add(capacity.saturating_mul(elem));
+    };
+    charge(
+        layout.message_offsets.capacity(),
+        std::mem::size_of::<u64>(),
+    );
+    charge(
+        layout.compaction_offsets.capacity(),
+        std::mem::size_of::<u64>(),
+    );
+    charge(
+        layout.message_parent.capacity(),
+        std::mem::size_of::<Option<u32>>(),
+    );
+    charge(
+        layout.message_announce.capacity(),
+        std::mem::size_of::<i64>(),
+    );
+    charge(layout.message_anchor.capacity(), std::mem::size_of::<i64>());
+    charge(
+        layout.effective_coords.capacity(),
+        std::mem::size_of::<i64>(),
+    );
+    charge(layout.top_level.capacity(), std::mem::size_of::<usize>());
+    charge(
+        layout.coord_walk.floor_table.capacity(),
+        std::mem::size_of::<(i64, i64)>(),
+    );
+    charge(
+        layout.coord_walk.run_coords.capacity(),
+        std::mem::size_of::<(i64, i64)>(),
+    );
+    // Vec storage for the pooled ids and Task rows themselves: the
+    // element charge covers every inline field (each `String` header
+    // and each `Option<String>` discriminant/payload in a
+    // `TaskCallIndex`); heap bodies are charged separately below, so
+    // nothing is double-counted.
+    charge(
+        layout.parent_call_ids.capacity(),
+        std::mem::size_of::<String>(),
+    );
+    charge(
+        layout.task_calls.capacity(),
+        std::mem::size_of::<TaskCallIndex>(),
+    );
+    // Reserve for the lazy canonical ranks (see above); charged here
+    // so the closure's borrow ends before the heap additions below.
+    let ranks = if let Some(ranks) = layout.canonical_ranks_cache.get() {
+        ranks.capacity()
+    } else {
+        rows
+    };
+    charge(ranks, std::mem::size_of::<usize>());
+    drop(charge);
+    for call_id in &layout.parent_call_ids {
+        bytes = bytes.saturating_add(call_id.capacity());
+    }
+    for task in &layout.task_calls {
+        bytes = bytes.saturating_add(task.call_id.capacity());
+        if let Some(id) = &task.delegation_id {
+            bytes = bytes.saturating_add(id.capacity());
+        }
+        if let Some(resume) = &task.resume {
+            bytes = bytes.saturating_add(resume.capacity());
+        }
+    }
+    bytes
+}
+
+/// Incremental resident estimate for a layout that grew by append from
+/// `previous` (whose charge is `previous_estimated`): O(1) Vec-capacity
+/// deltas plus heap capacities of only the newly appended pooled ids
+/// and Task rows. This keeps an append publish from re-walking every
+/// pooled id on the hot append path -- the pre-budget publish was O(1),
+/// a naive full re-estimate is O(parent ids + Task rows), and this is
+/// O(appended ids) on the append path (full estimate only for cold,
+/// rebuilt, or non-append publications). Returns `None` when `layout`
+/// is not a monotonic append of `previous` (different identity, shorter
+/// file or vectors), letting the caller fall back to the full estimate.
+/// Prefix string slack lost by a copy-on-write clone is not credited
+/// back, so the result may modestly overstate -- the safe direction
+/// for a budget. Saturating signed deltas keep it panic-free.
+fn estimated_bytes_after_append(
+    previous: &TranscriptLayout,
+    previous_estimated: usize,
+    layout: &TranscriptLayout,
+) -> Option<usize> {
+    if layout.identity != previous.identity
+        || layout.file_len < previous.file_len
+        || layout.message_offsets.len() < previous.message_offsets.len()
+        || layout.compaction_offsets.len() < previous.compaction_offsets.len()
+        || layout.parent_call_ids.len() < previous.parent_call_ids.len()
+        || layout.task_calls.len() < previous.task_calls.len()
+    {
+        return None;
+    }
+    let mut delta: i128 = 0;
+    let mut charge_delta = |new_capacity: usize, old_capacity: usize, elem: usize| {
+        delta += (new_capacity as i128 - old_capacity as i128) * elem as i128;
+    };
+    charge_delta(
+        layout.message_offsets.capacity(),
+        previous.message_offsets.capacity(),
+        std::mem::size_of::<u64>(),
+    );
+    charge_delta(
+        layout.compaction_offsets.capacity(),
+        previous.compaction_offsets.capacity(),
+        std::mem::size_of::<u64>(),
+    );
+    charge_delta(
+        layout.message_parent.capacity(),
+        previous.message_parent.capacity(),
+        std::mem::size_of::<Option<u32>>(),
+    );
+    charge_delta(
+        layout.message_announce.capacity(),
+        previous.message_announce.capacity(),
+        std::mem::size_of::<i64>(),
+    );
+    charge_delta(
+        layout.message_anchor.capacity(),
+        previous.message_anchor.capacity(),
+        std::mem::size_of::<i64>(),
+    );
+    charge_delta(
+        layout.effective_coords.capacity(),
+        previous.effective_coords.capacity(),
+        std::mem::size_of::<i64>(),
+    );
+    charge_delta(
+        layout.top_level.capacity(),
+        previous.top_level.capacity(),
+        std::mem::size_of::<usize>(),
+    );
+    charge_delta(
+        layout.coord_walk.floor_table.capacity(),
+        previous.coord_walk.floor_table.capacity(),
+        std::mem::size_of::<(i64, i64)>(),
+    );
+    charge_delta(
+        layout.coord_walk.run_coords.capacity(),
+        previous.coord_walk.run_coords.capacity(),
+        std::mem::size_of::<(i64, i64)>(),
+    );
+    charge_delta(
+        layout.parent_call_ids.capacity(),
+        previous.parent_call_ids.capacity(),
+        std::mem::size_of::<String>(),
+    );
+    charge_delta(
+        layout.task_calls.capacity(),
+        previous.task_calls.capacity(),
+        std::mem::size_of::<TaskCallIndex>(),
+    );
+    let new_ranks = match layout.canonical_ranks_cache.get() {
+        Some(ranks) => ranks.capacity(),
+        None => layout.message_offsets.len(),
+    };
+    let old_ranks = match previous.canonical_ranks_cache.get() {
+        Some(ranks) => ranks.capacity(),
+        None => previous.message_offsets.len(),
+    };
+    charge_delta(new_ranks, old_ranks, std::mem::size_of::<usize>());
+    drop(charge_delta);
+    for call_id in &layout.parent_call_ids[previous.parent_call_ids.len()..] {
+        delta += call_id.capacity() as i128;
+    }
+    for task in &layout.task_calls[previous.task_calls.len()..] {
+        delta += task.call_id.capacity() as i128;
+        if let Some(id) = &task.delegation_id {
+            delta += id.capacity() as i128;
+        }
+        if let Some(resume) = &task.resume {
+            delta += resume.capacity() as i128;
+        }
+    }
+    let estimated = previous_estimated as i128 + delta;
+    Some(if estimated < 0 {
+        0
+    } else {
+        usize::try_from(estimated).unwrap_or(usize::MAX)
+    })
+}
+
+/// Drop the resident-byte charge of a removed/replaced slot.
+fn release_resident_charge(state: &mut LayoutCacheState, slot: &CachedLayout) {
+    state.resident_bytes = state.resident_bytes.saturating_sub(slot.estimated_bytes);
+}
+
+/// Evict least-recently-used resident entries (smallest `last_used`)
+/// until both budgets hold again, sparing `pinned` (the just-published
+/// key) and every placeholder slot, whose in-flight append still has
+/// to publish into it. Runs only under the cache lock on insert; the
+/// scan is over slots (bounded by the entry budget), never over
+/// layout contents. Evicting a resident converts its slot to a
+/// tombstone (see `CachedLayout`): the byte charge is released and a
+/// fresh token fences pre-eviction publishers, but the slot stays so
+/// a stale Vacant publisher cannot refill it. Under entry pressure
+/// the oldest tombstones are reclaimed outright -- that is the
+/// bounded window in which a very delayed vacant publisher could
+/// refill, accepted to keep tombstone state bounded by the same
+/// entry budget. Terminates with the pinned entry alone when it is
+/// itself oversize -- the sole-admission rule in the budget consts.
+fn evict_lru(state: &mut LayoutCacheState, pinned: &LayoutKey) {
+    loop {
+        let over_entries = state.slots.len() > LAYOUT_CACHE_MAX_ENTRIES;
+        let over_bytes = state.resident_bytes > LAYOUT_CACHE_MAX_ESTIMATED_BYTES;
+        if !over_entries && !over_bytes {
+            return;
+        }
+        if over_entries {
+            let oldest_tombstone = state
+                .slots
+                .iter()
+                .filter(|(_, slot)| slot.evicted)
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(candidate, _)| candidate.clone());
+            if let Some(victim) = oldest_tombstone {
+                state.slots.remove(&victim);
+                continue;
+            }
+        }
+        let victim = state
+            .slots
+            .iter()
+            .filter(|(candidate, slot)| *candidate != pinned && slot.layout.is_some())
+            .min_by_key(|(_, slot)| slot.last_used)
+            .map(|(candidate, _)| candidate.clone());
+        let Some(victim) = victim else {
+            return;
+        };
+        let charged = state
+            .slots
+            .get(&victim)
+            .map(|slot| slot.estimated_bytes)
+            .unwrap_or(0);
+        let token = fresh_token(state);
+        state.resident_bytes = state.resident_bytes.saturating_sub(charged);
+        if let Some(slot) = state.slots.get_mut(&victim) {
+            slot.token = token;
+            slot.layout = None;
+            slot.estimated_bytes = 0;
+            slot.evicted = true;
+        }
+    }
 }
 
 fn layout_key(data_dir: &Path, session_id: &str) -> LayoutKey {
@@ -710,21 +1026,30 @@ fn layout_cache_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
 /// atomically under the cache lock. No lock is held across any I/O.
 fn observe_layout_claim(key: &LayoutKey) -> (Arc<TranscriptLayout>, PublishExpectation) {
     match layout_cache().lock() {
-        Ok(state) => match state.slots.get(key) {
-            Some(slot) => (
-                slot.layout.clone().unwrap_or_default(),
-                PublishExpectation::Token {
-                    token: slot.token,
-                    epoch: state.invalidate_epoch,
-                },
-            ),
-            None => (
-                Arc::default(),
-                PublishExpectation::Vacant {
-                    epoch: state.invalidate_epoch,
-                },
-            ),
-        },
+        Ok(mut state) => {
+            // A claim is a use: stamp LRU recency on the claimed slot
+            // (occupied or placeholder) so a hot read protects its
+            // entry from eviction. O(1): one slot, no scan.
+            let tick = fresh_tick(&mut state);
+            if let Some(slot) = state.slots.get_mut(key) {
+                slot.last_used = tick;
+            }
+            match state.slots.get(key) {
+                Some(slot) => (
+                    slot.layout.clone().unwrap_or_default(),
+                    PublishExpectation::Token {
+                        token: slot.token,
+                        epoch: state.invalidate_epoch,
+                    },
+                ),
+                None => (
+                    Arc::default(),
+                    PublishExpectation::Vacant {
+                        epoch: state.invalidate_epoch,
+                    },
+                ),
+            }
+        }
         // A poisoned lock publishes nothing either way; claim epoch 0.
         Err(_) => (Arc::default(), PublishExpectation::Vacant { epoch: 0 }),
     }
@@ -758,34 +1083,108 @@ fn current_invalidate_epoch() -> u64 {
 /// publish only costs the next read one refresh from the cached base.
 /// No lock is held across any I/O.
 fn publish_layout(key: &LayoutKey, expected: PublishExpectation, layout: &Arc<TranscriptLayout>) {
+    // Hot path first: a slot already holding this exact snapshot is a
+    // no-op (stamp recency only). Estimating bytes or scanning for
+    // eviction here would make every unchanged hot read pay O(rows)
+    // or O(slots) work; the claim in `observe_layout_claim` already
+    // stamped recency on the `session_layout` path, and stamping
+    // again here keeps direct publishers (recovery, tests) honest.
+    // This phase also captures the previous resident snapshot (if
+    // any) so an append publication can reuse its charge via
+    // `estimated_bytes_after_append` instead of re-walking every
+    // pooled id; the compare-and-swap itself is rechecked under the
+    // second lock in `publish_into`, so a publisher racing the
+    // estimate window can only win or lose cleanly.
+    let mut previous: Option<(Arc<TranscriptLayout>, usize)> = None;
     if let Ok(mut state) = layout_cache().lock() {
-        if state
+        let already = state
             .slots
             .get(key)
             .and_then(|slot| slot.layout.as_ref())
-            .is_some_and(|entry| Arc::ptr_eq(entry, layout))
-        {
+            .is_some_and(|entry| Arc::ptr_eq(entry, layout));
+        if already {
+            let tick = fresh_tick(&mut state);
+            if let Some(slot) = state.slots.get_mut(key) {
+                slot.last_used = tick;
+            }
             return;
         }
-        let allowed = expected.epoch() == state.invalidate_epoch
-            && match state.slots.get(key) {
-                None => matches!(expected, PublishExpectation::Vacant { .. }),
-                Some(slot) => matches!(
-                    expected,
-                    PublishExpectation::Token { token, .. } if token == slot.token
-                ),
-            };
-        if allowed {
-            let token = fresh_token(&mut state);
-            state.slots.insert(
-                key.clone(),
-                CachedLayout {
-                    token,
-                    layout: Some(layout.clone()),
-                },
-            );
+        if let Some(slot) = state.slots.get(key) {
+            if let Some(previous_layout) = &slot.layout {
+                previous = Some((previous_layout.clone(), slot.estimated_bytes));
+            }
         }
     }
+    // Estimate outside the lock; charged atomically with the insert.
+    let estimated_bytes = match &previous {
+        Some((previous_layout, previous_estimated)) => {
+            estimated_bytes_after_append(previous_layout, *previous_estimated, layout)
+                .unwrap_or_else(|| estimated_resident_bytes(layout))
+        }
+        None => estimated_resident_bytes(layout),
+    };
+    if let Ok(mut state) = layout_cache().lock() {
+        publish_into(&mut state, key, expected, layout, estimated_bytes);
+    }
+}
+
+/// Lock-held publication core, split from `publish_layout` so tests
+/// can drive the exact claim/evict/stale logic on a local
+/// `LayoutCacheState` instead of racing the process-global cache.
+/// Returns whether the slot now holds `layout` because of this call
+/// or already did. A slot holding this exact snapshot is a no-op
+/// (recency stamp only; no charge change, no eviction sweep), checked
+/// by `Arc` identity against the slot's own entry. An evicted
+/// tombstone is an ordinary occupied slot here: only a publisher
+/// presenting its fresh token (or the already-present snapshot) can
+/// replace it, never a stale Vacant or pre-eviction Token expectation.
+fn publish_into(
+    state: &mut LayoutCacheState,
+    key: &LayoutKey,
+    expected: PublishExpectation,
+    layout: &Arc<TranscriptLayout>,
+    estimated_bytes: usize,
+) -> bool {
+    if state
+        .slots
+        .get(key)
+        .and_then(|slot| slot.layout.as_ref())
+        .is_some_and(|entry| Arc::ptr_eq(entry, layout))
+    {
+        let tick = fresh_tick(state);
+        if let Some(slot) = state.slots.get_mut(key) {
+            slot.last_used = tick;
+        }
+        return true;
+    }
+    let allowed = expected.epoch() == state.invalidate_epoch
+        && match state.slots.get(key) {
+            None => matches!(expected, PublishExpectation::Vacant { .. }),
+            Some(slot) => matches!(
+                expected,
+                PublishExpectation::Token { token, .. } if token == slot.token
+            ),
+        };
+    if !allowed {
+        return false;
+    }
+    let token = fresh_token(state);
+    let tick = fresh_tick(state);
+    if let Some(previous) = state.slots.insert(
+        key.clone(),
+        CachedLayout {
+            token,
+            layout: Some(layout.clone()),
+            estimated_bytes,
+            last_used: tick,
+            evicted: false,
+        },
+    ) {
+        release_resident_charge(state, &previous);
+    }
+    state.resident_bytes = state.resident_bytes.saturating_add(estimated_bytes);
+    evict_lru(state, key);
+    true
 }
 
 #[cfg(test)]
@@ -795,15 +1194,24 @@ fn cached_expectation(key: &LayoutKey) -> PublishExpectation {
 
 #[cfg(test)]
 fn seed_cached_layout(key: &LayoutKey, layout: Arc<TranscriptLayout>) {
+    let estimated_bytes = estimated_resident_bytes(&layout);
     if let Ok(mut state) = layout_cache().lock() {
         let token = fresh_token(&mut state);
-        state.slots.insert(
+        let tick = fresh_tick(&mut state);
+        if let Some(previous) = state.slots.insert(
             key.clone(),
             CachedLayout {
                 token,
                 layout: Some(layout),
+                estimated_bytes,
+                last_used: tick,
+                evicted: false,
             },
-        );
+        ) {
+            release_resident_charge(&mut state, &previous);
+        }
+        state.resident_bytes = state.resident_bytes.saturating_add(estimated_bytes);
+        evict_lru(&mut state, key);
     }
 }
 
@@ -830,7 +1238,9 @@ pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<Arc<Tr
 pub(crate) fn invalidate(data_dir: &Path, session_id: &str) {
     if let Ok(mut state) = layout_cache().lock() {
         state.invalidate_epoch = state.invalidate_epoch.wrapping_add(1);
-        state.slots.remove(&layout_key(data_dir, session_id));
+        if let Some(slot) = state.slots.remove(&layout_key(data_dir, session_id)) {
+            release_resident_charge(&mut state, &slot);
+        }
     }
     let mut paths = Vec::new();
     if let Ok(cache) = layout_cache_path(data_dir, session_id) {
@@ -985,20 +1395,29 @@ fn refresh_with_identity_shared(
     // The lock is released before any scan I/O below.
     let demoted = {
         let key = layout_key(data_dir, session_id);
-        layout_cache()
-            .lock()
-            .ok()
-            .and_then(|mut state| match state.slots.get_mut(&key) {
+        layout_cache().lock().ok().and_then(|mut state| {
+            let charged = match state.slots.get(&key) {
                 Some(slot)
                     if slot
                         .layout
                         .as_ref()
                         .is_some_and(|entry| Arc::ptr_eq(entry, &shared)) =>
                 {
+                    Some(slot.estimated_bytes)
+                }
+                _ => None,
+            }?;
+            // The placeholder charges nothing while the append scan
+            // runs; the refreshed snapshot is charged again on publish.
+            state.resident_bytes = state.resident_bytes.saturating_sub(charged);
+            match state.slots.get_mut(&key) {
+                Some(slot) => {
+                    slot.estimated_bytes = 0;
                     slot.layout.take().map(|entry| (slot.token, entry))
                 }
                 _ => None,
-            })
+            }
+        })
     };
     let mut placeholder_token = None;
     let owned = match demoted {
