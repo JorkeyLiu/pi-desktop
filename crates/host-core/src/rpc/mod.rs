@@ -3092,9 +3092,12 @@ async fn handle_request(
             // projected active checkpoint (`session.get`'s
             // `SessionDetail.compaction`) reduced to
             // `{ id, strategy?, rebuildMode? }` — no summary text, retained
-            // tail, source, messages, or checkpoint chain crosses. The host
-            // still scans and validates the history behind the projection;
-            // only the transfer and UI materialization are avoided.
+            // tail, source, messages, or checkpoint chain crosses. Except
+            // when the validated layout proves no checkpoint exists (no
+            // compaction offsets and exact scanned file length), answering
+            // `checkpoint: null` without scanning, the host still scans and
+            // validates the history; only transfer/UI materialization is
+            // avoided, and any doubt takes the full scan.
             let id = params
                 .get("id")
                 .and_then(|v| v.as_str())

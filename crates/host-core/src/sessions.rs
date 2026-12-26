@@ -12,7 +12,9 @@ use crate::transcripts::{
     self, CanonicalPosition, CompactionRecord, MessageRecord, RevisionRecord,
 };
 
+mod bounded_compaction_memo;
 pub(crate) mod child_facts;
+mod delete_options;
 mod fork_files;
 mod model_system;
 mod scoped_delete_fast_path;
@@ -2247,6 +2249,31 @@ pub struct SessionContextState {
     pub checkpoint: Option<ContextCheckpoint>,
 }
 
+/// Whether the validated layout proves the durable line holds no checkpoint
+/// at all, making the context-state answer's checkpoint `None` without a
+/// full parse.
+///
+/// Equivalence with the sequential reader rests on the shared line sniff:
+/// the layout scan pushes an offset for every newline-terminated line the
+/// reader would classify `compaction`, and its `file_len` stops before a
+/// torn final line. Requiring the file's exact length to equal that
+/// `file_len` therefore excludes both a torn compaction tail (which the
+/// sequential reader would still parse) and any bytes appended since the
+/// scan. Every doubt — layout or metadata failure included — returns
+/// `false` and the caller takes the full read.
+fn layout_proves_no_compactions(db: &Database, id: &str) -> bool {
+    let Ok(layout) = transcripts::layout::session_layout(db.data_dir(), id) else {
+        return false;
+    };
+    if !layout.compaction_offsets.is_empty() {
+        return false;
+    }
+    let Ok(path) = transcripts::transcript_path(db.data_dir(), id) else {
+        return false;
+    };
+    std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == layout.file_len)
+}
+
 /// The header and the active checkpoint identity for rebuild/undo preflight
 /// and deadline reconciliation, without materializing the transcript.
 ///
@@ -2254,14 +2281,21 @@ pub struct SessionContextState {
 /// the uncapped `session.get` serves as `SessionDetail.compaction` — legacy
 /// records kept, source-bearing records only while their captured prefix and
 /// base still validate — so an invalid newest record exposes the valid one
-/// it superseded here exactly as it does there. The read still scans the
-/// history to validate that projection; it only avoids converting it to UI
-/// messages and serializing it across the RPC boundary. `Ok(None)` for an
-/// unknown session, matching `session_summary`/`session.get`.
+/// it superseded here exactly as it does there. When the validated layout
+/// proves the line holds no checkpoint at all, the answer is `None` without
+/// scanning the history; otherwise the read still scans it to validate the
+/// projection, avoiding only the UI conversion and RPC serialization.
+/// `Ok(None)` for an unknown session, matching `session_summary`/`session.get`.
 pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionContextState>> {
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
+    if layout_proves_no_compactions(db, id) {
+        return Ok(Some(SessionContextState {
+            session: summary,
+            checkpoint: None,
+        }));
+    }
     let preimage = TranscriptPreimage::read(db, id)?;
     let records = preimage.live_records(db, id)?;
     let compactions = project_compactions(&records, &preimage.records, &preimage.compactions)?;
@@ -3379,6 +3413,7 @@ pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
         // Here rather than in the RPC handler so every deletion path (UI,
         // failed scheduled-run cleanup) also drops the transcript files.
         transcripts::remove_session_files(db.data_dir(), id);
+        bounded_compaction_memo::invalidate_session(db.data_dir(), id);
     }
     Ok(n > 0)
 }
@@ -4344,13 +4379,19 @@ pub fn append_compaction(
         Some((layout.effective_coord(pos), layout.canonical_position(pos)))
     };
     if compaction.source.is_some() {
-        let preimage = TranscriptPreimage::read(db, session_id)?;
-        let records = preimage.live_records(db, session_id)?;
-        if verify_compaction_source(&records, &preimage.compactions, compaction)? {
+        // Read-only verification: consume the preimage instead of cloning its
+        // records into the live projection (this path never rewrites).
+        let TranscriptPreimage {
+            records: raw_records,
+            compactions: filed,
+        } = TranscriptPreimage::read(db, session_id)?;
+        let mut records = dedupe_records(raw_records);
+        transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
+        if verify_compaction_source(&records, &filed, compaction)? {
             // Idempotent re-append: return the filed record verbatim (coord as
             // filed, incl. None) so the return equals what a later read serves.
             // No write on this path; normal appends still stamp.
-            if let Some(existing) = preimage.compactions.iter().find(|r| r.id == compaction.id) {
+            if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
                 return Ok(existing.clone());
             }
             return Ok(compaction.clone());
@@ -4402,7 +4443,12 @@ fn verify_compaction_source(
         }
         return Ok(true);
     }
-    let resolved = resolve_compactions(records, compactions)?;
+    // One digest pass shared by the chain resolution and the candidate's own
+    // anchor, instead of a fresh prefix hash per checkpoint.
+    let mut anchors = source_anchors(compactions);
+    anchors.push(source.through_message_id.as_str());
+    let digests = transcripts::prefix_digest::prefix_digests(records, &anchors, false)?;
+    let resolved = resolve_compactions_with_digests(records, compactions, &digests)?;
     let base_matches = match &source.base_checkpoint_id {
         None => resolved.is_empty(),
         Some(id) => resolved.last().is_some_and(|base| &base.id == id),
@@ -4412,7 +4458,7 @@ fn verify_compaction_source(
             "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
         ));
     }
-    match transcripts::prefix_digest(records, &source.through_message_id)? {
+    match digests.digest_for(&source.through_message_id) {
         Some(digest) if digest == source.prefix_digest => Ok(false),
         _ => Err(anyhow!(
             "CONFLICT: the transcript prefix this checkpoint covers changed since it was captured"
@@ -4444,16 +4490,24 @@ pub fn compaction_source_snapshot(
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let records = preimage.live_records(db, session_id)?;
-    let mut compactions = resolve_compactions(&records, &preimage.compactions)?;
+    // The chain anchors and the tail boundary are captured in the same
+    // single digest pass over the live rows.
+    let digests = transcripts::prefix_digest::prefix_digests(
+        &records,
+        &source_anchors(&preimage.compactions),
+        true,
+    )?;
+    let mut compactions =
+        resolve_compactions_with_digests(&records, &preimage.compactions, &digests)?;
     reproject_compactions(&preimage.records, &mut compactions);
-    let source = match records.last() {
-        Some(last) => Some(transcripts::CompactionSource {
-            through_message_id: last.id.clone(),
-            prefix_digest: transcripts::prefix_digest_of(&records)?,
-            base_checkpoint_id: compactions.last().map(|base| base.id.clone()),
-        }),
-        None => None,
-    };
+    let source = records.last().map(|last| transcripts::CompactionSource {
+        through_message_id: last.id.clone(),
+        prefix_digest: digests
+            .tail()
+            .expect("tail digest was requested above")
+            .to_owned(),
+        base_checkpoint_id: compactions.last().map(|base| base.id.clone()),
+    });
     let coords = first_position_map(&preimage.records);
     let mut snap_messages: Vec<UiMessage> = records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
@@ -4514,9 +4568,32 @@ fn restamp_for_rewrite(
         .collect()
 }
 
+/// The boundary anchors every source-bearing record in a chain names, for
+/// one shared [`transcripts::prefix_digest::prefix_digests`] pass. Legacy
+/// records contribute none, so an all-legacy chain hashes nothing.
+fn source_anchors(compactions: &[CompactionRecord]) -> Vec<&str> {
+    compactions
+        .iter()
+        .filter_map(|record| record.source.as_ref())
+        .map(|source| source.through_message_id.as_str())
+        .collect()
+}
+
 fn resolve_compactions(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let digests =
+        transcripts::prefix_digest::prefix_digests(records, &source_anchors(compactions), false)?;
+    resolve_compactions_with_digests(records, compactions, &digests)
+}
+
+/// [`resolve_compactions`] against digests already captured for every
+/// source anchor in `compactions` (plus any extras the caller added).
+fn resolve_compactions_with_digests(
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    digests: &transcripts::prefix_digest::PrefixDigests,
 ) -> Result<Vec<CompactionRecord>> {
     let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
     for record in compactions {
@@ -4530,7 +4607,8 @@ fn resolve_compactions(
                 base_matches
                     && source.through_message_id == record.through_message_id
                     && compaction_valid_for_records(record, records)
-                    && transcripts::prefix_digest(records, &source.through_message_id)?
+                    && digests
+                        .digest_for(&source.through_message_id)
                         .is_some_and(|digest| digest == source.prefix_digest)
             }
         };
@@ -4659,104 +4737,122 @@ fn bounded_window_compactions(
     let Some((first_row, last_row)) = page else {
         return Ok(Vec::new());
     };
-    let preimage = TranscriptPreimage::read(db, session_id)?;
-    // The chain and the layout must describe the same file: the page was
-    // selected at a layout boundary, and the offsets below place that chain back
-    // onto it. A length mismatch is the same torn read as a stale offset.
-    if preimage.compactions.len() != layout.compaction_offsets.len() {
-        return Err(transcripts::layout::invalid_boundary());
-    }
-    let records = preimage.live_records(db, session_id)?;
-    let resolved = resolve_compactions(&records, &preimage.compactions)?;
-    // `resolved` drops stale records, so a resolved position is not a chain
-    // position: map each accepted record back to its filing line (the same
-    // id + created-at match the legacy loop below uses) before its position
-    // is used as a compaction-offset index.
-    let resolved_chain: Vec<usize> = preimage
-        .compactions
-        .iter()
-        .enumerate()
-        .filter(|(_, filed)| {
-            resolved
-                .iter()
-                .any(|valid| valid.id == filed.id && valid.created_at == filed.created_at)
-        })
-        .map(|(index, _)| index)
-        .collect();
-    let boundary = |id: &str| records.iter().position(|record| record.id == id);
-    // Placement boundary: a record carrying a distinct logical anchor sits
-    // after that row, not after its later physical filing row; the source
-    // proof itself stays keyed to the physical boundary above. An unknown
-    // logical row falls back to the physical boundary's known position.
-    let placement_boundary = |record: &CompactionRecord| {
-        record
-            .logical_through_message_id
-            .as_deref()
-            .and_then(boundary)
-            .or_else(|| boundary(&record.through_message_id))
-    };
-    let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
-        // The page's own rows are missing from the live projection, so no
-        // boundary can be placed against them. Show only what the chain still
-        // accepts, and never a divider this read cannot vouch for.
-        let mut fallback: Vec<CompactionRecord> = carried
-            .iter()
-            .filter(|record| {
-                record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
-            })
-            .cloned()
-            .collect();
-        reproject_compactions(&preimage.records, &mut fallback);
-        return Ok(fallback);
-    };
-    // The divider in force is the last accepted record whose boundary precedes
-    // the page. A stale newest record is already gone from `resolved`, which is
-    // what exposes the valid record it superseded.
-    let active = resolved.iter().rposition(|record| {
-        record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
-    });
-    // A record whose boundary falls inside the page sits below the row it names.
-    let inside: Vec<usize> = resolved
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| {
-            record.source.is_some()
-                && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
-        })
-        .map(|(index, _)| index)
-        .collect();
-    // Filing order is line order, so a chain index (`resolved_chain` for the
-    // accepted records) is a line offset and the read below presents the
-    // dividers in the order the chain filed them.
-    let mut lines: Vec<u64> = Vec::new();
-    for record in carried.iter().filter(|record| record.source.is_none()) {
-        let index = preimage
-            .compactions
-            .iter()
-            .position(|filed| filed.id == record.id && filed.created_at == record.created_at)
-            .ok_or_else(transcripts::layout::invalid_boundary)?;
-        lines.push(layout.compaction_offsets[index]);
-    }
-    if let Some(active) = active {
-        lines.push(layout.compaction_offsets[resolved_chain[active]]);
-    }
-    lines.extend(
-        inside
-            .iter()
-            .map(|index| layout.compaction_offsets[resolved_chain[*index]]),
-    );
-    lines.sort_unstable();
-    lines.dedup();
-    let read = transcripts::read_transcript_indices_with_layout(
+    // Only this slow branch is memoized: a warm reopen of the same page
+    // replays the verified dividers instead of re-reading the whole chain.
+    // The helper returns the result plus its store gate (no running Task
+    // row in the raw chain, so the snapshot overlay cannot have shaped it).
+    bounded_compaction_memo::bounded_window_compactions_cached(
         db.data_dir(),
         session_id,
         layout,
-        &[],
-        &lines,
-    )?;
-    let mut served = read.compactions;
-    reproject_compactions(&preimage.records, &mut served);
-    Ok(served)
+        (first_row, last_row),
+        carried,
+        || {
+            let preimage = TranscriptPreimage::read(db, session_id)?;
+            // The chain and the layout must describe the same file: the page was
+            // selected at a layout boundary, and the offsets below place that chain back
+            // onto it. A length mismatch is the same torn read as a stale offset.
+            if preimage.compactions.len() != layout.compaction_offsets.len() {
+                return Err(transcripts::layout::invalid_boundary());
+            }
+            let records = preimage.live_records(db, session_id)?;
+            let store_gate =
+                !bounded_compaction_memo::overlay_may_change_records(&preimage.records);
+            let resolved = resolve_compactions(&records, &preimage.compactions)?;
+            // `resolved` drops stale records, so a resolved position is not a chain
+            // position: map each accepted record back to its filing line (the same
+            // id + created-at match the legacy loop below uses) before its position
+            // is used as a compaction-offset index.
+            let resolved_chain: Vec<usize> = preimage
+                .compactions
+                .iter()
+                .enumerate()
+                .filter(|(_, filed)| {
+                    resolved
+                        .iter()
+                        .any(|valid| valid.id == filed.id && valid.created_at == filed.created_at)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let boundary = |id: &str| records.iter().position(|record| record.id == id);
+            // Placement boundary: a record carrying a distinct logical anchor sits
+            // after that row, not after its later physical filing row; the source
+            // proof itself stays keyed to the physical boundary above. An unknown
+            // logical row falls back to the physical boundary's known position.
+            let placement_boundary = |record: &CompactionRecord| {
+                record
+                    .logical_through_message_id
+                    .as_deref()
+                    .and_then(boundary)
+                    .or_else(|| boundary(&record.through_message_id))
+            };
+            let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
+                // The page's own rows are missing from the live projection, so no
+                // boundary can be placed against them. Show only what the chain still
+                // accepts, and never a divider this read cannot vouch for.
+                let mut fallback: Vec<CompactionRecord> = carried
+                    .iter()
+                    .filter(|record| {
+                        record.source.is_none()
+                            || resolved.iter().any(|valid| valid.id == record.id)
+                    })
+                    .cloned()
+                    .collect();
+                reproject_compactions(&preimage.records, &mut fallback);
+                return Ok((fallback, store_gate));
+            };
+            // The divider in force is the last accepted record whose boundary precedes
+            // the page. A stale newest record is already gone from `resolved`, which is
+            // what exposes the valid record it superseded.
+            let active = resolved.iter().rposition(|record| {
+                record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
+            });
+            // A record whose boundary falls inside the page sits below the row it names.
+            let inside: Vec<usize> = resolved
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    record.source.is_some()
+                        && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            // Filing order is line order, so a chain index (`resolved_chain` for the
+            // accepted records) is a line offset and the read below presents the
+            // dividers in the order the chain filed them.
+            let mut lines: Vec<u64> = Vec::new();
+            for record in carried.iter().filter(|record| record.source.is_none()) {
+                let index = preimage
+                    .compactions
+                    .iter()
+                    .position(|filed| {
+                        filed.id == record.id && filed.created_at == record.created_at
+                    })
+                    .ok_or_else(transcripts::layout::invalid_boundary)?;
+                lines.push(layout.compaction_offsets[index]);
+            }
+            if let Some(active) = active {
+                lines.push(layout.compaction_offsets[resolved_chain[active]]);
+            }
+            lines.extend(
+                inside
+                    .iter()
+                    .map(|index| layout.compaction_offsets[resolved_chain[*index]]),
+            );
+            lines.sort_unstable();
+            lines.dedup();
+            let read = transcripts::read_transcript_indices_with_layout(
+                db.data_dir(),
+                session_id,
+                layout,
+                &[],
+                &lines,
+            )?;
+            let mut served = read.compactions;
+            reproject_compactions(&preimage.records, &mut served);
+            Ok((served, store_gate))
+        },
+    )
 }
 
 /// The first and last durable row a page shows, which bound its dividers.
@@ -5085,12 +5181,17 @@ fn validate_scoped_delete_anchor(target: &UiMessage) -> Result<()> {
 
 /// The stable regenerate family key of one anchor row.
 fn revision_family_root(anchor: &UiMessage) -> String {
-    anchor
-        .revision_root_id
-        .as_deref()
+    revision_family_root_from(anchor.revision_root_id.as_deref(), anchor.id.as_str())
+}
+
+/// The family key from the stamped root alone: a trimmed non-empty stamp
+/// wins, otherwise the anchor's own id. Shared with the light delete-options
+/// projection so both reads key the family identically.
+fn revision_family_root_from(stamped_root: Option<&str>, anchor_id: &str) -> String {
+    stamped_root
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .unwrap_or(anchor.id.as_str())
+        .unwrap_or(anchor_id)
         .to_string()
 }
 
@@ -5098,7 +5199,15 @@ fn revision_family_root(anchor: &UiMessage) -> String {
 /// the stamped active revision when it names a stored variant, else the sole
 /// variant, else the unique active variant; anything else is a conflict.
 fn resolve_current_revision(anchor: &UiMessage, family_rows: &[RevisionFamilyRow]) -> Result<i64> {
-    let stamped = anchor.active_revision.unwrap_or(0);
+    resolve_current_revision_from_stamp(anchor.active_revision.unwrap_or(0), family_rows)
+}
+
+/// The stamp-based core of [`resolve_current_revision`], shared with the
+/// light delete-options projection.
+fn resolve_current_revision_from_stamp(
+    stamped: i64,
+    family_rows: &[RevisionFamilyRow],
+) -> Result<i64> {
     let db_active: Vec<i64> = family_rows
         .iter()
         .filter(|row| row.is_active)
@@ -5122,7 +5231,30 @@ fn resolve_current_revision(anchor: &UiMessage, family_rows: &[RevisionFamilyRow
 /// boundary the scoped deletion itself uses. This is availability only:
 /// mutation-time guards (protected rows, running turns beyond the anchor,
 /// stale revision) still decide whether a later delete succeeds.
+///
+/// The streamed light projection in [`delete_options`] answers whenever it
+/// can prove the same result; every doubt falls back to the full hydration
+/// in [`delete_message_options_full`], which stays the semantic oracle.
 pub fn delete_message_options(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+) -> Result<DeleteMessageOptionsResult> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err(anyhow!("INVALID_PARAMS: messageId required"));
+    }
+    match delete_options::try_delete_message_options(db, session_id, message_id) {
+        Some(result) => result,
+        _ => delete_message_options_full(db, session_id, message_id),
+    }
+}
+
+/// The original full-hydration path: parse every record and compaction,
+/// dedupe and overlay, project every row to `UiMessage`, then apply the
+/// anchor, guard, revision, and boundary rules above. Retained verbatim as
+/// the fallback for every case the light projection cannot prove.
+fn delete_message_options_full(
     db: &Database,
     session_id: &str,
     message_id: &str,
@@ -7525,7 +7657,11 @@ mod announcement_order_tests;
 #[cfg(test)]
 mod bounded_checkpoint_tests;
 #[cfg(test)]
+mod compaction_integration_tests;
+#[cfg(test)]
 mod delete_fast_path_tests;
+#[cfg(test)]
+mod delete_options_tests;
 #[cfg(test)]
 mod delete_scope_tests;
 #[cfg(test)]

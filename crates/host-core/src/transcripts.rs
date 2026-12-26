@@ -30,14 +30,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 pub mod layout;
+pub mod prefix_digest;
 pub mod scope;
 pub mod snapshots;
 #[cfg(test)]
 use layout::refresh_layout;
 pub use layout::TranscriptLayout;
+#[cfg(test)]
+pub use prefix_digest::{prefix_digest, prefix_digest_of};
 
 /// Bumped when the line format changes shape incompatibly.
 pub const TRANSCRIPT_SCHEMA: i64 = 1;
@@ -184,35 +186,6 @@ pub struct CompactionSource {
     /// wire never confuses "none" with "not reported".
     #[serde(default)]
     pub base_checkpoint_id: Option<String>,
-}
-
-/// Digest of the ordered durable prefix ending at `anchor`.
-///
-/// Every row enters as its canonical JSON form, so identity, order *and*
-/// payload are covered: a row whose body is replaced in place — same id, same
-/// position, different text — invalidates a checkpoint filed against the old
-/// text instead of silently validating against it. `serde_json` maps are
-/// ordered, so the encoding is stable across reads of the same record.
-///
-/// The caller passes the projection it actually read (`live_records`), so
-/// duplicate ids are already collapsed onto their newest row and accepted Task
-/// snapshots already folded in. `None` when the anchor row is not present.
-pub fn prefix_digest(records: &[MessageRecord], anchor: &str) -> Result<Option<String>> {
-    let Some(end) = records.iter().position(|record| record.id == anchor) else {
-        return Ok(None);
-    };
-    Ok(Some(prefix_digest_of(&records[..=end])?))
-}
-
-/// Digest of an ordered row list, each row hashed in full.
-pub fn prefix_digest_of(records: &[MessageRecord]) -> Result<String> {
-    let mut digest = Sha256::new();
-    for record in records {
-        let row = serde_json::to_vec(record).context("encode transcript row for prefix digest")?;
-        digest.update(row);
-        digest.update(b"\n");
-    }
-    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 /// One archived regenerate branch rooted at a user turn.

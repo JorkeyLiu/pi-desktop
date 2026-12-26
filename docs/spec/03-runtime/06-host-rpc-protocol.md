@@ -517,8 +517,13 @@ to later refresh and inference; the vendor picker does not collect them.
   `strategy`/`rebuildMode` recorded in its `details` (copied verbatim when
   strings, omitted otherwise; callers keep the existing normalization).
   No messages, checkpoint chain, summary text, retained tail, or source
-  crosses. The host still scans and validates the history behind the
-  projection; only the transfer and UI materialization are avoided.
+  crosses. Except when the validated layout proves the durable line holds
+  no checkpoint at all — no compaction offsets and a file length exactly
+  the layout's scanned length, so no torn or appended tail can hide one —
+  and the answer is `checkpoint: null` without scanning the history, the
+  host still scans and validates the history behind the projection; only
+  the transfer and UI materialization are avoided. Any doubt (layout or
+  metadata failure included) takes the full scan.
   `session.getSummary` itself never reads the transcript and gains no
   compaction field. Additive; no protocol version bump.
 - `session.getCompactionSource` — sidecar-only read of the durable input the
@@ -664,7 +669,10 @@ to later refresh and inference; the vendor picker does not collect them.
   where `activeRevision` is resolved exactly as revision deletion resolves
   it. Same-turn tool/delegate/system/compaction/steering/nested rows
   never create `"after"`. This selects ranges only; it does not promise a
-  later deletion will pass the mutation-time guards.
+  later deletion will pass the mutation-time guards. Internally a streamed
+  light projection may answer when it can prove the same result; every
+  doubt falls back to full transcript hydration, so the observable result
+  is unchanged.
 - `session.deleteMessagesScoped` — the scoped delete for an explicit
   desktop scope: `{ sessionId, messageId, scope, expectedRevision? }`.
   `scope` is required and must be `"turn"`, `"after"`, or `"revision"`;
