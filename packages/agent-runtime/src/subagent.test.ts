@@ -1658,10 +1658,9 @@ describe("SubagentRun progress and steer", () => {
     expect(run.hasPendingSteer()).toBe(false);
     run.agent.clearFollowUpQueue();
     // A real steer is pending in the mixed peek view, and only until the
-    // loop delivers the exact message object.
-    // "all" so the mixed peek exposes every queued steer; the default
-    // one-at-a-time head semantics are pi's own and unchanged.
-    run.agent.steeringMode = "all";
+    // loop delivers the exact message object. Subagent loops are created
+    // with pi's "all" steering mode, so the peek exposes every queued steer.
+    expect(run.agent.steeringMode).toBe("all");
     const wakeSpy = vi.fn();
     run.runControl.registerWakeWaiter(wakeSpy);
     run.steer("Dig deeper into auth.");
@@ -1685,7 +1684,6 @@ describe("SubagentRun progress and steer", () => {
 
   it("drained-but-not-delivered steers stay pending; same-text steers confirm by identity", async () => {
     const { run } = createRun();
-    run.agent.steeringMode = "all";
     run.steer("Same direction.");
     run.steer("Same direction.");
     const [first, second] = run.agent.peekQueuedMessages() as never[];

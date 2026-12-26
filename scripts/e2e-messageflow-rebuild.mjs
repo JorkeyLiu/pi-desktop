@@ -27,8 +27,10 @@
 //      the runtime), the cut advances to it and the earlier tail is now
 //      message-flow history: receipts and checklist payloads are gone.
 //   4. The transcript draws exactly one rebuild marker for the line in force,
-//      naming mode `hybrid` with NO savings percent (plain generic label);
-//      the panel reports the checkpoint's after-tokens estimate.
+//      naming mode `hybrid` on the generic label with the checkpoint's own
+//      recorded reduction percent (no legacy mode segment); the panel
+//      reports the checkpoint's after-tokens estimate. The same recorded
+//      percent is re-read from the durable checkpoint after relaunch.
 //   5. Closing/reopening the panel — and quitting and relaunching on the same
 //      data and profile — keeps showing no chooser; the installed checkpoint
 //      still records hybrid.
@@ -444,10 +446,32 @@ async function assertNoMarker(driver, label) {
   return rows;
 }
 
-/** Hybrid marker rows carry NO savings percent (plain generic rebuild label). */
-function assertNoSavings(value, label) {
-  assert.equal(value, null, `${label}: the hybrid marker carries no savings percent`);
-  return null;
+/**
+ * Hybrid marker rows state the checkpoint's own recorded reduction on the
+ * generic rebuild line: the visible label and `data-estimate-savings` carry
+ * the same whole percent derived from `details.contextUsage`, and no legacy
+ * mode segment is invented. This fixture records a real reduction, so a
+ * missing figure is a failure here — never a tolerated plain label.
+ */
+function assertRecordedSavings(marker, usage, label) {
+  assert.equal(usage?.version, 1, `${label}: the checkpoint recorded a v1 context estimate`);
+  assert.equal(usage?.measurement, "estimate", `${label}: the recorded metric is an estimate`);
+  assert.ok(
+    typeof usage.beforeTokens === "number" && typeof usage.afterTokens === "number"
+      && usage.beforeTokens > usage.afterTokens,
+    `${label}: the fixture checkpoint recorded a real reduction (before=${usage?.beforeTokens}, after=${usage?.afterTokens})`,
+  );
+  const expected = Math.max(0, Math.min(100, Math.round((1 - usage.afterTokens / usage.beforeTokens) * 100)));
+  assert.equal(marker.savings, String(expected), `${label}: the marker records the reduction its label states`);
+  assert.ok(
+    (marker.label ?? "").includes(`${expected}%`),
+    `${label}: the visible label states the recorded reduction, saw ${marker.label}`,
+  );
+  assert.ok(
+    !/message flow|task flow/i.test(marker.label ?? ""),
+    `${label}: the hybrid label carries no legacy mode segment, saw ${marker.label}`,
+  );
+  return expected;
 }
 
 /**
@@ -611,13 +635,13 @@ async function main() {
     assert.equal(requests.length, requestsBeforeMessage, "the second hybrid rebuild issued no model request");
     assert.notEqual(messageRebuild.mark.id, defaultRebuild.mark.id, "the second rebuild installed a new checkpoint");
 
-    // ------------------- D. the marker and its mode (no savings percent)
+    // ------------------- D. the marker, its recorded savings, and no mode segment
     const marker = await assertSingleMarker(driver, {
       checkpointId: messageRebuild.mark.id,
       mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "second hybrid rebuild",
     });
-    const savings = assertNoSavings(marker.savings, "hybrid marker");
+    const savings = assertRecordedSavings(marker, messageDetail.compaction?.details?.contextUsage, "hybrid marker");
     const estimateBefore = await driver.contextEstimatePanel();
     const recordedAfter = messageDetail.compaction?.details?.contextUsage?.afterTokens;
     assert.equal(typeof recordedAfter, "number", "the checkpoint recorded its after-tokens estimate");
@@ -692,7 +716,7 @@ async function main() {
       mode: MANUAL_HYBRID_REBUILD_MODE,
       label: "after relaunch",
     });
-    assertNoSavings(restoredMarker.savings, "relaunched hybrid marker");
+    assertRecordedSavings(restoredMarker, newest?.details?.contextUsage, "relaunched hybrid marker");
     result.phases.relaunch = {
       checkpoint: newest.id,
       mode: newest.details?.rebuildMode ?? null,

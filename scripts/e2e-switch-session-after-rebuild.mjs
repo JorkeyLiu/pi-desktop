@@ -24,6 +24,13 @@
 //   4. Undoing after the switch installs a context_restore checkpoint, and a
 //      second switch away/back leaves the rebuild marker gone and undo
 //      unavailable -- no previous rebuild or undo button is resurrected.
+//      The tiny fixture above records no reduction (before <= after), so its
+//      marker after the switch is the plain generic label with no percent
+//      and no savings attribute.
+//   5. A large fixture whose rebuild records a genuine reduction shows the
+//      opposite after the same switch: the visible label and the savings
+//      attribute carry the percent derived from the checkpoint's recorded
+//      before/after estimate, with no legacy mode segment.
 //
 // Environment requirements match the other task-flow runners: a JS build of
 // the Desktop, the Electron binary resolved by `scripts/e2e/boot.mjs`, the
@@ -47,6 +54,7 @@ import {
   row,
   seedSession,
   startModelFixture,
+  toolRow,
 } from "./e2e/taskflow-harness.mjs";
 
 const SCENARIO = "E2E-REBUILD-switch-session-after-rebuild";
@@ -67,6 +75,18 @@ const fixtureRows = [
   row("switch-user-2", "user", LATE_USER, { createdAt: new Date(1_760_000_003_000).toISOString() }),
 ];
 const otherRows = fixtureRows.map((message) => ({ ...message, id: `switch-other-${message.id}` }));
+// The positive-reduction fixture: one large ordinary tool result before the
+// finalized answer. The hybrid head drops it whole, so the recorded
+// before/after estimate shows a genuine reduction -- unlike the tiny
+// fixture above, whose overhead-bound estimate does not improve.
+const LARGE_RESULT = "SWITCH-LARGE-RESULT-BODY: raw notes that a rebuild folds away. ".repeat(600);
+const largeRows = [
+  row("switch-large-user-1", "user", EARLY_USER, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("switch-large-carrier-1", "assistant", "", { createdAt: new Date(1_760_000_001_500).toISOString() }),
+  toolRow("switch-large-row-read", "Read", "switch-large-call-1", { path: "notes.txt" }, { content: [{ type: "text", text: LARGE_RESULT }] }),
+  row("switch-large-assistant-final", "assistant", FIXTURE_ANSWER, { createdAt: new Date(1_760_000_002_900).toISOString(), responseFinality: "final" }),
+  row("switch-large-user-2", "user", LATE_USER, { createdAt: new Date(1_760_000_003_000).toISOString() }),
+];
 
 let tree = null;
 let fixture = null;
@@ -101,6 +121,7 @@ async function rendererDom() {
       undoDisabled: undo?.disabled === true,
       rebuildMarkers: rows.map((row) => row.getAttribute("data-checkpoint-id")),
       markerSavings: rows.map((row) => row.getAttribute("data-estimate-savings")),
+      markerLabels: rows.map((row) => row.querySelector(".transcript-rebuild-label")?.textContent?.trim() ?? null),
     };
   })()`);
 }
@@ -132,6 +153,41 @@ async function assertWindowedCheckpoint(sessionId, expectedIds) {
   return windowed;
 }
 
+/**
+ * Assert the rendered rebuild marker agrees with the checkpoint's own
+ * recorded before/after estimate, in both directions:
+ * - a recorded reduction: the visible label states the same rounded
+ *   percent as `data-estimate-savings`, with no legacy mode segment;
+ * - no recorded reduction (before <= after): the plain generic label, no
+ *   percent in the label, and no savings attribute.
+ * Returns the derived usage so callers can pin which case their fixture is.
+ */
+function assertMarkerMatchesUsage(state, usage, label) {
+  assert.equal(usage?.version, 1, `${label}: the checkpoint recorded a v1 context estimate`);
+  assert.equal(usage?.measurement, "estimate", `${label}: the recorded metric is an estimate`);
+  const { beforeTokens, afterTokens } = usage;
+  assert.ok(
+    typeof beforeTokens === "number" && Number.isFinite(beforeTokens) && beforeTokens > 0
+      && typeof afterTokens === "number" && Number.isFinite(afterTokens) && afterTokens > 0,
+    `${label}: the recorded metric carries positive before/after figures`,
+  );
+  assert.equal(state.markerLabels?.length, 1, `${label}: the divider renders its visible label`);
+  const markerLabel = state.markerLabels[0] ?? "";
+  assert.ok(
+    !/message flow|task flow/i.test(markerLabel),
+    `${label}: the hybrid label carries no legacy mode segment, saw ${markerLabel}`,
+  );
+  if (beforeTokens > afterTokens) {
+    const percent = Math.max(0, Math.min(100, Math.round((1 - afterTokens / beforeTokens) * 100)));
+    assert.deepEqual(state.markerSavings, [String(percent)], `${label}: the marker records the reduction its label states`);
+    assert.ok(markerLabel.includes(`${percent}%`), `${label}: the visible label states the recorded reduction, saw ${markerLabel}`);
+    return { kind: "reduction", percent, beforeTokens, afterTokens };
+  }
+  assert.deepEqual(state.markerSavings, [null], `${label}: no reduction was recorded, so no savings attribute is drawn`);
+  assert.ok(!markerLabel.includes("%"), `${label}: the plain label states no percent, saw ${markerLabel}`);
+  return { kind: "none", percent: null, beforeTokens, afterTokens };
+}
+
 async function main() {
   tree = requireRunnableTree();
   fixture = await startModelFixture({ answer: FIXTURE_ANSWER });
@@ -153,7 +209,15 @@ async function main() {
     title: "Switch destination fixture",
     rows: otherRows,
   });
-  runResult.seeded = { sessionId, otherId };
+  const { sessionId: largeId } = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: paths.dataDir,
+    projectDir: paths.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Switch positive-reduction fixture",
+    rows: largeRows,
+  });
+  runResult.seeded = { sessionId, otherId, largeId };
   const requests = fixture.requests;
   const rendererExceptions = [];
 
@@ -219,7 +283,18 @@ async function main() {
     assert.equal(state.undoDisabled, false, "the undo action is enabled after switch");
     assert.equal(state.estimateAfter, expectedEstimate, "the checkpoint estimate is restored");
     assert.equal(state.estimateVisibleAfter, expectedEstimate, "the estimate row is restored");
-    assert.deepEqual(state.markerSavings, [null], "the hybrid divider row carries no savings estimate (plain generic rebuild label)");
+    const recordedUsage = beforeSwitch.compaction?.details?.contextUsage;
+    const markerUsage = assertMarkerMatchesUsage(state, recordedUsage, "tiny fixture marker after switch");
+    assert.equal(
+      markerUsage.kind,
+      "none",
+      `the original tiny fixture records no reduction (before=${markerUsage.beforeTokens}, after=${markerUsage.afterTokens})`,
+    );
+    assert.ok(
+      markerUsage.beforeTokens <= markerUsage.afterTokens,
+      `the tiny fixture estimate did not improve (before=${markerUsage.beforeTokens}, after=${markerUsage.afterTokens})`,
+    );
+    state.markerUsage = markerUsage;
     runResult.phases.renderer = state;
 
     // ------------------------------------- C. undo after the switch, then switch
@@ -261,6 +336,62 @@ async function main() {
       newest: windowedAfterUndo.compaction?.id,
       renderer: afterUndoState,
     };
+    // ---------------- D. genuine reduction survives a switch (large fixture)
+    await clickSessionRow(largeId);
+    await waitFor(() => driver.evaluate(`Boolean(document.querySelector('[data-scroll-owner="transcript"]'))`), 60_000, "large session selected in the renderer");
+    await driver.installCompactionRecorder(largeId);
+    const requestsBeforeLarge = requests.length;
+    const eventsBeforeLarge = (await driver.compactionEvents()).length;
+    const largeAccepted = await driver.invoke(REBUILD_CHANNEL, { sessionId: largeId });
+    assert.equal(largeAccepted?.accepted, true, "a large-session rebuild is admitted");
+    const largeRebuilt = await awaitCheckpoint(driver, {
+      sinceIndex: eventsBeforeLarge,
+      strategy: TASK_FLOW,
+      mode: MANUAL_HYBRID_REBUILD_MODE,
+      label: "large fixture rebuild before the session switch",
+    });
+    assert.equal(requests.length, requestsBeforeLarge, "the large rebuild issued no model request");
+    await driver.waitForIdle(largeId, "large rebuild settled");
+    const largeDetail = await driver.sessionDetail(largeId);
+    assert.equal(largeDetail.compaction?.id, largeRebuilt.mark.id, "the large checkpoint is active before switching");
+    assert.equal(largeDetail.compaction?.details?.rebuildMode, MANUAL_HYBRID_REBUILD_MODE, "the large checkpoint explicitly records the hybrid projection (no fallback)");
+    const requestsBeforeLargeSwitch = requests.length;
+    await clickSessionRow(otherId);
+    await clickSessionRow(largeId);
+    assert.equal(requests.length, requestsBeforeLargeSwitch, "switching the large session issued no model request");
+    await assertWindowedCheckpoint(largeId, [largeRebuilt.mark.id]);
+    await waitFor(
+      async () => {
+        const dom = await rendererDom();
+        return dom.rebuildMarkers.includes(largeRebuilt.mark.id) && dom.undoDisabled === false;
+      },
+      30_000,
+      "the positive-reduction marker and undo action survived the session switch",
+    );
+    const largeState = await rendererDom();
+    assert.deepEqual(largeState.rebuildMarkers, [largeRebuilt.mark.id], "one rebuilt marker is rendered for the large session");
+    assert.equal(largeState.undoDisabled, false, "the undo action is enabled after the large switch");
+    assert.equal(
+      largeState.estimateAfter,
+      String(largeDetail.compaction?.details?.contextUsage?.afterTokens ?? ""),
+      "the large checkpoint estimate is restored after the switch",
+    );
+    const largeUsage = assertMarkerMatchesUsage(
+      largeState,
+      largeDetail.compaction?.details?.contextUsage,
+      "large fixture marker after switch",
+    );
+    assert.equal(
+      largeUsage.kind,
+      "reduction",
+      `the large fixture records a genuine reduction (before=${largeUsage.beforeTokens}, after=${largeUsage.afterTokens})`,
+    );
+    assert.ok(
+      largeUsage.beforeTokens > largeUsage.afterTokens && largeUsage.percent > 0,
+      `the large fixture reduction is positive (before=${largeUsage.beforeTokens}, after=${largeUsage.afterTokens}, percent=${largeUsage.percent})`,
+    );
+    largeState.markerUsage = largeUsage;
+    runResult.phases.positiveSwitch = { mark: largeRebuilt.mark.id, renderer: largeState };
     rendererExceptions.push(...driver.exceptions);
   } finally {
     await driver.stop();

@@ -3192,7 +3192,10 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   result, then let the turn boundary deliver the steering and G2 run. Record
   row order live, after durable refresh, after reload, and across a page
   boundary. 2) Repeat the same shape for a child run steered via `TaskSteer`
-  while its parent generation also starts; record the child page order.
+  while its parent generation also starts: queue two child steers, then
+  release the child reply so both queued steers drain into the child's
+  single next request as separate ordered user messages; record the child
+  page order.
   3) Restart the owning process with no new user row (internal continuation
   on the legacy fixture, then on the structured fixture) and record where
   the first new rows land. 4) Drive >coordinate-cache-capacity rows after a
@@ -3202,6 +3205,10 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
 - **Expected**: Order reads first input, G1 (including its late tool row),
   steering row, G2 — identical live, after refresh/reload, and across pages,
   in main and child alike; the child's G1 anchors at the parent `Task` row.
+  For the child, both queued steers drain as separate ordered user messages
+  in one batched request (no third one-at-a-time request), and that single
+  batched reply anchors to the latest consumed steer, so it sorts behind
+  both steer echoes: `prompt < reply0 < steerA < steerB < replyFinal`.
   On the legacy fixture the resumed output lands after the legacy tail
   (frontier), never above its historical replies; on the structured fixture
   it anchors at the consumed input's raw stamp. Step 4's generation still
@@ -3221,6 +3228,12 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   `scripts/e2e-context-causal-order.mjs`; its run record is appended here by
   the E2E owner after the window run, with tested source, base, result, and
   environment. Legacy rebuild-marker coverage stays with E2E-207h.
+  Historical records below: the two run records that follow describe the
+  earlier one-at-a-time child-steer behavior (a reply to steerA before
+  steerB, then a reply to steerB). That semantics is superseded by the
+  batched-steer behavior above and by the latest run record appended after
+  them; the historical records are retained as evidence of those earlier
+  runs and must not be read as the current expected order.
   Run record (E2E owner `ce639…`): tested source = worktree
   `jorkey/refactor/context-causal-order` at HEAD `44f09be6e` plus the
   uncommitted change set (dirty tree hash
@@ -3270,6 +3283,24 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   recorded run output; logs are not committed). Native focus/paint timing
   is not claimed verified. This record commit is docs-only: no production
   change follows the tested source `042b91b94`.
+  Latest run record (batched child steers): tested source =
+  `2253c4603dd86b008d56893e23bae3d62ce5230f`; base/merge-base =
+  `79264b635ae72dcfc368edb76c228b2109309078`; suite =
+  `scripts/e2e-context-causal-order.mjs`; exact command =
+  `PI_DESKTOP_HOST_BIN=/Users/jorkeyliu/workspace/repos/pi-desktop/target/debug/pi-desktop-host-core node scripts/e2e-context-causal-order.mjs`;
+  result = PASS (live, exit 0; scenario PASS). Child order =
+  `prompt < reply0 < steerA < steerB < replyFinal` (no `replyA` generation);
+  the batched reply anchors to steer B,
+  `message:848a4b0a-78bd-4da6-afce-3fb3d6785462`; `parent=5 child=2`.
+  Artifact fingerprints (sha256): host binary
+  `306220e7217b7e9fa3e3fef0280ebd5a1c041779dff47610f0047ccefa4aca73`,
+  main `9689927883beb575ac2eda05fa06d44c52acdbdf79316ae98a26ee3c1a27f464`,
+  renderer index
+  `007bbba705f41c2ce49b913272e35c4aede308df2ab5c6b4515d5253002f9f95`.
+  Environment: node v24.12.0, macOS darwin-arm64, worktree-local Electron
+  and desktop `out`; the host binary was reused from the main checkout
+  because the changed worktree had no `target/debug` binary and host-core
+  was unchanged between base and tested source.
 
 #### E2E-207c: A main-window change never disturbs an open delegation panel
 
@@ -23466,7 +23497,12 @@ recorded trees.
   projection already installed. A later rebuild reprojects the raw baseline,
   never the earlier projection, and replaces the same one rebuild row in
   place rather than adding a second; the row carries no mode segment naming
-  a selectable projection. A checkpoint installed before unification still
+  a selectable projection. The generic hybrid row states that rounded
+  reduction — visible label and `data-estimate-savings` agreeing — whenever
+  the checkpoint's recorded `contextUsage` estimate records one, immediately
+  on install and again after reload, relaunch, and session switch; it stays
+  plain only when no readable reduction was recorded. A checkpoint installed
+  before unification still
   displays its row and remains undoable until it is superseded, undone, or
   invalidated by a successful actual compaction.
   Undo clears the active rebuild, leaves no rebuild row, and a second undo
@@ -23928,7 +23964,11 @@ recorded trees.
   the working tree, an Electron binary, isolated temporary HOME/data/profile and
   project directories, and one loopback OpenAI-compatible SSE fixture. No real
   provider, paid account, network egress, running user app, or `verify:ui:*`.
-  Two seeded sessions each hold one user, one assistant, and one final user row.
+  Three seeded sessions: a tiny session (one user, one assistant, and one
+  final user row) whose rebuild records no reduction, a same-shaped switch
+  destination, and a large session holding one large ordinary tool result
+  before a positively finalized answer, whose rebuild records a genuine
+  reduction.
 - **Steps:**
   1. Rebuild the first idle session through the rendered desktop's real preload
      IPC with the single no-mode Rebuild action, wait for the installed
@@ -23944,6 +23984,9 @@ recorded trees.
   3. Click the rendered undo action, wait for the `context_restore` checkpoint,
      switch away and back once more without sending a message, and repeat the
      windowed read and rendered-state inspection.
+  4. Rebuild the large session through the same no-mode action, switch away
+     and back without sending a message, and repeat the windowed read and
+     rendered-state inspection against its recorded before/after estimate.
 - **Expected:** The tail page carries the checkpoint appended after the newest
   message and keeps the whole chain in append order with the newest record
   active; main scope stays free of subagent rows and no model request is issued
@@ -23951,7 +23994,13 @@ recorded trees.
   enabled undo action are still present after the first switch; after undo the
   second switch shows no rebuild marker, no enabled undo action, and the restore
   checkpoint's estimate, so an old rebuild or undo button is not resurrected.
-  The persisted model view is unchanged by the window semantics.
+  The persisted model view is unchanged by the window semantics. The tiny
+  fixture's recorded estimate shows no reduction (`before <= after`), so its
+  divider after the switch is the plain generic label with no percent and no
+  savings attribute, while undo still works from it. The large fixture's
+  recorded estimate shows a genuine reduction, so its divider after the
+  switch states that rounded percent in both the visible label and the
+  savings attribute, derived from the checkpoint's own recorded metric.
 - **Specs linked:** `03-runtime/01-ipc-protocol.md` §`session/get`,
   `03-runtime/06-host-rpc-protocol.md` §scoped session read,
   `03-runtime/04-data-storage.md` §2, `04-ux/08-component-spec.md` context

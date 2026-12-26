@@ -227,12 +227,11 @@ describe("steering causal ownership (real loops)", () => {
   );
 
   it(
-    "consumes child steering one at a time: the middle reply anchors to the first steer only",
+    "consumes queued child steering as one batch: both steers enter the single next request and its reply anchors to the latest consumed steer",
     async () => {
       const provider = new ScriptedProvider([
         { kind: "tool", name: "Read", args: { path: "target.txt" } },
-        { kind: "text", text: "middle reply" },
-        { kind: "text", text: "final reply" },
+        { kind: "text", text: "reply after steers" },
       ]);
       providers.push(provider);
       await provider.listen();
@@ -287,6 +286,7 @@ describe("steering causal ownership (real loops)", () => {
           )
           .map((e) => (e.event.type === "message_end" ? e.event.message.id : ""));
         expect(steerEchoIds).toHaveLength(2);
+        expect(new Set(steerEchoIds).size).toBe(2);
         // Echoes carry no anchor.
         for (const echo of envelopes.filter(
           (e) =>
@@ -300,16 +300,29 @@ describe("steering causal ownership (real loops)", () => {
         const waited = await registeredTool(runtime, "TaskWait").execute("wait-1", {
           delegationIds: [delegationId],
         });
-        expect(JSON.stringify(waited.details)).toContain("final reply");
+        expect(JSON.stringify(waited.details)).toContain("reply after steers");
 
-        expect(provider.requests).toHaveLength(3);
-        // Request 2 consumed exactly the first steer (one-at-a-time kept).
-        expect(JSON.stringify(provider.requests[1].messages)).toContain("first steer");
-        expect(JSON.stringify(provider.requests[1].messages)).not.toContain("second steer");
-        expect(JSON.stringify(provider.requests[2].messages)).toContain("second steer");
+        // One subsequent request consumed the whole queue: no third request
+        // exists for a second, one-at-a-time steer turn.
+        expect(provider.requests).toHaveLength(2);
+        // Both steers entered that single request as separate, ordered user
+        // messages — each message keeps its own identity, neither is merged
+        // into or duplicated by the other's entry.
+        const steerEntries = provider.requests[1].messages.flatMap((message, index) => {
+          const text = JSON.stringify(message.content);
+          return message.role === "user" &&
+            (text.includes("first steer") || text.includes("second steer"))
+            ? [{ index, text }]
+            : [];
+        });
+        expect(steerEntries).toHaveLength(2);
+        expect(steerEntries[0].text).toContain("first steer");
+        expect(steerEntries[1].text).toContain("second steer");
+        expect(steerEntries[0].index).toBeLessThan(steerEntries[1].index);
+        // The batched generation freezes to the latest consumed input: the
+        // second steer, whose acceptance order is after the first's.
         expect(assistantAnchors(envelopes, "task-1")).toEqual([
           "tool:task-1",
-          `message:${steerEchoIds[0]}`,
           `message:${steerEchoIds[1]}`,
         ]);
         // The child's tool batch inherits the first generation's anchor.

@@ -17,9 +17,10 @@ import {
  *
  * Legacy checkpoints keep the label of the projection they recorded:
  * `message_flow` names the message flow, and a checkpoint that recorded no
- * mode is the original task-flow rebuild. New hybrid checkpoints are the
- * plain generic rebuild line — no mode segment and no savings claim — never
- * a false legacy projection read back through a default.
+ * mode is the original task-flow rebuild. New hybrid checkpoints use the
+ * generic rebuild line — no mode segment is invented for them — and state
+ * the same recorded reduction as the generic line when one was recorded,
+ * never a false legacy projection read back through a default.
  */
 export function ContextRebuildRow({ mark }: { mark: ContextCompactionMark }) {
   const { t } = useTranslation();
@@ -34,20 +35,16 @@ export function ContextRebuildRow({ mark }: { mark: ContextCompactionMark }) {
       ? savings === undefined
         ? t("chat.contextRebuildMessageFlowRow")
         : t("chat.contextRebuildMessageFlowSavings", { percent: savings })
-      : mode === "hybrid"
+      : savings === undefined
         ? t("chat.contextRebuildRow")
-        : savings === undefined
-          ? t("chat.contextRebuildRow")
-          : t("chat.contextRebuildSavings", { percent: savings });
+        : t("chat.contextRebuildSavings", { percent: savings });
   return (
     <div
       className="transcript-rebuild-row"
       role="separator"
       data-checkpoint-id={mark.id}
       data-rebuild-mode={mode}
-      data-estimate-savings={
-        mode === "hybrid" || savings === undefined ? undefined : String(savings)
-      }
+      data-estimate-savings={savings === undefined ? undefined : String(savings)}
     >
       <span className="transcript-rebuild-label">{label}</span>
     </div>

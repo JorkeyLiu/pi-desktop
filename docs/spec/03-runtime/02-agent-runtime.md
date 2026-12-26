@@ -2201,7 +2201,13 @@ it, never merged into the earlier report's batch.
 
 **Model child steering.** `TaskSteer` queues one follow-up into one running
 delegate through the retained loop handle on its delegation record — never
-through a second agent loop. The text enters only that child's conversation
+through a second agent loop. Subagent loops use pi's `steeringMode: "all"`:
+steers queued at a turn boundary drain together into the single next request,
+in acceptance order as separate user messages (each preserving its own row
+identity and echo attribution), rather than one steer per turn. That batched
+generation's causal anchor is the latest steer it consumed, so its rows sort
+behind every steer in the batch. The main session's steering policy is
+unchanged by this subagent-only choice. The text enters only that child's conversation
 with the child's existing tools and permission scope; nested `Task` and
 `asktool` stay denied because steering changes the child's input, never its
 tool set. The runtime persists an attributed echo (`parentToolCallId` /
