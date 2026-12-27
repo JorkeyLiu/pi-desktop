@@ -2778,7 +2778,11 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   `delegationRuns: true` get, B's append, and a same-session A append
   before releasing A; repeat with an A edit (child splice or canonical
   `Task` parent replacement) and with A deleted during the fold; and
-  re-read A opted-in once a ready snapshot exists.
+  re-read A opted-in once a ready snapshot exists; and with four
+  competing same-session A reads queued while A's leader is parked,
+  an unrelated opted-in B read still completes before release (the
+  queued followers hold no global permit), including cancelling one
+  queued follower and confirming a later fresh A read completes.
 - **Expected**: The main view shows the settled `Task` card with the exact
   existing `childRunFacts` semantics (page-local caps) and no standalone
   non-final child rows; expansion still returns every original child row. The
@@ -2806,9 +2810,14 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   completed answer is coherent under one source epoch (whole-response
   retry/rebuild reflecting the completed append, or the exact legacy
   answer for that read), never a torn mix of a pre-append page with
-  post-append run records. Two same-session builders singleflight: the
-  follower waits holding no global/session lock and reloads the
-  winner's generation; a blocking finish still running at request
+  post-append run records. Two same-session synchronous builders
+  singleflight: the follower waits holding no global/session lock and
+  reloads the winner's generation; on the delegated RPC path,
+  same-session followers instead queue awaitably in per-session
+  admission before the shared four-permit global bound (capture
+  fresh after admission), so four competing A reads cannot starve
+  B, and a cancelled queued follower wedges neither the session
+  gate nor the global permits; a blocking finish still running at request
   timeout may complete a current-epoch publication, never stale
   facts. An edit or delete during the fold publishes no stale records
   and resurrects no deleted files; the next read is rebuilt or legacy.
@@ -2826,6 +2835,9 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   measurements, not thresholds)
 - **Milestone**: M5
 - **Coverage**: `crates/host-core/src/sessions/delegation_runs_tests.rs`;
+  `crates/host-core/src/rpc/session_get.rs` (two-stage admission:
+  same-session followers consume no global permit, cancelled waiter
+  releases the session gate);
   `crates/host-core/src/rpc/runtime_projection_tests.rs` (actual-RPC
   paused-fold isolation and repeat-read-no-fold scenarios, step 5);
   (`cargo test -p host-core delegation_runs`); `apps/desktop/test/scoped-history-main-transcript.test.mjs`,

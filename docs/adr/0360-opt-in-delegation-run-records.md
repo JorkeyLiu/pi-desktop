@@ -213,7 +213,12 @@ It loads first (a present-but-invalid v4 snapshot fails closed; absent
 or stale starts from the live source), then joins a per-session
 singleflight registered before capture: one leader builds while
 followers wait holding no global or session lock and then reload the
-winner's view. The leader captures source metadata under a short
+winner's view. On the delegated RPC path that singleflight is now
+only reached by the admitted leader: same-session followers queue
+awaitably in per-session RPC admission (one active heavy finish per
+session) before consuming the shared global bound, so they never
+wait out this singleflight holding a global permit; synchronous
+builders still rendezvous here exactly as described. The leader captures source metadata under a short
 session write lock — the fresh layout facts and the exact source epoch
 (owner stamp, pack generation, and the `Task` snapshot sidecar stamp)
 — and folds each needed settled call off-lock from the canonical
@@ -502,10 +507,14 @@ a memory promise: parsed overhead is additional, and retained output
 64 MiB snapshots per builder — one per session under singleflight,
 four concurrent finishes at the RPC layer. On the RPC side
 (`crates/host-core/src/rpc/session_get.rs`), an eligible opted-in read
-captures only summary + epoch + `data_dir` under a brief `AppState`
-lock, finishes in `spawn_blocking` holding no db reference,
-revalidates summary and epoch whole-response before serving (retry
-under the existing request budget, admission semaphore 4), and may
+queues in two awaitable admission stages inside the existing request
+budget — a per-session stage (at most one heavy finish per session)
+before the shared global semaphore (4 across sessions) — captures
+only summary + epoch + `data_dir` fresh after both admissions under
+a brief `AppState` lock, finishes in `spawn_blocking` holding no db
+reference and both permits, and revalidates summary and epoch
+whole-response before serving (retry under the existing request
+budget), and may
 still publish a current-epoch derived snapshot after a request
 timeout, since the blocking finish is noninterruptible — never stale
 after a mutation. No benchmark or heavy-E2E result is claimed for

@@ -2102,11 +2102,11 @@ fn delegation_runs_concurrent_same_session_builders_share_singleflight() {
     let (db, id) = import_v2_session(preexisting_messages("completed"));
     let dir = db.data_dir().to_path_buf();
     use transcripts::delegation_runs::fold_gate as gate;
-    gate::arm(&dir, &id);
     // Per-session singleflight: one builder leads the expensive
     // capture/fold (and parks at the gate); the follower waits
     // lock-free before capture, then reloads the winner.
     let (entered, views, entered_total) = std::thread::scope(|scope| {
+        let armed_gate = gate::ArmedGate::arm(&dir, &id);
         let mut handles = Vec::new();
         for _ in 0..2 {
             let dir = dir.clone();
@@ -2123,7 +2123,7 @@ fn delegation_runs_concurrent_same_session_builders_share_singleflight() {
             }));
         }
         let leader_entered = gate::wait_entered(&dir, &id, 1, std::time::Duration::from_secs(5));
-        gate::open_key(&dir, &id);
+        armed_gate.open();
         let mut views = Vec::new();
         for handle in handles {
             views.push(handle.join().unwrap());
@@ -2159,8 +2159,8 @@ fn delegation_runs_edit_during_fold_completes_and_never_publishes_stale() {
     let (db, id) = import_v2_session(preexisting_messages("completed"));
     let dir = db.data_dir().to_path_buf();
     use transcripts::delegation_runs::fold_gate as gate;
-    gate::arm(&dir, &id);
     let (entered, edit_completed) = std::thread::scope(|scope| {
+        let armed_gate = gate::ArmedGate::arm(&dir, &id);
         let dir_builder = dir.clone();
         let id_builder = id.clone();
         let builder = scope.spawn(move || {
@@ -2195,7 +2195,7 @@ fn delegation_runs_edit_during_fold_completes_and_never_publishes_stale() {
         let edit_completed = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap_or(false);
-        gate::open_key(&dir, &id);
+        armed_gate.open();
         let _ = builder.join();
         let _ = editor.join();
         (entered, edit_completed)
@@ -2233,8 +2233,8 @@ fn delegation_runs_delete_during_fold_never_resurrects() {
     let (db, id) = import_v2_session(preexisting_messages("completed"));
     let dir = db.data_dir().to_path_buf();
     use transcripts::delegation_runs::fold_gate as gate;
-    gate::arm(&dir, &id);
     let (entered, delete_completed, builder_view) = std::thread::scope(|scope| {
+        let armed_gate = gate::ArmedGate::arm(&dir, &id);
         let dir_builder = dir.clone();
         let id_builder = id.clone();
         let builder = scope.spawn(move || {
@@ -2257,7 +2257,7 @@ fn delegation_runs_delete_during_fold_never_resurrects() {
             let _ = tx.send(());
         });
         let delete_completed = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
-        gate::open_key(&dir, &id);
+        armed_gate.open();
         let builder_view = builder.join().unwrap();
         let _ = deleter.join();
         (entered, delete_completed, builder_view)

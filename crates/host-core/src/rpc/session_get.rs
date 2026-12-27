@@ -430,7 +430,10 @@ mod tests {
         let dir = app_state.db.data_dir().to_path_buf();
         let state = Arc::new(Mutex::new(app_state));
 
-        fold_gate::arm(&dir, &a);
+        // Serialize parked-leader tests: the parked leader holds a
+        // process-global admission permit (see fold_gate docs).
+        let _parked_leader = fold_gate::parked_leader_lock().lock().await;
+        let mut armed_gate = fold_gate::ArmedGate::arm(&dir, &a);
         let mut a_handles = Vec::new();
         for _ in 0..SESSION_GET_MAX_IN_FLIGHT {
             a_handles.push(spawn_read(state.clone(), &a));
@@ -441,7 +444,7 @@ mod tests {
         let b_before_release = tokio::time::timeout(Duration::from_secs(10), b_handle).await;
         let a_finished_before_release = a_handles.iter().all(|handle| handle.is_finished());
 
-        fold_gate::open_key(&dir, &a);
+        armed_gate.open();
         let mut a_results = Vec::new();
         for handle in a_handles {
             a_results.push(
@@ -450,7 +453,7 @@ mod tests {
                     .expect("same-session read completes after release"),
             );
         }
-        fold_gate::disarm_key(&dir, &a);
+        armed_gate.disarm();
 
         assert!(
             leader_entered,
@@ -484,7 +487,8 @@ mod tests {
         let dir = app_state.db.data_dir().to_path_buf();
         let state = Arc::new(Mutex::new(app_state));
 
-        fold_gate::arm(&dir, &a);
+        let _parked_leader = fold_gate::parked_leader_lock().lock().await;
+        let mut armed_gate = fold_gate::ArmedGate::arm(&dir, &a);
         let leader = spawn_read(state.clone(), &a);
         let leader_entered = wait_fold_entered(dir.clone(), a.clone(), 1).await;
 
@@ -496,11 +500,11 @@ mod tests {
             "the queued follower is cancelled while the leader is parked"
         );
 
-        fold_gate::open_key(&dir, &a);
+        armed_gate.open();
         let leader_result = tokio::time::timeout(Duration::from_secs(10), leader)
             .await
             .expect("leader completes after release");
-        fold_gate::disarm_key(&dir, &a);
+        armed_gate.disarm();
         assert!(leader_entered, "the leader reached the fold gate");
         leader_result
             .expect("leader task joins")

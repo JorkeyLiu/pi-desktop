@@ -1878,6 +1878,61 @@ pub(crate) mod fold_gate {
         }
     }
 
+    /// Serializes tests that park a delegated `session.get` leader
+    /// inside the fold. Such a leader holds one of the process-global
+    /// four `SESSION_GET_MAX_IN_FLIGHT` permits for the whole park, so
+    /// several gated RPC tests running in parallel can exhaust the
+    /// bound and starve each other's leaders (and their unrelated-B
+    /// reads) into spurious timeouts. Holding this lock admits at
+    /// most one parked-leader RPC test at a time, leaving permits for
+    /// the parked test's own B read and transient delegated reads.
+    /// Synchronous direct-builder tests never take those permits and
+    /// do not participate.
+    pub(crate) fn parked_leader_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// RAII handle for one armed gate key. `Drop` opens the gate
+    /// (only) so a panicking test can never leave a fold leader
+    /// parked forever holding a global admission permit; it must not
+    /// disarm as well, because disarming could remove `open` before
+    /// the parked leader reacquires the lock and re-park it. The
+    /// normal path calls [`ArmedGate::disarm`] explicitly after every
+    /// parked thread/task has been joined.
+    pub(crate) struct ArmedGate {
+        data_dir: PathBuf,
+        id: String,
+    }
+
+    impl ArmedGate {
+        pub(crate) fn arm(data_dir: &Path, id: &str) -> Self {
+            arm(data_dir, id);
+            Self {
+                data_dir: data_dir.to_path_buf(),
+                id: id.to_string(),
+            }
+        }
+
+        pub(crate) fn open(&self) {
+            open_key(&self.data_dir, &self.id);
+        }
+
+        pub(crate) fn disarm(&mut self) {
+            open_key(&self.data_dir, &self.id);
+            disarm_key(&self.data_dir, &self.id);
+        }
+    }
+
+    impl Drop for ArmedGate {
+        fn drop(&mut self) {
+            let (lock, cv) = gate();
+            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            state.open.insert(key(&self.data_dir, &self.id));
+            cv.notify_all();
+        }
+    }
+
     pub(crate) fn hook(data_dir: &Path, id: &str) {
         let (lock, cv) = gate();
         let mut state = lock.lock().unwrap();

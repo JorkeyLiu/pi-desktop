@@ -746,7 +746,9 @@ async fn fold_overlap(fixture: &Fixture, a_params: Value, b_id: String) -> (Valu
     use crate::transcripts::delegation_runs::fold_gate as gate;
     let dir = fixture._dir.path().to_path_buf();
     let a_id = fixture.session_id.clone();
-    gate::arm(&dir, &a_id);
+    // Serialize parked-leader tests on the process-global permits.
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
     let a_handle = tokio::spawn(handle_request(
         fixture.state.clone(),
         "session.get",
@@ -791,9 +793,9 @@ async fn fold_overlap(fixture: &Fixture, a_params: Value, b_id: String) -> (Valu
             .await
             .map(|joined| joined.unwrap_or(false))
             .unwrap_or(false);
-    gate::open_key(&dir, &a_id);
+    armed_gate.open();
     let answer = a_handle.await.unwrap().unwrap();
-    gate::disarm_key(&dir, &a_id);
+    armed_gate.disarm();
     (answer, completed_parked)
 }
 
@@ -851,12 +853,12 @@ async fn runtime_projection_repeat_read_enters_no_fold() {
     assert_eq!(first["session"]["delegationRuns"], json!(true));
     use crate::transcripts::delegation_runs::fold_gate as gate;
     let dir = fixture._dir.path().to_path_buf();
-    gate::arm(&dir, &id);
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &id);
     let second = tokio::time::timeout(std::time::Duration::from_secs(8), get(&fixture, params))
         .await
         .expect("repeat read completes without entering the fold");
     assert_eq!(gate::entered(&dir, &id), 0, "ready snapshot serves no fold");
-    gate::disarm_key(&dir, &id);
+    armed_gate.disarm();
     assert_eq!(second["session"]["delegationRuns"], json!(true));
 }
 
@@ -930,7 +932,8 @@ async fn fold_does_not_block_opted_in_cold_generation_for_other_session() {
     let dir = fixture._dir.path().to_path_buf();
     let a_id = fixture.session_id.clone();
     // Park A inside its first fold, keyed to A only.
-    gate::arm(&dir, &a_id);
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
     let a_handle = tokio::spawn(handle_request(
         fixture.state.clone(),
         "session.get",
@@ -952,11 +955,11 @@ async fn fold_does_not_block_opted_in_cold_generation_for_other_session() {
     .await
     .expect("B opted-in cold read completes while A is parked in its fold")
     .unwrap();
-    gate::open_key(&dir, &a_id);
+    armed_gate.open();
     let a_answer = a_handle.await.unwrap().unwrap();
-    // Capture before disarm_key: it clears the entered counter for this key.
+    // Capture before disarm: it clears the entered counter for this key.
     let a_entered = gate::entered(&dir, &a_id);
-    gate::disarm_key(&dir, &a_id);
+    armed_gate.disarm();
     assert!(entered, "A reached its fold gate");
     assert_eq!(b_answer["session"]["delegationRuns"], json!(true));
     assert_eq!(a_entered, 1, "only A's gated fold parked");
@@ -971,7 +974,8 @@ async fn runtime_fold_same_session_delete_returns_coherent_answer() {
     let before = get(&fixture, json!({ "id": a_id.clone() })).await;
     let before_count = before["session"]["messageCount"].as_i64().unwrap();
     let dir = fixture._dir.path().to_path_buf();
-    gate::arm(&dir, &a_id);
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
     let a_handle = tokio::spawn(handle_request(
         fixture.state.clone(),
         "session.get",
@@ -996,9 +1000,9 @@ async fn runtime_fold_same_session_delete_returns_coherent_answer() {
     .await
     .expect("same-session delete completes while A is parked in its fold")
     .unwrap();
-    gate::open_key(&dir, &a_id);
+    armed_gate.open();
     let answer = a_handle.await.unwrap().unwrap();
-    gate::disarm_key(&dir, &a_id);
+    armed_gate.disarm();
     assert!(entered, "A reached its fold gate");
     assert_eq!(deleted["ok"], json!(true));
     assert_eq!(deleted["deletedIds"], json!(["tail-user"]));
@@ -1035,12 +1039,12 @@ async fn display_repeat_read_enters_no_fold() {
     assert_eq!(first["session"]["delegationRuns"], json!(true));
     use crate::transcripts::delegation_runs::fold_gate as gate;
     let dir = fixture._dir.path().to_path_buf();
-    gate::arm(&dir, &id);
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &id);
     let second = tokio::time::timeout(std::time::Duration::from_secs(8), get(&fixture, params))
         .await
         .expect("repeat display read completes without entering the fold");
     assert_eq!(gate::entered(&dir, &id), 0, "ready snapshot serves no fold");
-    gate::disarm_key(&dir, &id);
+    armed_gate.disarm();
     assert_eq!(second["session"]["delegationRuns"], json!(true));
     assert_eq!(message_ids(&second), message_ids(&first));
 }
