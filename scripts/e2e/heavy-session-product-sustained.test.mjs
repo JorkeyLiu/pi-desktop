@@ -261,8 +261,26 @@ test("diffSnapshots nulls missing sides; nativeByteStats uses stat sizes only", 
     if (!(p in sizes)) throw new Error("missing");
     return { size: sizes[p] };
   });
-  assert.deepEqual(stats, { nativeTranscriptBytes: 1234, nativeLayoutBytes: 56 });
-  assert.deepEqual(nativeByteStats("/data", "nope", () => { throw new Error("x"); }), { nativeTranscriptBytes: null, nativeLayoutBytes: null });
+  // Compatibility: the two pre-v2 fields keep their exact meanings; the
+  // v2 additions are null/empty here (no snapshots companion, no packs,
+  // and the synthetic owner scan finds no child_ref lines on disk).
+  assert.equal(stats.nativeTranscriptBytes, 1234);
+  assert.equal(stats.nativeLayoutBytes, 56);
+  assert.equal(stats.nativeSnapshotsBytes, null);
+  assert.equal(stats.nativeChildPackBytes, 0);
+  assert.equal(stats.nativeStaleChildPackBytes, 0);
+  assert.equal(stats.nativePersistedBytes, 1234);
+  assert.equal(stats.nativePersistedKnownBytes, 1234);
+  assert.deepEqual(stats.referencedChildPackGens, []);
+  assert.deepEqual(stats.staleChildPackGens, []);
+  assert.deepEqual(stats.missingChildPackGens, []);
+  const missing = nativeByteStats("/data", "nope", () => { throw new Error("x"); });
+  assert.equal(missing.nativeTranscriptBytes, null);
+  assert.equal(missing.nativeLayoutBytes, null);
+  assert.equal(missing.nativeSnapshotsBytes, null);
+  assert.equal(missing.nativeChildPackBytes, null);
+  assert.equal(missing.nativePersistedBytes, null);
+  assert.equal(missing.nativePersistedKnownBytes, null);
 });
 
 // ------------------------------------------------------------ turn pacing
