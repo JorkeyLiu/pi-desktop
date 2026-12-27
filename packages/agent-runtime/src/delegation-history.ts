@@ -972,7 +972,25 @@ export function rebuildChainsFromTranscript(
 ): DelegationChain[] {
   const calls: RebuiltTaskCall[] = [];
   const callIndexByToolCallId = new Map<string, number>();
+  // One pass over the transcript groups every delegate row by its direct
+  // owner (`parentToolCallId`), in transcript order. Rebuilding a chain then
+  // merges only its own calls' groups instead of rescanning the whole
+  // transcript per chain; the groups live only for this rebuild and carry
+  // each row's position so the merge restores exact transcript order.
+  const rowsByParent = new Map<
+    string,
+    Array<{ position: number; row: UiMessage }>
+  >();
+  let position = 0;
   for (const row of transcript) {
+    const rowPosition = position;
+    position += 1;
+    const parentToolCallId = row.parentToolCallId;
+    if (typeof parentToolCallId === "string") {
+      const owned = rowsByParent.get(parentToolCallId);
+      if (owned) owned.push({ position: rowPosition, row });
+      else rowsByParent.set(parentToolCallId, [{ position: rowPosition, row }]);
+    }
     if (row.role !== "tool" || row.toolName !== "Task" || !row.toolCallId) {
       continue;
     }
@@ -1095,10 +1113,21 @@ export function rebuildChainsFromTranscript(
     };
     walk(root);
     const toolCallIds = ordered.map((call) => call.toolCallId);
-    const rows = selectChainRows(transcript, {
-      toolCallIds,
-      agentName: root.agentName,
-    });
+    // This chain's rows are its calls' groups merged back into transcript
+    // order: the same rows, in the same order, a full-transcript
+    // `selectChainRows` filter would return for this chain, without
+    // rescanning the transcript once per chain.
+    const groupedRows: Array<{ position: number; row: UiMessage }> = [];
+    const groupedCalls = new Set<string>();
+    for (const toolCallId of toolCallIds) {
+      if (groupedCalls.has(toolCallId)) continue;
+      groupedCalls.add(toolCallId);
+      for (const owned of rowsByParent.get(toolCallId) ?? []) {
+        if (owned.row.agentName === root.agentName) groupedRows.push(owned);
+      }
+    }
+    groupedRows.sort((left, right) => left.position - right.position);
+    const rows = groupedRows.map((owned) => owned.row);
     const reads = extractReadFiles(rows);
     const checkpoints = rebuiltHandoffCheckpoints(ordered);
     const latest = ordered[ordered.length - 1];

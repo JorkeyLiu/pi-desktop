@@ -393,6 +393,84 @@ describe("buildRecoveredDelegations diverged id and display name", () => {
 });
 
 describe("historical TaskList after a restart", () => {
+  it("hydrates interleaved multi-chain history in one cold pass with stable reports", async () => {
+    // Several chains interleaved, one resumed twice, plus a delivered
+    // TaskWait batch that must outrank the delegate-message evidence.
+    // The cold hydrate inside the runtime constructor must rebuild every
+    // entry with its own report, status source, and timestamps.
+    const history: UiMessage[] = [
+      taskRow({ callId: "call-a1", delegationId: "da1", startedAt: START + 1_000 }),
+      taskRow({ callId: "call-b1", delegationId: "db1", startedAt: START + 1_500 }),
+      childRow({ id: "child-a1", callId: "call-a1", content: "alpha one" }),
+      childRow({ id: "child-b1", callId: "call-b1", content: "beta one" }),
+      taskRow({
+        callId: "call-a2",
+        delegationId: "da2",
+        resume: "da1",
+        startedAt: START + 2_000,
+      }),
+      waitRow({
+        callId: "wait-a2",
+        delegationId: "da2",
+        report: "alpha delivered batch",
+        startedAt: START + 2_000,
+        completedAt: START + 3_000,
+      }),
+      childRow({ id: "child-a2", callId: "call-a2", content: "alpha two stale" }),
+      taskRow({
+        callId: "call-b2",
+        delegationId: "db2",
+        resume: "db1",
+        status: "running",
+        startedAt: START + 4_000,
+      }),
+      childRow({ id: "child-b2", callId: "call-b2", content: "beta two" }),
+    ];
+    const runtime = createRuntime(history);
+    try {
+      const byId = new Map(
+        buildRecoveredDelegations(history).map((entry) => [entry.delegationId, entry]),
+      );
+      expect(byId.get("da1")).toMatchObject({
+        report: "alpha one",
+        reportSource: "delegate-message",
+        statusSource: "task-row",
+      });
+      expect(byId.get("da2")).toMatchObject({
+        report: "alpha delivered batch",
+        reportSource: "taskwait-result",
+        statusSource: "taskwait-result",
+      });
+      expect(byId.get("db1")).toMatchObject({
+        report: "beta one",
+        reportSource: "delegate-message",
+      });
+      expect(byId.get("db2")).toMatchObject({
+        report: "beta two",
+        reportSource: "delegate-message",
+        status: "interrupted",
+        statusSource: "task-row",
+      });
+      // The real cold-start path: the constructor's hydrate reads the same
+      // entries the pure builder derives from the same history.
+      expect(recovered(runtime, "da2")).toMatchObject({
+        report: "alpha delivered batch",
+        reportSource: "taskwait-result",
+      });
+      expect(recovered(runtime, "db2")).toMatchObject({
+        report: "beta two",
+        status: "interrupted",
+      });
+      const listed = await listTool(runtime).execute("list-1", {});
+      const ids = (listed.details.delegations as Array<Record<string, unknown>>).map(
+        (entry) => entry.delegationId,
+      );
+      expect(ids).toEqual(expect.arrayContaining(["da1", "da2", "db1", "db2"]));
+      expect((runtime as any).delegations.size).toBe(0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
   it("lists a settled delegation from history and keeps the live map empty", async () => {
     const runtime = createRuntime([
       taskRow({

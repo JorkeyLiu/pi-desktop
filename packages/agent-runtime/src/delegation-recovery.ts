@@ -270,71 +270,94 @@ export function buildRecoveredDelegations(
   limit = MAX_RECOVERED_DELEGATIONS,
 ): RecoveredDelegation[] {
   const rows = new Map<string, TaskRowInfo>();
-  for (const row of transcript) {
-    if (row.role !== "tool" || row.toolName !== "Task" || !row.toolCallId) continue;
-    const args = isRecord(row.toolArgs) ? row.toolArgs : undefined;
-    if ((args?.source === "user" && typeof args?.resume !== "string") || row.steering === true) continue;
-    const details = detailsOf(row);
-    const delegationId = stringValue(details, "delegationId");
-    if (!delegationId) continue;
-    // Same recorded identity the chain rebuild reads: display name for the
-    // report gate below, stable id when the row recorded one. Folding the
-    // id in `args` into a slug here would never match the display name the
-    // delegate's rows are stamped with, and the report would be lost.
-    const identity = persistedTaskIdentity(args, details);
-    if (!identity) continue;
-    const { agentName, agentId } = identity;
-    // A settled delegation rewrites its own `Task` row; the newest copy is the
-    // one that carries the final status, so a repeated call id is overwritten.
-    rows.set(delegationId, {
-      delegationId,
-      toolCallId: row.toolCallId,
-      agentName,
-      ...(agentId ? { agentId } : {}),
-      row,
-      ...(details ? { details } : {}),
-      ...(args ? { args } : {}),
-      startedAt:
-        numberValue(details, "startedAt") ??
-        rowTimestamp(row, "createdAt") ??
-        0,
-    });
-  }
-
-  // Report evidence 1: the exact batch text a `TaskWait` result delivered. Only
-  // settled entries count; a running snapshot's `report` is a heartbeat line.
+  // Report evidence 1 and 2 are collected in this same single pass: each row
+  // is visited once and feeds every index it belongs to, in the same
+  // per-row order the separate scans over the transcript used.
   const delivered = new Map<string, DeliveredReport>();
-  for (const row of transcript) {
-    if (row.role !== "tool" || row.toolName !== "TaskWait") continue;
-    const details = detailsOf(row);
-    const batches = Array.isArray(details?.delegations) ? details.delegations : [];
-    for (const batch of batches) {
-      if (!isRecord(batch)) continue;
-      const delegationId = stringValue(batch, "delegationId");
-      const report = typeof batch.report === "string" ? batch.report : undefined;
-      if (!delegationId || report === undefined) continue;
-      if (delivered.has(delegationId)) continue;
-      delivered.set(delegationId, {
-        report,
-        status: stringValue(batch, "status") ?? "",
-      });
-    }
-  }
-
-  // Report evidence 2: the delegate's own final assistant row. Its call id
-  // identifies the run, and its agent name — the recorded display name the
-  // shared identity resolution read off the Task row — pins it to this chain.
   const lastAssistant = new Map<string, UiMessage>();
   const lastRowAt = new Map<string, number>();
   for (const row of transcript) {
-    const callId = typeof row.parentToolCallId === "string" ? row.parentToolCallId : undefined;
-    if (!callId) continue;
-    const at = rowTimestamp(row, "createdAt");
-    if (at !== undefined && at > (lastRowAt.get(callId) ?? 0)) lastRowAt.set(callId, at);
-    if (row.role !== "assistant") continue;
-    if (row.status === "error" || row.isError || row.error) continue;
-    if (!row.content?.trim()) continue;
-    lastAssistant.set(callId, row);
+    if (row.role === "tool" && row.toolName === "Task" && row.toolCallId) {
+      const args = isRecord(row.toolArgs) ? row.toolArgs : undefined;
+      if (
+        !(
+          (args?.source === "user" && typeof args?.resume !== "string") ||
+          row.steering === true
+        )
+      ) {
+        const details = detailsOf(row);
+        const delegationId = stringValue(details, "delegationId");
+        if (delegationId) {
+          // Same recorded identity the chain rebuild reads: display name for
+          // the report gate below, stable id when the row recorded one.
+          // Folding the id in `args` into a slug here would never match the
+          // display name the delegate's rows are stamped with, and the
+          // report would be lost.
+          const identity = persistedTaskIdentity(args, details);
+          if (identity) {
+            const { agentName, agentId } = identity;
+            // A settled delegation rewrites its own `Task` row; the newest
+            // copy is the one that carries the final status, so a repeated
+            // call id is overwritten.
+            rows.set(delegationId, {
+              delegationId,
+              toolCallId: row.toolCallId,
+              agentName,
+              ...(agentId ? { agentId } : {}),
+              row,
+              ...(details ? { details } : {}),
+              ...(args ? { args } : {}),
+              startedAt:
+                numberValue(details, "startedAt") ??
+                rowTimestamp(row, "createdAt") ??
+                0,
+            });
+          }
+        }
+      }
+    }
+
+    // Report evidence 1: the exact batch text a `TaskWait` result delivered.
+    // Only settled entries count; a running snapshot's `report` is a
+    // heartbeat line.
+    if (row.role === "tool" && row.toolName === "TaskWait") {
+      const details = detailsOf(row);
+      const batches = Array.isArray(details?.delegations)
+        ? details.delegations
+        : [];
+      for (const batch of batches) {
+        if (!isRecord(batch)) continue;
+        const delegationId = stringValue(batch, "delegationId");
+        const report = typeof batch.report === "string" ? batch.report : undefined;
+        if (!delegationId || report === undefined) continue;
+        if (delivered.has(delegationId)) continue;
+        delivered.set(delegationId, {
+          report,
+          status: stringValue(batch, "status") ?? "",
+        });
+      }
+    }
+
+    // Report evidence 2: the delegate's own final assistant row. Its call
+    // id identifies the run, and its agent name — the recorded display name
+    // the shared identity resolution read off the Task row — pins it to
+    // this chain.
+    const callId =
+      typeof row.parentToolCallId === "string" ? row.parentToolCallId : undefined;
+    if (callId) {
+      const at = rowTimestamp(row, "createdAt");
+      if (at !== undefined && at > (lastRowAt.get(callId) ?? 0))
+        lastRowAt.set(callId, at);
+      if (
+        row.role === "assistant" &&
+        row.status !== "error" &&
+        !row.isError &&
+        !row.error &&
+        row.content?.trim()
+      ) {
+        lastAssistant.set(callId, row);
+      }
+    }
   }
 
   const entries: RecoveredDelegation[] = [];

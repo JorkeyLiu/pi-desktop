@@ -717,6 +717,93 @@ describe("rebuildChainsFromTranscript", () => {
       parentChainId: "parent-chain",
     });
   });
+  it("rebuilds interleaved multi-chain transcripts from grouped rows in transcript order", () => {
+    // Cold-restart shape: several chains' Task rows and delegate rows are
+    // interleaved, and one chain resumes twice. Each chain must keep its
+    // stable ids, its own read totals in transcript order, and keep a
+    // foreign-agent row stamped on its own call out of its reads.
+    const foreignRead = {
+      ...delegateTool(
+        "tx",
+        "Read",
+        { path: "foreign.ts" },
+        { content: [{ type: "text", text: "f" }] },
+        "call-a1",
+      ),
+      agentName: "reviewer",
+    };
+    const transcript: UiMessage[] = [
+      taskRow("call-a1", "da1", "alpha first"),
+      taskRow("call-b1", "db1", "beta first"),
+      delegateTool(
+        "ta1",
+        "Read",
+        { path: "shared.ts" },
+        { content: [{ type: "text", text: "a\nb" }] },
+        "call-a1",
+      ),
+      delegateTool(
+        "tb1",
+        "Read",
+        { path: "beta-1.ts" },
+        { content: [{ type: "text", text: "b" }] },
+        "call-b1",
+      ),
+      taskRow("call-a2", "da2", "alpha second", { resume: "da1" }),
+      foreignRead,
+      delegateTool(
+        "ta2",
+        "Read",
+        { path: "shared.ts" },
+        { content: [{ type: "text", text: "c" }] },
+        "call-a2",
+      ),
+      delegateTool(
+        "ta3",
+        "Read",
+        { path: "alpha-2.ts" },
+        { content: [{ type: "text", text: "d\ne\nf" }] },
+        "call-a2",
+      ),
+      taskRow("call-b2", "db2", "beta second", { resume: "db1" }),
+      delegateTool(
+        "tb2",
+        "Read",
+        { path: "beta-2.ts" },
+        { content: [{ type: "text", text: "g\nh" }] },
+        "call-b2",
+      ),
+      taskRow("call-a3", "da3", "alpha third", { resume: "da2" }),
+      delegateTool(
+        "ta4",
+        "Grep",
+        { pattern: "needle" },
+        { content: [{ type: "text", text: "i" }] },
+        "call-a3",
+      ),
+    ];
+    const chains = rebuildChainsFromTranscript(transcript);
+    expect(chains.map((chain) => chain.delegateSessionId)).toEqual(["da1", "db1"]);
+    const [alpha, beta] = chains;
+    expect(alpha.toolCallIds).toEqual(["call-a1", "call-a2", "call-a3"]);
+    expect(alpha.delegationIds).toEqual(["da1", "da2", "da3"]);
+    expect(alpha.latestDelegationId).toBe("da3");
+    expect(alpha.originalTask).toBe("alpha first");
+    // The duplicate `shared.ts` read collapses in transcript order, the
+    // foreign-agent row on alpha's own call never enters the totals, and
+    // the line count covers the whole resumed chain.
+    expect(alpha.readFiles).toEqual(["shared.ts", "alpha-2.ts", "needle"]);
+    expect(alpha.readLineCount).toBe(7);
+    expect(selectChainRows(transcript, alpha).map((row) => row.id)).toEqual([
+      "row-ta1",
+      "row-ta2",
+      "row-ta3",
+      "row-ta4",
+    ]);
+    expect(beta.toolCallIds).toEqual(["call-b1", "call-b2"]);
+    expect(beta.readFiles).toEqual(["beta-1.ts", "beta-2.ts"]);
+    expect(beta.readLineCount).toBe(3);
+  });
 });
 
 describe("listedReadFiles", () => {
