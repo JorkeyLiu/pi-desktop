@@ -813,7 +813,7 @@ fn stream_has_child(path: &Path) -> Result<bool> {
     }
 }
 
-fn fsync_dir(dir: &Path) {
+pub(crate) fn fsync_dir(dir: &Path) {
     if let Ok(handle) = File::open(dir) {
         let _ = handle.sync_data();
     }
@@ -930,6 +930,35 @@ impl PackReader {
         Ok(())
     }
 
+    /// Verify one retained frame to the same acceptance bar as
+    /// [`Self::read_record`] without deserializing a `MessageRecord`:
+    /// the frame bytes must hash to `meta.pay`, decode as the exact record
+    /// shape (required typed fields gate; `blocks`/`meta` bodies are
+    /// traversed as `IgnoredAny`, never materialized), and carry exactly
+    /// this id. A valid-hash frame whose shape the full deserialize would
+    /// reject (wrong-typed role/id/stamps, missing required field,
+    /// malformed JSON) fails here exactly as `read_record` fails; callers
+    /// treat any failure as "not eligible" and fall back to the full
+    /// validating read, which then decides. If this passes, a plain
+    /// `MessageRecord` deserialize of the same bytes passes too: every
+    /// field carries the identical serde type or a stricter one.
+    pub(crate) fn verify_retained_frame(
+        &mut self,
+        meta: &ChildRefMeta,
+        expected_id: &str,
+    ) -> Result<()> {
+        let frame = self.read_frame_bytes(meta)?;
+        let shape: RetainedRecordShape =
+            serde_json::from_str(&frame).context("decode packed child frame shape")?;
+        if shape.id != expected_id {
+            return Err(anyhow!(
+                "packed child frame id mismatch: ref {expected_id:?}, frame {:?}",
+                shape.id
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolve and verify one frame. Any failure is a hard error: a resolved
     /// row is never served truncated or substituted.
     pub(crate) fn read_record(
@@ -998,6 +1027,8 @@ impl PackReader {
             }
             Err(error) => return Err(error).context("read child pack frame (truncated pack)"),
         }
+        #[cfg(test)]
+        super::read_stats::count_pack_bytes_read(buf.len());
         if sha256_hex(&buf) != meta.pay {
             return Err(anyhow!(
                 "child pack frame checksum mismatch at gen {} off {}",
@@ -1007,6 +1038,94 @@ impl PackReader {
         }
         String::from_utf8(buf).context("packed child frame is not UTF-8")
     }
+}
+
+/// The acceptance shape of a persisted record row (owner `message` line
+/// or pack frame body): identical field names and types to
+/// `MessageRecord`, except `blocks`/`meta` traverse as `IgnoredAny`
+/// instead of materializing `Value` trees. `meta` as `Option<IgnoredAny>`
+/// still accepts every JSON spelling `Option<Value>` accepts. If a line
+/// decodes as this shape it decodes as a `MessageRecord`; the converse
+/// can fail only where this shape is stricter (none today for these
+/// fields), which callers treat as ineligible and fall back.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // field types are the gate; only `id` is read back
+pub(crate) struct RetainedRecordShape {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    #[serde(default)]
+    pub(crate) tool_name: Option<String>,
+    #[serde(default)]
+    pub(crate) is_error: bool,
+    pub(crate) blocks: serde::de::IgnoredAny,
+    #[serde(default)]
+    pub(crate) meta: Option<serde::de::IgnoredAny>,
+    pub(crate) created_at: String,
+    #[serde(default)]
+    pub(crate) announce_order: Option<i64>,
+    #[serde(default)]
+    pub(crate) context_anchor: Option<i64>,
+}
+
+/// Validate one tagged record line/frame body against
+/// [`RetainedRecordShape`], returning its id. Any failure is a hard error
+/// with the same acceptance as a `MessageRecord` deserialize.
+pub(crate) fn validate_retained_shape(line: &str) -> Result<String> {
+    let shape: RetainedRecordShape =
+        serde_json::from_str(line).context("decode retained record shape")?;
+    Ok(shape.id)
+}
+
+/// Exact physical coverage: the referenced `(gen, off, len)` intervals
+/// tile every pack generation present for the session, byte for byte,
+/// with no gaps, overlaps, extra generations, or symlink packs. A spliced
+/// superseded frame (orphan bytes inside a generation) or any stale
+/// generation breaks the tiling and returns false, which makes the
+/// caller fall back to the full validating repack that reclaims them.
+pub(crate) fn pack_coverage_exact(
+    data_dir: &Path,
+    session_id: &str,
+    metas: &[ChildRefMeta],
+) -> bool {
+    let on_disk = list_gens(data_dir, session_id);
+    let mut referenced: Vec<u64> = metas.iter().map(|m| m.gen).collect();
+    referenced.sort_unstable();
+    referenced.dedup();
+    if on_disk != referenced {
+        return false;
+    }
+    for gen in &referenced {
+        let Ok(path) = pack_path(data_dir, session_id, *gen) else {
+            return false;
+        };
+        if refuse_symlink_pack(&path).is_err() {
+            return false;
+        }
+        let Ok(len) = fs::metadata(&path).map(|m| m.len()) else {
+            return false;
+        };
+        let mut intervals: Vec<(u64, u64)> = metas
+            .iter()
+            .filter(|m| m.gen == *gen)
+            .map(|m| (m.off, m.len))
+            .collect();
+        intervals.sort_unstable();
+        let mut cursor: u64 = 0;
+        for (off, len) in intervals {
+            if off != cursor || len == 0 {
+                return false;
+            }
+            let Some(end) = cursor.checked_add(len) else {
+                return false;
+            };
+            cursor = end;
+        }
+        if cursor != len {
+            return false;
+        }
+    }
+    true
 }
 
 /// Fast top-level string-field probe over one verified frame's bytes:

@@ -75,7 +75,7 @@ fn count_light_line() {
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LightLine {
+pub(super) struct LightLine {
     #[serde(rename = "type", default)]
     kind: Option<String>,
     id: String,
@@ -96,27 +96,27 @@ struct LightLine {
 
 /// The light fields every delete-options decision reads, comparable across
 /// the streamed decode and a fully parsed record after snapshot overlay.
-#[derive(Debug, PartialEq)]
-struct LightProjection {
-    id: String,
-    role: String,
-    parent_present: bool,
-    nested_present: bool,
-    steering: Option<bool>,
-    session_message_present: bool,
-    revision_root_id: Option<String>,
-    active_revision: Option<i64>,
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LightProjection {
+    pub(super) id: String,
+    pub(super) role: String,
+    pub(super) parent_present: bool,
+    pub(super) nested_present: bool,
+    pub(super) steering: Option<bool>,
+    pub(super) session_message_present: bool,
+    pub(super) revision_root_id: Option<String>,
+    pub(super) active_revision: Option<i64>,
 }
 
-struct LightRow {
-    projection: LightProjection,
+pub(super) struct LightRow {
+    pub(super) projection: LightProjection,
     /// Raw line, retained only for rows from the anchor slot onward so the
     /// snapshot overlay can be re-run over exactly the relevant window.
     line: Option<String>,
 }
 
 impl LightRow {
-    fn from_light_line(line: &LightLine) -> Self {
+    pub(super) fn from_light_line(line: &LightLine) -> Self {
         let meta_get = |key: &str| line.meta.as_ref().and_then(|meta| meta.get(key));
         Self {
             projection: LightProjection {
@@ -172,7 +172,9 @@ fn projection_from_record(record: &MessageRecord) -> LightProjection {
 /// `projection_from_record` reads the resolved record's meta (the ref stores
 /// the original meta verbatim), so empty-string parentage semantics match
 /// the full-read oracle. The pack frame body is not touched.
-fn projection_from_child_ref(reference: &transcripts::child_pack::ChildRef) -> LightProjection {
+pub(super) fn projection_from_child_ref(
+    reference: &transcripts::child_pack::ChildRef,
+) -> LightProjection {
     let meta_get = |key: &str| reference.meta.as_ref().and_then(|meta| meta.get(key));
     LightProjection {
         id: reference.id.clone(),

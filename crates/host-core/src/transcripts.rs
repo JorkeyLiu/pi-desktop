@@ -545,7 +545,7 @@ pub fn transcript_contains_id(data_dir: &Path, session_id: &str, message_id: &st
 /// Lines written before the discriminator moved to the front carry it after
 /// their payload; those are found by the same scan, just later in the line. A
 /// line in the current format is decided from its first key.
-fn sniff_line_kind(line: &str) -> Option<&'static str> {
+pub(crate) fn sniff_line_kind(line: &str) -> Option<&'static str> {
     let bytes = line.as_bytes();
     let mut index = 0usize;
     // Enter the object.
@@ -1464,6 +1464,7 @@ pub(crate) mod read_stats {
         static STREAM_HAS_CHILD_SCANS: Cell<usize> = const { Cell::new(0) };
         static PACK_FRAMES_READ: Cell<usize> = const { Cell::new(0) };
         static PACK_RECORD_DESERIALIZES: Cell<usize> = const { Cell::new(0) };
+        static PACK_BYTES_READ: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn count_full_parse() {
@@ -1483,6 +1484,16 @@ pub(crate) mod read_stats {
 
     pub(crate) fn count_pack_frame_read() {
         PACK_FRAMES_READ.set(PACK_FRAMES_READ.get() + 1);
+    }
+
+    pub(crate) fn count_pack_bytes_read(bytes: usize) {
+        PACK_BYTES_READ.set(PACK_BYTES_READ.get() + bytes);
+    }
+
+    /// Frame bytes read (and hash-verified) on this thread, whether or not
+    /// the frame was then deserialized into a full record.
+    pub(crate) fn pack_bytes_read() -> usize {
+        PACK_BYTES_READ.get()
     }
 
     pub(crate) fn full_parses() -> usize {
@@ -1533,6 +1544,7 @@ pub(crate) mod read_stats {
         STREAM_HAS_CHILD_SCANS.set(0);
         PACK_FRAMES_READ.set(0);
         PACK_RECORD_DESERIALIZES.set(0);
+        PACK_BYTES_READ.set(0);
     }
 }
 
@@ -1998,6 +2010,474 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     note_run_row_replaced(data_dir, session_id, record);
     Ok(true)
 }
+/// Exact metadata stamp of one session transcript source: the owner file,
+/// every pack generation present, and the snapshot sidecar. Two stamps
+/// are equal only when every component file has the same identity,
+/// length and modification time, so any append, splice, repack, or
+/// sidecar settlement between capture and commit moves the stamp. This
+/// is the off-lock coherence fence for splice preparation: stronger than
+/// a generation number, which cannot see in-place frame appends to the
+/// current generation or a second generation referenced by older refs.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TranscriptSourceStamp {
+    owner: (u64, std::time::SystemTime, layout::FileIdentity),
+    packs: Vec<(u64, u64, std::time::SystemTime, layout::FileIdentity)>,
+    sidecar: Option<(u64, std::time::SystemTime, layout::FileIdentity)>,
+}
+
+fn stamp_one(path: &Path) -> Option<(u64, std::time::SystemTime, layout::FileIdentity)> {
+    let metadata = fs::metadata(path).ok()?;
+    let identity = layout::file_identity(path, &metadata);
+    if !identity.is_available() {
+        return None;
+    }
+    Some((metadata.len(), metadata.modified().ok()?, identity))
+}
+
+/// Capture the exact source stamp of a session. `None` when the owner is
+/// missing or any component lacks a usable file identity — callers treat
+/// that as ineligible and take the ordinary path.
+pub(crate) fn transcript_source_stamp(
+    data_dir: &Path,
+    session_id: &str,
+) -> Option<TranscriptSourceStamp> {
+    let owner_path = transcript_path(data_dir, session_id).ok()?;
+    let owner = stamp_one(&owner_path)?;
+    let mut packs = Vec::new();
+    for gen in child_pack::list_gens(data_dir, session_id) {
+        let path = child_pack::pack_path(data_dir, session_id, gen).ok()?;
+        let (len, modified, identity) = stamp_one(&path)?;
+        packs.push((gen, len, modified, identity));
+    }
+    let sidecar = snapshots::snapshot_path(data_dir, session_id)
+        .ok()
+        .and_then(|path| {
+            if path.exists() {
+                stamp_one(&path)
+            } else {
+                None
+            }
+        });
+    // A sidecar that exists but cannot be stamped must not silently
+    // become "no sidecar": refuse the stamp outright.
+    if let Ok(path) = snapshots::snapshot_path(data_dir, session_id) {
+        if path.exists() && sidecar.is_none() {
+            return None;
+        }
+    }
+    Some(TranscriptSourceStamp {
+        owner,
+        packs,
+        sidecar,
+    })
+}
+
+/// Whether the live source still carries exactly `stamp`.
+pub(crate) fn transcript_source_stamp_matches(
+    data_dir: &Path,
+    session_id: &str,
+    stamp: &TranscriptSourceStamp,
+) -> bool {
+    transcript_source_stamp(data_dir, session_id).as_ref() == Some(stamp)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLICE_PREP_RELEASE: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_splice_prep_release(rx: std::sync::mpsc::Receiver<()>) {
+    SPLICE_PREP_RELEASE.with(|slot| slot.set(Some(rx)));
+}
+
+#[cfg(test)]
+fn splice_prep_test_hook() {
+    let rx = SPLICE_PREP_RELEASE.with(|slot| slot.take());
+    if let Some(rx) = rx {
+        let _ = rx.recv();
+    }
+}
+
+#[cfg(not(test))]
+fn splice_prep_test_hook() {}
+
+/// Owned proof of one prepared splice: the exact source stamp the
+/// preparation validated, the physical id sequence it saw, the discarded
+/// ids in physical order, and the staged replacement owner file (retained
+/// lines only, synced, not yet renamed). Dropping the proof removes the
+/// staged file; committing renames it over the owner.
+pub(crate) struct SpliceProof {
+    pub(crate) stamp: TranscriptSourceStamp,
+    pub(crate) discarded_ids: Vec<String>,
+    pub(crate) physical_ids: Vec<String>,
+    staged_tmp: PathBuf,
+}
+
+impl Drop for SpliceProof {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.staged_tmp);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpliceOutcome {
+    Applied,
+    /// The source moved (or a component vanished) between preparation
+    /// and commit; nothing was renamed and the caller retries or falls
+    /// back to the full validating path.
+    Stale,
+}
+
+/// Read only the compaction lines a layout indexes, in file order,
+/// skipping malformed lines exactly as the sequential reader does.
+pub(crate) fn read_compactions_with_layout(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+) -> Result<Vec<CompactionRecord>> {
+    let path = transcript_path(data_dir, session_id)?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let mut reader = LayoutLineReader::new(file);
+    let mut line = String::new();
+    let mut out = Vec::with_capacity(layout.compaction_offsets.len());
+    for offset in &layout.compaction_offsets {
+        reader
+            .read_at(*offset, "compaction", &mut line)
+            .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
+        match serde_json::from_str::<CompactionRecord>(line.trim()) {
+            Ok(record) => out.push(record),
+            Err(error) => {
+                tracing::warn!(%error, "skipping invalid compaction line");
+            }
+        }
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    Ok(out)
+}
+
+/// Prepare a retained-lines splice discarding exactly `discarded_ids`,
+/// without deserializing any retained packed child.
+///
+/// Returns `Ok(None)` for every case the splice cannot prove — the
+/// caller then runs the existing full validating materialize/repack,
+/// which is the semantic oracle and fails closed on exactly the inputs
+/// this preparation refuses. Eligibility, all proven against the live
+/// file under its layout stamp:
+///
+/// * the layout describes the whole file (no torn/unaccounted tail);
+/// * physical message ids are unique and the discarded ids form one
+///   contiguous physical range containing no `child_ref` rows;
+/// * every retained inline row decodes as a record shape and every
+///   retained packed frame hash+shape-verifies (see
+///   `child_pack::PackReader::verify_retained_frame`);
+/// * referenced pack intervals tile every generation on disk exactly
+///   (no orphan/superseded bytes), so retaining the generations leaks
+///   nothing and drops nothing live;
+/// * no retained compaction anchors into the discarded range, none
+///   with a source proof anchors after it (its prefix digest would
+///   move), and restamping the retained chain reproduces every filed
+///   coordinate byte-for-byte, so the verbatim compaction lines equal
+///   what the rewrite funnel would write;
+/// * no accepted snapshot overlay changes a retained Task launch row.
+///
+/// The staged owner temp is written and synced here; the caller commits
+/// it with [`commit_splice_discard`] only after re-running its own
+/// database guards and rechecking [`SpliceProof::stamp`].
+pub(crate) fn prepare_splice_discard(
+    data_dir: &Path,
+    session_id: &str,
+    discarded_ids: &std::collections::HashSet<String>,
+) -> Result<Option<SpliceProof>> {
+    use std::collections::{HashMap, HashSet};
+
+    let path = transcript_path(data_dir, session_id)?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(None),
+    };
+    if metadata.len() == 0 {
+        return Ok(None);
+    }
+    let layout = layout::session_layout(data_dir, session_id)?;
+    if layout.file_len != metadata.len() || layout.identity != layout::file_identity(&path, &metadata) {
+        return Ok(None);
+    }
+    // Message offset -> physical index, compaction offsets set.
+    let mut message_index_at: HashMap<u64, usize> = HashMap::new();
+    for (index, offset) in layout.message_offsets.iter().enumerate() {
+        message_index_at.insert(*offset, index);
+    }
+    let compaction_at: HashSet<u64> = layout.compaction_offsets.iter().copied().collect();
+
+    let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut retained_metas: Vec<child_pack::ChildRefMeta> = Vec::new();
+    let mut discarded_physical: Vec<usize> = Vec::new();
+    let mut compactions: Vec<CompactionRecord> = Vec::new();
+    let mut retained_task_indices: Vec<usize> = Vec::new();
+    let task_indices: HashSet<usize> = layout
+        .task_calls()
+        .iter()
+        .map(|task| task.message_index)
+        .collect();
+
+    let file = File::open(&path)?;
+    let mut reader = BufReader::new(file);
+    let tmp = child_pack::unique_tmp_path(&path.with_extension("jsonl.tmp"));
+    let stage = (|| -> Result<()> {
+        let mut writer = BufWriter::new(child_pack::create_new_file(&tmp)?);
+        let mut line = String::new();
+        let mut offset: u64 = 0;
+        let mut header_done = false;
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                anyhow::bail!("torn final line");
+            }
+            let trimmed = line.trim_end();
+            if !header_done {
+                header_done = true;
+                // The header is the only non-indexed line a splice copies.
+                if sniff_line_kind(trimmed) != Some("session") {
+                    anyhow::bail!("missing session header");
+                }
+                writer.write_all(line.as_bytes())?;
+            } else if let Some(&index) = message_index_at.get(&offset) {
+                let discarded = {
+                    // Identity first: refs parse through the owner parser,
+                    // inline rows through the retained shape gate.
+                    let (id, packed) = if let Some(meta) = layout.child_ref(index) {
+                        let reference = child_pack::parse_ref_line(trimmed)
+                            .context("decode child_ref during splice preparation")?;
+                        if reference.meta_index() != *meta {
+                            anyhow::bail!("layout/ref mismatch");
+                        }
+                        (reference.id.clone(), true)
+                    } else if sniff_line_kind(trimmed) == Some("message") {
+                        (child_pack::validate_retained_shape(trimmed)?, false)
+                    } else {
+                        anyhow::bail!("unindexed message line kind");
+                    };
+                    if !seen.insert(id.clone()) {
+                        anyhow::bail!("duplicate physical id");
+                    }
+                    physical_ids.push(id.clone());
+                    let discarded = discarded_ids.contains(&id);
+                    if discarded {
+                        if packed {
+                            anyhow::bail!("discarded packed child");
+                        }
+                        discarded_physical.push(index);
+                    } else {
+                        if packed {
+                            retained_metas.push(layout.child_ref(index).unwrap().clone());
+                        }
+                        if task_indices.contains(&index) {
+                            retained_task_indices.push(index);
+                        }
+                    }
+                    discarded
+                };
+                if !discarded {
+                    writer.write_all(line.as_bytes())?;
+                }
+            } else if compaction_at.contains(&offset) {
+                let record: CompactionRecord = serde_json::from_str(trimmed)
+                    .context("decode compaction during splice preparation")?;
+                compactions.push(record);
+                writer.write_all(line.as_bytes())?;
+            } else {
+                anyhow::bail!("unaccounted transcript line");
+            }
+            offset += read as u64;
+            if line.capacity() > 1024 * 1024 {
+                line = String::new();
+            }
+        }
+        if !header_done || offset != layout.file_len {
+            anyhow::bail!("layout does not describe the whole file");
+        }
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
+        Ok(())
+    })();
+    if stage.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    if discarded_physical.is_empty()
+        || discarded_physical.len() != discarded_ids.len()
+        || discarded_physical.windows(2).any(|w| w[1] != w[0] + 1)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    // Exact pack coverage: no orphan or superseded frame bytes survive.
+    if !child_pack::pack_coverage_exact(data_dir, session_id, &retained_metas) {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    }
+    // Retained frames: hash + strict shape + id, zero record deserializes.
+    let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
+    for meta in &retained_metas {
+        if pack_reader.verify_retained_frame(meta, &meta.id).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        splice_prep_test_hook();
+    }
+    // Snapshot overlays over retained Task launch rows would be folded
+    // into the row by a rewrite; a verbatim splice keeps the launch row,
+    // so any overlay that changes one makes this ineligible.
+    let sidecar_nonempty = snapshots::snapshot_path(data_dir, session_id)
+        .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
+        .unwrap_or(false);
+    if sidecar_nonempty && !retained_task_indices.is_empty() {
+        let read = read_transcript_indices_with_layout(
+            data_dir,
+            session_id,
+            &layout,
+            &retained_task_indices,
+            &[],
+        )?;
+        let mut records = read.messages;
+        let before: Vec<Value> = records.iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
+        snapshots::overlay(data_dir, session_id, &mut records)?;
+        let changed = records
+            .iter()
+            .zip(&before)
+            .any(|(after, before)| serde_json::to_value(after).ok() != Some(before.clone()));
+        if changed {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+    }
+    // Compaction predicates against the discarded range.
+    let first_discarded = discarded_physical[0];
+    let first_index_of: HashMap<&str, usize> = physical_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let retained_announce: Vec<i64> = layout
+        .message_announce
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !discarded_ids.contains(&physical_ids[*i]))
+        .map(|(_, v)| *v)
+        .collect();
+    let retained_coords = layout::effective_coords_of(&retained_announce);
+    // Retained position (in retained order) of each retained physical row.
+    let retained_position_of: HashMap<usize, usize> = physical_ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !discarded_ids.contains(&physical_ids[*i]))
+        .zip(0usize..)
+        .map(|((i, _), pos)| (i, pos))
+        .collect();
+    let stamp_of = |anchor_id: &str| -> Option<(i64, CanonicalPosition)> {
+        let &physical = first_index_of.get(anchor_id)?;
+        let &pos = retained_position_of.get(&physical)?;
+        let announce = layout.message_announce[physical];
+        let anchor = layout.message_anchor[physical];
+        Some((
+            retained_coords[pos],
+            canonical_position_of(
+                (announce > 0).then_some(announce),
+                (anchor > 0).then_some(anchor),
+                retained_coords[pos],
+            ),
+        ))
+    };
+    for record in &compactions {
+        let references_discarded = [
+            Some(record.through_message_id.as_str()),
+            record.first_kept_message_id.as_deref(),
+            record.logical_through_message_id.as_deref(),
+            record.source.as_ref().map(|s| s.through_message_id.as_str()),
+        ]
+        .iter()
+        .flatten()
+        .any(|id| discarded_ids.contains(*id));
+        if references_discarded {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+        if record.source.is_some() {
+            if let Some(&anchor_physical) = first_index_of.get(record.through_message_id.as_str()) {
+                if anchor_physical > first_discarded {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(None);
+                }
+            }
+        }
+        // Restamp identity: the rewrite funnel reproduces exactly the
+        // filed coordinates, so copying the lines verbatim is exact.
+        let expected_through = stamp_of(&record.through_message_id).map(|(c, p)| (Some(c), Some(p)));
+        let filed_through = (record.through_coord, record.through_position);
+        let expected_logical = record
+            .logical_through_message_id
+            .as_deref()
+            .and_then(stamp_of)
+            .map(|(c, p)| (Some(c), Some(p)));
+        let filed_logical = (record.logical_through_coord, record.logical_through_position);
+        let want_through = expected_through.unwrap_or((None, None));
+        let want_logical = expected_logical.unwrap_or((None, None));
+        if filed_through != want_through || filed_logical != want_logical {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+    }
+    let Some(stamp) = transcript_source_stamp(data_dir, session_id) else {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    };
+    let discarded_in_order: Vec<String> = discarded_physical
+        .iter()
+        .map(|&i| physical_ids[i].clone())
+        .collect();
+    Ok(Some(SpliceProof {
+        stamp,
+        discarded_ids: discarded_in_order,
+        physical_ids,
+        staged_tmp: tmp,
+    }))
+}
+
+/// Commit a prepared splice: under the session write lock, recheck the
+/// exact source stamp, then rename the staged owner over the live
+/// transcript and invalidate derived caches. A moved source is `Stale`
+/// with nothing renamed; the staged temp is removed by the proof's drop.
+pub(crate) fn commit_splice_discard(
+    data_dir: &Path,
+    session_id: &str,
+    proof: &SpliceProof,
+) -> Result<SpliceOutcome> {
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    if !transcript_source_stamp_matches(data_dir, session_id, &proof.stamp) {
+        return Ok(SpliceOutcome::Stale);
+    }
+    let path = transcript_path(data_dir, session_id)?;
+    swap_into_place(&proof.staged_tmp, &path)?;
+    if let Some(parent) = path.parent() {
+        child_pack::fsync_dir(parent);
+    }
+    layout::invalidate(data_dir, session_id);
+    Ok(SpliceOutcome::Applied)
+}
+
 /// The stamp pair stored on one transcript line, when the line is the `id`
 /// message: `(announceOrder, contextAnchor)`, each positive-filtered.
 fn line_stamp_pair(line: &str, id: &str) -> Option<(Option<i64>, Option<i64>)> {

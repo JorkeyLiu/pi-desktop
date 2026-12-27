@@ -860,6 +860,11 @@ fn scoped_turn_delete_retains_packs_without_deserializing_retained_children() {
         "the one retained frame is hash/shape verified exactly once"
     );
     assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        before[0].1 as usize,
+        "retained frame bytes hashed must equal the retained pack size"
+    );
+    assert_eq!(
         pack_fingerprint(&db, &session_id),
         before,
         "retained pack generation was repacked"

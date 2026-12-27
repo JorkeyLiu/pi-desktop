@@ -5937,6 +5937,450 @@ pub fn delete_messages(
     delete_messages_scoped(db, session_id, message_id, None, None)
 }
 
+/// A proven scoped-delete plan over the light projection: the exact
+/// discarded ids (live order), the physical id sequence it was proven
+/// against, revision families to retire, and — for a revision deletion
+/// whose only survivor would be none — the family root to clear.
+struct SpliceScopedPlan {
+    discarded_ids: Vec<String>,
+    physical_ids: Vec<String>,
+    retired_roots: Vec<String>,
+    revision_root: Option<String>,
+}
+
+fn light_stable_root(row: &delete_options::LightProjection) -> Option<String> {
+    let hidden = row.parent_present || row.nested_present || row.steering == Some(true);
+    if hidden {
+        return None;
+    }
+    let stamped = row
+        .revision_root_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|root| !root.is_empty());
+    match stamped {
+        Some(root) => Some(root.to_string()),
+        None if row.role == "user" && !row.id.trim().is_empty() => Some(row.id.clone()),
+        None => None,
+    }
+}
+
+/// Whether the snapshot sidecar holds any bytes (the same existence test
+/// the light delete-options projection uses). A non-empty sidecar makes
+/// the light plan fall back: overlays can change live row fields the
+/// turn bound and guards read, and only the full overlaid read proves
+/// the resulting range.
+fn splice_sidecar_nonempty(data_dir: &std::path::Path, session_id: &str) -> bool {
+    let path = match transcripts::transcript_path(data_dir, session_id) {
+        Ok(path) => path.with_extension("snapshots.jsonl"),
+        Err(_) => return true,
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// The `guard_scoped_discard` refusals over light projections, with the
+/// full path's exact wording.
+fn light_discard_guard(
+    db: &Database,
+    session_id: &str,
+    ownership: &HashMap<String, String>,
+    discarded: &[delete_options::LightProjection],
+) -> Result<()> {
+    if discarded.iter().any(|row| row.session_message_present) {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    let conn = db.conn();
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?;
+    let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+    let mut running = std::collections::HashSet::new();
+    for row in rows {
+        running.insert(row?);
+    }
+    if discarded.iter().any(|row| {
+        ownership
+            .get(&row.id)
+            .is_some_and(|turn_id| running.contains(turn_id))
+    }) {
+        return Err(anyhow!(
+            "CONFLICT: cannot delete messages owned by a running turn"
+        ));
+    }
+    Ok(())
+}
+
+/// Prove a scoped turn/after (or survivor-empty revision) discard from
+/// the light projection only: per-row id/role/parentage/steering/
+/// session/revision fields read from owner lines and verbatim ref meta,
+/// exactly as `delete_options` proves availability, plus the transcript
+/// -authoritative metadata the turn bound needs. Returns `None` on any
+/// doubt (caller runs the full preimage path, mutation-free), and
+/// `Some(Err)` only for refusals proven identical to the full path.
+/// The database sequence is validated against the physical ids here so
+/// the splice commit never has to guess the index state; turn ownership
+/// is read from the DB but every row field it is combined with comes
+/// from the transcript lines just streamed.
+fn try_splice_scoped_plan(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    expected_revision: Option<i64>,
+) -> Option<Result<SpliceScopedPlan>> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader};
+
+    if session_summary(db, session_id).ok()? .is_none() {
+        return None;
+    }
+    if splice_sidecar_nonempty(db.data_dir(), session_id) {
+        return None;
+    }
+    let data_dir = db.data_dir();
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let path = transcripts::transcript_path(data_dir, session_id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() == 0 || metadata.len() != layout.file_len {
+        return None;
+    }
+    let mut by_offset: HashMap<u64, usize> = HashMap::new();
+    for (index, offset) in layout.message_offsets.iter().enumerate() {
+        by_offset.insert(*offset, index);
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset: u64 = 0;
+    let mut rows: Vec<delete_options::LightProjection> = Vec::new();
+    let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut header_done = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let trimmed = line.trim_end();
+        if !header_done {
+            header_done = true;
+            if transcripts::sniff_line_kind(trimmed) != Some("session") {
+                return None;
+            }
+        } else if let Some(&index) = by_offset.get(&offset) {
+            let projection = if let Some(meta) = layout.child_ref(index) {
+                let reference = transcripts::child_pack::parse_ref_line(trimmed).ok()?;
+                if reference.meta_index() != *meta {
+                    return None;
+                }
+                delete_options::projection_from_child_ref(&reference)
+            } else {
+                if transcripts::sniff_line_kind(trimmed) != Some("message") {
+                    return None;
+                }
+                let light: delete_options::LightLine =
+                    serde_json::from_str(trimmed).ok()?;
+                delete_options::LightRow::from_light_line(&light).projection
+            };
+            if !seen_ids.insert(projection.id.clone()) {
+                return None;
+            }
+            physical_ids.push(projection.id.clone());
+            rows.push(projection);
+        }
+        offset += read as u64;
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
+        return None;
+    }
+    // The stored index sequence must be exactly the physical sequence;
+    // any drift takes the full reseat path, which repairs it.
+    {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+            )
+            .ok()?;
+        let stored = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .ok()?;
+        let mut position = 0usize;
+        for row in stored {
+            let (seq, id) = row.ok()?;
+            if seq != position as i64 || id != physical_ids[position] {
+                return None;
+            }
+            position += 1;
+        }
+        if position != physical_ids.len() {
+            return None;
+        }
+    }
+    let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
+    let anchor = &rows[anchor_slot];
+    // Anchor rule, in the full path's order and wording.
+    if anchor.role != "user" {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        )));
+    }
+    if anchor.parent_present || anchor.nested_present {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        )));
+    }
+    if anchor.steering == Some(true) {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        )));
+    }
+    if anchor.session_message_present {
+        return Some(Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        )));
+    }
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    // The turn bound over light rows, mirroring `turn_range_end`.
+    let anchor_owner = ownership.get(&anchor.id);
+    let mut turn_end = anchor_slot + 1;
+    while turn_end < rows.len() {
+        let row = &rows[turn_end];
+        if row.role == "user" && !(row.parent_present || row.nested_present) {
+            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
+                (Some(a), Some(r)) => Some(a == r),
+                _ => None,
+            };
+            let boundary = match same_turn {
+                Some(same) => !same,
+                None => row.steering != Some(true),
+            };
+            if boundary {
+                break;
+            }
+        }
+        turn_end += 1;
+    }
+    // Indexed roots the kept rows no longer start: the full path would
+    // archive those live branches before rewriting. Archiving is a
+    // payload write this splice never does, so any such root (other
+    // than the revision root a survivor-empty revision deletion clears
+    // itself) makes the plan fall back, mutation-free.
+    let indexed_roots: Vec<String> = {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+            )
+            .ok()?;
+        let qr = stmt.query_map(params![session_id], |row| row.get::<_, String>(0)).ok()?;
+        let mut roots = Vec::new();
+        for row in qr {
+            roots.push(row.ok()?);
+        }
+        roots
+    };
+    let kept_has_branch_start = |kept: &[delete_options::LightProjection], root: &str| {
+        kept.iter().any(|row| {
+            row.id == root || (row.role == "user" && row.revision_root_id.as_deref() == Some(root))
+        })
+    };
+    let build_plan = |discard: &[delete_options::LightProjection],
+                      revision_root: Option<String>|
+     -> Option<Result<SpliceScopedPlan>> {
+        let kept: Vec<delete_options::LightProjection> = rows
+            .iter()
+            .filter(|row| !discard.iter().any(|d| d.id == row.id))
+            .cloned()
+            .collect();
+        for root in &indexed_roots {
+            if revision_root.as_deref() == Some(root.as_str()) {
+                continue;
+            }
+            if !kept_has_branch_start(&kept, root) {
+                return None;
+            }
+        }
+        Some(Ok(SpliceScopedPlan {
+            discarded_ids: discard.iter().map(|r| r.id.clone()).collect(),
+            physical_ids: physical_ids.clone(),
+            retired_roots: Vec::new(),
+            revision_root,
+        }))
+    };
+    match scope {
+        "turn" => {
+            let discard = &rows[anchor_slot..turn_end];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                return Some(Err(e));
+            }
+            build_plan(discard, None)
+        }
+        "after" => {
+            let discard = &rows[turn_end..];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                return Some(Err(e));
+            }
+            build_plan(discard, None)
+        }
+        "revision" => {
+            let root = revision_family_root_from(anchor.revision_root_id.as_deref(), &anchor.id);
+            let family_rows = match revision_family_rows(db, session_id, &root) {
+                Ok(rows) => rows,
+                Err(_) => return None,
+            };
+            if family_rows.is_empty() {
+                return None;
+            }
+            let current = match resolve_current_revision_from_stamp(
+                anchor.active_revision.unwrap_or(0),
+                &family_rows,
+            ) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
+            let expected = expected_revision?;
+            if current != expected {
+                return Some(Err(anyhow!(
+                    "CONFLICT: expectedRevision {expected} does not match current revision {current}"
+                )));
+            }
+            let discard = &rows[anchor_slot..];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                return Some(Err(e));
+            }
+            // Survivor-variant materialization is the full path's work:
+            // a non-empty survivor set, a live/missing/empty payload, or
+            // any read doubt falls back before anything is appended.
+            for row in &family_rows {
+                if row.revision_index == current {
+                    continue;
+                }
+                match transcripts::read_revision(data_dir, session_id, &root, row.revision_index) {
+                    Ok(Some(transcripts::RevisionPayload::Stored(rec)))
+                        if !rec.messages.is_empty() =>
+                    {
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+            build_plan(discard, Some(root))
+        }
+        _ => None,
+    }
+}
+
+/// Commit a proven splice plan against the database: delete exactly the
+/// discarded index rows (their trigger clears FTS), resequence the
+/// suffix with seq-only updates, retire/clear revision families, and
+/// stamp `last_seq` — one transaction, mirroring the fast path's
+/// invariants. The stored sequence is revalidated inside the
+/// transaction; on mismatch (unreachable while the caller holds the
+/// state lock and the plan was proven against the same sequence) the
+/// transaction rolls back and the file the splice just published is
+/// reseated through the ordinary retiring rewrite.
+fn commit_splice_scoped_db(
+    db: &Database,
+    session_id: &str,
+    plan: &SpliceScopedPlan,
+) -> Result<()> {
+    let conn = db.conn();
+    let tx = conn.unchecked_transaction()?;
+    let stored_ok = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let qr = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ok = true;
+        let mut position = 0usize;
+        for row in qr {
+            let (seq, id) = row?;
+            if position >= plan.physical_ids.len()
+                || seq != position as i64
+                || id != plan.physical_ids[position]
+            {
+                ok = false;
+                break;
+            }
+            position += 1;
+        }
+        ok && position == plan.physical_ids.len()
+    };
+    if !stored_ok {
+        tx.rollback()?;
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let kept = preimage.messages(db, session_id)?;
+        let mut retired = plan.retired_roots.clone();
+        if let Some(root) = &plan.revision_root {
+            retired.push(root.clone());
+        }
+        return rewrite_transcript_from_retiring(
+            db,
+            session_id,
+            &preimage,
+            &kept,
+            &[],
+            &retired,
+            Some(&plan.discarded_ids),
+        );
+    }
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        for id in &plan.discarded_ids {
+            delete.execute(params![session_id, id])?;
+        }
+    }
+    let discard_set: std::collections::HashSet<&str> =
+        plan.discarded_ids.iter().map(String::as_str).collect();
+    {
+        let mut resequence =
+            tx.prepare_cached("UPDATE messages SET seq = ?1 WHERE session_id = ?2 AND id = ?3")?;
+        let mut target: i64 = 0;
+        for id in &plan.physical_ids {
+            if discard_set.contains(id.as_str()) {
+                continue;
+            }
+            resequence.execute(params![target, session_id, id])?;
+            target += 1;
+        }
+    }
+    let mut retire_roots = plan.retired_roots.clone();
+    if let Some(root) = &plan.revision_root {
+        retire_roots.push(root.clone());
+    }
+    if !retire_roots.is_empty() {
+        let mut retire = tx.prepare_cached(
+            "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+        )?;
+        for root in &retire_roots {
+            retire.execute(params![session_id, root])?;
+        }
+    }
+    let kept_count = (plan.physical_ids.len() - plan.discarded_ids.len()) as i64;
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![kept_count, now_ms(), session_id])?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Delete a bounded range selected from the canonical transcript.
 ///
 /// `scope` is required by the scoped RPC (`turn`, `after`, `revision`);
@@ -5987,6 +6431,48 @@ pub fn delete_messages_scoped(
     }
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
+    }
+    // Splice retention for scoped discards: a light-projection plan proven
+    // against the transcript plus a staged retained-lines splice commits
+    // without materializing retained rows. Any doubt falls through to the
+    // full preimage path below with nothing mutated. A survivor-empty
+    // revision deletion is included; branch materialization is not.
+    if let Some(scope_str) = scope {
+        if let Some(plan) = try_splice_scoped_plan(db, session_id, message_id, scope_str, expected_revision) {
+            let plan = plan?;
+            if plan.discarded_ids.is_empty() {
+                let kept_count = plan.physical_ids.len() as i64;
+                return Ok(DeleteMessagesResult {
+                    ok: true,
+                    session_id: session_id.to_string(),
+                    deleted_ids: Vec::new(),
+                    kept_count,
+                    last_seq: kept_count,
+                });
+            }
+            let discard_set: std::collections::HashSet<String> =
+                plan.discarded_ids.iter().cloned().collect();
+            if let Ok(Some(proof)) =
+                transcripts::prepare_splice_discard(db.data_dir(), session_id, &discard_set)
+            {
+                if matches!(
+                    transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
+                    Ok(transcripts::SpliceOutcome::Applied)
+                ) {
+                    let deleted_ids = proof.discarded_ids.clone();
+                    let kept_count =
+                        (proof.physical_ids.len() - deleted_ids.len()) as i64;
+                    commit_splice_scoped_db(db, session_id, &plan)?;
+                    return Ok(DeleteMessagesResult {
+                        ok: true,
+                        session_id: session_id.to_string(),
+                        deleted_ids,
+                        kept_count,
+                        last_seq: kept_count,
+                    });
+                }
+            }
+        }
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let mut messages = preimage.messages(db, session_id)?;
@@ -6368,7 +6854,8 @@ pub fn delete_tail_from(
     else {
         // A checkpoint id is not a message offset. Name the refusal explicitly
         // so the caller does not mistake it for a bad request.
-        let compactions = transcripts::read_compactions(data_dir, session_id)?;
+        let compactions =
+            transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
         if compactions
             .iter()
             .any(|record| record.id == anchor_message_id)
@@ -6391,7 +6878,7 @@ pub fn delete_tail_from(
         .iter()
         .map(|record| record.id.as_str())
         .collect();
-    let compactions = transcripts::read_compactions(data_dir, session_id)?;
+    let compactions = transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
     // A checkpoint filed below the cut can still name a row inside it; folding
     // or projecting it after the cut would summarize history that no longer
     // exists. `compaction_offsets` is the physical evidence of a divider in the
@@ -6470,9 +6957,28 @@ pub fn delete_tail_from(
         };
         archive_dropped_live_branches(db, session_id, &before, &before[..anchor_position], &[])?;
     }
+    // Splice retention: when the discarded tail carries no packed child
+    // and every retained frame/compaction proves out (see
+    // `prepare_splice_discard`), the staged retained-lines owner replaces
+    // the transcript without deserializing or repacking retained children.
+    // Any doubt falls through to the existing branches below unchanged.
+    let mut spliced = false;
+    if !has_revisions {
+        let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
+        if let Ok(Some(proof)) = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set) {
+            if matches!(
+                transcripts::commit_splice_discard(data_dir, session_id, &proof),
+                Ok(transcripts::SpliceOutcome::Applied)
+            ) {
+                spliced = true;
+            }
+        }
+    }
     // Mirror the rewrite path's ordering: the file becomes the authority first,
     // then the index transaction reseats itself against it.
-    if layout.has_child_rows() {
+    if spliced {
+        // The splice already published the retained-lines owner.
+    } else if layout.has_child_rows() {
         // Packed-child file: a raw `set_len` would strand the dropped rows'
         // pack frames as orphans forever. Cut through the full write funnel
         // instead — survivor rows (child refs resolved) plus the retained
