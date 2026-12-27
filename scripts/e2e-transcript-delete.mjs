@@ -131,7 +131,7 @@
 // keeps the temp root. One `RESULT {...}` JSON line carries the tested
 // source, base, build/host identity, and per-phase evidence.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { repositoryRoot } from "./e2e/boot.mjs";
@@ -149,6 +149,7 @@ import {
   startModelFixture,
   toolRow,
 } from "./e2e/taskflow-harness.mjs";
+import { measureSessionPersistedBytes } from "./e2e/heavy-session-persisted-bytes.mjs";
 
 const SCENARIO = "E2E-CHAT-delete-turn-rendered-user-path";
 const ROOT = repositoryRoot();
@@ -859,6 +860,34 @@ async function clickConfirmation(driver, kind, label) {
 }
 
 /**
+ * Monotonic stage timer for the heavy-child (session G) diagnostic only.
+ * `snapshot()` reports each begun stage's elapsed milliseconds and whether
+ * it completed; a stage still in progress at snapshot time (the stage that
+ * timed out) reports `completed: false` with its elapsed-so-far. Recording
+ * only — no timeout, retry, or assertion changes anywhere.
+ */
+function createStageTimings() {
+  const stages = new Map();
+  return {
+    begin(name) {
+      if (!stages.has(name)) stages.set(name, { startedAt: Date.now(), endedAt: null });
+    },
+    end(name) {
+      const stage = stages.get(name);
+      if (stage && stage.endedAt === null) stage.endedAt = Date.now();
+    },
+    snapshot() {
+      const now = Date.now();
+      const out = {};
+      for (const [name, stage] of stages) {
+        out[name] = { elapsedMs: (stage.endedAt ?? now) - stage.startedAt, completed: stage.endedAt !== null };
+      }
+      return out;
+    },
+  };
+}
+
+/**
  * The full rendered deletion for one menu scope: real-click the row's trash,
  * real-click the scope's menu item (geometry-verified first), then handle
  * the confirmation with real clicks — every scope ("revision", "turn",
@@ -868,16 +897,26 @@ async function clickConfirmation(driver, kind, label) {
  * `expectRowGone` is false for the revision scope, where the root row stays
  * and shows the adjacent version. Rows with exactly one applicable scope
  * never reach this helper — see `performSingleScopeDelete`.
+ * `stageTimings` is an optional recorder (see `createStageTimings`); only
+ * the session G caller passes one, purely to time each stage on failure.
  */
-async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null, expectedSide = "bottom" }) {
+async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null, expectedSide = "bottom", stageTimings = null }) {
   assert.ok(menuItem, `${label}: performRenderedDelete requires a menu scope`);
   const evidence = { messageId, menuItem, confirmationExpected: confirmation, cancelProbe };
+  stageTimings?.begin("deleteTriggerClick");
   evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
+  stageTimings?.end("deleteTriggerClick");
 
+  stageTimings?.begin("menuGeometryWait");
   evidence.menuGeometry = await waitForMenuGeometry(driver, label, { expectedCount: expectedMenuCount, expectedSide });
+  stageTimings?.end("menuGeometryWait");
+  stageTimings?.begin("menuItemClick");
   evidence.menuItemClicked = await clickRenderedMenuItem(driver, menuItem, label, { expectedCount: expectedMenuCount, expectedSide });
+  stageTimings?.end("menuItemClick");
 
+  stageTimings?.begin("confirmationWait");
   const dialog = await waitForConfirmation(driver, confirmation === "required" ? 15_000 : 4_000);
+  stageTimings?.end("confirmationWait");
   if (!dialog) {
     evidence.confirmation = "immediate-no-dialog";
     assert.ok(confirmation !== "required", `${label}: scope "${menuItem}" must show a confirmation dialog`);
@@ -885,22 +924,36 @@ async function performRenderedDelete(driver, messageId, { label, menuItem, confi
   } else {
     evidence.dialog = dialog;
     if (cancelProbe) {
+      stageTimings?.begin("cancelClick");
       evidence.cancelClicked = await clickConfirmation(driver, "cancel", label);
+      stageTimings?.end("cancelClick");
+      stageTimings?.begin("cancelDismissWait");
       await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, `${label}: dialog dismissed by cancel`);
+      stageTimings?.end("cancelDismissWait");
       assert.equal(await rowRendered(driver, messageId), true, `${label}: cancelling the confirmation keeps the row rendered`);
       evidence.cancelPreservedTurn = true;
       // Reopen through the same rendered path: chip, menu item, dialog.
+      stageTimings?.begin("deleteTriggerClickOnConfirmAttempt");
       await clickRenderedDelete(driver, messageId, `${label} (confirmed attempt)`);
+      stageTimings?.end("deleteTriggerClickOnConfirmAttempt");
+      stageTimings?.begin("menuItemClickOnConfirmAttempt");
       evidence.menuItemClickedOnConfirmAttempt = await clickRenderedMenuItem(driver, menuItem, `${label} (confirmed attempt)`, { expectedCount: expectedMenuCount, expectedSide });
+      stageTimings?.end("menuItemClickOnConfirmAttempt");
+      stageTimings?.begin("confirmationWaitOnConfirmAttempt");
       evidence.dialogOnConfirmAttempt = await waitForConfirmation(driver, 15_000);
+      stageTimings?.end("confirmationWaitOnConfirmAttempt");
       assert.ok(evidence.dialogOnConfirmAttempt, `${label}: confirmation dialog reappears on the confirmed attempt`);
     }
+    stageTimings?.begin("confirmClick");
     evidence.confirmClicked = await clickConfirmation(driver, "confirm", label);
+    stageTimings?.end("confirmClick");
     evidence.confirmation = cancelProbe ? "dialog-cancel-then-confirm" : "dialog-confirm";
   }
 
   if (expectRowGone) {
+    stageTimings?.begin("rowGoneWait");
     await waitFor(async () => !(await rowRendered(driver, messageId)), 30_000, `${label}: deleted row leaves the rendered transcript`);
+    stageTimings?.end("rowGoneWait");
   }
   return evidence;
 }
@@ -1401,6 +1454,216 @@ async function hostCall(tree, method, params) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Heavy-child (session G) delete-timeout diagnostic. Runs ONLY from the
+// session G failure path below and ONLY after the phase has already failed:
+// it records bounded, allowlisted evidence, then the caller rethrows the
+// original error unchanged (same assertions, same retries, nonzero exit).
+// Nothing here copies transcript bodies: canonical state comes from bounded
+// `session.get` windows (ids + summary count only), pack/owner state from
+// `measureSessionPersistedBytes` (sizes, streaming owner scan) plus file
+// metadata, and rendered state from bounded row-presence probes.
+// ---------------------------------------------------------------------------
+
+function shortDiagnosticError(error) {
+  return String(error?.message ?? error).slice(0, 500);
+}
+
+/** Bound one diagnostic probe so a wedged renderer/host cannot hang capture. */
+function diagnosticProbe(promise, timeoutMs) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`diagnostic probe timed out after ${timeoutMs}ms`)), timeoutMs)),
+  ]);
+}
+
+/** Metadata (name/size/mtime only) for every file belonging to one session. */
+function listSessionFileState(sessionId) {
+  const dir = join(PATHS.dataDir, "sessions");
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.startsWith(`${sessionId}.`))
+    .sort()
+    .map((name) => {
+      try {
+        const stat = statSync(join(dir, name));
+        return { name, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) };
+      } catch {
+        return { name, size: null, mtimeMs: null };
+      }
+    });
+}
+
+/** Metadata for the app/host/agent `.log` files under `<dataDir>/logs`. */
+function listLogFileState() {
+  const out = [];
+  const walk = (dir, depth) => {
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names.sort()) {
+      const path = join(dir, name);
+      let stat;
+      try {
+        stat = statSync(path);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        if (depth < 2) walk(path, depth + 1);
+      } else if (name.endsWith(".log")) {
+        out.push({ path, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
+      }
+    }
+  };
+  walk(join(PATHS.dataDir, "logs"), 0);
+  return out.slice(0, 64);
+}
+
+/**
+ * Canonical session G state through a short-lived isolated host, bounded so
+ * a heavy transcript is never materialized: `messageLimit: 1` reports the
+ * summary `messageCount` (the same read `verifySeededSession` uses), and a
+ * latest-page read capped at 10 rows / 1024 content bytes contributes ids
+ * only. Call only with the Desktop stopped — the same contract
+ * `canonicalTranscript` documents — so no second host ever shares the data
+ * dir with the running app's host.
+ */
+async function boundedCanonicalHeavySession(tree, sessionId) {
+  const host = new Host(tree.hostBinary, PATHS.dataDir, { quiet: true });
+  await host.start();
+  try {
+    const summaryDetail = await host.call("session.get", { id: sessionId, messageLimit: 1 });
+    const summary = summaryDetail?.session ?? summaryDetail;
+    const pageDetail = await host.call("session.get", { id: sessionId, messageLimit: 10, contentLimit: 1024 });
+    const page = pageDetail?.session ?? pageDetail;
+    const messages = Array.isArray(page?.messages) ? page.messages : [];
+    return {
+      messageCount: summary?.messageCount ?? null,
+      latestPageIds: messages.map((message) => message?.id).filter((id) => typeof id === "string"),
+    };
+  } finally {
+    await host.stop();
+  }
+}
+
+async function captureHeavyChildDeleteTimeoutDiagnostic({ driver, stageTimings, startedAt, error }) {
+  const diagnostic = {
+    kind: "heavy-child-delete-timeout",
+    originalError: shortDiagnosticError(error),
+    syntheticChildBytes: HEAVY_CHILD_BYTES,
+    syntheticChildRowBytes: HEAVY_CHILD_ROW_BYTES,
+    syntheticChildRows: HEAVY_CHILD_ROWS,
+    capturedAt: new Date().toISOString(),
+  };
+  // Stage timings first, verbatim from the recorder (snapshot taken now, so
+  // the in-progress stage reports its elapsed-so-far and completed: false).
+  const stages = stageTimings.snapshot();
+  diagnostic.stages = stages;
+  diagnostic.timedOutStage = Object.keys(stages).find((name) => !stages[name].completed) ?? null;
+  diagnostic.totalElapsedMs = Date.now() - startedAt;
+
+  // Rendered state, before anything stops the Desktop. Each probe is
+  // bounded; a wedged renderer records an error string, never a hang.
+  try {
+    const rows = {};
+    for (const id of ["del-g-u-bulk", "del-g-task-row", "del-g-a-bulk", "del-g-u-mid", "del-g-a-mid", "del-g-u-last", "del-g-a-last"]) {
+      try {
+        rows[id] = await diagnosticProbe(rowRendered(driver, id), 5_000);
+      } catch (probeError) {
+        rows[id] = `unavailable: ${shortDiagnosticError(probeError)}`;
+      }
+    }
+    let menuPresent = null;
+    try {
+      menuPresent = (await diagnosticProbe(readMenuGeometry(driver), 5_000))?.present === true;
+    } catch (probeError) {
+      menuPresent = `unavailable: ${shortDiagnosticError(probeError)}`;
+    }
+    let confirmationPresent = null;
+    try {
+      confirmationPresent = (await diagnosticProbe(readConfirmation(driver), 5_000))?.present === true;
+    } catch (probeError) {
+      confirmationPresent = `unavailable: ${shortDiagnosticError(probeError)}`;
+    }
+    diagnostic.rendered = { rows, menuPresent, confirmationPresent };
+  } catch (renderError) {
+    diagnostic.rendered = { error: shortDiagnosticError(renderError) };
+  }
+  try {
+    diagnostic.screenshot = await diagnosticProbe(saveScreenshot(driver, "heavy-child-delete-timeout.png"), 10_000);
+  } catch (shotError) {
+    diagnostic.screenshot = `unavailable: ${shortDiagnosticError(shotError)}`;
+  }
+
+  // Pack/owner temp state on the isolated data dir: sizes and generations
+  // only (`measureSessionPersistedBytes` streams the owner in bounded
+  // chunks and never retains bodies), plus per-file metadata including any
+  // in-flight `.tmp` publication remnants.
+  try {
+    diagnostic.persistedBytes = measureSessionPersistedBytes(PATHS.dataDir, sessionG.sessionId);
+  } catch (fsError) {
+    diagnostic.persistedBytes = { error: shortDiagnosticError(fsError) };
+  }
+  diagnostic.sessionFiles = listSessionFileState(sessionG.sessionId);
+  diagnostic.logFiles = listLogFileState();
+  diagnostic.dataDir = PATHS.dataDir;
+  diagnostic.profileDir = PATHS.profileDir;
+
+  // Canonical state last, only once the Desktop is stopped (see
+  // `boundedCanonicalHeavySession`). The run has already failed, so stopping
+  // here costs nothing; the launch `finally` stop is then a no-op.
+  let desktopStopped = false;
+  try {
+    await driver.stop();
+    desktopStopped = true;
+  } catch (stopError) {
+    diagnostic.desktopStopError = shortDiagnosticError(stopError);
+  }
+  diagnostic.desktopStopped = desktopStopped;
+  if (desktopStopped && tree) {
+    try {
+      const canonical = await boundedCanonicalHeavySession(tree, sessionG.sessionId);
+      diagnostic.canonical = {
+        ...canonical,
+        // Fixture arithmetic: bulk turn (user/carrier/task/answer) + N child
+        // rows + mid turn + last turn at seed; the mid turn (2 rows) less
+        // after a landed delete.
+        expectedMessageCountBeforeDelete: HEAVY_CHILD_ROWS + 8,
+        expectedMessageCountAfterDelete: HEAVY_CHILD_ROWS + 6,
+        midUserPresent: canonical.latestPageIds.includes("del-g-u-mid"),
+        midAnswerPresent: canonical.latestPageIds.includes("del-g-a-mid"),
+        lastUserPresent: canonical.latestPageIds.includes("del-g-u-last"),
+      };
+    } catch (canonicalError) {
+      diagnostic.canonical = { error: shortDiagnosticError(canonicalError) };
+    }
+  } else {
+    diagnostic.canonical = { skipped: "Desktop not stopped; a second host on the same data dir is not safe" };
+  }
+
+  // Best-effort evidence file beside the screenshots; the RESULT line (this
+  // object under `phases.heavyChildDeleteTimeout`) stays authoritative.
+  try {
+    const dir = process.env.PI_TRANSCRIPT_DELETE_EVIDENCE_DIR || join(PATHS.tempRoot, "evidence");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "heavy-child-delete-timeout.json");
+    writeFileSync(path, JSON.stringify(diagnostic, null, 2));
+    diagnostic.evidenceFile = path;
+  } catch (writeError) {
+    diagnostic.evidenceFile = `unavailable: ${shortDiagnosticError(writeError)}`;
+  }
+  return diagnostic;
+}
+
 /**
  * Build a two-version revision family through the host RPC the edit flow
  * itself uses: version 1 archived (not active), then version 2 saved with
@@ -1746,22 +2009,48 @@ async function main() {
     // Opt-in heavy-child cost phase (session G, same launch): the
     // rendered trash menu -> "Delete this turn" -> confirmation path
     // timed against a session whose unrelated child payload precedes
-    // the target turn. Wall time is recorded, never budgeted.
+    // the target turn. Wall time is recorded, never budgeted. On any
+    // failure here ONLY, bounded diagnostic evidence is captured (see
+    // `captureHeavyChildDeleteTimeoutDiagnostic`) and the original error
+    // is rethrown unchanged — no assertion, timeout, or retry loosens.
     if (sessionG) {
-      await openSession(driver, sessionG.sessionId, "session G (heavy unrelated child payload)");
+      const stageTimings = createStageTimings();
       const heavyStart = Date.now();
-      const heavyEvidence = await performRenderedDelete(driver, "del-g-u-mid", {
-        label: "session G heavy-child turn delete",
-        menuItem: "turn",
-        confirmation: "required",
-      });
-      runResult.phases.heavyChildDelete = {
-        syntheticChildBytes: HEAVY_CHILD_BYTES,
-        syntheticChildRowBytes: HEAVY_CHILD_ROW_BYTES,
-        syntheticChildRows: HEAVY_CHILD_ROWS,
-        wallMs: Date.now() - heavyStart,
-        evidence: heavyEvidence,
-      };
+      try {
+        stageTimings.begin("openSession");
+        await openSession(driver, sessionG.sessionId, "session G (heavy unrelated child payload)");
+        stageTimings.end("openSession");
+        const heavyEvidence = await performRenderedDelete(driver, "del-g-u-mid", {
+          label: "session G heavy-child turn delete",
+          menuItem: "turn",
+          confirmation: "required",
+          stageTimings,
+        });
+        runResult.phases.heavyChildDelete = {
+          syntheticChildBytes: HEAVY_CHILD_BYTES,
+          syntheticChildRowBytes: HEAVY_CHILD_ROW_BYTES,
+          syntheticChildRows: HEAVY_CHILD_ROWS,
+          wallMs: Date.now() - heavyStart,
+          stages: stageTimings.snapshot(),
+          evidence: heavyEvidence,
+        };
+      } catch (error) {
+        try {
+          runResult.phases.heavyChildDeleteTimeout = await captureHeavyChildDeleteTimeoutDiagnostic({
+            driver,
+            stageTimings,
+            startedAt: heavyStart,
+            error,
+          });
+        } catch (diagnosticError) {
+          runResult.phases.heavyChildDeleteTimeout = {
+            kind: "heavy-child-delete-timeout",
+            originalError: shortDiagnosticError(error),
+            captureError: shortDiagnosticError(diagnosticError),
+          };
+        }
+        throw error;
+      }
     }
 
     // Menu geometry/lifecycle on the long session D (same launch): real
