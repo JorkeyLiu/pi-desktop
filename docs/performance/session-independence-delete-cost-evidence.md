@@ -1,48 +1,69 @@
 # Session independence / delete cost at scale: performance evidence
 
-Status: baseline (pre-fix) measurements, with candidate results recorded below (see "Candidate results") for local message actions on a
-session carrying a large unrelated delegated-child payload, plus the
-exact harness the final comparison re-runs. Numbers below are
-measurements from the stated runs, not promises or budgets. No
-host-read-byte claim is made anywhere in this document: writes are
-observed on-disk file diffs, and unrelated payload is reported as
-on-disk exposure. Host read/deserialize counters do not exist at the
-baseline source; adding test-only counters is the host writer's scope
-and this report will gain a `hostReadBytes` column only when the host
-actually reports them.
+Status: baseline (pre-fix) measurements plus candidate-binary results
+recorded below (see "Candidate results") for local message actions on a
+session carrying a large unrelated delegated-child payload, the exact
+harness the comparison re-runs, and the diagnostic commit
+`220832b05` (e2e timeout diagnostics only; see Versions for the final
+source/tree relation and candidate binary provenance). Numbers below
+are measurements from the stated runs, not promises or budgets.
+Instrumented observations (timings, file diffs, classifications, pack
+sizes) are distinguished from inference derived from them. No
+host-read-byte claim is made anywhere in this document — no zero-read
+claim either: writes are observed on-disk file diffs, unrelated
+payload is reported as on-disk exposure, `hostReadBytes` is null in
+both host reports, and no memory or other resource metrics are
+reported. Host read/deserialize counters do not exist at the baseline
+source; adding test-only counters is the host writer's scope and this
+report will gain a `hostReadBytes` column only when the host actually
+reports them.
 
 ## Versions and environment
 
 | Item | Value |
 | --- | --- |
 | Tested source (baseline) | `b73379116b484f3a60904c6cd5ee6c37b13aca47` — docs(performance): add post-cleanup second isolation series |
-| Source tree | `aa320904da9a91dcb57cbc17fac54a12f030a323` |
+| Source tree (baseline) | `aa320904da9a91dcb57cbc17fac54a12f030a323` |
 | Baseline host binary SHA-256 | `a3692d2fc6043a985d2fd725e6926bd69c9d4de07b3de5e093caf36a9b680d5a` |
 | Baseline binary provenance | `cargo build --release -p host-core --locked` at the clean `b73379116` tree, copied to session scratch before the implementation writer touched the tree |
-| Base for final comparison | same binary; final run records its own source/tree/binary SHA-256 and is compared with `--baseline` (ratios are descriptive only) |
+| Candidate implementation commit | `1bc7ad2c856989b55f1418cecfdd72e0cfcb6f8b` (tree `5760c652497bfe1a35341517d6653fa7fe9a86a3`, parent `bccab3176d48cd1718a343cddb18a141ae125161`) — retained-pack splice and suffix-only revision reseat |
+| Candidate host binary SHA-256 | `8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258` — authoritative for what executed in candidate host/UI runs |
+| Diagnostic commit (HEAD before this update) | `220832b054b7c7a2d0ba51ebac6352bc0fd855f6` (tree `539b51a786a9da8d25e9caab026b82e45d414744`, parent `1ba2a8e16...`) — e2e harness diagnostics only; no host/production code change relative to the candidate commit |
+| Final source/tree relation | candidate host code = `1bc7ad2c8`; `1ba2a8e16` is docs-only and `220832b05` adds only `scripts/e2e-transcript-delete.mjs` timeout diagnostics on top, so the final tree differs from the candidate commit's tree only outside host code |
+| Base for comparison | baseline binary above; candidate run compared with `--baseline` (ratios are descriptive only, all n=1) |
 | Platform | macOS Darwin arm64 (see JSON report `environment` block for the run's exact values) |
 
-Note: the first full-scale run's embedded git stamp raced the writer's
-first commit (`764b8ccc0`) because the runner stamps `HEAD` at report
-time. The binary SHA-256 above is authoritative for what executed; the
-doc records the source the binary was built from.
+Note on provenance: the first full-scale run's embedded git stamp
+raced the writer's first commit (`764b8ccc0`) because the runner stamps
+`HEAD` at report time. The binary SHA-256 values above are
+authoritative for what executed. The candidate report/UI logs likewise
+embed stamp head `bccab3176...` (tree `f6e95c017b7cf12816e93efbeb7ce0d5e1414416`);
+that report-time stamp alone does not prove the candidate binary's
+exact code-tree build relation, and this document makes no such claim.
 
 ### Recording block (E2E evidence format)
 
 ```text
-Tested source:  b73379116 (tree aa320904da9a91dcb57cbc17fac54a12f030a323), binary sha256 a3692d2fc604…
+Tested source:  baseline b73379116 (tree aa320904da9a91dcb57cbc17fac54a12f030a323), binary sha256 a3692d2fc604...;
+                candidate binary sha256 8a1699faa596... (authoritative — see Versions on build-tree relation);
+                diagnostic HEAD 220832b054b7c7a2d0ba51ebac6352bc0fd855f6 (tree 539b51a786a9da8d25e9caab026b82e45d414744)
 Base:           b73379116
 E2E suites:     node scripts/e2e-session-delete-cost.mjs --preset=full (host-only);
-                node --test scripts/e2e/session-delete-cost-model.test.mjs
-Result:         host harness PASS all 6 cases x 1 rep (correctness);
+                node --test scripts/e2e/session-delete-cost-model.test.mjs;
+                node scripts/e2e-transcript-delete.mjs (rendered, opt-in heavy-child phase)
+Result:         host harness PASS all 6 cases x 1 rep on both binaries (correctness, all n=1);
                 pack behavior baseline = full-repack-fallback on every
-                unchanged-child-set case, affected-reclaim on affected-turn
+                unchanged-child-set case, affected-reclaim on affected-turn;
+                candidate identical classifications/written bytes (see candidate table);
+                UI: baseline 393,216,000 B PASS 5.784 s; candidate 192,937,984 B PASS 3.038 s,
+                393,216,000 B one PASS 14.001 s + one 30 s row-gone FAIL;
+                latest 220832b05 rerun failed in session.import seeding (not a delete result)
 Environment:    isolated synthetic temp data dirs per case (PI_DESKTOP_DATA_DIR + HOME overridden);
-                no Electron, no provider, no user profile
-UI path:        scripts/e2e-transcript-delete.mjs gained an opt-in heavy-child
-                phase (PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES); baseline UI run
-                PASS (see UI baseline below); final run re-runs the same flag
-                with PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1 on the final host
+                host harness: no Electron, no provider, no user profile;
+                UI runs: isolated Electron temp profile, loopback fixture provider
+UI path:        scripts/e2e-transcript-delete.mjs heavy-child phase
+                (PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES, PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)
+                on baseline and candidate binaries as recorded below
 ```
 
 ## What was measured — and what was not
@@ -89,12 +110,12 @@ before/after/restart snapshots) and is never attributed to the host.
 
 | Case | Menu options | Delete op | Bytes written | Pack behavior |
 | --- | --- | --- | --- | --- |
-| unchanged-turn | 55.2 ms, scopes `[turn, after]` | 3,716.7 ms | 399,196,574 | `gen1` created 395,552,688 B, `gen0` deleted 395,552,688 B — full repack |
-| unchanged-tail | 62.9 ms, scopes `[turn, after]` | 3,742.8 ms | 399,196,584 | full repack (same gen churn) |
-| unchanged-turn-compactions15 | 14.8 ms | 10,487.5 ms | 399,200,541 | full repack (15 historical compactions present) |
-| unchanged-tail-compactions15 | 11.4 ms | 3,942.1 ms | 399,200,551 | full repack |
-| unchanged-revision | 336.9 ms, scopes `[revision, turn, after]` | 45,254.2 ms | 399,197,164 | full repack; revision root correctly presents version 1 after |
-| affected-turn | 1,049.2 ms, scopes `[turn, after]` | 11,146.9 ms | 1,987 | `gen0` deleted 395,552,688 B, no pack created — physical reclaim already works at baseline |
+| unchanged-turn | 55.164 ms, scopes `[turn, after]` | 3,716.739 ms | 399,196,574 | `gen1` created 395,552,688 B, `gen0` deleted 395,552,688 B — full repack |
+| unchanged-tail | 62.942 ms, scopes `[turn, after]` | 3,742.810 ms | 399,196,584 | full repack (same gen churn) |
+| unchanged-turn-compactions15 | 14.776 ms | 10,487.457 ms | 399,200,541 | full repack (15 historical compactions present) |
+| unchanged-tail-compactions15 | 11.357 ms | 3,942.087 ms | 399,200,551 | full repack |
+| unchanged-revision | 336.916 ms, scopes `[revision, turn, after]` | 45,254.195 ms | 399,197,164 | full repack; revision root correctly presents version 1 after |
+| affected-turn | 1,049.238 ms, scopes `[turn, after]` | 11,146.889 ms | 1,987 | `gen0` deleted 395,552,688 B, no pack created — physical reclaim already works at baseline |
 
 Reading of the baseline:
 
@@ -122,24 +143,33 @@ identical classifications: unchanged cases wrote 1,223,151 B against
 ## UI baseline (rendered path, b73379116 binary)
 
 `scripts/e2e-transcript-delete.mjs` with
-`PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=33554432` (512 synthetic child
-rows × 65,536 B preceding the measured turn),
-`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`, and
-`PI_DESKTOP_HOST_BIN` pointing at the captured baseline binary:
-**PASS**. The heavy phase (`session G`) drove the real rendered trash
-menu -> "Delete this turn" -> confirmation dialog and recorded
-`wallMs: 883` for click-to-deleted-row-rendered against 32 MiB of
-unrelated child payload on the pre-fix host; the revision phase
-recorded `deleted-current-version-2/2`. Isolation was the runner's
-own synthetic temp profile/data/project tree with a loopback fixture
-provider; no user profile, real provider, or `verify:ui:*` launcher
-was involved. This is a 32 MiB data point only — it is not scaled up
-to the 370 MiB host fixture, and the final comparison re-runs the
-identical command on the final binary.
+`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1` and
+`PI_DESKTOP_HOST_BIN` pointing at the captured baseline binary
+(SHA-256 `a3692d2f...`, authoritative; any embedded runner `head`
+stamp is report-time HEAD, per the note in Versions):
 
-## Final comparison (pending host implementation)
+- `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=33554432` (512 synthetic
+  child rows × 65,536 B preceding the measured turn): **PASS**. The
+  heavy phase (`session G`) drove the real rendered trash
+  menu -> "Delete this turn" -> confirmation dialog and recorded
+  `wallMs: 883` for click-to-deleted-row-rendered against 32 MiB of
+  unrelated child payload on the pre-fix host; the revision phase
+  recorded `deleted-current-version-2/2`.
+- `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=393216000` (6,000 rows,
+  375 MiB, the host-fixture scale): **PASS** — heavy phase recorded
+  `wallMs: 5784` (5.784 s click-to-deleted-row-rendered) on the
+  baseline binary. This full-scale point, not the 32 MiB point, is
+  the like-for-like rendered comparison for the candidate 393 MB
+  outcomes below; neither point is scaled from the other.
 
-Re-run on the final host binary, same flags, then compare:
+Isolation was the runner's own synthetic temp profile/data/project
+tree with a loopback fixture provider; no user profile, real
+provider, or `verify:ui:*` launcher was involved.
+
+## Final comparison (recorded)
+
+The final comparison has been run on the candidate binary recorded
+below, with the same harness and flags:
 
 ```bash
 node scripts/e2e-session-delete-cost.mjs --preset=full \
@@ -151,84 +181,112 @@ PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=<scale> \
 node scripts/e2e-transcript-delete.mjs
 ```
 
-Settled final expectations registered before implementation (the
-writer's architecture): unchanged-child-set turn/tail deletes retain
-the exact referenced pack generation (no orphan/superseded frames,
-fail-closed payload verification kept, no deferred GC); affected ops
-reclaim physically and immediately; revision switch/materialize may
-fall back and must say so via the classification. The final section
-of this document records the measured classifications, medians and
-ratios per case, plus the rendered UI wall time from the
-transcript-delete heavy phase, with its own source/base/environment
-block. No final number is asserted here in advance.
+Measured classifications, per-case menu/op times and written bytes are
+in "Candidate results" below (all n=1; ratios, where quoted, are
+descriptive only), plus the rendered UI wall times from the
+transcript-delete heavy phase, each with its own source/base/
+environment recorded. Expectations registered before implementation
+(unchanged-child-set retention where eligible, affected reclaim,
+revision fallback explicitly classified) are assessed against those
+measured classifications in the reading below — not asserted in
+advance.
 
 ## Candidate results (post-fix host, same harness)
 
-Tested source: `1bc7ad2c856989b55f1418cecfdd72e0cfcb6f8b` — feat(host-core): retained-pack splice and
-suffix-only revision reseat for history deletes (PGP-signed).
-Source tree: `5760c652497bfe1a35341517d6653fa7fe9a86a3`. The binary below was built from exactly this tree
-(`cargo build --release -p host-core --locked`); this documentation-only
-follow-up does not change the tree the binary was built from.
-Candidate host binary SHA-256:
-`8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258`
-(`cargo build --release -p host-core --locked` after the baseline binary
-above was captured). Same full preset, 1 rep per case, isolated temp
-data dirs, no Electron/provider for the host harness.
+Candidate host binary SHA-256 (authoritative for what executed):
+`8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258`.
+Branch-history relation: candidate implementation commit
+`1bc7ad2c856989b55f1418cecfdd72e0cfcb6f8b` (tree
+`5760c652497bfe1a35341517d6653fa7fe9a86a3`, parent `bccab3176...`),
+followed by docs commit `1ba2a8e16...` and diagnostic commit
+`220832b05...` (tree `539b51a786a9da8d25e9caab026b82e45d414744`), which
+change no host/production code relative to the candidate commit. The
+candidate report and UI logs embed stamp head `bccab3176...` (tree
+`f6e95c017b7cf12816e93efbeb7ce0d5e1414416`): the runner stamps `HEAD`
+at report time, so that stamp alone does **not** prove the binary's
+exact code-tree build relation, and no such claim is made here — the
+binary SHA-256 above is the provenance of record. Same full preset,
+1 rep per case (n=1), isolated temp data dirs, no Electron/provider
+for the host harness.
 
-| Case | Delete op (candidate) | Delete op (baseline) | Bytes written | Pack behavior |
-| --- | --- | --- | --- | --- |
-| unchanged-turn | 4,875.3 ms | 3,716.7 ms | 399,196,574 | `full-repack-fallback` |
-| unchanged-tail | 4,788.6 ms | 3,742.8 ms | 399,196,584 | `full-repack-fallback` |
-| unchanged-turn-compactions15 | 4,735.1 ms | 10,487.5 ms | 399,200,541 | `full-repack-fallback` |
-| unchanged-tail-compactions15 | 5,015.6 ms | 3,942.1 ms | 399,200,551 | `full-repack-fallback` |
-| unchanged-revision | 5,551.9 ms | 45,254.2 ms | 399,197,164 | `full-repack-fallback` |
-| affected-turn | 9,512.1 ms | 11,146.9 ms | 1,987 | `affected-reclaim` |
+| Case | n | Baseline menu / op (ms) | Candidate menu / op (ms) | Bytes written (both) | Classification (both) |
+| --- | --- | --- | --- | --- | --- |
+| unchanged-turn | 1 | 55.164 / 3,716.739 | 73.488 / 4,875.274 | 399,196,574 | `full-repack-fallback` |
+| unchanged-tail | 1 | 62.942 / 3,742.810 | 54.775 / 4,788.553 | 399,196,584 | `full-repack-fallback` |
+| unchanged-turn-compactions15 | 1 | 14.776 / 10,487.457 | 14.586 / 4,735.075 | 399,200,541 | `full-repack-fallback` |
+| unchanged-tail-compactions15 | 1 | 11.357 / 3,942.087 | 10.558 / 5,015.551 | 399,200,551 | `full-repack-fallback` |
+| unchanged-revision | 1 | 336.916 / 45,254.195 | 93.591 / 5,551.910 | 399,197,164 | `full-repack-fallback` |
+| affected-turn | 1 | 1,049.238 / 11,146.889 | 1,044.072 / 9,512.130 | 1,987 | `affected-reclaim` |
 
-Reading of the candidate host numbers:
+Reading of the candidate host numbers (all n=1):
 
-- The harness fixture carries an actual Task snapshot sidecar
-  (`<session>.snapshots.jsonl`, 1,301 B before the delete): by design the
-  retained-pack splice is ineligible for any nonempty sidecar (snapshot
-  semantics are never bypassed), so the unchanged cases take the off-lock
-  full materialize/repack path. Their classification and written bytes
-  are therefore identical to baseline; the wall-time deltas at 1 rep are
+- Instrumented (file diffs/classifications in both reports): the
+  harness fixture carries an actual Task snapshot sidecar
+  (`<session>.snapshots.jsonl`, 1,301 B before the delete, deleted in
+  the diff). Inference from the implementation's eligibility rule,
+  consistent with those observations: the retained-pack splice is
+  ineligible for any nonempty sidecar (snapshot semantics are never
+  bypassed), so the unchanged cases take the off-lock full
+  materialize/repack path. Their classification and written bytes are
+  therefore identical to baseline; the wall-time deltas at n=1 are
   within run-to-run variance and are not claimed as improvements. What
   changes for those cases is lock placement, proven by the host-core
   barrier tests (preparation holds no AppState lock; unrelated work
   completes during a paused preparation), not bytes written.
-- Revision delete improves 45,254.2 ms -> 5,551.9 ms at identical
-  written bytes (full pack republish remains, by design — no revision
-  pack splice): the revision commit now reseats only the suffix when
-  the unchanged prefix verifies against the stored index rows inside
-  the same transaction, instead of DELETE-all + reinsert-all with FTS
-  re-tokenization of the whole history. Any prefix mismatch (drift,
-  snapshot/live divergence, duplicate ids) keeps the full reseat.
-- Affected-turn physical reclaim is preserved (1,987 B written).
+- Instrumented: revision delete improves 45,254.195 ms -> 5,551.910 ms
+  at identical written bytes (full pack republish remains, by design —
+  no revision pack splice). Implementation reading (not separately
+  timed inside the op): the revision commit now reseats only the
+  suffix when the unchanged prefix verifies against the stored index
+  rows inside the same transaction, instead of DELETE-all +
+  reinsert-all with FTS re-tokenization of the whole history. Any
+  prefix mismatch (drift, snapshot/live divergence, duplicate ids)
+  keeps the full reseat.
+- Instrumented: affected-turn physical reclaim is preserved
+  (1,987 B written, `affected-reclaim`, both binaries).
+- Not measured: no memory or other resource metrics are reported for
+  these runs, and `hostReadBytes` is null in both reports — no
+  zero-read claim is made.
 
 ### Candidate UI path (rendered, isolated Electron)
 
 `scripts/e2e-transcript-delete.mjs` with
 `PI_DESKTOP_HOST_BIN=<candidate binary>`,
-`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`:
+`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`, no-provider loopback fixture,
+isolated temp profile/data/project tree. Candidate binary SHA-256 is
+authoritative for what executed (see Versions; the runner's embedded
+`head` stamp is report-time HEAD, not binary provenance):
 
 - `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=192937984` (2,944 synthetic
   child rows × 65,536 B ≈ 184 MiB unrelated payload, the real-world
   sidecar scale): **PASS** — heavy phase recorded `wallMs: 3038` for
   click-to-deleted-row-rendered; revision phase
-  `deleted-current-version-2/2`. No-provider loopback fixture, isolated
-  temp profile/data/project tree.
+  `deleted-current-version-2/2`.
 - `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=393216000` (6,000 rows,
-  375 MiB, the host-fixture scale): **FAIL (deterministic, 2/2 runs)** —
-  timeout in the script's fixed 30 s wait for the deleted row to leave
-  the rendered transcript (`performRenderedDelete`, session G turn
-  delete). All other phases (A/B revision/C/E/F) passed; the host-only
-  harness completes the same-scale delete op in ~4.9 s, so the exceeded
-  budget is in the rendered reload/row-gone wait at this scale, not the
-  host delete itself. This is recorded, not smoothed over: the final
-  comparison at 393,216,000 B needs either a larger script wait budget
-  (harness owner's call) or renderer work — it is not a host-pass claim.
-  The 32 MiB baseline UI point (883 ms) remains the only like-for-like
-  baseline UI number; no candidate 32 MiB rerun is asserted here.
+  375 MiB, the host-fixture scale): two observed candidate outcomes,
+  neither run repeated to a deterministic verdict:
+  - one **PASS** — heavy phase recorded `wallMs: 14001`
+    (14.001 s click-to-deleted-row-rendered);
+  - one **FAIL** — the script's fixed 30 s wait for the deleted row to
+    leave the rendered transcript (`performRenderedDelete`, session G
+    turn delete) timed out. Instrumented observations at timeout: the
+    trash menu and confirmation steps had passed, no reload/row-gone
+    followed, and the host temp pack was absent/partial. Inference
+    (labelled as such, not a direct instrument reading): at the 30 s
+    budget the delete RPC had not yet committed; the root cause beyond
+    that observation is not established by these runs, and no
+    "deterministic" verdict is claimed. All other phases (A/B
+    revision/C/E/F) passed in the failing run.
+- Latest single rerun at diagnostic commit `220832b05` (same
+  393,216,000 B scale): **FAIL earlier, during seeding** — timeout in
+  `session.import` after 30,000 ms (`phases: {}` in the result), with
+  only a 33,517,031 B (~33.5 MB) partial child pack present for the
+  heavy session. No Electron/heavy-child phase was reached, so this
+  rerun is **not evidence about the delete timeout** above; it is
+  recorded only to prevent it being read as a third delete outcome.
+
+No candidate 32 MiB UI rerun is asserted here; the 32 MiB baseline UI
+point (883 ms, above) remains the only 32 MiB number.
 
 ## Reproduction
 
