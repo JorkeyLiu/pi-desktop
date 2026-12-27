@@ -10,7 +10,7 @@ asserted here; E2E scenarios are a separate check.
 | Item | Value |
 | --- | --- |
 | Base commit | `9520ccd06` — refactor(sessions): separate delegated histories and load child payloads on demand |
-| Candidate commit | `3a03a7588` — docs(e2e): define packed child facts scenarios with hint-bind verification |
+| Candidate commit | `3a03a7588` (measured; reachable equivalent `f8edc6253`, identical Git tree `3519886f87641a107829e1fa7423d55194c77776`) — docs(e2e): define packed child facts scenarios with hint-bind verification |
 | Base host-core binary (SHA-256) | `0e59789bcb587f51626c9d74d00ecddacf7b154c456661b3a4045564dd99ec97` |
 | Candidate host-core binary (SHA-256) | `d7ff511b0f64cae1f20a9d4fd91a10000997c9145150ab3728ec228026053a27` |
 | Platform | macOS 15.7.3 (24G419), Darwin 24.6.0 arm64, Apple M1, 8 logical CPUs |
@@ -53,7 +53,7 @@ true`. Every leg returned the same 6 rows and the same canonical digest
 | Label | First call per leg (ms) | First median (ms) | Warm median per leg (ms) | Warm median-of-medians (ms) |
 | --- | --- | --- | --- | --- |
 | Base (`9520ccd06`) | 1121.37, 760.30 | 940.83 | 784.42, 739.04 | 761.73 |
-| Candidate (`3a03a7588`) | 435.70, 491.17 | 463.44 | 554.43, 454.87 | 504.65 |
+| Candidate (`3a03a7588`; reachable equivalent `f8edc6253`) | 435.70, 491.17 | 463.44 | 554.43, 454.87 | 504.65 |
 
 Observed differences in this run: first call −477.39 ms (−50.7%), warm
 median-of-medians −257.08 ms (−33.7%). With 2 legs per label these are small
