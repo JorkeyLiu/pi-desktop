@@ -14,6 +14,7 @@ import {
   buildTinySessionRows,
   CONCURRENCY_DEFAULTS,
   canonicalDigest,
+  canonicalRowsEstimate,
   evaluateReplicate,
   foldOpTiming,
   opDetail,
@@ -161,12 +162,15 @@ test("foldOpTiming: offsets, overlap, and completion-relative signs", () => {
 });
 
 // --- evaluateReplicate fixtures ---------------------------------------
-function detail({ marker = true, rows = 3, childRows = 0, history = null, digestOf = "x" } = {}) {
+function detail({ marker = true, rows = 3, childRows = 0, history = null, digestOf = "x", sessions = null, projects = null } = {}) {
   const messages = Array.from({ length: rows }, (_, i) => (i < childRows ? { parentToolCallId: "t" } : {}));
   const session = { id: "S", messages };
   if (marker) session.delegationRuns = true;
   if (history != null) session.delegationRunHistory = Array.from({ length: history }, () => ({}));
-  const d = opDetail({ session }, { requestedDelegationRuns: true });
+  const raw = { session };
+  if (sessions) raw.sessions = sessions;
+  if (projects) raw.projects = projects;
+  const d = opDetail(raw, { requestedDelegationRuns: true });
   // Pin the digest to a label so cold/warm equality is explicit.
   return { ...d, canonicalDigest: digestOf, error: null };
 }
@@ -184,18 +188,28 @@ function displayPassInputs() {
     primary: { fold, detail: primaryDetail },
     batch: [
       batchOp("B_tiny_main_facts_deleg", false, detail({ rows: 3, digestOf: "b-tiny" })),
+      batchOp("B_tiny_main_facts", false, detail({ rows: 3, digestOf: "b-tiny-facts" })),
       batchOp("B_deleg_main_facts_deleg", true, detail({ rows: 5, digestOf: "b-deleg" })),
+      batchOp("B_tiny_getSummary", false, detail({ rows: 0, digestOf: "b-summary" })),
       batchOp("settings_get", false, detail({ rows: 0, marker: false, digestOf: "settings" })),
+      batchOp("session_list", false, detail({ rows: 0, marker: false, digestOf: "list", sessions: [{}, {}, {}] })),
+      batchOp("projects_list", false, detail({ rows: 0, marker: false, digestOf: "projects", projects: [{}] })),
     ],
     preA: {
       B_tiny_main_facts_deleg: detail({ rows: 3, digestOf: "b-tiny" }),
-      A_main_facts_plain: detail({ rows: 100, marker: false, digestOf: "cold-display" }),
+      B_tiny_main_facts: detail({ rows: 3, digestOf: "b-tiny-facts" }),
+      B_tiny_getSummary: detail({ rows: 0, digestOf: "b-summary" }),
+      settings_get: detail({ rows: 0, marker: false, digestOf: "settings" }),
+      session_list: detail({ rows: 0, marker: false, digestOf: "list", sessions: [{}, {}, {}] }),
+      projects_list: detail({ rows: 0, marker: false, digestOf: "projects", projects: [{}] }),
     },
     warm: {
       display: detail({ rows: 100, digestOf: "cold-display" }),
       runtime: detail({ rows: 50, history: 10, digestOf: "warm-runtime" }),
+      bDeleg: detail({ rows: 5, digestOf: "b-deleg" }),
+      plainFacts: detail({ rows: 100, marker: false, digestOf: "cold-display" }),
     },
-    sidecarsAbsentAfterPlainFacts: true,
+    noSidecarsBeforePrimary: true,
     sidecarsCreatedForA: true,
   };
 }
@@ -222,7 +236,7 @@ test("evaluate: missing optimized marker on the primary fails (fallback host)", 
   assert.equal(evaluateReplicate(inputs).verdict, "fail");
 });
 
-test("evaluate: cold-vs-warm digest drift fails; plain-facts sidecar build fails the display oracle", () => {
+test("evaluate: cold-vs-warm digest drift fails; sidecars present before the primary fail the cold proof", () => {
   const drift = displayPassInputs();
   drift.warm = { ...drift.warm, display: detail({ rows: 100, digestOf: "different" }) };
   const driftVerdict = evaluateReplicate(drift);
@@ -230,10 +244,61 @@ test("evaluate: cold-vs-warm digest drift fails; plain-facts sidecar build fails
   assert.equal(driftVerdict.checks.primaryDigestEqWarmDisplay, false);
 
   const built = displayPassInputs();
-  built.sidecarsAbsentAfterPlainFacts = false;
+  built.noSidecarsBeforePrimary = false;
   const builtVerdict = evaluateReplicate(built);
   assert.equal(builtVerdict.verdict, "fail");
-  assert.equal(builtVerdict.checks.plainFactsBuiltNoSidecars, false);
+  assert.equal(builtVerdict.checks.noSidecarsBeforePrimary, false);
+});
+
+test("evaluate: correctness failure outranks invalid no-overlap", () => {
+  const inputs = displayPassInputs();
+  const lateFold = { ...inputs.batch[0].fold, overlapsPrimary: false, submittedDuringPrimary: false };
+  inputs.batch = inputs.batch.map((op) => ({ ...op, fold: lateFold }));
+  inputs.primary = { ...inputs.primary, detail: { ...inputs.primary.detail, classification: "fallback" } };
+  const { verdict, invalidReasons, checks } = evaluateReplicate(inputs);
+  assert.equal(verdict, "fail");
+  assert.equal(checks.batchOverlapsPrimary, false);
+  assert.match(invalidReasons[0], /did not overlap/);
+});
+
+test("evaluate: B_deleg cold-vs-warm drift and stable-control drift fail", () => {
+  const bDeleg = displayPassInputs();
+  bDeleg.warm = { ...bDeleg.warm, bDeleg: detail({ rows: 5, digestOf: "b-deleg-warm" }) };
+  const v1 = evaluateReplicate(bDeleg);
+  assert.equal(v1.verdict, "fail");
+  assert.equal(v1.checks.bDelegDigestEqWarm, false);
+
+  const bNoMarker = displayPassInputs();
+  bNoMarker.warm = { ...bNoMarker.warm, bDeleg: detail({ rows: 5, marker: false, digestOf: "b-deleg" }) };
+  const v2 = evaluateReplicate(bNoMarker);
+  assert.equal(v2.verdict, "fail");
+  assert.equal(v2.checks.bDelegWarmOptimizedMarker, false);
+
+  const facts = displayPassInputs();
+  facts.batch = facts.batch.map((op) => op.label === "B_tiny_main_facts"
+    ? { ...op, detail: detail({ rows: 3, digestOf: "drifted" }) }
+    : op);
+  const v3 = evaluateReplicate(facts);
+  assert.equal(v3.verdict, "fail");
+  assert.equal(v3.checks.bTinyFactsDigestEqPreA, false);
+
+  const counts = displayPassInputs();
+  counts.batch = counts.batch.map((op) => op.label === "session_list"
+    ? { ...op, detail: detail({ rows: 0, marker: false, digestOf: "list", sessions: [{}, {}] }) }
+    : op);
+  const v4 = evaluateReplicate(counts);
+  assert.equal(v4.verdict, "fail");
+  assert.equal(v4.checks.sessionListCountEqPreA, false);
+});
+
+test("canonicalRowsEstimate matches the builder lengths without building", () => {
+  const small = parseConcurrencyArgs(["--runs=2", "--child-rows=10", "--main-rows=4"]);
+  assert.equal(canonicalRowsEstimate(small), buildHeavySessionRows(small).length);
+  const bd = parseConcurrencyArgs([]);
+  assert.equal(
+    canonicalRowsEstimate({ mainRows: bd.bDelegMainRows, runs: 1, childRows: bd.bDelegChildRows, tailRows: bd.tailRows }),
+    buildDelegatingSessionRows(bd).length,
+  );
 });
 
 test("evaluate: runtime primary requires history==runs and warm runtime digest equality", () => {
@@ -263,13 +328,32 @@ test("evaluate: mixed same-A competitor digest is judged against warm display", 
 test("summaries: distributions over replicates, no thresholds", () => {
   assert.deepEqual(summarizeDistribution([3, 1, 2]).median, 2);
   assert.equal(summarizeDistribution([]), null);
-  const summary = summarizeReplicates([{
-    variant: "clean-display",
-    verdict: "pass",
-    primary: { durationMs: 2000 },
-    batch: [{ label: "settings_get", durationMs: 5, completeMinusPrimaryCompleteMs: -1995, completedBeforePrimary: true }],
-  }]);
+  const summary = summarizeReplicates([
+    {
+      variant: "clean-display",
+      verdict: "pass",
+      primary: { durationMs: 2000 },
+      batch: [{ label: "settings_get", durationMs: 5, completeMinusPrimaryCompleteMs: -1995, completedBeforePrimary: true }],
+    },
+    {
+      variant: "clean-display",
+      verdict: "fail",
+      primary: { durationMs: 99999 },
+      batch: [{ label: "settings_get", durationMs: 99999, completeMinusPrimaryCompleteMs: 99999, completedBeforePrimary: false }],
+    },
+    {
+      variant: "clean-runtime",
+      verdict: "invalid",
+      primary: { durationMs: 5 },
+      batch: [{ label: "settings_get", durationMs: 5, completeMinusPrimaryCompleteMs: 0, completedBeforePrimary: false }],
+    },
+  ]);
   assert.equal(summary["clean-display"].verdicts.pass, 1);
+  assert.equal(summary["clean-display"].verdicts.fail, 1);
   assert.equal(summary["clean-display"].byLabel.settings_get.completedBeforePrimaryCount, 1);
+  // Only the pass replicate contributed to the distributions.
   assert.equal(summary["clean-display"].primaryDurationMs.median, 2000);
+  assert.equal(summary["clean-display"].byLabel.settings_get.durationMs.median, 5);
+  assert.equal(summary["clean-runtime"].primaryDurationMs, null);
+  assert.equal(summary["clean-runtime"].verdicts.invalid, 1);
 });

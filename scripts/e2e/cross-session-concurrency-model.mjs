@@ -15,19 +15,21 @@
 //   - clean-display: primary = A latest-main cold read
 //     (historyScope main + messageLimit + projectChildFacts +
 //     delegationRuns — the real renderer opt-in); batch = B/unrelated
-//     only. A pre-cold plain-facts read (no delegationRuns opt-in)
-//     proves the eligible records are served BEFORE the build: no
-//     sidecars afterwards, and its canonical digest is the oracle the
-//     cold opted-in read must reproduce exactly.
+//     only. The plain-facts oracle read (no delegationRuns opt-in)
+//     runs AFTER the timed + warm phases so it cannot preheat the
+//     layout the cold primary must build; instead the runner asserts
+//     no A sidecars exist immediately before the primary. The cold
+//     opted-in digest must still reproduce the plain digest exactly.
 //   - clean-runtime: primary = A runtime cold read
 //     (runtimeProjection + delegationRuns); batch = B/unrelated only.
 //   - mixed-*: same primaries, but the batch also carries same-A
 //     competitors (A main-window facts+delegationRuns, A getSummary).
-// Validity is never a machine-dependent time threshold: a replicate
-// is `invalid` when the batch was not actually submitted during the
-// primary's flight (no overlap), `fail` when any correctness check
-// fails, and `pass` only when the marker proves the optimized path
-// ran AND cold results reproduce after warmup.
+// Validity is never a machine-dependent time threshold: a
+// correctness miss is `fail` and outranks `invalid`; `invalid` (the
+// batch was not submitted during the primary's flight — no overlap)
+// applies only when every correctness check passed; `pass` requires
+// the marker to prove the optimized path AND cold results to
+// reproduce after warmup. Only `pass` replicates feed distributions.
 import { createHash } from "node:crypto";
 
 import {
@@ -193,6 +195,17 @@ export function buildHeavySessionRows(config) {
 }
 
 /**
+ * Row count of the canonical fixture WITHOUT building it (dry-run
+ * must stay lightweight: no materializing or stringifying a huge
+ * fixture just to print the plan). Mirrors buildMainCompareRows:
+ * mainRows + per run (carrier + Task + its children) + tail carrier
+ * + TaskWait + one tail row when tailRows > 2.
+ */
+export function canonicalRowsEstimate({ mainRows, runs, childRows, tailRows }) {
+  return mainRows + runs * 2 + childRows + 2 + (tailRows > 2 ? 1 : 0);
+}
+
+/**
  * Tiny non-delegating session B rows: three ordinary turns. Kept
  * minimal on purpose — B is the "unrelated small main-window session
  * the user is watching while A builds".
@@ -351,15 +364,19 @@ function round2(n) {
  * Replicate verdict. Inputs are already-folded records:
  *   primary:     { timing, detail }   (detail from opDetail)
  *   batch:       [{ label, expectMarker, fold, detail }]
- *   preA:        { [label]: detail }  sequential controls + optional plain A read
- *   warm:        { display: detail, runtime: detail } sequential warm reads
- *   sidecarsAbsentAfterPlainFacts: boolean|null (display variants)
+ *   preA:        { [label]: detail }  sequential controls
+ *   warm:        { display, runtime, bDeleg, plainFacts } sequential
+ *                warm reads taken AFTER the timed phase (plainFacts
+ *                is the display oracle, deliberately last)
+ *   noSidecarsBeforePrimary: boolean  no A sidecars immediately
+ *                before the primary submit (the cold-build proof)
  *   sidecarsCreatedForA: boolean      delegation-runs .head+.snap present after
  *   runs:        expected delegation run count for session A
- * `invalid` (not `fail`) when the batch never overlapped the primary:
- * the measurement did not happen, whatever the correctness answers.
+ * Correctness failures outrank no-overlap: `fail` when any
+ * correctness check missed; `invalid` only when correctness passed
+ * but the batch never overlapped the primary's flight.
  */
-export function evaluateReplicate({ primaryKind, runs, primary, batch, preA, warm, sidecarsAbsentAfterPlainFacts, sidecarsCreatedForA }) {
+export function evaluateReplicate({ primaryKind, runs, primary, batch, preA, warm, noSidecarsBeforePrimary, sidecarsCreatedForA }) {
   const checks = {};
   const invalidReasons = [];
 
@@ -368,6 +385,7 @@ export function evaluateReplicate({ primaryKind, runs, primary, batch, preA, war
   checks.primaryOptimizedMarker = primary.detail.classification === "optimized";
   checks.expectMarkedBatchOptimized = batch.filter((op) => op.expectMarker).every((op) => op.detail.classification === "optimized");
   checks.sidecarsCreatedForA = sidecarsCreatedForA === true;
+  checks.noSidecarsBeforePrimary = noSidecarsBeforePrimary === true;
 
   const overlapped = batch.filter((op) => op.fold.overlapsPrimary).length;
   checks.batchOverlapsPrimary = batch.length > 0 && overlapped === batch.length;
@@ -382,19 +400,43 @@ export function evaluateReplicate({ primaryKind, runs, primary, batch, preA, war
     checks.primaryDigestEqWarmRuntime = primary.detail.canonicalDigest === warm.runtime?.canonicalDigest;
   } else {
     checks.primaryDisplayPage = primary.detail.returnedRows > 0 && primary.detail.childRowsReturned === 0;
-    checks.plainFactsBuiltNoSidecars = sidecarsAbsentAfterPlainFacts === true;
-    const plain = preA.A_main_facts_plain;
+    const plain = warm.plainFacts;
+    checks.warmPlainFactsNoError = plain != null && plain.error == null;
     checks.primaryDigestEqPlainFacts = plain != null && primary.detail.canonicalDigest === plain.canonicalDigest;
     checks.primaryDigestEqWarmDisplay = primary.detail.canonicalDigest === warm.display?.canonicalDigest;
     checks.warmRuntimeHistoryEntriesEqRuns = warm.runtime?.delegationRunHistoryEntries === runs;
     checks.warmRuntimeOptimizedMarker = warm.runtime?.classification === "optimized";
   }
 
-  // Warmup correctness for the unrelated tiny session: the concurrent
-  // answer must reproduce the sequential pre-A answer exactly.
-  const bCold = batch.find((op) => op.label === "B_tiny_main_facts_deleg")?.detail;
-  const bPre = preA.B_tiny_main_facts_deleg;
-  checks.bTinyDigestEqPreA = bCold != null && bPre != null && bCold.canonicalDigest === bPre.canonicalDigest;
+  // Stable controls: the concurrent answer must reproduce the
+  // sequential pre-A answer. Digests where the payload is stable
+  // within a replicate; counts for the list ops (their rows carry
+  // timestamps that are not worth digesting). app_health has no
+  // stable comparable field — its no-error check above is its proof.
+  const coldOf = (label) => batch.find((op) => op.label === label)?.detail;
+  const digestEqPreA = (label) => {
+    const cold = coldOf(label);
+    const pre = preA[label];
+    return cold != null && pre != null && cold.canonicalDigest === pre.canonicalDigest;
+  };
+  const countEqPreA = (label, key) => {
+    const cold = coldOf(label);
+    const pre = preA[label];
+    return cold != null && pre != null && cold[key] != null && cold[key] === pre[key];
+  };
+  checks.bTinyDigestEqPreA = digestEqPreA("B_tiny_main_facts_deleg");
+  checks.bTinyFactsDigestEqPreA = digestEqPreA("B_tiny_main_facts");
+  checks.bTinySummaryDigestEqPreA = digestEqPreA("B_tiny_getSummary");
+  checks.settingsDigestEqPreA = digestEqPreA("settings_get");
+  checks.sessionListCountEqPreA = countEqPreA("session_list", "sessionListCount");
+  checks.projectsCountEqPreA = countEqPreA("projects_list", "projectsCount");
+
+  // The delegating B: its cold concurrent answer (marker required
+  // above via expectMarker) must reproduce the warm sequential read
+  // taken after its own sidecars were built.
+  const bDelegCold = coldOf("B_deleg_main_facts_deleg");
+  checks.bDelegDigestEqWarm = bDelegCold != null && warm.bDeleg != null && bDelegCold.canonicalDigest === warm.bDeleg.canonicalDigest;
+  checks.bDelegWarmOptimizedMarker = warm.bDeleg?.classification === "optimized";
 
   // Mixed batches: the same-A competitor answers must also reproduce
   // after warmup (display surface digest, its own surface).
@@ -403,7 +445,8 @@ export function evaluateReplicate({ primaryKind, runs, primary, batch, preA, war
     checks.aCompetitorDigestEqWarmDisplay = aCold.canonicalDigest === warm.display?.canonicalDigest;
   }
 
-  const verdict = invalidReasons.length ? "invalid" : Object.values(checks).every(Boolean) ? "pass" : "fail";
+  const correctnessOk = Object.entries(checks).every(([key, ok]) => key === "batchOverlapsPrimary" || ok);
+  const verdict = !correctnessOk ? "fail" : invalidReasons.length ? "invalid" : "pass";
   return { checks, invalidReasons, verdict };
 }
 
@@ -417,7 +460,10 @@ export function summarizeDistribution(values) {
 /**
  * Per-variant summary across replicates: primary duration, and per
  * batch label its duration + completion relative to the primary.
- * No thresholds — distributions are reported, never judged.
+ * Only `pass` replicates contribute to the distributions (a fail or
+ * invalid replicate's timings are still in its own record, never
+ * averaged in). No thresholds — distributions are reported, never
+ * judged.
  */
 export function summarizeReplicates(replicates) {
   const byVariant = {};
@@ -425,6 +471,7 @@ export function summarizeReplicates(replicates) {
     const bucket = (byVariant[rep.variant] ??= { replicates: 0, verdicts: {}, primaryDurationMs: [], byLabel: {} });
     bucket.replicates += 1;
     bucket.verdicts[rep.verdict] = (bucket.verdicts[rep.verdict] ?? 0) + 1;
+    if (rep.verdict !== "pass") continue;
     bucket.primaryDurationMs.push(rep.primary.durationMs);
     for (const op of rep.batch) {
       const label = (bucket.byLabel[op.label] ??= { durationMs: [], completeMinusPrimaryCompleteMs: [], completedBeforePrimary: 0 });

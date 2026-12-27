@@ -62,6 +62,7 @@ import {
   buildDelegatingSessionRows,
   buildHeavySessionRows,
   buildTinySessionRows,
+  canonicalRowsEstimate,
   evaluateReplicate,
   foldOpTiming,
   opDetail,
@@ -241,15 +242,10 @@ async function runReplicate({ binary, config, plan }) {
       preA[label] = measured.detail;
     }
 
-    // Display variants: the pre-cold plain-facts oracle read on A.
-    // It serves the eligible records WITHOUT building sidecars; its
-    // digest is what the cold opted-in read must reproduce.
-    let sidecarsAbsentAfterPlainFacts = null;
-    if (plan.primary === "display") {
-      const measured = await timedCall(host, "session.get", plainFactsParams(aSessionId, config));
-      preA.A_main_facts_plain = measured.detail;
-      sidecarsAbsentAfterPlainFacts = delegationRunFiles(dataDir, aSessionId).length === 0;
-    }
+    // Cold-build proof, checked immediately before the primary
+    // submit: no A sidecars may exist yet (clearing + reopen + the
+    // pre-A controls must not have built any).
+    const noSidecarsBeforePrimary = delegationRunFiles(dataDir, aSessionId).length === 0;
 
     // Cold concurrent phase: primary first, batch submitted after
     // the gap with NO await of the primary in between.
@@ -278,10 +274,17 @@ async function runReplicate({ binary, config, plan }) {
       });
     }
 
-    // Warm sequential reads: both surfaces, after the build. Cold
-    // answers must reproduce these digests exactly.
+    // Warm sequential reads: both A surfaces plus the delegating B,
+    // after the builds. Cold answers must reproduce these digests
+    // exactly. The display plain-facts oracle runs LAST of all so
+    // nothing in the untimed tail can preheat the measured phase.
     const warmDisplay = (await timedCall(host, "session.get", primarySelectParams(aSessionId, config, "display"), { requestedDelegationRuns: true })).detail;
     const warmRuntime = (await timedCall(host, "session.get", primarySelectParams(aSessionId, config, "runtime"), { requestedDelegationRuns: true })).detail;
+    const bDelegOp = byLabel.get("B_deleg_main_facts_deleg");
+    const warmBDeleg = (await timedCall(host, bDelegOp.method, bDelegOp.params, { requestedDelegationRuns: true })).detail;
+    const warmPlainFacts = plan.primary === "display"
+      ? (await timedCall(host, "session.get", plainFactsParams(aSessionId, config))).detail
+      : null;
 
     const storageAfter = delegationRunStorageFromFiles(delegationRunFiles(dataDir, aSessionId));
     const sidecarsCreatedForA = storageAfter.headBytes !== null && storageAfter.snapBytes !== null && storageAfter.generations.length > 0;
@@ -298,8 +301,8 @@ async function runReplicate({ binary, config, plan }) {
       primary: { fold: primaryFold, detail: primary.detail },
       batch: batch.map((op) => ({ label: op.label, expectMarker: op.expectMarker, fold: op, detail: op.detail })),
       preA,
-      warm: { display: warmDisplay, runtime: warmRuntime },
-      sidecarsAbsentAfterPlainFacts,
+      warm: { display: warmDisplay, runtime: warmRuntime, bDeleg: warmBDeleg, plainFacts: warmPlainFacts },
+      noSidecarsBeforePrimary,
       sidecarsCreatedForA,
     });
 
@@ -316,7 +319,7 @@ async function runReplicate({ binary, config, plan }) {
       reopenMs: Math.round(reopenMs),
       seededRows: { a: aRows.length },
       clearedSidecars,
-      sidecarsAbsentAfterPlainFacts,
+      noSidecarsBeforePrimary,
       sidecarsCreatedForA,
       delegationRunStorageAfter: storageAfter,
       primary,
@@ -325,6 +328,8 @@ async function runReplicate({ binary, config, plan }) {
       warmSequential: {
         display: { classification: warmDisplay.classification, canonicalDigest: warmDisplay.canonicalDigest, delegationRunHistoryEntries: warmDisplay.delegationRunHistoryEntries },
         runtime: { classification: warmRuntime.classification, canonicalDigest: warmRuntime.canonicalDigest, delegationRunHistoryEntries: warmRuntime.delegationRunHistoryEntries },
+        bDeleg: { classification: warmBDeleg.classification, canonicalDigest: warmBDeleg.canonicalDigest },
+        plainFacts: warmPlainFacts ? { classification: warmPlainFacts.classification, canonicalDigest: warmPlainFacts.canonicalDigest } : null,
       },
     };
   } finally {
@@ -338,13 +343,15 @@ async function main() {
   const config = parseConcurrencyArgs(process.argv.slice(2));
   const plans = planConcurrencyRuns(config);
   if (config.dryRun) {
-    const aRows = buildHeavySessionRows(config);
+    // Lightweight by construction: row counts are arithmetic from
+    // the config (canonicalRowsEstimate), never materialized or
+    // stringified fixtures.
     const plan = {
       mode: "dry-run (no host started)",
       fixture: {
-        a: { rows: aRows.length, jsonBytes: Buffer.byteLength(JSON.stringify(aRows), "utf8"), runs: config.runs, childRows: config.childRows, childBodyBytes: config.childBodyBytes },
+        a: { rows: canonicalRowsEstimate(config), runs: config.runs, childRows: config.childRows, childBodyBytes: config.childBodyBytes },
         bTiny: { rows: buildTinySessionRows().length },
-        bDeleg: { rows: buildDelegatingSessionRows(config).length },
+        bDeleg: { rows: canonicalRowsEstimate({ mainRows: config.bDelegMainRows, runs: 1, childRows: config.bDelegChildRows, tailRows: config.tailRows }) },
       },
       submitDelayMs: config.submitDelayMs,
       replicates: plans.map((p) => ({
@@ -353,7 +360,7 @@ async function main() {
         primaryParams: primarySelectParams("<sessionA>", config, p.primary),
         batchLabels: buildBatchPlan({ aSessionId: "<A>", bTinySessionId: "<B>", bDelegSessionId: "<Bdeleg>", batchMode: p.batchMode, messageLimit: config.messageLimit }).map((op) => op.label),
       })),
-      verdictContract: "pass = optimized marker proven + batch overlapped primary flight + cold digests reproduce after warmup; invalid = no overlap (measurement did not happen); fail = any correctness check missed. No duration threshold is asserted.",
+      verdictContract: "pass = optimized marker proven + batch overlapped primary flight + cold digests reproduce after warmup; fail = any correctness check missed (outranks invalid); invalid = no overlap with correctness intact (measurement did not happen). Only pass replicates feed distributions. No duration threshold is asserted.",
     };
     console.log(JSON.stringify(plan, null, 2));
     return;
