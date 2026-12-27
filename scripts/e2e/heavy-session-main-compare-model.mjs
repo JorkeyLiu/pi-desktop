@@ -53,6 +53,11 @@ export const MAIN_COMPARE_PROJECTIONS = Object.freeze({
 
 const AT = "2026-01-01T00:00:00.000Z";
 
+// The one synthetic agent name: every child row's `agentName` MUST
+// equal its parent Task's details.agent (the host keys child lineage
+// off that pair), so builders derive both from this constant.
+const FIXTURE_AGENT = "explorer";
+
 function intListArg(value, flag) {
   const parts = String(value).split(",").map((p) => p.trim()).filter(Boolean);
   const nums = parts.map((p) => Number(p));
@@ -188,7 +193,7 @@ function runUsage(r) {
 function runSummary(r, settled) {
   return {
     delegationId: `del-${r}`,
-    agent: "explorer",
+    agent: FIXTURE_AGENT,
     modelId: "fixture-model",
     thinkingLevel: "medium",
     status: settled ? "completed" : "running",
@@ -230,7 +235,7 @@ export function runningTaskRow(r, { startedAt = 1000 } = {}) {
     isError: false,
     status: "complete",
     toolArgs: {
-      agent: "explorer",
+      agent: FIXTURE_AGENT,
       description: `compare fixture run ${r}`,
       task: "synthetic delegated work",
       ...(r > 0 ? { resume: `del-${r - 1}` } : {}),
@@ -325,7 +330,7 @@ export function buildProducerRunRows({ r, childRows, childBodyBytes }) {
         status: "complete",
         createdAt: AT,
         parentToolCallId: `task-${r}`,
-        agentName: "explorer",
+        agentName: FIXTURE_AGENT,
       });
     } else {
       rows.push({
@@ -337,7 +342,7 @@ export function buildProducerRunRows({ r, childRows, childBodyBytes }) {
         toolStatus: "success",
         createdAt: AT,
         parentToolCallId: `task-${r}`,
-        agentName: "explorer",
+        agentName: FIXTURE_AGENT,
         toolArgs: { path: `fixture-${r}-${i}.txt` },
         toolResult: { content: [{ type: "text", text: body }] },
       });
@@ -472,7 +477,7 @@ export function buildMainCompareRows({ childRows, childBodyBytes, runs = MAIN_CO
       toolStatus: "success",
       createdAt: AT,
       toolArgs: {
-        agent: "explorer",
+        agent: FIXTURE_AGENT,
         description: `compare fixture run ${r}`,
         task: "synthetic delegated work",
         ...(r > 0 ? { resume: `del-${r - 1}` } : {}),
@@ -481,7 +486,7 @@ export function buildMainCompareRows({ childRows, childBodyBytes, runs = MAIN_CO
         content: [{ type: "text", text: "" }],
         details: {
           delegationId: `del-${r}`,
-          agent: "explorer",
+          agent: FIXTURE_AGENT,
           status: "completed",
           startedAt: 1000 + r * 1000,
           completedAt: 2000 + r * 1000,
@@ -506,7 +511,7 @@ export function buildMainCompareRows({ childRows, childBodyBytes, runs = MAIN_CO
           status: "complete",
           createdAt: AT,
           parentToolCallId: `task-${r}`,
-          agentName: "explorer",
+          agentName: FIXTURE_AGENT,
         });
       } else {
         rows.push({
@@ -518,7 +523,7 @@ export function buildMainCompareRows({ childRows, childBodyBytes, runs = MAIN_CO
           toolStatus: "success",
           createdAt: AT,
           parentToolCallId: `task-${r}`,
-          agentName: "explorer",
+          agentName: FIXTURE_AGENT,
           toolArgs: { path: `fixture-${r}-${i}.txt` },
           toolResult: { content: [{ type: "text", text: body }] },
         });
@@ -594,27 +599,24 @@ export function rowsOf(detail) {
 
 /**
  * Detect the delegation-runs optimized-path marker in a response.
- * Primary contract: `delegationRuns:true` on the result or the
- * session object. Adapt points, in-order, for hosts that fold the
- * discriminant into an existing field instead:
- *   - `mainDisplayProjection === "delegationRuns"` (either level);
- *   - `delegationRuns` present as a string discriminant / non-empty
- *     array of run facts is NOT accepted — only boolean `true` (or
- *     the string `"true"`) on the named field counts, so ordinary
- *     `historyRuns` arrays can never be misread as the marker.
- * Returns `{ present, source }` where `source` names the exact
- * location that matched (or `null`).
+ * The settled contract (packages/shared `hasIndependentDelegationRuns`)
+ * is the LITERAL boolean `true` on the detail — `delegationRuns: true`
+ * at result or session level. Anything else is legacy or malformed:
+ * the string "true", numbers, arrays (ordinary `historyRuns` can never
+ * count), and folded discriminants such as
+ * `mainDisplayProjection: "delegationRuns"` do NOT prove the path ran.
+ * This strictness is deliberate: accepting a near-miss would let an
+ * old-host fallback pass as the optimized path. Returns
+ * `{ present, source }` naming the exact location that matched.
  */
 export function detectDelegationRunsMarker(detail) {
   const session = sessionOf(detail);
   const candidates = [
     ["result.delegationRuns", detail?.delegationRuns],
     ["session.delegationRuns", session?.delegationRuns],
-    ["session.mainDisplayProjection", session?.mainDisplayProjection === "delegationRuns" ? true : undefined],
-    ["result.mainDisplayProjection", detail?.mainDisplayProjection === "delegationRuns" ? true : undefined],
   ];
   for (const [source, value] of candidates) {
-    if (value === true || value === "true") return { present: true, source };
+    if (value === true) return { present: true, source };
   }
   return { present: false, source: null };
 }
@@ -641,25 +643,22 @@ function cloneStripMarker(detail) {
   const session = sessionOf(copy);
   if (copy && typeof copy === "object") delete copy.delegationRuns;
   if (session && typeof session === "object") delete session.delegationRuns;
+  if (copy && typeof copy === "object") delete copy.delegationRunHistory;
+  if (session && typeof session === "object") delete session.delegationRunHistory;
   return copy;
 }
 
 /**
  * Canonical form for display equivalence: the response minus the
- * delegation-runs marker. When either side folds the discriminant
- * into `mainDisplayProjection`, that field is dropped from BOTH sides
- * (it is the marker, not display content); otherwise it participates
- * (baseline `childRunFacts` must match candidate `childRunFacts`).
+ * `delegationRuns` echo and `delegationRunHistory` metadata (proof of
+ * path and omitted-child stats, not display content; the metadata is
+ * validated separately against the full read). Everything else
+ * participates — including `mainDisplayProjection`, so a candidate
+ * that changes the display projection value is a real difference,
+ * never stripped away.
  */
 export function canonicalForEquivalence(detail) {
-  const copy = cloneStripMarker(detail);
-  const session = sessionOf(copy);
-  const mdp = session?.mainDisplayProjection ?? copy?.mainDisplayProjection;
-  if (mdp === "delegationRuns") {
-    if (session && typeof session === "object") delete session.mainDisplayProjection;
-    if (copy && typeof copy === "object") delete copy.mainDisplayProjection;
-  }
-  return copy;
+  return cloneStripMarker(detail);
 }
 
 function deepEqual(a, b) {
@@ -755,6 +754,241 @@ export function runtimeEquivalence(baseline, candidate) {
   return { status: difference ? "different" : "equal", difference };
 }
 
+/**
+ * Delegation-runs storage footprint (crates/host-core
+ * transcripts/delegation_runs.rs): beside the owner transcript sit
+ * `<id>.delegation-runs.head` (trusted head, one JSON line),
+ * `<id>.delegation-runs.gen<N>.snap` (complete snapshot state) and
+ * `<id>.delegation-runs.gen<N>.tail` (append-only revisions since the
+ * snapshot). Pure fold over a `{name, size}` file list so the runner's
+ * before/after snapshots are unit-testable without a host. Absent
+ * storage (legacy session, old host) reports `present:false` with null
+ * sizes — never fabricated zeros.
+ */
+const DELEGATION_RUN_STORAGE_RE = /^(.+)\.delegation-runs\.(head|gen(\d+)\.(snap|tail))$/;
+
+export function delegationRunStorageFromFiles(files) {
+  let headBytes = null;
+  let snapBytes = 0;
+  let tailBytes = 0;
+  let totalBytes = 0;
+  let present = false;
+  const generations = new Set();
+  for (const file of files ?? []) {
+    const match = DELEGATION_RUN_STORAGE_RE.exec(file?.name ?? "");
+    if (!match || !Number.isSafeInteger(file?.size) || file.size < 0) continue;
+    present = true;
+    totalBytes += file.size;
+    if (match[2] === "head") headBytes = file.size;
+    else {
+      generations.add(Number(match[3]));
+      if (match[4] === "snap") snapBytes += file.size;
+      else tailBytes += file.size;
+    }
+  }
+  return {
+    present,
+    headBytes,
+    snapBytes: present ? snapBytes : null,
+    tailBytes: present ? tailBytes : null,
+    totalBytes: present ? totalBytes : null,
+    generations: [...generations].sort((a, b) => a - b),
+  };
+}
+
+/**
+ * The request shape of the authoritative scoped recovery read for one
+ * delegation (the `kind:"delegation"` scope a pending-hydration resume
+ * lazy-fetches). Scoped reads are never eligible for the independent
+ * path, so this shape carries no `delegationRuns` flag.
+ */
+export function buildScopedSelectParams(sessionId, { delegationId }) {
+  return { id: sessionId, historyScope: { kind: "delegation", id: delegationId } };
+}
+
+/**
+ * Row ids an independent-boot answer must RETAIN from the full read:
+ * every parent (main) row, structural `Task`/`TaskWait` rows including
+ * nested ones, and the recovery-critical final assistant row per
+ * `Task` call (the delegate's own last assistant row — report
+ * evidence). Every other child row is an ordinary child the
+ * independent path intentionally omits.
+ */
+export function expectedIndependentRetainedIds(fullDetail) {
+  const rows = rowsOf(fullDetail);
+  const retained = new Set();
+  const finalAssistantByCall = new Map();
+  for (const row of rows) {
+    if (row.parentToolCallId && row.role === "assistant") finalAssistantByCall.set(row.parentToolCallId, row.id);
+  }
+  for (const row of rows) {
+    const isStructural = row.toolName === "Task" || row.toolName === "TaskWait";
+    const isFinalAssistant = row.parentToolCallId && finalAssistantByCall.get(row.parentToolCallId) === row.id;
+    if (!row.parentToolCallId || isStructural || isFinalAssistant) retained.add(row.id);
+  }
+  return retained;
+}
+
+/**
+ * Independent-boot equivalence: an opted-in, echoed (`delegationRuns`
+ * literal true) runtime answer against the authoritative full read.
+ * The independent path intentionally omits ordinary child rows, so
+ * equality here means: exactly the retained set (see
+ * `expectedIndependentRetainedIds`) is present, in full-read order,
+ * byte-identical to the full rows (a `childPayloadSummary` reduction
+ * is accepted only when its `readResultLineCount` recomputes from the
+ * full row), and nothing else is retained. The `delegationRuns` echo
+ * and the `delegationRunHistory` metadata are stripped before
+ * comparison — metadata alone never causes a diff; the metadata is
+ * validated separately against the full read by
+ * `delegationRunHistoryCheck`. Any missing/extra/mutated retained row
+ * is a real difference, never smoothed over.
+ */
+export function independentBootEquivalence(independentDetail, fullDetail) {
+  if (!independentDetail || !fullDetail) {
+    return { status: "not-measured", differences: [], omittedOrdinaryChildIds: null, retainedIds: null };
+  }
+  const independentRows = rowsOf(canonicalForEquivalence(independentDetail));
+  const fullRows = rowsOf(fullDetail);
+  const fullById = new Map(fullRows.map((r) => [r.id, r]));
+  const retained = expectedIndependentRetainedIds(fullDetail);
+  const differences = [];
+  const independentIds = independentRows.map((r) => r.id);
+  const expectedOrder = fullRows.filter((r) => retained.has(r.id)).map((r) => r.id);
+  if (!deepEqual(independentIds.filter((id) => retained.has(id)), expectedOrder)) differences.push("retained-order");
+  for (const row of independentRows) {
+    const full = fullById.get(row.id);
+    if (!full) {
+      differences.push(`unknown-id:${row.id}`);
+      continue;
+    }
+    if (!retained.has(row.id)) {
+      differences.push(`unexpected-retained:${row.id}`);
+      continue;
+    }
+    if (deepEqual(row, full)) continue;
+    const summary = row.childPayloadSummary;
+    const reductionMatches = summary && typeof summary.readResultLineCount === "number"
+      && summary.readResultLineCount === readResultLineCountOf(full.toolResult);
+    if (!reductionMatches) differences.push(`row:${row.id}`);
+  }
+  for (const id of retained) {
+    if (!independentIds.includes(id)) differences.push(`missing-retained:${id}`);
+  }
+  return {
+    status: differences.length ? "different" : "equal",
+    differences: [...new Set(differences)],
+    omittedOrdinaryChildIds: fullRows.filter((r) => !retained.has(r.id)).map((r) => r.id),
+    retainedIds: [...retained],
+  };
+}
+
+/**
+ * Validate the independent boot's `delegationRunHistory` metadata
+ * (`Array<{callId, childCount, readFiles, readLineCount, lastRowAt?}>`
+ * — the missing-child count and per-run read stats for the children
+ * the independent path omitted) against the authoritative full read.
+ * Per entry: `callId` must name a `Task` call in the full read;
+ * `childCount` must equal that call's total child rows or its omitted
+ * (not retained) child rows — either basis is accepted and recorded
+ * on failure codes only by callId; `readFiles` must set-equal the
+ * call's distinct child `Read` paths; `readLineCount` must equal the
+ * summed read-result line counts of those `Read` rows; `lastRowAt`
+ * (when present and the full rows carry parseable timestamps) must
+ * equal the call's last child timestamp. Every call with omitted
+ * children must carry an entry. Metadata is checked here, never by
+ * row comparison, so its presence alone cannot cause an intentional
+ * diff — but wrong or missing metadata fails.
+ */
+export function delegationRunHistoryCheck(detail, fullDetail) {
+  if (!detail || !fullDetail) return { status: "not-measured", failures: [], entries: null };
+  const history = sessionOf(detail)?.delegationRunHistory ?? detail?.delegationRunHistory ?? null;
+  const failures = [];
+  if (!Array.isArray(history)) {
+    return { status: "fail", failures: ["run-history-not-array"], entries: null };
+  }
+  const fullRows = rowsOf(fullDetail);
+  const retained = expectedIndependentRetainedIds(fullDetail);
+  const taskCallIds = new Set(fullRows.filter((r) => r.toolName === "Task" && r.toolCallId).map((r) => r.toolCallId));
+  const statsByCall = new Map();
+  for (const callId of taskCallIds) {
+    const children = fullRows.filter((r) => r.parentToolCallId === callId);
+    const readRows = children.filter((r) => r.toolName === "Read");
+    const stamps = children.map((r) => Date.parse(r.createdAt)).filter((n) => Number.isFinite(n));
+    statsByCall.set(callId, {
+      total: children.length,
+      omitted: children.filter((r) => !retained.has(r.id)).length,
+      readFiles: [...new Set(readRows.map((r) => r.toolArgs?.path).filter((p) => typeof p === "string"))],
+      readLineCount: readRows.reduce((sum, r) => sum + readResultLineCountOf(r.toolResult), 0),
+      lastRowAt: stamps.length ? Math.max(...stamps) : null,
+    });
+  }
+  const seen = new Set();
+  for (const entry of history) {
+    const callId = entry?.callId;
+    if (typeof callId !== "string" || !statsByCall.has(callId)) {
+      failures.push(`run-history-unknown-call:${String(callId)}`);
+      continue;
+    }
+    if (seen.has(callId)) failures.push(`run-history-duplicate:${callId}`);
+    seen.add(callId);
+    const stats = statsByCall.get(callId);
+    if (entry.childCount !== stats.total && entry.childCount !== stats.omitted) {
+      failures.push(`run-history-child-count:${callId}`);
+    }
+    const entryFiles = Array.isArray(entry.readFiles) ? [...entry.readFiles].sort() : null;
+    if (!entryFiles || !deepEqual(entryFiles, [...stats.readFiles].sort())) {
+      failures.push(`run-history-read-files:${callId}`);
+    }
+    if (entry.readLineCount !== stats.readLineCount) {
+      failures.push(`run-history-read-line-count:${callId}`);
+    }
+    if (entry.lastRowAt !== undefined && stats.lastRowAt !== null && entry.lastRowAt !== stats.lastRowAt) {
+      failures.push(`run-history-last-row-at:${callId}`);
+    }
+  }
+  for (const [callId, stats] of statsByCall) {
+    if (stats.omitted > 0 && !seen.has(callId)) failures.push(`run-history-missing:${callId}`);
+  }
+  return { status: failures.length ? "fail" : "pass", failures: [...new Set(failures)], entries: history.length };
+}
+
+/**
+ * Scoped-recovery equivalence: the authoritative scoped read for one
+ * delegation (`historyScope {kind:"delegation", id}` — what a resume
+ * lazy-fetches) against the full read, restricted to that `Task`
+ * call's child rows. The scoped answer must carry exactly those rows,
+ * in full-read order, byte-identical — the rows the independent boot
+ * omitted must be recoverable here in full. Any missing, extra,
+ * reordered, or mutated row is a difference.
+ */
+export function scopedRecoveryEquivalence(scopedDetail, fullDetail, { delegationId } = {}) {
+  if (!scopedDetail || !fullDetail) return { status: "not-measured", differences: [] };
+  const scopedRows = rowsOf(scopedDetail);
+  const fullRows = rowsOf(fullDetail);
+  const task = fullRows.find((r) => r.toolName === "Task" && r.toolResult?.details?.delegationId === delegationId);
+  if (!task) return { status: "not-measured", differences: [`unknown-delegation:${String(delegationId)}`] };
+  const callId = task.toolCallId ?? task.id;
+  const expected = fullRows.filter((r) => r.parentToolCallId === callId);
+  const differences = [];
+  if (scopedRows.length !== expected.length) differences.push("row-count");
+  const expectedById = new Map(expected.map((r) => [r.id, r]));
+  scopedRows.forEach((row, i) => {
+    const exp = expectedById.get(row.id);
+    if (!exp) {
+      differences.push(`unknown-id:${row.id}`);
+      return;
+    }
+    if (expected[i]?.id !== row.id) differences.push(`order:${row.id}`);
+    if (!deepEqual(row, exp)) differences.push(`row:${row.id}`);
+  });
+  const scopedIds = new Set(scopedRows.map((r) => r.id));
+  for (const row of expected) {
+    if (!scopedIds.has(row.id)) differences.push(`missing:${row.id}`);
+  }
+  return { status: differences.length ? "different" : "equal", differences: [...new Set(differences)] };
+}
+
 /** Median of a non-empty number list (mean of the two middles when even). */
 export function median(values) {
   if (!values.length) return null;
@@ -788,6 +1022,11 @@ export function summarizeMainCompareScenario(scenario, measurements, persisted, 
       durationMsMedian: median(reps.map((r) => r.durationMs)),
       durationMsMin: Math.min(...reps.map((r) => r.durationMs)),
       durationMsFirst: reps[0]?.durationMs ?? null,
+      // First opt-in rep measured on this process (the runner runs
+      // NO oracle/full read before it, so it stays genuinely cold);
+      // warmed stats cover the remaining reps only.
+      durationMsWarmedMedian: reps.length > 1 ? median(reps.slice(1).map((r) => r.durationMs)) : null,
+      durationMsWarmedMin: reps.length > 1 ? Math.min(...reps.slice(1).map((r) => r.durationMs)) : null,
       returnedBytesMedian: median(reps.map((r) => r.returnedBytes)),
       returnedRowsMedian: median(reps.map((r) => r.returnedRows)),
       childRowsReturnedMedian: median(reps.map((r) => r.childRowsReturned)),
@@ -803,7 +1042,9 @@ export function summarizeMainCompareScenario(scenario, measurements, persisted, 
     runs: scenario.runs ?? null,
     delegatedBodyBytesTotal: scenario.childRows * scenario.childBodyBytes,
     reopenMs: extras.reopenMs ?? null,
+    seedTimingMs: extras.seedTimingMs ?? null,
     producerPersistence: extras.producerPersistence ?? null,
+    scopedRecovery: extras.scopedRecovery ?? null,
     fullOracle: extras.fullOracle ?? null,
     equivalence: extras.equivalence ?? null,
     persisted: persisted ?? null,

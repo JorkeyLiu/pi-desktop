@@ -26,25 +26,38 @@
 //     rewrite → … → TaskWait naming every run). The host's keep-last
 //     dedupe must serve one settled Task per run; the runner verifies
 //     that on the full read (`producerPersistence`).
-// After seeding and a first (warm-up) measurement pass, the host
-// process is STOPPED and REOPENED on the same data dir (`reopenMs` is
-// reported), and the timed reps run against the cold process; each
-// projection's first rep is its cold rep. Persisted bytes per scenario
-// come from the one v2-aware accounting rule
+// After seeding, the host process is STOPPED and REOPENED on the same
+// data dir (`reopenMs` is reported), and the timed reps run against
+// the cold process; each projection's FIRST rep is its first opt-in on
+// that process (`durationMsFirst`), the remaining reps are warmed
+// (`durationMsWarmedMedian/Min`). No oracle/full read runs before the
+// timed reps — the full read is captured untimed AFTER them, so it
+// cannot warm the opt-in path it later judges. Persisted bytes per
+// scenario come from the one v2-aware accounting rule
 // (heavy-session-persisted-bytes.mjs): owner .jsonl, snapshots
 // companion, referenced child packs, stale packs and the
-// owner+snapshots+relevant total are distinct fields.
+// owner+snapshots+relevant total are distinct fields. The
+// delegation-runs storage footprint (`<id>.delegation-runs.head`,
+// `<id>.delegation-runs.gen<N>.snap`, `<id>.delegation-runs.gen<N>.tail`
+// — transcripts/delegation_runs.rs) is snapshotted before projections
+// (after seeding and again after reopen) and after them, so storage
+// the opt-in path materializes or compacts is visible as a delta.
 //
-// The optimized path is identified ONLY by the response marker
-// (`delegationRuns:true` at result/session level, or the
-// `mainDisplayProjection` discriminant — see the model's
-// `detectDelegationRunsMarker` adapt points). A `*-delegation` request
-// whose response carries no marker ran the OLD fallback (older hosts
-// ignore the unknown flag); it is reported as `fallback`, never as an
-// optimized measurement. Semantic equivalence is checked per scenario:
-// candidate vs baseline on each surface (marker aside), and the
-// runtime answer against a full unprojected oracle read (row
-// ids/order preserved, reduced read rows' line counts recomputed).
+// (`delegationRuns:true` at result/session level — the literal only;
+// see the model's strict `detectDelegationRunsMarker`). A
+// `*-delegation` request whose response carries no literal marker ran
+// the OLD fallback (older hosts ignore the unknown flag); it is
+// reported as `fallback`, never as an optimized measurement, and a
+// fallback candidate is never marked equivalent to the opt-in path.
+// Semantic equivalence is checked per scenario: candidate vs baseline
+// on each surface (echo aside); the runtime baseline against a full
+// unprojected oracle (ids/order preserved, reduced read line counts
+// recomputed); the independent boot against the same oracle under its
+// intentional-omission contract (retained structural rows + final
+// assistant per run, ordinary children omitted, `delegationRunHistory`
+// metadata validated against the oracle); and scoped recovery
+// (`historyScope {kind:"delegation"}` per run) against the oracle's
+// child rows, proving omitted rows remain recoverable in full.
 //
 // This runner reuses the existing isolated-host seams only
 // (scripts/e2e/host.mjs Host/resolveHostBinary, scripts/e2e/session-seed.mjs
@@ -91,7 +104,7 @@
 // measures host read paths against persisted shapes; it does not run
 // Electron or a provider.
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -110,15 +123,47 @@ import {
   planMainCompareScenarios,
   producerPersistenceCheck,
   rowsOf,
-  runtimeEquivalence,
+  // (runtime candidate-vs-baseline equality intentionally unused: the
+  // independent boot omits rows by design and is judged vs the oracle)
   runtimeVsFullEquivalence,
   sessionOf,
   summarizeMainCompareScenario,
+  buildScopedSelectParams,
+  delegationRunHistoryCheck,
+  delegationRunStorageFromFiles,
+  independentBootEquivalence,
+  scopedRecoveryEquivalence,
 } from "./e2e/heavy-session-main-compare-model.mjs";
 import { measureSessionPersistedBytes } from "./e2e/heavy-session-persisted-bytes.mjs";
 
 function iso(offsetMs) {
   return new Date(Date.UTC(2026, 0, 1) + offsetMs).toISOString();
+}
+
+/**
+ * Snapshot the delegation-runs storage footprint for one session from
+ * the data dir (fresh stat per call, names only — bodies never read).
+ * File-name truth lives in the model fold
+ * (`delegationRunStorageFromFiles`); this only stats.
+ */
+function delegationRunStorageSnapshot(dataDir, sessionId) {
+  const sessionsDir = join(dataDir, "sessions");
+  let names = [];
+  try {
+    names = readdirSync(sessionsDir);
+  } catch {
+    names = [];
+  }
+  const files = [];
+  for (const name of names) {
+    if (!name.startsWith(`${sessionId}.delegation-runs.`)) continue;
+    try {
+      files.push({ name, size: statSync(join(sessionsDir, name)).size });
+    } catch {
+      // Vanished between listing and stat: not counted, never fabricated.
+    }
+  }
+  return delegationRunStorageFromFiles(files);
 }
 
 function sessionObject(sessionId, workspace) {
@@ -180,6 +225,7 @@ async function runScenario({ binary, config, scenario }) {
     // keep-last dedupe exactly as the live runtime persists it.
     // `expectedRows` is the DEDUPED count: producer physical rows carry
     // one duplicate Task id per run (running + settled).
+    const seedStarted = performance.now();
     let expectedRows;
     if (fixture === "producer") {
       const producer = buildProducerCompareRows(fixtureArgs);
@@ -208,7 +254,10 @@ async function runScenario({ binary, config, scenario }) {
     if (verified.messageCount !== expectedRows) {
       throw new Error(`scenario ${scenario.name}: seeded ${verified.messageCount} rows, expected ${expectedRows} (deduped)`);
     }
+    const seedTimingMs = performance.now() - seedStarted;
     const persisted = measureSessionPersistedBytes(dataDir, sessionId);
+    // Storage BEFORE projections: after seeding (this process) ...
+    const delegationRunStorageAfterSeed = delegationRunStorageSnapshot(dataDir, sessionId);
 
     // Reopen the process on the same data dir: cold-boot figures must
     // not inherit warm caches from the seeding process.
@@ -217,18 +266,14 @@ async function runScenario({ binary, config, scenario }) {
     const reopenStarted = performance.now();
     await host.start();
     const reopenMs = performance.now() - reopenStarted;
-
-    // One untimed pass per projection (first reps below stay cold for
-    // that projection on this process) doubles as the equivalence and
-    // oracle capture.
+    // ... and after reopen, before any timed read (a reopen must not
+    // be allowed to materialize storage unobserved).
+    const delegationRunStorageBeforeProjections = delegationRunStorageSnapshot(dataDir, sessionId);
+    // ALL timed reps first: rep 0 of each projection is that
+    // projection's first opt-in on this reopened process, and no
+    // oracle/full read may warm it. Equivalence details are the rep-0
+    // answers; the full oracle is captured untimed afterwards.
     const firstDetails = {};
-    // The full read is also the producer-persistence oracle, so a
-    // producer scenario forces it even on facts-only projection sets.
-    const wantsFull = fixture === "producer" || config.projections.some((p) => MAIN_COMPARE_PROJECTIONS[p].surface === "runtime") || config.projections.includes("full");
-    let fullDetail = null;
-    if (wantsFull) {
-      fullDetail = (await timedGet(host, sessionId, config, "full")).detail;
-    }
     for (const projection of config.projections) {
       for (let rep = 0; rep < config.reps; rep += 1) {
         const { detail, durationMs, delegationRunsClassification, delegationRunsMarkerSource } =
@@ -247,24 +292,72 @@ async function runScenario({ binary, config, scenario }) {
           historyScopeEcho: session?.historyScope ?? null,
           delegationRunsClassification,
           delegationRunsMarkerSource,
+          delegationRunHistoryEntries: Array.isArray(session?.delegationRunHistory) ? session.delegationRunHistory.length : null,
         });
       }
     }
 
+    // Untimed oracle capture AFTER the timed reps (see above). The
+    // full read is also the producer-persistence oracle, so a producer
+    // scenario forces it even on facts-only projection sets.
+    const wantsFull = fixture === "producer" || config.projections.some((p) => MAIN_COMPARE_PROJECTIONS[p].surface === "runtime") || config.projections.includes("full");
+    let fullDetail = null;
+    if (wantsFull) {
+      fullDetail = (await timedGet(host, sessionId, config, "full")).detail;
+    }
+    // The independent boot intentionally omits ordinary children, so
+    // runtime candidate-vs-baseline equality is NOT expected: the
+    // candidate is judged against the full oracle under the
+    // intentional-omission contract instead. A fallback candidate
+    // (no literal marker) is never marked equal to anything — it ran
+    // the legacy path, and saying so is the measurement.
+    const runtimeDelegation = firstDetails["runtime-delegation"] ?? null;
+    const runtimeDelegationOptimized = runtimeDelegation
+      ? measurements.find((m) => m.projection === "runtime-delegation" && m.rep === 0)?.delegationRunsClassification === "optimized"
+      : false;
     const equivalence = {
       main: firstDetails.facts && firstDetails["facts-delegation"]
         ? mainDisplayEquivalence(firstDetails.facts, firstDetails["facts-delegation"])
         : { status: "not-measured", difference: null },
-      runtime: firstDetails.runtime && firstDetails["runtime-delegation"]
-        ? runtimeEquivalence(firstDetails.runtime, firstDetails["runtime-delegation"])
+      runtime: firstDetails.runtime && runtimeDelegation
+        ? (runtimeDelegationOptimized
+          ? { status: "not-applicable-independent", difference: "candidate intentionally omits ordinary children; judged by independentBoot vs full oracle", independentBoot: independentBootEquivalence(runtimeDelegation, fullDetail) }
+          : { status: "fallback-not-equivalent", difference: "candidate ran the legacy path (no literal delegationRuns echo); not judged equal" })
         : { status: "not-measured", difference: null },
     };
     const fullOracle = {
       rows: fullDetail ? rowsOf(fullDetail).length : null,
       bytes: fullDetail ? Buffer.byteLength(JSON.stringify(fullDetail), "utf8") : null,
       runtimeVsFull: firstDetails.runtime ? runtimeVsFullEquivalence(firstDetails.runtime, fullDetail) : { status: "not-measured", differences: [] },
-      runtimeDelegationVsFull: firstDetails["runtime-delegation"] ? runtimeVsFullEquivalence(firstDetails["runtime-delegation"], fullDetail) : { status: "not-measured", differences: [] },
+      runtimeDelegationVsFull: runtimeDelegation && runtimeDelegationOptimized
+        ? runtimeVsFullEquivalence(runtimeDelegation, fullDetail)
+        : { status: runtimeDelegation ? "not-applicable-fallback" : "not-measured", differences: [] },
+      independentBoot: runtimeDelegation && runtimeDelegationOptimized
+        ? independentBootEquivalence(runtimeDelegation, fullDetail)
+        : { status: runtimeDelegation ? "not-applicable-fallback" : "not-measured", differences: [] },
+      delegationRunHistory: runtimeDelegation && runtimeDelegationOptimized
+        ? delegationRunHistoryCheck(runtimeDelegation, fullDetail)
+        : { status: runtimeDelegation ? "not-applicable-fallback" : "not-measured", failures: [], entries: null },
     };
+    // Scoped recovery: for each run, the authoritative scoped read
+    // must return exactly that call's full child rows — the rows the
+    // independent boot omitted are recoverable in full. Untimed, after
+    // the oracle; skipped when the candidate never opted in.
+    const scopedRecovery = {};
+    if (runtimeDelegationOptimized && fullDetail) {
+      for (const task of rowsOf(fullDetail).filter((r) => r.toolName === "Task")) {
+        const delegationId = task.toolResult?.details?.delegationId;
+        if (typeof delegationId !== "string") continue;
+        const scopedDetail = await host.call("session.get", buildScopedSelectParams(sessionId, { delegationId }), 300_000);
+        scopedRecovery[delegationId] = scopedRecoveryEquivalence({ session: { ...(sessionOf(scopedDetail) ?? {}), messages: rowsOf(scopedDetail) } }, fullDetail, { delegationId });
+      }
+    }
+    // Storage AFTER projections: any delegation-runs files the opt-in
+    // reads materialized/compacted show up against the before snapshot.
+    const delegationRunStorageAfterProjections = delegationRunStorageSnapshot(dataDir, sessionId);
+    const delegationRunStorageDeltaBytes = delegationRunStorageAfterProjections.totalBytes !== null && delegationRunStorageBeforeProjections.totalBytes !== null
+      ? delegationRunStorageAfterProjections.totalBytes - delegationRunStorageBeforeProjections.totalBytes
+      : null;
     // Producer fixture: the full read must show one settled Task per
     // run (keep-last dedupe of running+settled), every child parented,
     // and TaskWait naming every run.
@@ -287,8 +380,12 @@ async function runScenario({ binary, config, scenario }) {
         staleChildPackGens: persisted.staleChildPackGens,
         missingChildPackGens: persisted.missingChildPackGens,
         seededRows: expectedRows,
+        delegationRunStorageAfterSeed,
+        delegationRunStorageBeforeProjections,
+        delegationRunStorageAfterProjections,
+        delegationRunStorageDeltaBytes,
       },
-      { reopenMs, equivalence, fullOracle, producerPersistence },
+      { reopenMs, seedTimingMs, equivalence, fullOracle, scopedRecovery, producerPersistence },
     );
   } finally {
     await host.stop().catch(() => {});
@@ -312,7 +409,7 @@ async function main() {
           params: buildSelectParams("<session>", { messageLimit: config.messageLimit, projection: name }),
         })),
       },
-      markerContract: "optimized only when the response carries delegationRuns:true (result/session) or mainDisplayProjection:'delegationRuns'; requested-but-unmarked = fallback (old host)",
+      markerContract: "optimized only when the response carries the literal delegationRuns:true (result/session); requested-but-unmarked (incl. string/folded discriminants) = fallback (old host), never judged equivalent",
       scenarios: scenarios.map((s) => {
         const fixtureArgs = { childRows: s.childRows, childBodyBytes: s.childBodyBytes, runs: s.runs, mainRows: config.mainRows, tailRows: config.tailRows };
         const base = { ...s, delegatedBodyBytesTotal: s.childRows * s.childBodyBytes };
@@ -350,7 +447,7 @@ async function main() {
     console.error(
       `[main-compare] ${result.name}: persisted=${result.persisted?.persistedBytes} reopenMs=${result.reopenMs} ` +
       `facts=${fmt("facts")} facts+del=${fmt("facts-delegation")} runtime=${fmt("runtime")} runtime+del=${fmt("runtime-delegation")} ` +
-      `equiv(main=${result.equivalence?.main?.status},runtime=${result.equivalence?.runtime?.status},runtimeVsFull=${result.fullOracle?.runtimeVsFull?.status}) producer=${result.producerPersistence?.status ?? "n/a"}`,
+      `equiv(main=${result.equivalence?.main?.status},runtime=${result.equivalence?.runtime?.status},runtimeVsFull=${result.fullOracle?.runtimeVsFull?.status},independent=${result.fullOracle?.independentBoot?.status},runHistory=${result.fullOracle?.delegationRunHistory?.status}) seedMs=${result.seedTimingMs} runStorageDelta=${result.persisted?.delegationRunStorageDeltaBytes} producer=${result.producerPersistence?.status ?? "n/a"}`,
     );
   }
   const baseline = config.baselinePath
@@ -366,9 +463,11 @@ async function main() {
     fixedParent: { mainRows: config.mainRows, tailRows: config.tailRows, runs: config.runs, fixtures: config.fixtures },
     select: { messageLimit: config.messageLimit, projections: config.projections },
     markerContract: "delegationRunsClassification 'optimized' requires the response marker; 'fallback' = requested but unmarked (old host path)",
-    basis: "per-scenario isolated data dir; canonical fixture seeded via the existing seed planner (session.import prefix + appendMessage remainder), producer fixture import-skeleton + appendMessage in producer order (running Task -> children -> same-id settled Task -> TaskWait), no models; "
-      + "host process reopened on the same data dir before timed reps (reopenMs per scenario); selection timed over real session.get RPC; "
+    basis: "per-scenario isolated data dir; canonical fixture seeded via the existing seed planner (session.import prefix + appendMessage remainder), producer fixture import-skeleton + appendMessage in producer order (running Task -> children -> same-id settled Task -> TaskWait), no models (seedTimingMs per scenario); "
+      + "host process reopened on the same data dir before timed reps (reopenMs per scenario); ALL timed reps run before any oracle read, so rep 0 is each projection's first opt-in on the reopened process (durationMsFirst) and later reps are warmed (durationMsWarmedMedian/Min); selection timed over real session.get RPC; "
       + "producer scenarios also verify keep-last dedupe on the full read (producerPersistence); "
+      + "independent boot judged against the full oracle under its intentional-omission contract (retained structural rows + final assistant per run; delegationRunHistory metadata validated against the oracle; scoped recovery reads must return the omitted rows in full); a fallback candidate is never judged equivalent; "
+      + "delegation-runs storage (.delegation-runs.head/.gen<N>.snap/.tail) snapshotted after seeding, before projections and after them (delegationRunStorageDeltaBytes); "
       + "persisted split via heavy-session-persisted-bytes (owner != total on v2 layouts; stale packs excluded from totals)",
     scenarios: results,
     ...(baseline ? { baselineComparison: baseline } : {}),
