@@ -199,6 +199,7 @@ pub(crate) fn accept(
     if snapshot_equivalent(&candidate, existing) {
         return Ok(());
     }
+    let accepted_candidate = candidate.clone();
     let line = super::tagged(
         "snapshot",
         &SnapshotLine {
@@ -245,6 +246,29 @@ pub(crate) fn accept(
         line,
     )
     .with_context(|| "append delegation snapshot")?;
+    // The snapshot append is durable: record the settlement/progress
+    // refresh in the delegation run log (actual accept success only —
+    // every early return above records nothing). A run-log failure is
+    // warn-logged and evicts run state; it never fails the durable
+    // snapshot append back to the caller.
+    match super::layout::session_layout(data_dir, session_id) {
+        Ok(layout) => {
+            if let Err(error) = super::delegation_runs::note_task_row(
+                data_dir,
+                session_id,
+                &layout,
+                &accepted_candidate,
+                &call_id,
+                (!delegation_id.is_empty()).then(|| delegation_id.clone()),
+            ) {
+                tracing::warn!(session = %session_id, %error, "delegation-run settlement hook failed");
+                super::delegation_runs::invalidate(data_dir, session_id);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
+        }
+    }
     // Fold this append into the cache so the next read parses only its line.
     with_cache(data_dir, session_id, |_| ())?;
     // The append above is durable, so any fold below is cleanup only: it

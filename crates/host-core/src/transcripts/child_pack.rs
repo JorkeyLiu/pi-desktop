@@ -248,6 +248,38 @@ fn task_identity(record: &MessageRecord) -> TaskIdentity {
     identity
 }
 
+/// Exact-`Task` identity for the delegation-run log, mirroring the layout
+/// probe (`probe_message`): top-level `toolName == "Task"`, the FIRST
+/// tool-call block named `Task`, non-empty `callId`; delegation id from
+/// that block's `result.details.delegationId`. Alias rows (`functions.Task`,
+/// `subagent`) never qualify. Returns `(call_id, delegation_id)`.
+pub(crate) fn exact_task_identity(record: &MessageRecord) -> Option<(String, Option<String>)> {
+    if record.tool_name.as_deref() != Some("Task") {
+        return None;
+    }
+    let block = record
+        .blocks
+        .as_array()?
+        .iter()
+        .find(|block| block.get("type").and_then(Value::as_str) == Some("tool_call"))?;
+    if block.get("name").and_then(Value::as_str) != Some("Task") {
+        return None;
+    }
+    let call_id = block
+        .get("callId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let delegation_id = block
+        .get("result")
+        .and_then(|result| result.get("details"))
+        .and_then(|details| details.get("delegationId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    Some((call_id, delegation_id))
+}
+
 /// Text of one tool result under the JS semantics the runtime counts with:
 /// string result, else `content[]` block texts (non-text block = "") joined
 /// by '\n', else top-level `text`, else none.
@@ -631,6 +663,7 @@ fn delete_gens_except(data_dir: &Path, session_id: &str, keep: Option<u64>) {
 
 /// Remove every pack generation and temp for a session (deletion path).
 pub(crate) fn remove_packs(data_dir: &Path, session_id: &str) {
+    super::delegation_runs::invalidate(data_dir, session_id);
     let prefix = format!("{session_id}.children.");
     if let Ok(entries) = fs::read_dir(super::base_dir(data_dir)) {
         for entry in entries.flatten() {
@@ -1205,6 +1238,7 @@ fn publish_generation(
     }
     delete_gens_except(data_dir, session_id, Some(gen));
     super::layout::invalidate(data_dir, session_id);
+    super::delegation_runs::invalidate(data_dir, session_id);
     Ok(())
 }
 
@@ -1431,6 +1465,7 @@ pub(crate) fn publish_rewrite(
         }
         delete_gens_except(data_dir, session_id, None);
         super::layout::invalidate(data_dir, session_id);
+        super::delegation_runs::invalidate(data_dir, session_id);
     }
     Ok(())
 }

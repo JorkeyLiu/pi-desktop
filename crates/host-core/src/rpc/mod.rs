@@ -3103,6 +3103,16 @@ async fn handle_request(
                 && message_around.is_none()
                 && content_limit.is_none()
                 && !announce_order;
+            // Opt-in delegation runs, literal `true` only, honoured
+            // beside an eligible companion shape: the bounded MAIN
+            // latest page (`project_child_facts` eligibility above) or
+            // the unbounded runtime cold-start shape. Every other shape
+            // ignores the flag and keeps the legacy answer exactly; the
+            // sessions layer echoes `delegationRuns` only when a
+            // run-record path actually served the read.
+            let delegation_runs_requested =
+                matches!(params.get("delegationRuns"), Some(Value::Bool(true)))
+                    && (project_child_facts || runtime_projection);
             let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
@@ -3111,12 +3121,17 @@ async fn handle_request(
                 content_limit,
                 announce_order,
                 project_child_facts,
+                delegation_runs: delegation_runs_requested,
             };
             let mut read_line_counts: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
             let mut session = if runtime_projection {
-                match sessions::runtime_projection::get_session_runtime_projection(&st.db, id)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                match sessions::runtime_projection::get_session_runtime_projection(
+                    &st.db,
+                    id,
+                    delegation_runs_requested,
+                )
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
                 {
                     Some(projected) => {
                         read_line_counts = projected.read_result_line_counts;

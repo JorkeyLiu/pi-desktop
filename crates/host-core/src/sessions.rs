@@ -570,7 +570,36 @@ pub struct SessionDetail {
     /// host's response to an opted-in read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_display_projection: Option<String>,
+    /// Opt-in echo: `Some(true)` only when a verified delegation run
+    /// record path actually served this read (see `SessionReadOptions::
+    /// delegation_runs`). Omitted on every legacy answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_runs: Option<bool>,
+    /// Per-call read metadata for calls the runtime cold-start read
+    /// shortened via run records. Present only on that
+    /// `runtimeProjection` + `delegationRuns` shape when it was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_run_history: Option<Vec<DelegationRunHistoryEntry>>,
 }
+
+/// Per-call metadata the runtime cold-start seed needs for one call
+/// whose child rows a `delegationRuns` runtime read shortened to its
+/// final assistant row. `lastRowAt` is the maximum child `createdAt`
+/// in epoch milliseconds (`Option<u64>`; absent when no child carried
+/// a valid timestamp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationRunHistoryEntry {
+    pub call_id: String,
+    pub child_count: u64,
+    pub read_files: Vec<String>,
+    pub read_line_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_row_at: Option<u64>,
+}
+
+/// Alias under the response-field name.
+pub type DelegationRunHistory = DelegationRunHistoryEntry;
 
 /// Where one context Task row's run begins in the physical transcript.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,6 +645,13 @@ pub struct SessionReadOptions {
     /// each omitted frame without deserializing its body, and applies
     /// the shared `child_facts` policy itself; unset is the legacy read.
     pub project_child_facts: bool,
+    /// Opt-in verified delegation run records (`delegationRuns: true`).
+    /// Honoured only on the bounded latest MAIN display shape (with
+    /// `project_child_facts`) and on the runtime-projection shape (see
+    /// `runtime_projection`); every other shape ignores it and answers
+    /// exactly as the legacy read does. The response echoes
+    /// `delegation_runs: Some(true)` only when records actually served.
+    pub delegation_runs: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2572,6 +2608,8 @@ pub fn get_session_with_options(
         history_runs: Vec::new(),
         order: None,
         main_display_projection: None,
+        delegation_runs: None,
+        delegation_run_history: None,
     }))
 }
 
@@ -2731,6 +2769,63 @@ struct ScopedReadParts {
     child_facts_planned: bool,
     child_facts_served_positions: Vec<usize>,
     child_facts_omissions: Vec<child_facts::PackedChildOmission>,
+    delegation_run_records:
+        Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>,
+    delegation_runs: bool,
+    /// Calls owning a packed child inside the counted page's physical
+    /// span — the legacy fold's attach evidence for record-served calls
+    /// whose packed children were omitted by layout parentage.
+    delegation_packed_attach_calls: std::collections::HashSet<String>,
+}
+
+/// Verified run records serving one opted-in MAIN display read: the
+/// ready view's records filtered to the calls this page may serve.
+/// Absent/stale (or a view with no eligible page call) falls back to
+/// the legacy path with no echo; present-but-invalid already failed
+/// inside `load_runs`.
+pub(crate) fn delegation_runs_for_display_page(
+    db: &Database,
+    id: &str,
+    layout: &transcripts::TranscriptLayout,
+    read_indices: &[usize],
+) -> Result<Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>> {
+    // Load first: a present-but-invalid head fails closed even when
+    // this page happens to carry no Task call.
+    let view = match transcripts::delegation_runs::load_runs(db.data_dir(), id, layout)? {
+        transcripts::delegation_runs::LoadedRuns::Ready(view) => view,
+        transcripts::delegation_runs::LoadedRuns::Absent
+        | transcripts::delegation_runs::LoadedRuns::Stale => return Ok(None),
+    };
+    let in_page: std::collections::HashSet<usize> = read_indices.iter().copied().collect();
+    let page_calls: std::collections::HashSet<&str> = layout
+        .task_calls()
+        .iter()
+        .filter(|task| in_page.contains(&task.message_index))
+        .map(|task| task.call_id.as_str())
+        .collect();
+    let records: HashMap<_, _> = view
+        .by_call
+        .into_iter()
+        .filter(|(call_id, record)| {
+            record.eligible
+                && page_calls.contains(call_id.as_str())
+                && !view.preexisting_calls.contains(call_id)
+        })
+        .collect();
+    Ok((!records.is_empty()).then_some(records))
+}
+
+/// The `delegationRunHistory` metadata for one verified record.
+pub(crate) fn delegation_run_history_entry(
+    record: &transcripts::delegation_runs::DelegationRunRecord,
+) -> DelegationRunHistoryEntry {
+    DelegationRunHistoryEntry {
+        call_id: record.call_id.clone(),
+        child_count: record.child_count,
+        read_files: record.read_files.clone(),
+        read_line_count: record.read_line_count,
+        last_row_at: record.last_row_at_ms,
+    }
 }
 
 /// The compaction divider in force at the page plus every divider inside it.
@@ -2914,7 +3009,71 @@ fn scoped_read_parts(
     // adjacent pages can never repeat a span child even when their physical
     // spans overlap) and are then ordered by rank over the returned set.
     // Unbounded MAIN reads keep the exact counting set.
-    let return_physical = if matches!(scope, HistoryScope::Main) {
+    let facts_eligible = options.project_child_facts
+        && matches!(scope, HistoryScope::Main)
+        && page.is_some()
+        && !canonical;
+    // Verified run records may serve this page only on the latest
+    // bounded MAIN shape: no cursor, no around target (the same
+    // eligibility `projectChildFacts` already enforces, plus the
+    // latest-row requirement). Absent/stale falls back to the legacy
+    // plan below; invalid fails closed inside `load_runs`. Records
+    // are matched against the counted page (`selected_physical`) —
+    // O(page calls), never the child span.
+    let runs_eligible = options.delegation_runs
+        && facts_eligible
+        && options.message_before.is_none()
+        && options.message_around.is_none();
+    let run_records = if runs_eligible {
+        delegation_runs_for_display_page(db, id, layout, &selected_physical)?
+    } else {
+        None
+    };
+    // Legacy attach evidence for record-served calls: the legacy fold
+    // attaches `childRunFacts` only to a Task owning a folded child, and
+    // its return set is the counted page's physical span. A packed child
+    // with a hint inside that span folds (and attaches) on the legacy
+    // path; a call whose packed children all lie outside the span folds
+    // nothing there. Mirror that set here so record service attaches
+    // exactly when legacy would — independent of `contentLimit`, which
+    // only caps the folded values, never the presence verdict.
+    let delegation_packed_attach_calls: std::collections::HashSet<String> = match (
+        &run_records,
+        selected_physical.iter().min(),
+        selected_physical.iter().max(),
+    ) {
+        (Some(records), Some(&lo), Some(&hi)) => (lo..=hi)
+            .filter_map(|index| {
+                let meta = layout.child_ref(index)?;
+                if meta.hint.is_none() || meta.nested_parent.is_some() {
+                    return None;
+                }
+                let parent = layout.parent_call_id(index)?;
+                records.contains_key(parent).then(|| parent.to_string())
+            })
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    };
+    // When records cover every Task call on the counted page, the
+    // read set is the counted page alone: no span widening, no
+    // per-child scan — O(main rows + runs). Partial coverage keeps
+    // the widened span below (non-served calls keep their children
+    // exactly as the legacy fold serves them); the layout carries
+    // no by-call child index to exclude served children from the
+    // span without scanning it.
+    let runs_cover_page = run_records.as_ref().is_some_and(|records| {
+        let counted: std::collections::HashSet<usize> = selected_physical.iter().copied().collect();
+        let page_calls: Vec<&str> = layout
+            .task_calls()
+            .iter()
+            .filter(|task| counted.contains(&task.message_index))
+            .map(|task| task.call_id.as_str())
+            .collect();
+        !page_calls.is_empty() && page_calls.iter().all(|call| records.contains_key(*call))
+    });
+    let return_physical = if runs_cover_page {
+        selected_physical.clone()
+    } else if matches!(scope, HistoryScope::Main) {
         match &page {
             Some(page) if canonical => scope::main_return_indices_ranked(
                 layout,
@@ -2934,22 +3093,21 @@ fn scoped_read_parts(
     // presentation order is applied after the keep-last dedupe.
     let mut read_indices = return_physical;
     read_indices.sort_unstable();
-    let facts_eligible = options.project_child_facts
-        && matches!(scope, HistoryScope::Main)
-        && page.is_some()
-        && !canonical;
     // One projected read owns the whole path: the planner names the
     // packed rows whose hints the layout proves, the reader verifies
     // each named frame (SHA-256 + id + hint bind, fail-closed) and
     // omits it without deserializing, and everything else resolves
     // exactly as before. A hint row whose frame fails verification
     // errors — there is no second, materializing pass behind this read.
-    let plan = if facts_eligible {
+    // When run records serve, packed children of served calls are
+    // omitted directly by layout parentage — no per-child planning,
+    // no frame IO — and their facts fold from the records instead.
+    let plan = if facts_eligible && run_records.is_none() {
         child_facts::plan_packed_child_facts(layout, &read_indices, options.content_limit)
     } else {
         None
     };
-    let omit: std::collections::HashSet<usize> = plan
+    let mut omit: std::collections::HashSet<usize> = plan
         .as_ref()
         .map(|plan| {
             plan.omissions
@@ -2958,6 +3116,19 @@ fn scoped_read_parts(
                 .collect()
         })
         .unwrap_or_default();
+    if !runs_cover_page {
+        if let Some(records) = &run_records {
+            for &index in &read_indices {
+                if layout.child_ref(index).is_some()
+                    && layout
+                        .parent_call_id(index)
+                        .is_some_and(|parent| records.contains_key(parent))
+                {
+                    omit.insert(index);
+                }
+            }
+        }
+    }
     let projected = transcripts::read_transcript_indices_projected(
         db.data_dir(),
         id,
@@ -3066,7 +3237,7 @@ fn scoped_read_parts(
         .collect();
     let compactions = match &page {
         Some(_) => {
-            let span: Option<(String, String)> = if child_facts_planned {
+            let span: Option<(String, String)> = if child_facts_planned || run_records.is_some() {
                 let span_id = |position: usize| -> Option<String> {
                     let index = read_indices[position];
                     if let Some(meta) = layout.child_ref(index) {
@@ -3180,6 +3351,13 @@ fn scoped_read_parts(
             first_child_rank: first_child_ranks.get(call_id).map(|rank| *rank as i64),
         })
         .collect();
+    // The run path actually served this page only when a served
+    // record's Task row survived dedupe among the page rows.
+    let delegation_runs_served = run_records.as_ref().is_some_and(|run_records| {
+        run_records
+            .values()
+            .any(|record| records.iter().any(|row| row.id == record.task_message_id))
+    });
     Ok(Some(ScopedReadParts {
         coords,
         records,
@@ -3196,6 +3374,9 @@ fn scoped_read_parts(
         child_facts_planned,
         child_facts_served_positions: committed_survivor_positions,
         child_facts_omissions: committed_omissions,
+        delegation_run_records: delegation_runs_served.then_some(run_records).flatten(),
+        delegation_runs: delegation_runs_served,
+        delegation_packed_attach_calls,
     }))
 }
 
@@ -3231,7 +3412,22 @@ pub fn get_session_scoped(
     let mut messages = records_to_messages(parts.records, &options);
     fill_canonical_positions(&mut messages, &parts.coords);
     let mut main_display_projection: Option<String> = None;
-    if options.project_child_facts {
+    let mut delegation_runs_echo: Option<bool> = None;
+    if parts.delegation_runs {
+        if let Some(records) = &parts.delegation_run_records {
+            let served = child_facts::apply_child_run_facts_from_records(
+                &mut messages,
+                records,
+                options.content_limit,
+                &parts.delegation_packed_attach_calls,
+            );
+            if !served.is_empty() {
+                delegation_runs_echo = Some(true);
+                main_display_projection = Some("childRunFacts".to_string());
+            }
+        }
+    }
+    if delegation_runs_echo.is_none() && options.project_child_facts {
         let applied = if parts.child_facts_planned {
             child_facts::apply_child_run_facts_projection_with_packed_omissions(
                 &mut messages,
@@ -3298,6 +3494,8 @@ pub fn get_session_scoped(
         history_runs: parts.runs,
         order: parts.order,
         main_display_projection,
+        delegation_runs: delegation_runs_echo,
+        delegation_run_history: None,
     }))
 }
 
@@ -3563,6 +3761,8 @@ pub fn fork_session_through_with_window(
         history_scope: None,
         history_context: Vec::new(),
         history_runs: Vec::new(),
+        delegation_runs: None,
+        delegation_run_history: None,
         order: None,
         main_display_projection: None,
     })))
@@ -3679,6 +3879,7 @@ pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
         // failed scheduled-run cleanup) also drops the transcript files.
         transcripts::remove_session_files(db.data_dir(), id);
         bounded_compaction_memo::invalidate_session(db.data_dir(), id);
+        transcripts::delegation_runs::invalidate(db.data_dir(), id);
     }
     Ok(n > 0)
 }
@@ -4396,7 +4597,6 @@ fn update_delegation_snapshot(
         &ms_to_ts(now_ms()),
     )
 }
-
 /// Append one canonical record: transcript line first, then the index row.
 fn append_record(
     db: &Database,
@@ -8051,6 +8251,8 @@ mod child_storage_tests;
 #[cfg(test)]
 mod compaction_integration_tests;
 #[cfg(test)]
+mod delegation_runs_tests;
+#[cfg(test)]
 mod delete_fast_path_tests;
 #[cfg(test)]
 mod delete_options_tests;
@@ -11504,6 +11706,7 @@ mod tests {
                     content_limit: None,
                     announce_order: false,
                     project_child_facts: false,
+                    delegation_runs: false,
                 },
             )
             .unwrap()
@@ -11539,6 +11742,7 @@ mod tests {
                 content_limit: None,
                 announce_order: false,
                 project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11597,6 +11801,7 @@ mod tests {
                 content_limit: None,
                 announce_order: false,
                 project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11622,6 +11827,7 @@ mod tests {
                     content_limit: None,
                     announce_order: false,
                     project_child_facts: false,
+                    delegation_runs: false,
                 },
             )
             .unwrap()
@@ -11673,6 +11879,7 @@ mod tests {
                 content_limit: None,
                 announce_order: false,
                 project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11737,6 +11944,7 @@ mod tests {
                 content_limit: Some(128),
                 announce_order: false,
                 project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()

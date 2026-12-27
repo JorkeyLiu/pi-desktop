@@ -77,21 +77,124 @@ pub(crate) fn apply_child_run_facts_projection_with_packed_omissions(
     apply_child_run_facts_inner(messages, Some(served_positions), omissions)
 }
 
-fn apply_child_run_facts_inner(
+/// Attach display facts from verified delegation run records to the
+/// retained `Task` rows on this page, and drop any served (inline)
+/// child rows of the calls those records served. Packed children of
+/// served calls never reached `messages` (the read omitted them), so
+/// only the record-qualified, page-local Task rows are folded here:
+/// exactly one non-nested structural `Task` row per call whose id is
+/// the record's bound `taskMessageId`. Facts come from the record's
+/// whole-run aggregates through its `display_facts` (the page's
+/// `contentLimit` cap applied exactly as the legacy fold caps it).
+/// Returns the call ids actually served by records on this page.
+pub(crate) fn apply_child_run_facts_from_records(
     messages: &mut Vec<UiMessage>,
-    served_positions: Option<&[usize]>,
-    omissions: &[PackedChildOmission],
-) -> bool {
-    if let Some(positions) = served_positions {
-        if positions.len() != messages.len() {
-            return false;
+    records_by_call: &std::collections::HashMap<
+        String,
+        crate::transcripts::delegation_runs::DelegationRunRecord,
+    >,
+    content_limit: Option<usize>,
+    packed_attach_calls: &HashSet<String>,
+) -> HashSet<String> {
+    let (qualified_calls, nested_task_calls) = task_qualification(messages);
+    let mut facts_by_call: HashMap<String, ChildRunFacts> = HashMap::new();
+    let mut task_positions: HashMap<String, usize> = HashMap::new();
+    for (position, message) in messages.iter().enumerate() {
+        if message.role != "tool" || message.child_payload_summary.is_some() {
+            continue;
+        }
+        let Some(call_id) = message
+            .tool_call_id
+            .as_deref()
+            .filter(|call_id| !call_id.trim().is_empty())
+        else {
+            continue;
+        };
+        if !qualified_calls.contains(call_id) || nested_task_calls.contains(call_id) {
+            continue;
+        }
+        let Some(record) = records_by_call.get(call_id) else {
+            continue;
+        };
+        if !record.eligible || record.task_message_id != message.id {
+            continue;
+        }
+        facts_by_call.insert(call_id.to_string(), record.display_facts(content_limit));
+        task_positions.insert(call_id.to_string(), position);
+    }
+    if facts_by_call.is_empty() {
+        return HashSet::new();
+    }
+    // Legacy attaches `childRunFacts` only to a Task owning at least one
+    // folded (omitted) child row. Records aggregate the whole run, so
+    // attachment must be gated separately from service: a call attaches
+    // only when the legacy fold would have folded a child for it — an
+    // omissible inline child present here, or a packed child inside the
+    // counted page's physical span (`packed_attach_calls`, computed from
+    // the layout in `sessions.rs`). A call whose children all lie outside
+    // the span serves records (echo + omission) with no facts field,
+    // exactly as legacy serves it.
+    let mut inline_attach_calls: HashSet<String> = HashSet::new();
+    for message in messages.iter() {
+        if message.child_payload_summary.is_some() || message.nested_parent_tool_call_id.is_some() {
+            continue;
+        }
+        let Some(parent_call_id) = message.parent_tool_call_id.as_deref() else {
+            continue;
+        };
+        if !qualified_calls.contains(parent_call_id)
+            || nested_task_calls.contains(parent_call_id)
+            || is_structural_delegation_row(message)
+            || !is_omissible_child_shape(message)
+        {
+            continue;
+        }
+        inline_attach_calls.insert(parent_call_id.to_string());
+    }
+    let served_calls: HashSet<String> = facts_by_call.keys().cloned().collect();
+    let task_position_set: HashSet<usize> = task_positions.values().copied().collect();
+    for (position, message) in messages.iter_mut().enumerate() {
+        if task_position_set.contains(&position) {
+            let call_id = message.tool_call_id.clone().expect("task row call id");
+            let facts = facts_by_call.remove(&call_id);
+            message.child_run_facts = if packed_attach_calls.contains(&call_id)
+                || inline_attach_calls.contains(&call_id)
+            {
+                facts
+            } else {
+                None
+            };
         }
     }
-    // Retained structural Task rows: bare-name delegation starts
-    // (`functions.Task`, `subagent`, …) at any depth, keyed by an
-    // unambiguous non-empty call id. Unlike the payload redaction, a
-    // structured delegation id is NOT required: a handle-less legacy Task
-    // whose children name its call id resolves the same way.
+    let mut index = 0usize;
+    messages.retain(|message| {
+        let drop = !task_position_set.contains(&index)
+            && message.nested_parent_tool_call_id.is_none()
+            && message.child_payload_summary.is_none()
+            && message
+                .parent_tool_call_id
+                .as_deref()
+                .is_some_and(|parent| served_calls.contains(parent))
+            && !is_structural_delegation_row(message);
+        index += 1;
+        !drop
+    });
+    served_calls
+}
+
+fn is_structural_delegation_row(message: &UiMessage) -> bool {
+    message.role == "tool"
+        && message.tool_name.as_deref().is_some_and(|tool_name| {
+            super::is_delegation_start_tool_name(tool_name)
+                || super::structured_delegation_id(message).is_some()
+        })
+}
+
+/// Retained structural Task rows: bare-name delegation starts
+/// (`functions.Task`, `subagent`, …) at any depth, keyed by an
+/// unambiguous non-empty call id, plus the calls whose Task row is
+/// reached through a nested-parent lineage.
+fn task_qualification(messages: &[UiMessage]) -> (HashSet<String>, HashSet<String>) {
     let mut task_rows_by_call: HashMap<String, usize> = HashMap::new();
     let mut task_positions: Vec<usize> = Vec::new();
     for (position, message) in messages.iter().enumerate() {
@@ -114,25 +217,38 @@ fn apply_child_run_facts_inner(
         *task_rows_by_call.entry(call_id.to_string()).or_insert(0) += 1;
         task_positions.push(position);
     }
-    if task_positions.is_empty() {
-        return false;
-    }
     let qualified_calls: HashSet<String> = task_rows_by_call
         .into_iter()
         .filter_map(|(call_id, rows)| (rows == 1).then_some(call_id))
         .collect();
-    if qualified_calls.is_empty() {
-        return false;
-    }
-
-    // A structural Task row reached through a nested-parent lineage is not a
-    // retained parent for omission: its own row stays, but rows naming it
-    // through that lineage are never folded or removed.
     let nested_task_calls: HashSet<String> = task_positions
         .iter()
         .filter(|&&position| messages[position].nested_parent_tool_call_id.is_some())
         .filter_map(|&position| messages[position].tool_call_id.clone())
         .collect();
+    (qualified_calls, nested_task_calls)
+}
+
+fn apply_child_run_facts_inner(
+    messages: &mut Vec<UiMessage>,
+    served_positions: Option<&[usize]>,
+    omissions: &[PackedChildOmission],
+) -> bool {
+    if let Some(positions) = served_positions {
+        if positions.len() != messages.len() {
+            return false;
+        }
+    }
+    // Retained structural Task rows (see `task_qualification`). Unlike
+    // the payload redaction, a structured delegation id is NOT required:
+    // a handle-less legacy Task whose children name its call id resolves
+    // the same way. A structural Task reached through a nested-parent
+    // lineage is not a retained parent for omission: its own row stays,
+    // but rows naming it through that lineage are never folded/removed.
+    let (qualified_calls, nested_task_calls) = task_qualification(messages);
+    if qualified_calls.is_empty() {
+        return false;
+    }
 
     let mut facts_by_call: HashMap<String, ChildRunFacts> = HashMap::new();
     let mut removed: HashSet<usize> = HashSet::new();
@@ -450,7 +566,6 @@ pub(crate) fn plan_packed_child_facts(
     content_limit: Option<usize>,
 ) -> Option<PackedChildFactsPlan> {
     let in_page: HashSet<usize> = return_indices.iter().copied().collect();
-
     // Page-local Task qualification, mirrored from the layout's Task
     // index: exactly one exact-`Task` row per call inside the return set,
     // and that row carries no nested-parent lineage.

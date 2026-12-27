@@ -47,8 +47,8 @@ use serde_json::Value;
 
 use super::{
     dedupe_records, fill_canonical_positions, first_position_map, reproject_compactions,
-    session_summary, structured_delegation_id, ChildPayloadSummary, SessionDetail,
-    SessionReadOptions, TranscriptPreimage, UiMessage,
+    session_summary, structured_delegation_id, ChildPayloadSummary, DelegationRunHistoryEntry,
+    SessionDetail, SessionReadOptions, TranscriptPreimage, UiMessage,
 };
 use crate::db::Database;
 use crate::transcripts::{self, CanonicalPosition, CompactionRecord, MessageRecord};
@@ -354,16 +354,96 @@ fn apply_runtime_reduction(
     counts
 }
 
+/// Seed agent name for one Task call: `toolResult.details.agent`
+/// (trimmed, non-empty) is authoritative, matching
+/// `persistedTaskIdentity` in delegation-history.ts.
+fn task_seed_agent_name(task: &UiMessage) -> Option<String> {
+    task.tool_result
+        .as_ref()?
+        .get("details")?
+        .get("agent")?
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Recovery-final gate for one record: the stored final assistant row
+/// must be a non-error, trimmed-non-empty assistant whose `agentName`
+/// exactly equals the seed name from its Task row
+/// (delegation-recovery.ts). Any mismatch serves no final row for the
+/// call (conservative fallback); it never guesses another row.
+fn gated_final(
+    record: &transcripts::delegation_runs::DelegationRunRecord,
+    seed: Option<&str>,
+) -> Option<MessageRecord> {
+    let row = record.final_assistant.as_ref()?;
+    let seed = seed?;
+    if row.role != "assistant" || row.is_error {
+        return None;
+    }
+    if row
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("status"))
+        .and_then(Value::as_str)
+        == Some("error")
+        || row
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("error"))
+            .is_some_and(|error| !error.is_null())
+    {
+        return None;
+    }
+    let content_nonempty = match &row.blocks {
+        Value::Array(blocks) => blocks.iter().any(|block| {
+            block.get("type").and_then(Value::as_str) == Some("text")
+                && block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+        }),
+        _ => false,
+    };
+    if !content_nonempty {
+        return None;
+    }
+    let agent_name = row.meta.as_ref()?.get("agentName")?.as_str()?;
+    (agent_name == seed).then(|| row.clone())
+}
+
 /// Load a session detail through the Runtime projection: the uncapped
 /// read's shape and live-row semantics over the storage Runtime slice.
 /// `Ok(None)` for an unknown session, matching `session.get`.
+///
+/// With `delegation_runs`, a verified per-call run view (when present,
+/// fence-fresh, and carrying at least one eligible record) shortens
+/// each eligible call instead: parent chronology and structural
+/// `Task`/`TaskWait` rows stay, ordinary child chatter is omitted
+/// entirely (no shells, no pack frame IO, no per-child plan), and each
+/// call's gated final assistant row is served verbatim from its
+/// record. The answer then echoes `delegationRuns` plus
+/// `delegationRunHistory` metadata from the record fields. Absent,
+/// stale, or wholly ineligible records take the exact legacy runtime
+/// path below with no echo; a present-but-invalid record set errors
+/// from `load_runs` before any fallback (fail closed).
 pub(crate) fn get_session_runtime_projection(
     db: &Database,
     id: &str,
+    delegation_runs: bool,
 ) -> Result<Option<RuntimeProjectionDetail>> {
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
+    if delegation_runs {
+        if let Some(detail) = runtime_runs_detail(db, id, summary.clone())? {
+            return Ok(Some(RuntimeProjectionDetail {
+                detail,
+                read_result_line_counts: HashMap::new(),
+            }));
+        }
+    }
     let read = transcripts::read_session_projection(
         db.data_dir(),
         id,
@@ -403,8 +483,218 @@ pub(crate) fn get_session_runtime_projection(
             history_runs: Vec::new(),
             order: None,
             main_display_projection: None,
+            delegation_runs: None,
+            delegation_run_history: None,
         },
         read_result_line_counts,
+    }))
+}
+
+/// The run-record runtime answer, or `None` for the exact legacy path
+/// (absent/stale view, or no eligible call). Sources are layout +
+/// parent-inline rows only: eligible calls' children are never
+/// resolved from packs, so a body-only pack corruption cannot fail
+/// (or be consulted by) this read.
+fn runtime_runs_detail(
+    db: &Database,
+    id: &str,
+    summary: super::SessionSummary,
+) -> Result<Option<SessionDetail>> {
+    use transcripts::delegation_runs::{load_runs, LoadedRuns};
+    let layout = transcripts::layout::session_layout(db.data_dir(), id)?;
+    let view = match load_runs(db.data_dir(), id, &layout)? {
+        LoadedRuns::Ready(view) => view,
+        LoadedRuns::Absent | LoadedRuns::Stale => return Ok(None),
+    };
+    let eligible: HashMap<String, &transcripts::delegation_runs::DelegationRunRecord> = view
+        .by_call
+        .iter()
+        .filter(|(_, record)| record.eligible)
+        .map(|(call, record)| (call.clone(), record))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(None);
+    }
+    // Parent + structural rows in physical order, inline only.
+    let total = layout.message_count();
+    let mut selected: Vec<usize> = Vec::new();
+    for index in 0..total {
+        if layout.parent_call_id(index).is_none() {
+            selected.push(index);
+        }
+    }
+    // Structural child rows (`Task`/`TaskWait` children) resolve from
+    // their refs, never from run packs; keep them at their physical
+    // slots. Ref classification is body-free (tool name on the ref).
+    let task_calls: HashSet<usize> = layout
+        .task_calls()
+        .iter()
+        .map(|task| task.message_index)
+        .filter(|&index| layout.parent_call_id(index).is_some())
+        .collect();
+    for index in 0..total {
+        let is_structural_child = task_calls.contains(&index)
+            || layout
+                .child_ref(index)
+                .and_then(|reference| reference.tool_name.as_deref())
+                .is_some_and(|name| matches!(name, "Task" | "TaskWait"));
+        if is_structural_child && !selected.contains(&index) {
+            selected.push(index);
+        }
+    }
+    selected.sort_unstable();
+    let read = transcripts::read_transcript_indices_with_layout(
+        db.data_dir(),
+        id,
+        &layout,
+        &selected,
+        &layout.compaction_offsets.clone(),
+    )?;
+    // Dedupe keep-last BUT remember each survivor's physical slot:
+    // `dedupe_records` keeps content at the FIRST slot, so zip the
+    // pre-dedupe rows against `selected` for coords/order, and emit
+    // survivors in ascending first-slot order.
+    let slot_by_id: HashMap<String, usize> = {
+        let mut slots: HashMap<String, usize> = HashMap::new();
+        for (record, &physical) in read.messages.iter().zip(selected.iter()) {
+            slots.entry(record.id.clone()).or_insert(physical);
+        }
+        slots
+    };
+    let mut parent_records = read.messages;
+    transcripts::snapshots::overlay(db.data_dir(), id, &mut parent_records)?;
+    let parent_records = dedupe_records(parent_records);
+    let mut indexed: Vec<(usize, MessageRecord)> = parent_records
+        .into_iter()
+        .map(|record| {
+            let slot = slot_by_id.get(&record.id).copied().unwrap_or(usize::MAX);
+            (slot, record)
+        })
+        .collect();
+    indexed.sort_by_key(|(slot, _)| *slot);
+    let parent_records: Vec<MessageRecord> =
+        indexed.iter().map(|(_, record)| record.clone()).collect();
+    // Seed per call from the served Task rows (`details.agent`).
+    let parent_messages =
+        super::records_to_messages(parent_records.clone(), &SessionReadOptions::default());
+    let mut seed_by_call: HashMap<String, String> = HashMap::new();
+    for task in parent_messages
+        .iter()
+        .filter(|m| m.tool_name.as_deref() == Some("Task"))
+    {
+        if let Some(call) = task.tool_call_id.as_deref() {
+            if let Some(seed) = task_seed_agent_name(task) {
+                seed_by_call.entry(call.to_string()).or_insert(seed);
+            }
+        }
+    }
+    // Gated finals keyed by call, with their physical index.
+    let mut final_by_index: HashMap<usize, MessageRecord> = HashMap::new();
+    let mut history: Vec<DelegationRunHistoryEntry> = Vec::new();
+    for (call, record) in &eligible {
+        history.push(DelegationRunHistoryEntry {
+            call_id: call.clone(),
+            child_count: record.child_count,
+            read_files: record.read_files.clone(),
+            read_line_count: record.read_line_count,
+            last_row_at: record.last_row_at_ms,
+        });
+        if let Some(row) = gated_final(record, seed_by_call.get(call).map(String::as_str)) {
+            if let Some(index) = record.final_assistant_index {
+                final_by_index.entry(index).or_insert(row);
+            }
+        }
+    }
+    history.sort_by(|a, b| a.call_id.cmp(&b.call_id));
+    // Physical merge: parents/structural at their slots, finals at
+    // theirs — the retained set in exact full-read order.
+    let mut merged: Vec<(usize, MessageRecord)> = indexed;
+    merged.extend(final_by_index.into_iter().map(|(index, row)| (index, row)));
+    merged.sort_by_key(|(index, _)| *index);
+    let records: Vec<MessageRecord> = merged.iter().map(|(_, record)| record.clone()).collect();
+    let mut messages = super::records_to_messages(records, &SessionReadOptions::default());
+    // Coordinates by id from the pre-dedupe zip + finals by index.
+    let mut coords: CoordById = HashMap::new();
+    for (message_id, &physical) in &slot_by_id {
+        coords.entry(message_id.clone()).or_insert((
+            layout.canonical_position(physical),
+            layout.effective_coord(physical),
+        ));
+    }
+    for (index, message) in messages.iter().enumerate() {
+        if !coords.contains_key(&message.id) {
+            if let Some(&physical) = merged.get(index).map(|(physical, _)| physical) {
+                coords.entry(message.id.clone()).or_insert((
+                    layout.canonical_position(physical),
+                    layout.effective_coord(physical),
+                ));
+            }
+        }
+    }
+    fill_canonical_positions(&mut messages, &coords);
+    // Checkpoint chain: parent-slice proof only (children never
+    // anchor it); fall back to the filed chain filtered by that proof.
+    // A proof needing the full mixed line is NOT taken on this path —
+    // reproject from the layout zip instead.
+    let compactions = if read.compactions.is_empty() {
+        Vec::new()
+    } else if super::checkpoint_proof::needs_full_read(&parent_records, &read.compactions, None) {
+        let mut projected = read.compactions.clone();
+        for record in projected.iter_mut() {
+            if let Some((position, _)) = coords.get(&record.through_message_id) {
+                record.through_position = Some(*position);
+            }
+            record.logical_through_position = record
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical| coords.get(logical).map(|(position, _)| *position));
+            record.logical_through_coord = record
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical| coords.get(logical).map(|(_, coord)| *coord));
+        }
+        projected
+    } else {
+        let validated = super::checkpoint_proof::resolve_chain(&parent_records, &read.compactions)?;
+        let mut projected = filter_validated(&read.compactions, &validated);
+        for record in projected.iter_mut() {
+            if let Some((position, _)) = coords.get(&record.through_message_id) {
+                record.through_position = Some(*position);
+            }
+            if layout.coords_overlap() && record.through_coord.is_some() {
+                if let Some((_, coord)) = coords.get(&record.through_message_id) {
+                    record.through_coord = Some(*coord);
+                }
+            }
+            record.logical_through_position = record
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical| coords.get(logical).map(|(position, _)| *position));
+            record.logical_through_coord = record
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical| coords.get(logical).map(|(_, coord)| *coord));
+        }
+        projected
+    };
+    let compaction = compactions.last().cloned();
+    Ok(Some(SessionDetail {
+        summary,
+        messages,
+        navigation_parent: None,
+        message_start: None,
+        message_end: None,
+        has_more_after: None,
+        has_more_before: None,
+        compaction,
+        compactions,
+        history_scope: None,
+        history_context: Vec::new(),
+        history_runs: Vec::new(),
+        order: None,
+        main_display_projection: None,
+        delegation_runs: Some(true),
+        delegation_run_history: Some(history),
     }))
 }
 

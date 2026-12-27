@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod child_pack;
+pub mod delegation_runs;
 pub mod layout;
 pub mod prefix_digest;
 pub mod projection;
@@ -995,6 +996,79 @@ fn header_line_with_schema(
     )
 }
 
+/// Record a just-appended exact-Task row (or child row) in the delegation
+/// run log. The canonical append already succeeded durably, so a run-log
+/// failure is warn-logged and evicts the writer cache — never failed back
+/// into the canonical write, and never left serving stale aggregates.
+fn note_run_task(data_dir: &Path, session_id: &str, record: &MessageRecord) {
+    if let Some((call_id, delegation_id)) = child_pack::exact_task_identity(record) {
+        match layout::session_layout(data_dir, session_id) {
+            Ok(layout) => {
+                if let Err(error) = delegation_runs::note_task_row(
+                    data_dir,
+                    session_id,
+                    &layout,
+                    record,
+                    &call_id,
+                    delegation_id,
+                ) {
+                    tracing::warn!(session = %session_id, %error, "delegation-run task hook failed");
+                    delegation_runs::invalidate(data_dir, session_id);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
+            }
+        }
+    }
+}
+
+fn note_run_child(data_dir: &Path, session_id: &str, record: &MessageRecord) {
+    let Some(parent_call_id) = child_pack::parent_tool_call_id(record) else {
+        return;
+    };
+    let parent_call_id = parent_call_id.to_string();
+    match layout::session_layout(data_dir, session_id) {
+        Ok(layout) => {
+            let index = layout.message_count().saturating_sub(1);
+            if layout.parent_call_id(index) != Some(parent_call_id.as_str()) {
+                delegation_runs::invalidate(data_dir, session_id);
+                return;
+            }
+            if let Err(error) = delegation_runs::note_child_appended(
+                data_dir,
+                session_id,
+                &layout,
+                record,
+                &parent_call_id,
+                index,
+            ) {
+                tracing::warn!(session = %session_id, %error, "delegation-run child hook failed");
+                delegation_runs::invalidate(data_dir, session_id);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
+        }
+    }
+}
+
+fn note_run_child_replaced(data_dir: &Path, session_id: &str, record: &MessageRecord) {
+    match layout::session_layout(data_dir, session_id) {
+        Ok(layout) => {
+            if let Err(error) =
+                delegation_runs::note_child_replaced(data_dir, session_id, &layout, record)
+            {
+                tracing::warn!(session = %session_id, %error, "delegation-run replace hook failed");
+                delegation_runs::invalidate(data_dir, session_id);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
+        }
+    }
+}
+
 /// Append one message to the live transcript, creating the file (with its
 /// session header) on first write.
 pub fn append_message(
@@ -1006,8 +1080,10 @@ pub fn append_message(
     child_pack::refuse_shell(record)?;
     let _guard = child_pack::session_write_lock(data_dir, session_id);
     if child_pack::is_child_record(record) {
-        return child_pack::append_child_line(data_dir, session_id, session_created_at, record)
-            .with_context(|| format!("append packed child for session {session_id}"));
+        child_pack::append_child_line(data_dir, session_id, session_created_at, record)
+            .with_context(|| format!("append packed child for session {session_id}"))?;
+        note_run_child(data_dir, session_id, record);
+        return Ok(());
     }
     child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
     let path = transcript_path(data_dir, session_id)?;
@@ -1016,7 +1092,9 @@ pub fn append_message(
         Some(header_line(session_id, session_created_at)?),
         tagged("message", record)?,
     )
-    .with_context(|| format!("append transcript {}", path.display()))
+    .with_context(|| format!("append transcript {}", path.display()))?;
+    note_run_task(data_dir, session_id, record);
+    Ok(())
 }
 
 /// Append a model-context checkpoint without rewriting visible messages.
@@ -1890,6 +1968,11 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
             // This row is the caller's explicit content for its Task call, so
             // any accepted overlay for the same call is now stale.
             snapshots::forget(data_dir, session_id, record)?;
+            if child_pack::is_child_record(effective) {
+                note_run_child_replaced(data_dir, session_id, effective);
+            } else {
+                note_run_task(data_dir, session_id, effective);
+            }
             return Ok(true);
         }
     }
@@ -1972,6 +2055,11 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // Same rule as the append fast path: the row just written is the authority
     // for its Task call, so its accepted overlay is discarded.
     snapshots::forget(data_dir, session_id, record)?;
+    if child_pack::is_child_record(record) {
+        note_run_child_replaced(data_dir, session_id, record);
+    } else {
+        note_run_task(data_dir, session_id, record);
+    }
     Ok(true)
 }
 /// The stamp pair stored on one transcript line, when the line is the `id`
