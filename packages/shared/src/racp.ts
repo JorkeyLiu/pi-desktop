@@ -764,6 +764,11 @@ export function racpKindForAgentEvent(
       return { kind: "item.started", durable: true, itemType: "compaction" };
     case "compaction_end":
       return { kind: "item.completed", durable: true, itemType: "compaction" };
+    case "handoff_activity":
+      // Transient by contract, like `tool_prepare`: the frame reports live
+      // generation state only; the installed checkpoint (when one lands)
+      // is the durable record, carried by its own events.
+      return { kind: "tool.progress", durable: false, itemType: "compaction" };
     case "planning_state":
       return { kind: "session.changed", durable: true };
     case "tool_permission_request":
@@ -798,6 +803,7 @@ export const LOCAL_AGENT_EVENT_TYPES: readonly AgentEvent["type"][] = [
   "asktool_request",
   "compaction_start",
   "compaction_end",
+  "handoff_activity",
   "error",
   "status",
 ];

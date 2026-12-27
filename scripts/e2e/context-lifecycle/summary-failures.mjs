@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+
 
 import {
   createDesktopDriver,
@@ -10,15 +13,27 @@ import {
   seedSession,
 } from "../taskflow-harness.mjs";
 import { closeMainSettings, openSession } from "../main-handoff-ui.mjs";
+import { clickSubagentPanelStop, closeSubagentPanel, openSubagentTabByTitle, probeSubagentPanelStop } from "../agent-organization-ui.mjs";
+import { waitFor } from "../wait.mjs";
 import {
+  HANDOFF_MAX_RAW_ATTEMPTS,
   SCENARIO,
+  activityIsGenerating,
+  activityIsRetrying,
+  activityIsTerminal,
   assertClean,
+  assertNoLiveHandoffActivity,
   assertNoModelHandoffExposure,
   framedInjections,
   gate,
+  handoffActivitySamples,
+  handoffRows,
   isSummaryRequest,
+  lastUserText,
   promptAndSettle,
   setMainHandoff,
+  startedDelegationId,
+  waitForHandoffActivity,
   waitForRequest,
   withServer,
 } from "./fixture.mjs";
@@ -58,7 +73,10 @@ export async function runSummaryFailures({ keep, modeArg }) {
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
   const HANDOFF_CANCEL = "HANDOFF-AFTER-CANCEL: summary text that must never install from the aborted attempt.";
   const cancelGate = gate();
-  const state = { cancelSummaries: 0, malformedSummaries: 0, httpSummaries: 0 };
+  const childSummaryGate = gate();
+  const CHILD_BRIEF = "SF-CHILD-BRIEF: read notes.txt and report it.";
+  const CHILD_CANCEL_TEXT = "SF-CHILD-CANCELLED-SUMMARY: must never install after the panel stop.";
+  const state = { cancelSummaries: 0, malformedSummaries: 0, httpSummaries: 0, childSummaries: 0, childTaskCalls: 0, childReadCalls: 0, childDelegationId: null };
 
   function bigRows(prefix, label) {
     return [
@@ -90,8 +108,26 @@ export async function runSummaryFailures({ keep, modeArg }) {
         state.httpSummaries += 1;
         return { httpStatus: 500, httpError: "fixture summary boom" };
       }
+      if (record.raw.includes(CHILD_BRIEF)) {
+        state.childSummaries += 1;
+        return state.childSummaries === 1
+          ? { hold: childSummaryGate.promise, text: CHILD_CANCEL_TEXT }
+          : { text: CHILD_CANCEL_TEXT };
+      }
       return { text: "HANDOFF-UNEXPECTED-SESSION" };
     }
+    // Child ordinary flow (only reached in the child sub-case session):
+    // first delegate turn emits the threshold-crossing Read.
+    if (lastUserText(record).includes(CHILD_BRIEF) && state.childReadCalls === 0) {
+      state.childReadCalls += 1;
+      return { calls: [{ id: "sf-child-read", name: "Read", args: { path: "notes.txt" } }] };
+    }
+    if (record.raw.includes("SF-CHILD-DELEGATE-NOW") && state.childTaskCalls === 0 && (record.toolNames ?? []).includes("Task")) {
+      state.childTaskCalls += 1;
+      return { calls: [{ id: "sf-child-task", name: "Task", args: { agent: "general", description: "Read notes for child cancel", task: CHILD_BRIEF } }] };
+    }
+    const childStarted = startedDelegationId(record);
+    if (childStarted && record.raw.includes("SF-CHILD")) state.childDelegationId = childStarted;
     if (record.raw.includes("[main-session handoff")) return { text: "SF-CONTINUED: replying after an install." };
     return { text: "SF-ORDINARY-REPLY: ordinary reply on the retained context." };
   }
@@ -133,11 +169,36 @@ export async function runSummaryFailures({ keep, modeArg }) {
       const cancelSeeded = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Summary cancellation fixture", rows: bigRows("SF-CANCEL", "cancellation") });
       const malformedSeeded = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Summary malformed fixture", rows: bigRows("SF-MALFORMED", "malformed") });
       const httpSeeded = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Summary HTTP failure fixture", rows: bigRows("SF-HTTP", "http") });
-      runResult.seeded = { cancellation: cancelSeeded.sessionId, malformed: malformedSeeded.sessionId, http: httpSeeded.sessionId };
+      const childSeeded = await seedSession({
+        hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl,
+        title: "Summary child cancellation fixture",
+        rows: [
+          row("sf-child-seed-user", "user", "SF-CHILD-SEED: delegate from here; the child summary will be stopped.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
+          row("sf-child-seed-reply", "assistant", "SF-CHILD-SEED-REPLY: ready.", { createdAt: new Date(1_760_000_002_000).toISOString() }),
+        ],
+      });
+      writeFileSync(join(paths.projectDir, "notes.txt"), "SF child note contents.\n");
+      runResult.seeded = { cancellation: cancelSeeded.sessionId, malformed: malformedSeeded.sessionId, http: httpSeeded.sessionId, childCancel: childSeeded.sessionId };
 
       driver = await createDesktopDriver({ tree, paths, windowKey: "CTXSUF" });
       await driver.launch();
       try {
+        // Child sub-case settings via genuine IPC BEFORE any session
+        // opens: subagent tool-calls=1 so the delegate's first Read
+        // crosses into a (held) child summary.
+        {
+          const currentSettings = await driver.invoke("window.piDesktop.channels.invoke.settingsGet");
+          await driver.invoke("window.piDesktop.channels.invoke.settingsSet", {
+            ...currentSettings,
+            subagentSelfHandoff: { kind: "tool-calls", value: 1 },
+          });
+          const savedSettings = await driver.invoke("window.piDesktop.channels.invoke.settingsGet");
+          assert.deepEqual(
+            { kind: savedSettings?.subagentSelfHandoff?.kind, value: savedSettings?.subagentSelfHandoff?.value },
+            { kind: "tool-calls", value: 1 },
+            "child-cancel: subagentSelfHandoff tool-calls=1 saved over IPC before openSession",
+          );
+        }
         await openSession(driver, cancelSeeded.sessionId, "summary-failures cancellation session");
         await setMainHandoff(driver, "Context size", "1", { kind: "context-tokens", value: 1000 }, "summary-failures settings");
         await closeMainSettings(driver, cancelSeeded.sessionId, "summary-failures settings closed");
@@ -156,6 +217,13 @@ export async function runSummaryFailures({ keep, modeArg }) {
           beforeCancel,
         );
         assert.deepEqual(heldSummary.toolNames ?? [], [], "cancellation: the held summary request declares no tools");
+        // Visibility while held: the main transcript must show live
+        // generating activity for THIS boundary (generation/attempt/max
+        // stamps when the activity carries them), never a success row.
+        const cancelActivity = await waitForHandoffActivity(driver, activityIsGenerating, "cancellation: generating handoff activity visible while the summary is held");
+        assert.equal(cancelActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "cancellation: the held activity stamps the raw attempt limit (3)");
+        assert.ok(cancelActivity.attempt === "1" || cancelActivity.attempt === "0", `cancellation: the held activity stamps the current attempt, saw ${cancelActivity.attempt}`);
+        assert.equal((await handoffRows(driver)).length, 0, "cancellation: no success row is drawn while the summary is still in flight");
         await driver.invoke("window.piDesktop.channels.invoke.agentAbort", { sessionId: cancelSeeded.sessionId });
         // Release the fixture hold so the held handler drains; the client
         // has already aborted, so its destroyed-response guard discards
@@ -172,6 +240,12 @@ export async function runSummaryFailures({ keep, modeArg }) {
         assert.equal(cancelSlice.filter(isSummaryRequest).length, 1, "cancellation: exactly the one held summary request was sent");
         assert.ok(!requestText(heldSummary.body).includes(HANDOFF_CANCEL), "cancellation: the aborted summary text exists nowhere on the wire");
         assertNothingInstalled(cancelDetail, cancelSlice, "cancellation");
+        // No stale live activity may survive the abort: the held
+        // generating indicator is gone (or terminal), never still-live.
+        const cancelSamplesAfter = await assertNoLiveHandoffActivity(driver, "cancellation after abort");
+        const cancelTerminal = cancelSamplesAfter.some(activityIsTerminal);
+        assert.ok(cancelTerminal || cancelSamplesAfter.length === 0, `cancellation: post-abort activity is terminal or absent, saw ${JSON.stringify(cancelSamplesAfter)}`);
+        assert.equal((await handoffRows(driver)).length, 0, "cancellation: no success row fabricated for the aborted summary");
         runResult.phases.cancellation = { summaryIndex: heldSummary.index, summaries: 1, checkpoint: null };
 
         // The original context is retained and the session accepts a new
@@ -207,6 +281,11 @@ export async function runSummaryFailures({ keep, modeArg }) {
         }
         assert.ok(malformedSummaries.every((r) => r.raw.includes("SF-MALFORMED")), "malformed: every counted summary request belongs to this session's boundary");
         assertNothingInstalled(malformedDetail, malformedSlice, "malformed");
+        // Visibility: retries are immediate (invalid output), so a
+        // retrying sample is not reliably observable — but NO live
+        // activity and NO success row may survive exhaustion.
+        await assertNoLiveHandoffActivity(driver, "malformed after exhaustion");
+        assert.equal((await handoffRows(driver)).length, 0, "malformed: no success row fabricated for the invalid summaries");
         const malformedOrdinary = malformedSlice.filter((r) => !isSummaryRequest(r));
         assert.ok(malformedOrdinary.some((r) => requestText(r.body).includes("SF-MALFORMED-SEED")), "malformed: after exhaustion the turn continued on the retained original context");
         runResult.phases.malformed = { summaryAttempts: malformedSummaries.length, boundaryRuns: malformedRuns.map((r) => r.length), checkpoint: null };
@@ -221,7 +300,19 @@ export async function runSummaryFailures({ keep, modeArg }) {
         // ---- HTTP exhaustion: 500 replies, same bounded budget.
         await openSession(driver, httpSeeded.sessionId, "summary-failures http session");
         const beforeHttp = model.state.requests.length;
-        await promptAndSettle(driver, model, httpSeeded.sessionId, "SF-HTTP-TURN: cross the threshold; summaries fail with HTTP 500.", "summary-failures http turn");
+        const httpSettle = promptAndSettle(driver, model, httpSeeded.sessionId, "SF-HTTP-TURN: cross the threshold; summaries fail with HTTP 500.", "summary-failures http turn");
+        httpSettle.catch(() => undefined);
+        await waitForRequest(model, (r) => r.index >= beforeHttp && isSummaryRequest(r) && r.raw.includes("SF-HTTP"), "http: first failing summary request reached the model", beforeHttp);
+        // Visibility: transient HTTP failures back off before the next
+        // send, so a retrying activity (attempt/max stamps, still-live
+        // auto-continue disposition) must be sampleable in that window.
+        // Sampling failure is recorded, not fatal to the settle evidence:
+        // the wire bound + terminal absence below are the hard asserts.
+        let httpRetryActivity = null;
+        try {
+          httpRetryActivity = await waitForHandoffActivity(driver, activityIsRetrying, "http: retrying handoff activity visible during backoff", { timeoutMs: 30_000 });
+        } catch { httpRetryActivity = null; }
+        await httpSettle;
         await driver.waitForIdle(httpSeeded.sessionId, "http: session idle after exhaustion (no stuck turn)");
         const httpDetail = await driver.sessionDetail(httpSeeded.sessionId);
         const httpSlice = model.state.requests.slice(beforeHttp);
@@ -236,6 +327,15 @@ export async function runSummaryFailures({ keep, modeArg }) {
         }
         assert.ok(httpSummaries.every((r) => r.raw.includes("SF-HTTP")), "http: every counted summary request belongs to this session's boundary");
         assertNothingInstalled(httpDetail, httpSlice, "http");
+        // Visibility: after exhaustion the failure is TERMINAL (or the
+        // activity is gone) — never still retrying, never a success row.
+        const httpSamplesAfter = await assertNoLiveHandoffActivity(driver, "http after exhaustion");
+        assert.ok(httpSamplesAfter.length === 0 || httpSamplesAfter.some(activityIsTerminal), `http: post-exhaustion activity is terminal or absent, saw ${JSON.stringify(httpSamplesAfter)}`);
+        assert.equal((await handoffRows(driver)).length, 0, "http: no success row fabricated for the failed summaries");
+        if (httpRetryActivity) {
+          assert.equal(httpRetryActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "http: the retrying activity stamps the raw attempt limit (3)");
+        }
+        runResult.phases.httpRetryActivitySeen = Boolean(httpRetryActivity);
         const httpOrdinary = httpSlice.filter((r) => !isSummaryRequest(r));
         assert.ok(httpOrdinary.some((r) => requestText(r.body).includes("SF-HTTP-SEED")), "http: after exhaustion the turn continued on the retained original context");
         runResult.phases.http = { summaryAttempts: httpSummaries.length, boundaryRuns: httpRuns.map((r) => r.length), checkpoint: null };
@@ -247,10 +347,70 @@ export async function runSummaryFailures({ keep, modeArg }) {
         assertNoModelHandoffExposure(httpFollowup, "http followup");
         runResult.phases.http.followupOrdinary = httpFollowup.filter((r) => !isSummaryRequest(r)).length;
 
+        // ---- Child cancellation: real panel Stop while the CHILD
+        // summary is held in flight. The panel is the user's surface;
+        // stopping from it must cancel the delegate's summary boundary,
+        // install nothing, leave no live panel activity, and draw no
+        // success row — in the panel scope (not just the main scope).
+        await openSession(driver, childSeeded.sessionId, "summary-failures child-cancel session");
+        const beforeChild = model.state.requests.length;
+        const childSettle = promptAndSettle(
+          driver, model, childSeeded.sessionId,
+          "SF-CHILD-DELEGATE-NOW: delegate reading notes.txt; its summary will be stopped from the panel.",
+          "summary-failures child-cancel turn",
+        );
+        childSettle.catch(() => undefined);
+        const heldChildSummary = await waitForRequest(
+          model,
+          (r) => r.index >= beforeChild && isSummaryRequest(r) && r.raw.includes(CHILD_BRIEF),
+          "child-cancel: isolated child summary request reached the held gate",
+          beforeChild,
+        );
+        assert.deepEqual(heldChildSummary.toolNames ?? [], [], "child-cancel: the held child summary request declares no tools");
+        await openSubagentTabByTitle(driver, "Read notes for child cancel");
+        const childActivity = await waitForHandoffActivity(
+          driver, activityIsGenerating,
+          "child-cancel: generating handoff activity visible in the subagent panel while held",
+          { scope: "panel" },
+        );
+        assert.equal(childActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "child-cancel: the panel activity stamps the raw attempt limit (3)");
+        assert.equal((await handoffRows(driver, { scope: "panel" })).length, 0, "child-cancel: no panel success row while the child summary is in flight");
+        await waitFor(
+          async () => Boolean(await probeSubagentPanelStop(driver).catch(() => null)),
+          30_000,
+          "child-cancel: panel stop button rendered while the delegate runs",
+        );
+        await clickSubagentPanelStop(driver);
+        childSummaryGate.release();
+        await childSettle.catch(() => undefined);
+        await waitFor(
+          async () => {
+            const samples = await handoffActivitySamples(driver, { scope: "panel" }).catch(() => []);
+            return samples.every((s) => !activityIsGenerating(s)) && samples.every((s) => !/retry/i.test(s.phase));
+          },
+          30_000,
+          "child-cancel: no live handoff activity remains in the panel after stop",
+        );
+        const childSamplesAfter = await handoffActivitySamples(driver, { scope: "panel" });
+        assert.ok(
+          childSamplesAfter.length === 0 || childSamplesAfter.some(activityIsTerminal),
+          `child-cancel: post-stop panel activity is terminal or absent, saw ${JSON.stringify(childSamplesAfter)}`,
+        );
+        assert.equal((await handoffRows(driver, { scope: "panel" })).length, 0, "child-cancel: no panel success row fabricated for the stopped summary");
+        assert.ok(!model.state.requests.slice(beforeChild).some((r) => r.raw.includes(CHILD_CANCEL_TEXT) && !isSummaryRequest(r)), "child-cancel: the stopped summary text was never installed on any continuation");
+        runResult.phases.childCancellation = {
+          summaryIndex: heldChildSummary.index,
+          panelActivitySeen: true,
+          postStopSamples: childSamplesAfter.length,
+          delegationId: state.childDelegationId,
+        };
+        await closeSubagentPanel(driver, { titleText: "Read notes for child cancel" });
+
         assertClean(driver, model);
         return runResult;
       } finally {
         cancelGate.release();
+        childSummaryGate.release();
         await driver.stop();
       }
     });

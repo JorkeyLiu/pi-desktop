@@ -371,9 +371,12 @@ export class AgentHost {
         return;
       }
       case "tool_prepare":
-        // Transient by contract: the call is named but nothing has run, so the
-        // Host forwards the update without opening a durable item. Its
-        // `tool_start` still opens the item the item.completed later closes.
+      case "handoff_activity":
+        // Transient by contract: neither frame opens a durable item. A
+        // prepared tool call is named but nothing has run, so its
+        // `tool_start` still opens the item `tool_end` closes; a handoff
+        // activity frame reports live generation state only, and any
+        // installed checkpoint is the durable record via its own events.
         this.emit(state, mapping.kind, { event }, meta2);
         return;
       case "usage":

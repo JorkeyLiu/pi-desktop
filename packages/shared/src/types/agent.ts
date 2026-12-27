@@ -2,6 +2,7 @@
 import type { AppError } from "../errors.js";
 import type { PlanExecution, PlanningStateEvent } from "./plans.js";
 import type { ContextCompactionFallback, ContextCompactionMark, ContextCompactionReason, ContextCompactionStrategy, ContextRebuildMode } from "./sessions.js";
+import type { HandoffActivityStatus } from "../handoff-activity.js";
 import type { AgentStatus } from "./sessions.js";
 import type { MessageUsage, ToolTokenUsage, UiMessage, VoiceOrigin } from "./messages.js";
 import type { PermissionDecision, Risk } from "./permissions.js";
@@ -429,6 +430,20 @@ export type AgentEvent =
        * and the context inspector. */
       mark?: ContextCompactionMark;
       error?: { code: string; message: string };
+    }
+  | {
+      /**
+       * One transient frame of a real self-handoff generation attempt
+       * (main or delegate). Emitted only while a summary send is actually
+       * in flight or retrying, plus one terminal frame per operation;
+       * never persisted as a transcript row and never carrying summary
+       * text. The envelope carries session/delegation identity; the
+       * status carries the stable `operationId`, candidate `generation`,
+       * `attempt`/`maxAttempts`, the real `startedAt` origin, and on
+       * terminal frames whether the run automatically continued.
+       */
+      type: "handoff_activity";
+      status: HandoffActivityStatus;
     }
   | { type: "error"; error: AppError }
   | { type: "status"; status: AgentStatus };

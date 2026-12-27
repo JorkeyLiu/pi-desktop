@@ -544,6 +544,15 @@ export type ContextCompactionMark = ContextCompactionStatus & {
    * notice as a summary.
    */
   fallback?: ContextCompactionFallback;
+  /**
+   * Main-session self-handoff identity, present only when this checkpoint
+   * was installed by a main handoff (`details.mainHandoff` valid). Carries
+   * the durable record's `{version: 1, generation}` identity only — never
+   * the handoff body, which lives solely in the retained tail. Ordinary
+   * rebuilds and undo restores never carry it, so a renderer can tell a
+   * handoff divider from a plain history rebuild without guessing.
+   */
+  mainHandoff?: { version: 1; generation: number };
 };
 
 export type ContextCompactionReason = "manual" | "threshold" | "overflow";

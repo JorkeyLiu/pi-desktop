@@ -21,7 +21,7 @@
 //! `runtime_coords_and_compactions`.
 //!
 //! Checkpoint validation goes through
-//! `super::checkpoint_proof::{needs_full_read, resolve_chain}` (see
+//! `super::checkpoint_proof::{needs_full_read, resolve_chain_with_overlay}` (see
 //! checkpoint-design.md): the fast path resolves the filed chain against
 //! the parent slice of the runtime rows; any legacy/unknown scheme,
 //! child anchor, or coordinate-bearing record falls back to resolving
@@ -214,7 +214,18 @@ fn runtime_coords_and_compactions(
         && !super::checkpoint_proof::needs_full_read(&main_slice, filed, None);
     if fast {
         let zip = layout_coords.expect("fast path holds the layout zip");
-        let validated = super::checkpoint_proof::resolve_chain(&main_slice, filed)?;
+        // Raw derivation for proofs filed before a covered Task row
+        // settled (see resolve_chain_with_overlay): the deduped durable
+        // parent slice before snapshot overlay.
+        let raw_main_slice: Vec<MessageRecord> = dedupe_records(raw_runtime.to_vec())
+            .into_iter()
+            .filter(|record| is_parent_record(record))
+            .collect();
+        let validated = super::checkpoint_proof::resolve_chain_with_overlay(
+            &main_slice,
+            Some(&raw_main_slice),
+            filed,
+        )?;
         let mut projected = filter_validated(filed, &validated);
         // Coordinate-bearing records are reproducible from the zip
         // under the exact `reproject_compactions` rules (modern
@@ -247,7 +258,13 @@ fn runtime_coords_and_compactions(
     let preimage = TranscriptPreimage::read(db, id)?;
     let coords = first_position_map(&preimage.records);
     let full_live = preimage.live_records(db, id)?;
-    let validated = super::checkpoint_proof::resolve_chain(&full_live, filed)?;
+    // Raw derivation alongside the live line, as in the uncapped read:
+    // a proof filed against a still-running Task row settles under it.
+    let validated = super::checkpoint_proof::resolve_chain_with_overlay(
+        &full_live,
+        Some(&dedupe_records(preimage.records.clone())),
+        filed,
+    )?;
     let mut projected = filter_validated(filed, &validated);
     reproject_compactions(&preimage.records, &mut projected);
     Ok((coords, projected))

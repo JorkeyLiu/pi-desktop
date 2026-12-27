@@ -158,7 +158,7 @@ describe("runtime-owned handoff x queued manual operations", () => {
     // The queued rebuild drained before any install (the held attempt's
     // install refused over the queued operation), then a fresh attempt
     // installed on top: exactly one each, in that order.
-    expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    expect(checkpointKinds(h)).toEqual(["rebuild:hybrid", "handoff"]);
     expect(handoffCheckpoints(h)).toHaveLength(1);
     const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
@@ -220,14 +220,15 @@ describe("runtime-owned handoff x queued manual operations", () => {
     gate.resolve();
     await running;
 
-    expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    expect(checkpointKinds(h)).toEqual(["rebuild:hybrid", "handoff"]);
     expect(h.summaryRequests).toHaveLength(1);
     const summaryText = h.summaryRequests[0]!.texts.join("\n");
     // The summary input is the REBUILT live projection: it carries the
-    // task-flow boundary notice the drain just installed. The caller's
+    // boundary notice the drain just installed (a new manual rebuild
+    // installs the hybrid projection). The caller's
     // pre-drain snapshot had no such notice -- a stale-phrased attempt
     // would have summarized that instead.
-    expect(summaryText).toContain("rebuilt deterministically as task flow");
+    expect(summaryText).toContain("rebuilt deterministically");
     const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
@@ -401,7 +402,7 @@ describe("runtime-owned handoff x queued manual operations", () => {
     gate.resolve();
     await running;
 
-    expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    expect(checkpointKinds(h)).toEqual(["rebuild:hybrid", "handoff"]);
     const continued = requestTexts(h, h.requests.length - 1);
     expect(continued).toContain("[main-session handoff 1]");
     expect(countOccurrences(continued, "HANDOFF PROSE ONE")).toBe(1);
@@ -579,14 +580,14 @@ describe("manual operation queued at the terminal boundary (post soft-fail)", ()
     gate.resolve();
     await running;
 
-    expect(checkpointKinds(h)).toEqual(["rebuild:task_flow", "handoff"]);
+    expect(checkpointKinds(h)).toEqual(["rebuild:hybrid", "handoff"]);
     // The frozen cut held at the click: the rebuild's retained tail
     // projects the durably persisted prompt ahead of its boundary
     // notice and carries the reply that settled after the click only
     // as raw suffix behind the notice -- the drain resolved the frozen
     // prefix exactly and did not widen to the finished turn.
     const rebuildTail = JSON.stringify(h.compactions[0]!.retainedTail ?? []);
-    const noticeAt = rebuildTail.indexOf("rebuilt deterministically as task flow");
+    const noticeAt = rebuildTail.indexOf("rebuilt deterministically");
     expect(noticeAt).toBeGreaterThanOrEqual(0);
     expect(rebuildTail.indexOf("continue please")).toBeGreaterThanOrEqual(0);
     expect(rebuildTail.indexOf("continue please")).toBeLessThan(noticeAt);

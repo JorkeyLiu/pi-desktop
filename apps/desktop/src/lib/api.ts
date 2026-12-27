@@ -110,6 +110,8 @@ import type {
   WorktreeProbeResult,
   WorktreeSetupLog,
   SessionCollaborationSummary,
+  SessionGetHandoffSummaryRequest,
+  SessionGetHandoffSummaryResult,
   TraySessionPreferences,
   ToolPermissionResolution,
   BuiltinSkillRecord,
@@ -754,6 +756,8 @@ export const api = {
     })),
   getSessionCollaboration: (sessionId: string) =>
     invoke<SessionCollaborationSummary>(IPC.invoke.sessionCollaboration, { sessionId }),
+  getHandoffSummary: (request: SessionGetHandoffSummaryRequest) =>
+    invoke<SessionGetHandoffSummaryResult>(IPC.invoke.sessionGetHandoffSummary, request),
   generateSessionTitle: (input: { sessionId: string; prompt: string; fallbackTitle: string }) =>
     invoke<{ updated: boolean }>(IPC.invoke.sessionTitleGenerate, input),
   deleteSession: (id: string) => invoke(IPC.invoke.sessionDelete, id),

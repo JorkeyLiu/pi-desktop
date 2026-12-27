@@ -802,3 +802,904 @@ async fn session_get_context_state_invalid_latest_exposes_previous() {
         json!({"id": "c-valid", "strategy": "task_flow"})
     );
 }
+
+fn framed_handoff(generation: i64, payload: &str) -> Value {
+    json!([{
+        "role": "user",
+        "content": format!(
+            "[main-session handoff {generation}] Your earlier working history in this session was replaced by a message-flow rebuild plus the handoff below, which you wrote. Continue from the handoff and do not redo what it records as done.\n\n{payload}"
+        ),
+        "timestamp": 1
+    }])
+}
+
+async fn append_checkpoint_full(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+    compaction: Value,
+) {
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({"sessionId": id, "compaction": compaction}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn get_handoff_summary(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    params: Value,
+) -> Value {
+    handle_request(
+        state.clone(),
+        "session.getHandoffSummary",
+        params,
+        tx.clone(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_returns_authored_payload_only() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-handoff",
+            "summary": "summary text that must not cross",
+            "throughMessageId": "u2",
+            "tokensBefore": 10,
+            "retainedTail": framed_handoff(2, "REAL HANDOFF BODY"),
+            "details": {
+                "strategy": "task_flow",
+                "rebuildMode": "message_flow",
+                "mainHandoff": {"version": 1, "generation": 2, "text": "LEGACY BODY MUST NOT CROSS"}
+            },
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-handoff",
+            "generation": 2, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(
+        got,
+        json!({
+            "checkpointId": "c-handoff", "generation": 2,
+            "throughMessageId": "u2", "text": "REAL HANDOFF BODY"
+        })
+    );
+    // The framing line, the rest of the tail, the generic summary, and the
+    // legacy body copy never cross.
+    let serialized = got.to_string();
+    assert!(!serialized.contains("LEGACY BODY"), "{serialized}");
+    assert!(!serialized.contains("main-session handoff"), "{serialized}");
+    assert!(!serialized.contains("summary text"), "{serialized}");
+    assert!(got.get("retainedTail").is_none());
+    assert!(got.get("source").is_none());
+    assert!(got.get("summary").is_none());
+
+    // Every pinned identity field must match exactly.
+    for params in [
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 1, "throughMessageId": "u2"}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 3, "throughMessageId": "u2"}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 2, "throughMessageId": "u1"}),
+        json!({"sessionId": id, "checkpointId": "c-other", "generation": 2, "throughMessageId": "u2"}),
+        json!({"sessionId": "no-such-session", "checkpointId": "c-handoff", "generation": 2, "throughMessageId": "u2"}),
+    ] {
+        assert_eq!(get_handoff_summary(&state, &tx, params).await, Value::Null);
+    }
+
+    // Missing or malformed identity fields are INVALID_PARAMS, like the
+    // sibling narrow reads.
+    for params in [
+        json!({}),
+        json!({"sessionId": id}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 2}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": "2", "throughMessageId": "u2"}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 2.5, "throughMessageId": "u2"}),
+        json!({"sessionId": id, "checkpointId": "c-handoff", "generation": 0, "throughMessageId": "u2"}),
+        json!({"sessionId": 42, "checkpointId": "c-handoff", "generation": 2, "throughMessageId": "u2"}),
+    ] {
+        let err = handle_request(
+            state.clone(),
+            "session.getHandoffSummary",
+            params,
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, 1002);
+    }
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_rejects_non_handoff_and_malformed_tails() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    // A plain rebuild checkpoint: no mainHandoff identity at all.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-plain", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "PLAIN BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow"},
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+    // A legacy-shaped record whose body exists only in details.text.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-legacy-only", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": [{"role": "user", "content": "ordinary tail", "timestamp": 1}],
+            "details": {"mainHandoff": {"version": 1, "generation": 1, "text": "LEGACY ONLY BODY"}},
+            "createdAt": "2026-09-18T00:00:02Z"
+        }),
+    )
+    .await;
+    // Identity generation disagrees with the tail framing.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-framing-mismatch", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(99, "FRAMING MISMATCH BODY"),
+            "details": {"mainHandoff": {"version": 1, "generation": 3}},
+            "createdAt": "2026-09-18T00:00:03Z"
+        }),
+    )
+    .await;
+    // Unsupported identity version.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-v2", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "V2 BODY"),
+            "details": {"mainHandoff": {"version": 2, "generation": 1}},
+            "createdAt": "2026-09-18T00:00:04Z"
+        }),
+    )
+    .await;
+    // Framed tail present but not as the last user message.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-not-last", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": [
+                framed_handoff(1, "NOT LAST BODY")[0].clone(),
+                {"role": "assistant", "content": "later reply", "timestamp": 2}
+            ],
+            "details": {"mainHandoff": {"version": 1, "generation": 1}},
+            "createdAt": "2026-09-18T00:00:05Z"
+        }),
+    )
+    .await;
+    // Blank payload after the framing.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-blank", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "   "),
+            "details": {"mainHandoff": {"version": 1, "generation": 1}},
+            "createdAt": "2026-09-18T00:00:06Z"
+        }),
+    )
+    .await;
+
+    for (checkpoint_id, generation) in [
+        ("c-plain", 1),
+        ("c-legacy-only", 1),
+        ("c-framing-mismatch", 3),
+        ("c-framing-mismatch", 99),
+        ("c-v2", 1),
+        ("c-not-last", 1),
+        ("c-blank", 1),
+    ] {
+        let got = get_handoff_summary(
+            &state,
+            &tx,
+            json!({
+                "sessionId": id, "checkpointId": checkpoint_id,
+                "generation": generation, "throughMessageId": "u2"
+            }),
+        )
+        .await;
+        assert_eq!(got, Value::Null, "{checkpoint_id} generation {generation}");
+    }
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_survives_restore_but_not_stale_source() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    let snapshot_source = |state: Arc<Mutex<AppState>>| {
+        let id = id.clone();
+        async move {
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, &id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(snapshot.source.unwrap()).unwrap()
+        }
+    };
+    let valid_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-handoff", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "RESTORE SURVIVOR BODY"),
+            "details": {"strategy": "task_flow", "mainHandoff": {"version": 1, "generation": 1}},
+            "source": valid_source,
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+
+    // An undo/restore filed after the handoff governs the context now, but
+    // the handoff stays in the validated chain, so its historical node
+    // remains expandable with its own body.
+    append_checkpoint(
+        &state,
+        &tx,
+        &id,
+        "c-restore",
+        "u2",
+        json!({"strategy": "context_restore"}),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["checkpoint"]["id"], json!("c-restore"));
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-handoff",
+            "generation": 1, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("RESTORE SURVIVOR BODY"));
+
+    // A source-bearing handoff whose covered prefix later changes is stale:
+    // the effective chain drops it (exposing the valid handoff), and its
+    // body must not be served.
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a3", "role": "assistant", "content": "provisional", "status": "streaming", "createdAt": "2026-09-18T00:00:02Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let stale_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-handoff-stale", "summary": "s", "throughMessageId": "a3", "tokensBefore": 1,
+            "retainedTail": framed_handoff(2, "STALE BODY MUST NOT CROSS"),
+            "details": {"strategy": "task_flow", "mainHandoff": {"version": 1, "generation": 2}},
+            "source": stale_source,
+            "createdAt": "2026-09-18T00:00:03Z"
+        }),
+    )
+    .await;
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a3", "role": "assistant", "content": "settled reply", "status": "complete", "createdAt": "2026-09-18T00:00:02Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["checkpoint"]["id"], json!("c-restore"));
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-handoff-stale",
+            "generation": 2, "throughMessageId": "a3"
+        }),
+    )
+    .await;
+    assert_eq!(got, Value::Null);
+    // The still-valid earlier handoff remains readable.
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-handoff",
+            "generation": 1, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("RESTORE SURVIVOR BODY"));
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_historical_gen2_after_hybrid_superseder() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+    let snapshot_source = |state: Arc<Mutex<AppState>>| {
+        let id = id.clone();
+        async move {
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, &id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(snapshot.source.unwrap()).unwrap()
+        }
+    };
+    let gen1_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen1", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "GEN ONE BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 1}},
+            "source": gen1_source,
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+    append_user(&state, &tx, &id, "u3", "third").await;
+    let gen2_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen2", "summary": "s", "throughMessageId": "u3", "tokensBefore": 1,
+            "retainedTail": framed_handoff(2, "GEN TWO BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 2}},
+            "source": gen2_source,
+            "createdAt": "2026-09-18T00:00:02Z"
+        }),
+    )
+    .await;
+    let hybrid_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-hybrid", "summary": "[hybrid rebuild: x]", "throughMessageId": "u3", "tokensBefore": 1,
+            "retainedTail": framed_handoff(3, "HYBRID TAIL MUST NOT CROSS"),
+            "details": {"strategy": "task_flow", "rebuildMode": "hybrid"},
+            "source": hybrid_source,
+            "createdAt": "2026-09-18T00:00:03Z"
+        }),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["checkpoint"]["id"], json!("c-hybrid"));
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "u3"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("GEN TWO BODY"), "historical gen2: {got}");
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen1",
+            "generation": 1, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("GEN ONE BODY"), "historical gen1: {got}");
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_historical_child_anchored_gen2_after_hybrid() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    let snapshot_source = |state: Arc<Mutex<AppState>>| {
+        let id = id.clone();
+        async move {
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, &id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(snapshot.source.unwrap()).unwrap()
+        }
+    };
+    let gen1_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen1", "summary": "s", "throughMessageId": "u1", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "GEN ONE BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 1}},
+            "source": gen1_source,
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+    // E2E Phase C shape: gen2 is anchored on a child tool-result row, not a
+    // parent row. Its source is the full-mixed proof of that prefix.
+    append_user(&state, &tx, &id, "u2", "second").await;
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "t1", "role": "tool", "content": "tool result", "parentToolCallId": "call-1", "createdAt": "2026-09-18T00:00:01Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let gen2_source = {
+        let st = state.lock().await;
+        let records = crate::transcripts::read_transcript_with_compactions(st.db.data_dir(), &id)
+            .unwrap()
+            .messages;
+        let digests =
+            crate::transcripts::prefix_digest::prefix_digests(&records, &["t1"], false).unwrap();
+        json!({
+            "throughMessageId": "t1",
+            "prefixDigest": digests.digest_for("t1").unwrap(),
+            "baseCheckpointId": "c-gen1"
+        })
+    };
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen2", "summary": "s", "throughMessageId": "t1", "firstKeptMessageId": "t1", "tokensBefore": 1,
+            "retainedTail": framed_handoff(2, "GEN TWO BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 2}},
+            "source": gen2_source,
+            "createdAt": "2026-09-18T00:00:02Z"
+        }),
+    )
+    .await;
+    // Readable while governing (sanity: identity valid in the live chain).
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "t1"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("GEN TWO BODY"), "governing gen2: {got}");
+    // Phase D: manual hybrid supersedes, anchored on a later parent row.
+    append_user(&state, &tx, &id, "u3", "third").await;
+    let hybrid_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-hybrid", "summary": "[hybrid rebuild: x]", "throughMessageId": "u3", "tokensBefore": 1,
+            "retainedTail": framed_handoff(3, "HYBRID TAIL MUST NOT CROSS"),
+            "details": {"strategy": "task_flow", "rebuildMode": "hybrid"},
+            "source": hybrid_source,
+            "createdAt": "2026-09-18T00:00:03Z"
+        }),
+    )
+    .await;
+    let got = handle_request(
+        state.clone(),
+        "session.getContextState",
+        json!({"id": id}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got["checkpoint"]["id"], json!("c-hybrid"));
+    // Historical reopen: genuine gen2 remains readable iff its mark is valid
+    // for this session's resolved chain, even though hybrid governs now.
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "t1"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("GEN TWO BODY"), "historical gen2: {got}");
+    // Foreign / wrong-session read stays null.
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": "no-such-session", "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "t1"
+        }),
+    )
+    .await;
+    assert_eq!(got, Value::Null);
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_delegate_running_gen2_visible_mark() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    let snapshot_source = |state: Arc<Mutex<AppState>>| {
+        let id = id.clone();
+        async move {
+            let st = state.lock().await;
+            let snapshot = sessions::compaction_source_snapshot(&st.db, &id)
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(snapshot.source.unwrap()).unwrap()
+        }
+    };
+    let gen1_source = snapshot_source(state.clone()).await;
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen1", "summary": "s", "throughMessageId": "u1", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "GEN ONE BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 1}},
+            "source": gen1_source,
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+    // DR geometry: a Task call, then the crossing prompt, then a live
+    // delegate child row; gen2 installs anchored on the TaskWait parent row.
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a-task", "role": "assistant", "content": "starting delegate", "createdAt": "2026-09-18T00:00:01Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    append_user(&state, &tx, &id, "u2", "crossing prompt").await;
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "child-1", "role": "tool", "content": "delegate working", "parentToolCallId": "call-1", "createdAt": "2026-09-18T00:00:02Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "a-wait", "role": "assistant", "content": "waiting", "createdAt": "2026-09-18T00:00:03Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let gen2_source = {
+        let st = state.lock().await;
+        let records = crate::transcripts::read_transcript_with_compactions(st.db.data_dir(), &id)
+            .unwrap()
+            .messages;
+        let digests = crate::transcripts::prefix_digest::prefix_digests_main(
+            &crate::sessions::dedupe_records(records.clone()),
+            &["a-wait"],
+            false,
+        )
+        .unwrap();
+        json!({
+            "throughMessageId": "a-wait",
+            "prefixDigest": digests.digest_for("a-wait").unwrap(),
+            "baseCheckpointId": "c-gen1"
+        })
+    };
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-gen2", "summary": "s", "throughMessageId": "a-wait", "firstKeptMessageId": "a-wait", "tokensBefore": 1,
+            "retainedTail": framed_handoff(2, "GEN TWO BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 2}},
+            "source": gen2_source,
+            "createdAt": "2026-09-18T00:00:04Z"
+        }),
+    )
+    .await;
+    // Delegate still running after install: more child rows arrive.
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id,
+            "message": {"id": "child-2", "role": "tool", "content": "delegate still working", "parentToolCallId": "call-1", "createdAt": "2026-09-18T00:00:05Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    // The mark the renderer holds comes from session.get's served chain.
+    let detail = handle_request(state.clone(), "session.get", json!({"id": id}), tx.clone())
+        .await
+        .unwrap();
+    let served = detail["session"]["compactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == "c-gen2")
+        .cloned();
+    assert!(served.is_some(), "session.get serves gen2 mark: {detail}");
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "a-wait"
+        }),
+    )
+    .await;
+    assert_eq!(
+        got["text"],
+        json!("GEN TWO BODY"),
+        "delegate-running gen2: {got}"
+    );
+}
+
+#[tokio::test]
+async fn session_get_handoff_summary_delegate_wait_gen2_full_live_mark() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    // Real DR shape (preserved profile): gen1 anchored before the Task row;
+    // gen2 is source-bearing (main-v1) through the parent TaskWait row,
+    // filed while the Task row still reads `running`. The delegate then
+    // settles and its snapshot replaces the covered Task row.
+    {
+        use crate::transcripts::{CompactionRecord, CompactionSource, MessageRecord};
+        let st = state.lock().await;
+        let created = sessions::session_summary(&st.db, &id)
+            .unwrap()
+            .unwrap()
+            .created_at;
+        let text_row = |id: &str, role: &str, content: &str, ts: &str| MessageRecord {
+            id: id.into(),
+            role: role.into(),
+            tool_name: None,
+            is_error: false,
+            blocks: json!([{"type": "text", "text": content}]),
+            meta: None,
+            created_at: ts.into(),
+            announce_order: None,
+            context_anchor: None,
+        };
+        let task_row = |status: &str, text: &str| -> MessageRecord {
+            MessageRecord {
+                id: "dr-task-call".into(),
+                role: "tool".into(),
+                tool_name: Some("Task".into()),
+                is_error: false,
+                blocks: json!([{
+                    "type": "tool_call", "name": "Task", "callId": "dr-task-call",
+                    "text": text,
+                    "result": {"content": [{"type": "text", "text": text}], "details": {"delegationId": "deleg-1", "status": status}}
+                }]),
+                meta: Some(json!({"status": status})),
+                created_at: "2026-09-18T00:00:01Z".into(),
+                announce_order: None,
+                context_anchor: None,
+            }
+        };
+        let wait_row = MessageRecord {
+            id: "dr-wait-call".into(),
+            role: "tool".into(),
+            tool_name: Some("TaskWait".into()),
+            is_error: false,
+            blocks: json!([{"type": "tool_call", "name": "TaskWait", "callId": "dr-wait-call", "text": "waiting"}]),
+            meta: None,
+            created_at: "2026-09-18T00:00:03Z".into(),
+            announce_order: None,
+            context_anchor: None,
+        };
+        let records = vec![
+            text_row("u1", "user", "first", "2026-09-18T00:00:00Z"),
+            task_row("running", "started"),
+            text_row("u2", "user", "crossing prompt", "2026-09-18T00:00:02Z"),
+            wait_row,
+        ];
+        let handoff = |cid: &str,
+                       generation: i64,
+                       through: &str,
+                       first_kept: Option<&str>,
+                       body: &str,
+                       ts: &str,
+                       source: Option<CompactionSource>|
+         -> CompactionRecord {
+            CompactionRecord {
+                id: cid.into(),
+                summary: "s".into(),
+                first_kept_message_id: first_kept.map(str::to_owned),
+                through_message_id: through.into(),
+                through_coord: None,
+                through_position: None,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 1,
+                usage: None,
+                retained_tail: Some(framed_handoff(generation, body)),
+                source,
+                details: Some(
+                    json!({"strategy": "task_flow", "rebuildMode": "message_flow", "generation": generation, "mainHandoff": {"version": 1, "generation": generation}}),
+                ),
+                provider_id: None,
+                model_id: None,
+                created_at: ts.into(),
+            }
+        };
+        let main_source = |rows: &[MessageRecord], anchor: &str, base: Option<&str>| {
+            let digests =
+                crate::transcripts::prefix_digest::prefix_digests_main(rows, &[anchor], false)
+                    .unwrap();
+            CompactionSource {
+                through_message_id: anchor.into(),
+                prefix_digest: digests.digest_for(anchor).unwrap().to_owned(),
+                base_checkpoint_id: base.map(str::to_owned),
+            }
+        };
+        let gen1 = handoff(
+            "c-gen1",
+            1,
+            "u1",
+            Some("u1"),
+            "GEN ONE BODY",
+            "2026-09-18T00:00:01Z",
+            Some(main_source(&records[..1], "u1", None)),
+        );
+        let gen2 = handoff(
+            "c-gen2",
+            2,
+            "dr-wait-call",
+            Some("dr-wait-call"),
+            "GEN TWO BODY",
+            "2026-09-18T00:00:04Z",
+            Some(main_source(&records, "dr-wait-call", Some("c-gen1"))),
+        );
+        crate::transcripts::write_transcript_with_compactions(
+            st.db.data_dir(),
+            &id,
+            &created,
+            &records,
+            &[gen1, gen2],
+        )
+        .unwrap();
+        // Settlement: the accepted snapshot replaces the covered Task row.
+        let settled = task_row("completed", "completed report");
+        crate::transcripts::snapshots::accept(
+            st.db.data_dir(),
+            &id,
+            &records[1],
+            &settled,
+            "2026-09-18T00:00:05Z",
+        )
+        .unwrap();
+    }
+    // The renderer holds gen2's mark from the read that served it; the lazy
+    // body read must answer that exact identity.
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen2",
+            "generation": 2, "throughMessageId": "dr-wait-call"
+        }),
+    )
+    .await;
+    assert_eq!(
+        got["text"],
+        json!("GEN TWO BODY"),
+        "delegate-wait gen2 settled cover: {got}"
+    );
+    let got1 = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-gen1",
+            "generation": 1, "throughMessageId": "u1"
+        }),
+    )
+    .await;
+    assert_eq!(got1["text"], json!("GEN ONE BODY"), "gen1: {got1}");
+    for params in [
+        json!({"sessionId": id, "checkpointId": "c-gen2", "generation": 1, "throughMessageId": "dr-wait-call"}),
+        json!({"sessionId": id, "checkpointId": "c-gen2", "generation": 2, "throughMessageId": "u2"}),
+        json!({"sessionId": "no-such-session", "checkpointId": "c-gen2", "generation": 2, "throughMessageId": "dr-wait-call"}),
+    ] {
+        assert_eq!(get_handoff_summary(&state, &tx, params).await, Value::Null);
+    }
+}

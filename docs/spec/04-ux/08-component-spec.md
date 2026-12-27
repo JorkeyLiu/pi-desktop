@@ -1005,7 +1005,7 @@ pending action cards remain reachable outside a hidden process. See
 |---|---|
 | Empty | Restrained hero + optional onboarding checklist in a scrollable content region, with a bottom-reserved home composer and no starter-card or contextual quick-action layer (D111/D204/D206). An open project underlines the project name, including before its first session exists; the control opens a searchable switcher of the sidebar's open projects, with clone-git-project and open-project actions. |
 | Streaming | Auto-scroll follows while pinned; new tokens append |
-| Active progress | Immediately after send, before the first assistant or tool event, a compact localized `Working…` status with elapsed time appears inline. Its model elapsed labels use the carried-unit format in §9.1. When the runtime names a quiet interval, that same row identifies starting, waiting for the model, preparing the next request, compacting context, recovering an empty response, or retrying. A `waiting-subagents` phase draws no row here: the Composer's session-wide subagent dock (§9.9) already lists every live child's status and elapsed time, so the transcript never restates that aggregate wait. It remains visible through thinking, tool execution, completed-tool gaps, and partial answers until the turn ends. Runtime phases take precedence over the Planning/Goal or Working fallback. Pending permissions and questions suppress the row (historical: plan/goal approvals also suppressed it before removal); history reading never shows live status; no large generic progress card is rendered. The row lives in the reserved tail lane, so it appears and clears mid-turn without changing the transcript's content height. A retrying row remains compact at rest; hovering or focusing it reveals an error-styled tooltip with the localized error summary, stable code/HTTP status, and bounded provider message. The tooltip mixes the error tint over `--ds-bg-elevated-opaque` so transcript text does not show through. |
+| Active progress | Immediately after send, before the first assistant or tool event, a compact localized `Working…` status with elapsed time appears inline. Its model elapsed labels use the carried-unit format in §9.1. When the runtime names a quiet interval, that same row identifies starting, waiting for the model, preparing the next request, compacting context, recovering an empty response, retrying. A running runtime-owned handoff summary attempt does not ride this row: it emits its own `handoff_activity` event and draws its own activity node (ADR 0360), stating the attempt's real generation, attempt and limit, and terminal settlement. A `waiting-subagents` phase draws no row here: the Composer's session-wide subagent dock (§9.9) already lists every live child's status and elapsed time, so the transcript never restates that aggregate wait. It remains visible through thinking, tool execution, completed-tool gaps, and partial answers until the turn ends. Runtime phases take precedence over the Planning/Goal or Working fallback. Pending permissions and questions suppress the row (historical: plan/goal approvals also suppressed it before removal); history reading never shows live status; no large generic progress card is rendered. The row lives in the reserved tail lane, so it appears and clears mid-turn without changing the transcript's content height. A retrying row remains compact at rest; hovering or focusing it reveals an error-styled tooltip with the localized error summary, stable code/HTTP status, and bounded provider message. The tooltip mixes the error tint over `--ds-bg-elevated-opaque` so transcript text does not show through. |
 | Turn outcome | After a failed turn, a session-scoped recovery card summarizes the interruption and tool evidence. Completed turns use the existing transcript and message-scoped InlineReviewCard without an extra success card; failed turns can continue through one localized prompt without losing the transcript. |
 | Session switch | A first-opened session paints at its latest record; a revisited pane paints at its own retained position. Bounded first commit and full-history expansion show the same position: no post-paint height correction may shift the visible rows, in either direction |
 | Turn start (send / retry / regenerate) | Re-pins and positions the latest content before paint, even if the user had scrolled up; the later persisted user-message event does not flash the transcript at its top, and the composer collapse / indicator layout clamps during the send never release follow mode |
@@ -2580,17 +2580,62 @@ message its checkpoint covers.
   label only when no readable reduction was recorded. The percentage is
   the same overall boundary saving in every case. No projection counts are shown in the row; the
   persisted projection statistics remain for diagnostics only.
+**Main-session handoff row (ADR 0360).** A checkpoint whose mark carries
+`mainHandoff` identity is drawn instead of the generic rebuild row and
+takes precedence over it: one centred disclosure head in §8.4b's language
+(rebuild rows carry no other identity segment), collapsed by default,
+whose label states the handoff's generation and — only when the mark's
+recorded `contextUsage` estimate actually records a reduction — that
+reduction as a whole percent (§8.4a's rule: an older or metric-less
+checkpoint states no figure, never an invented one; the percent is the
+checkpoint's own before/after estimate, never a provider figure).
+Expanding the row is the only moment the summary is fetched, through
+`pi-desktop/session/get-handoff-summary` with the mark's exact identity
+(`checkpointId`, `generation`, `throughMessageId`); the fetched text
+renders through the dedicated restricted-Markdown body (sanitized, no
+raw HTML, no loaded resources, inert links) under a section head naming
+the bytes with one copy control copying the whole text, every character.
+The body is lazy: nothing is fetched while the row is collapsed, the
+collapsed line carries no snippet of the summary, and there is no hover
+preview. A loaded body is cached for the row's lifetime, so reopening
+shows it again without a refetch and never empty while the read
+validates; collapsing or unmounting discards a late response, and an
+identity change discards the cache. A `null`, non-exact, or failed read
+shows an explicit unavailable state with a retry control inside the
+expanded body — it never invents text and never paints another
+checkpoint's body. The renderer never persists
+the fetched text anywhere: no transcript row, no settings, no durable
+copy — the checkpoint retained tail remains its only home. The row is a
+labelled `role="group"` disclosure like §8.4b's, anchored after the
+mark's boundary row; undoing the handoff checkpoint removes it with the
+rebuild line it replaced, and a later manual rebuild supersedes it by
+the ordinary §8.4a active-line rule. While the attempt that will install
+it is running, the turn instead draws the live handoff activity node from
+the `handoff_activity` event — labelled with its generation, attempt and
+limit, elapsed from its real start — which settles to its one terminal
+frame (installed / failed / cancelled / stale / disposed) and then leaves
+the installed checkpoint row (or nothing, when nothing installed) as the
+standing evidence.
+
+
 ### 8.4b Delegated-task handoff checkpoint
 
 A delegate's accepted self-handoff, drawn inside the delegation's own
 transcript tab in 8.4a's visual language — a centred muted label between the
 rows it separates — because it is the same fact: the earlier working history was
-replaced. These rows govern persisted handoff calls: historical
-`SubagentHandoff` submissions (ADR 0357 keeps them decoding and rendering)
-and any accepted persisted submission. A runtime-owned rollover (ADR 0357)
-installs its summary without a tool call, so it adds no row here; its
-visible evidence is the durable checkpoint record on the parent `Task` row
-(spec §5.1c delegate passage / ADR 0333).
+replaced. These rows govern an installed delegate handoff, from either
+era: historical `SubagentHandoff` submissions (ADR 0357 keeps them
+decoding and rendering) and any accepted persisted submission, **and** a
+runtime-owned rollover (ADR 0357), which installs its summary without a
+tool call and draws here at its actual boundary — after the last
+persisted child row the installed context absorbed. New and legacy
+checkpoints are numbered together by their position among accepted
+handoffs of the tab being read; a boundary with no durable installed
+record behind it draws no row, and absorbed rows are never replayed to
+fabricate one. The durable checkpoint record on the parent `Task` row
+(spec §5.1c delegate passage / ADR 0333) remains the parent transcript's
+only evidence: the latest installed generation and boundary, with no
+synthesized parent-side history.
 
 - Only a persisted acceptance is a checkpoint. The runtime records
   `details.accepted: true` on the result of a submission it installed; a call
@@ -2618,7 +2663,20 @@ visible evidence is the durable checkpoint record on the parent `Task` row
   control from the accessibility tree. The collapsed and expanded checkpoint
   root carries its source message id (`data-message-id`), so it can anchor a
   prepend like an ordinary tool row.
-- Body: the whole handoff the delegate authored and submitted, under the same
+- Body (runtime-owned rollovers): the summary exactly as installed, read
+  from the durable checkpoint record (validated against the carrying
+  `Task` row's delegation and source call, anchored at `throughRowId`
+  and drawn only while that row is loaded; when the record's validated
+  `handoffActivity` timing is present it states the generation duration
+  and sends used of its limit above the body) — the framing is runtime-fixed text,
+  not delegate prose, so the body states the summary the rollover
+  installed. It renders as safe Markdown (the renderer's sanitized path),
+  not as raw HTML, under the same section head and whole-text copy control
+  as the legacy body below. (Legacy accepted submissions keep the authored
+  plain-text rule below; a runtime-owned summary is model prose written
+  for reading, so it takes the Markdown path the main conversation's own
+  replies take.)
+- Body (legacy authored submissions): the whole handoff the delegate authored and submitted, under the same
   labeled section head every tool detail block carries (§9.3): a localized
   heading that names the bytes and one compact copy control that copies the
   full handoff — every character the delegate submitted, never the visible

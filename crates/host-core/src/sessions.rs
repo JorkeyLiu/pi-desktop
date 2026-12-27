@@ -2361,26 +2361,7 @@ pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionCo
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
-    if layout_proves_no_compactions(db, id) {
-        return Ok(Some(SessionContextState {
-            session: summary,
-            checkpoint: None,
-        }));
-    }
-    // Main-fast validation decides the chain from the parent projection
-    // alone; only a chain carrying legacy proofs (or anchors the main
-    // slice cannot vouch for) takes the full mixed read, so a legacy
-    // checkpoint is never dropped for want of its child rows.
-    let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, id)?;
-    let compactions = if checkpoint_proof::needs_full_read(&main_records, &filed, None) {
-        let preimage = TranscriptPreimage::read(db, id)?;
-        let records = preimage.live_records(db, id)?;
-        project_compactions(&records, &preimage.records, &preimage.compactions)?
-    } else {
-        let mut resolved = checkpoint_proof::resolve_chain(&main_records, &filed)?;
-        reproject_compactions(&raw_main, &mut resolved);
-        resolved
-    };
+    let compactions = active_compactions(db, id)?;
     let checkpoint = compactions.last().cloned().map(|record| {
         let detail = |key: &str| {
             record
@@ -2400,6 +2381,165 @@ pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionCo
         session: summary,
         checkpoint,
     }))
+}
+
+/// The session's active effective checkpoint chain: the exact projection
+/// `session_context_state` (and the uncapped `session.get`) serves, with a
+/// validated layout proving no checkpoint at all short-circuiting the scan.
+/// Shared so a second read can never re-derive a different chain.
+fn active_compactions(db: &Database, id: &str) -> Result<Vec<CompactionRecord>> {
+    if layout_proves_no_compactions(db, id) {
+        return Ok(Vec::new());
+    }
+    // Main-fast validation decides the chain from the parent projection
+    // alone; only a chain carrying legacy proofs (or anchors the main
+    // slice cannot vouch for) takes the full mixed read, so a legacy
+    // checkpoint is never dropped for want of its child rows.
+    let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, id)?;
+    if checkpoint_proof::needs_full_read(&main_records, &filed, None) {
+        let preimage = TranscriptPreimage::read(db, id)?;
+        let records = preimage.live_records(db, id)?;
+        project_compactions(&records, &preimage.records, &preimage.compactions)
+    } else {
+        let raw_main_deduped = dedupe_records(raw_main.clone());
+        let mut resolved = checkpoint_proof::resolve_chain_with_overlay(
+            &main_records,
+            Some(&raw_main_deduped),
+            &filed,
+        )?;
+        reproject_compactions(&raw_main, &mut resolved);
+        Ok(resolved)
+    }
+}
+
+/// The authored body of one installed main-session handoff checkpoint, as
+/// the narrow answer to `session.getHandoffSummary`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSummary {
+    pub checkpoint_id: String,
+    pub generation: i64,
+    pub through_message_id: String,
+    pub text: String,
+}
+
+/// The validated `details.mainHandoff` generation of a record, mirroring
+/// the runtime/TS identity rule (`mainHandoffCheckpointDetails`): an object
+/// with `version: 1` and a positive safe-integer `generation`. A legacy
+/// `text`, when present, is never read here — a non-string or blank one
+/// makes the record malformed exactly as it does on the TS side.
+fn main_handoff_generation(record: &CompactionRecord) -> Option<i64> {
+    let value = record.details.as_ref()?.get("mainHandoff")?;
+    let candidate = value.as_object()?;
+    if candidate.get("version")?.as_i64() != Some(1) {
+        return None;
+    }
+    let generation = candidate.get("generation")?.as_i64()?;
+    if generation < 1 {
+        return None;
+    }
+    if let Some(text) = candidate.get("text") {
+        if text.as_str().is_none_or(|text| text.trim().is_empty()) {
+            return None;
+        }
+    }
+    Some(generation)
+}
+
+/// The authored payload of a main-handoff record's retained tail: the last
+/// tail message must be the user-role injection whose content opens with
+/// the exact `[main-session handoff <generation>]` framing line, followed
+/// by a blank line and a non-blank payload. The framing line itself is
+/// provider instruction, not authored body, so only the payload crosses.
+fn handoff_payload(record: &CompactionRecord, generation: i64) -> Option<String> {
+    let tail = record.retained_tail.as_ref()?.as_array()?;
+    let last = tail.last()?;
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let content = last.get("content")?.as_str()?;
+    let framing = format!("[main-session handoff {generation}]");
+    // The framing is one paragraph (`renderMainHandoffSummary` joins it to
+    // the payload with a blank line); the authored body is everything
+    // after that first blank line.
+    let payload = content.strip_prefix(&framing)?.split_once("\n\n")?.1;
+    if payload.trim().is_empty() {
+        return None;
+    }
+    Some(payload.to_owned())
+}
+/// The narrow answer for one record, or `None` unless its filed anchor,
+/// validated `details.mainHandoff` generation, and framed authored payload
+/// all match the request exactly.
+fn handoff_summary_for(
+    record: &CompactionRecord,
+    generation: i64,
+    through_message_id: &str,
+) -> Option<HandoffSummary> {
+    if record.through_message_id != through_message_id {
+        return None;
+    }
+    if main_handoff_generation(record)? != generation {
+        return None;
+    }
+    Some(HandoffSummary {
+        checkpoint_id: record.id.clone(),
+        generation,
+        through_message_id: record.through_message_id.clone(),
+        text: handoff_payload(record, generation)?,
+    })
+}
+
+/// The full-live validated projection `session.get` serves its marks from:
+/// the same `TranscriptPreimage`/`project_compactions` pair the uncapped
+/// read uses, so a source-bearing record dropped there as stale is absent
+/// here too.
+fn full_live_compactions(db: &Database, id: &str) -> Result<Vec<CompactionRecord>> {
+    let preimage = TranscriptPreimage::read(db, id)?;
+    let records = preimage.live_records(db, id)?;
+    project_compactions(&records, &preimage.records, &preimage.compactions)
+}
+
+/// The real authored summary body of one main-handoff checkpoint, read
+/// lazily for the renderer's expanded handoff node.
+///
+/// The record must still be in the session's active effective chain (the
+/// same validated projection `session_context_state` serves, so a stale
+/// source-bearing record already dropped there — and an undo/restore
+/// record filed after it — can never resurrect its body). Only when that
+/// primary chain does not carry the requested checkpoint does the read
+/// fall back to the full-live projection `session.get` itself serves the
+/// rendered mark from (`full_live_compactions`): the main-fast slice
+/// behind the primary chain can miss a checkpoint the full line still
+/// validates (a handoff installed while a delegate was running), while
+/// that fallback membership is still the validated visible chain — never
+/// an arbitrary persisted record. In either chain the requested id,
+/// the validated `details.mainHandoff` generation, and the filed
+/// `throughMessageId` anchor must match exactly. Only the authored
+/// payload after the framing line is returned: never the retained tail,
+/// never the legacy `details.mainHandoff.text`, and never the full
+/// compaction source. Any mismatch — including an unknown session — is
+/// `Ok(None)`, so a stale light marker simply has nothing to expand.
+pub fn session_handoff_summary(
+    db: &Database,
+    id: &str,
+    checkpoint_id: &str,
+    generation: i64,
+    through_message_id: &str,
+) -> Result<Option<HandoffSummary>> {
+    if session_summary(db, id)?.is_none() {
+        return Ok(None);
+    }
+    let primary = active_compactions(db, id)?
+        .into_iter()
+        .find(|record| record.id == checkpoint_id);
+    let record = match primary {
+        Some(record) => Some(record),
+        None => full_live_compactions(db, id)?
+            .into_iter()
+            .find(|record| record.id == checkpoint_id),
+    };
+    Ok(record.and_then(|record| handoff_summary_for(&record, generation, through_message_id)))
 }
 
 /// Load a session detail with an optional renderer-facing message window.
@@ -4553,12 +4693,22 @@ pub fn compaction_source_snapshot(
     let (compactions, coords) = if needs_full {
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let records = preimage.live_records(db, session_id)?;
-        let mut compactions = checkpoint_proof::resolve_chain(&records, &preimage.compactions)?;
+        let deduped = dedupe_records(preimage.records.clone());
+        let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
+            &records,
+            Some(&deduped),
+            &preimage.compactions,
+        )?;
         reproject_compactions(&preimage.records, &mut compactions);
         let coords = first_position_map(&preimage.records);
         (compactions, coords)
     } else {
-        let mut compactions = checkpoint_proof::resolve_chain(&main_records, &filed)?;
+        let raw_main_deduped = dedupe_records(raw_main.clone());
+        let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
+            &main_records,
+            Some(&raw_main_deduped),
+            &filed,
+        )?;
         reproject_compactions(&raw_main, &mut compactions);
         let coords = first_position_map(&raw_main);
         (compactions, coords)
@@ -4633,9 +4783,18 @@ fn restamp_for_rewrite(
 /// never judged against parent rows alone.
 fn resolve_compactions(
     records: &[MessageRecord],
+    raw_records: Option<&[MessageRecord]>,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    checkpoint_proof::resolve_chain(records, compactions)
+    checkpoint_proof::resolve_chain_with_overlay(records, raw_records, compactions)
+}
+
+/// The deduped raw derivation of a physical line: the rows `live_records`
+/// overlays snapshots onto, before overlay. A proof filed against a
+/// still-running Task row names these bytes; see
+/// [`checkpoint_proof::resolve_chain_with_overlay`].
+fn deduped_raw(records: &[MessageRecord]) -> Vec<MessageRecord> {
+    dedupe_records(records.to_vec())
 }
 
 /// The checkpoint chain one read may show.
@@ -4655,7 +4814,8 @@ fn project_compactions(
         if !compactions.iter().any(|record| record.source.is_some()) {
             compactions.to_vec()
         } else {
-            let resolved = resolve_compactions(records, compactions)?;
+            let resolved =
+                resolve_compactions(records, Some(&deduped_raw(raw_physical)), compactions)?;
             compactions
                 .iter()
                 .filter(|record| {
@@ -4777,7 +4937,11 @@ fn bounded_window_compactions(
             let records = preimage.live_records(db, session_id)?;
             let store_gate =
                 !bounded_compaction_memo::overlay_may_change_records(&preimage.records);
-            let resolved = resolve_compactions(&records, &preimage.compactions)?;
+            let resolved = resolve_compactions(
+                &records,
+                Some(&deduped_raw(&preimage.records)),
+                &preimage.compactions,
+            )?;
             // `resolved` drops stale records, so a resolved position is not a chain
             // position: map each accepted record back to its filing line (the same
             // id + created-at match the legacy loop below uses) before its position
@@ -5079,7 +5243,7 @@ fn rewrite_transcript_body_retiring(
     let (records, texts) = records_and_texts(messages);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
     );
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
@@ -6826,7 +6990,7 @@ fn commit_revision_transcript(
     let (records, texts) = records_and_texts(combined);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
     );
     archive_dropped_live_branches(db, session_id, live, combined, already_stored)?;
     transcripts::write_transcript_with_compactions(
@@ -7007,7 +7171,7 @@ pub fn activate_message_revision(
     // dropped with the branch it summarised, exactly as on truncation.
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
     );
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than

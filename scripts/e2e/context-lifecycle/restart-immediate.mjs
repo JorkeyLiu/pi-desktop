@@ -14,6 +14,11 @@ import { closeMainSettings, openSession, openMainSettings, pickMainMode, savedMa
 import {
   SCENARIO,
   assertClean,
+  assertNoLiveHandoffActivity,
+  clickHandoffCopy,
+  expandHandoffSummary,
+  handoffRows as renderedHandoffRows,
+  installClipboardRecorder,
   assertNoModelHandoffExposure,
   count,
   framedInjections,
@@ -31,7 +36,7 @@ import {
 export async function runRestartImmediate({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-restart", keep);
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
-  const HANDOFF = "HANDOFF-RESTART-IDENTITY: after the restart, continue from this exact text.";
+  const HANDOFF = "HANDOFF-RESTART-IDENTITY: **RI-STRONG** after the restart, continue from this exact text.";
   const TAIL_MARKER = "POST-HANDOFF-TAIL: this raw tail row follows the handoff boundary.";
   const seedRows = [
     row("ri-user-1", "user", "RI-SEED-USER: original history that must stay intact.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
@@ -136,6 +141,28 @@ export async function runRestartImmediate({ keep, modeArg }) {
         // sole durable home of the injection), not from the identity record.
         assert.ok(JSON.stringify(detail.compaction?.retainedTail ?? []).includes(HANDOFF), "after restart the retained tail still carries the exact handoff body");
 
+        // Visibility after relaunch: the reopened historical mainHandoff
+        // row is drawn, nonempty, correctly anchored at the gen-1
+        // checkpoint — before any resumed turn or undo can move the
+        // governing projection.
+        {
+          await installClipboardRecorder(driver);
+          await waitFor(async () => (await renderedHandoffRows(driver)).length >= 1, 30_000, "restart: historical main handoff row rendered after relaunch");
+          const visRows = await renderedHandoffRows(driver);
+          const visRow = visRows.find((r) => r.generation === "1") ?? visRows[0];
+          assert.ok(visRow, `restart: a historical mainHandoff row is drawn, saw ${JSON.stringify(visRows)}`);
+          assert.equal(visRow.testid, "main-handoff-checkpoint", "restart: the reopened row is the mainHandoff row, not message-flow");
+          assert.equal(visRow.checkpointId, detail.compaction?.id, "restart: the reopened row anchors at the durable gen-1 checkpoint id");
+          assert.ok(!/message[- ]?flow/i.test(visRow.label ?? ""), `restart: the row label never says message-flow, saw ${JSON.stringify(visRow.label)}`);
+          const expanded = await expandHandoffSummary(driver, { checkpointId: detail.compaction?.id, generation: 1, strongMarker: "RI-STRONG" });
+          assert.ok(expanded.text.trim().length > 0, "restart: the reopened historical summary is nonempty");
+          assert.ok(expanded.text.includes(HANDOFF.replaceAll("**", "")), "restart: the reopened row renders the plain visible gen-1 summary text (markdown markers stripped)");
+          const copied = await clickHandoffCopy(driver, { checkpointId: detail.compaction?.id, generation: 1 });
+          assert.ok(copied.some((t) => t.includes(HANDOFF)), `restart: copy copies the historical summary, saw ${JSON.stringify(copied)}`);
+          await assertNoLiveHandoffActivity(driver, "restart after relaunch");
+          runResult.phases.reopenedVisibility = { rows: visRows, checkpointId: visRow.checkpointId };
+        }
+
         // Raw transcript intact: every seeded row present, no fake user row
         // for the injection or the notice, and the summary text appears in
         // NO raw row at all — under the runtime-owned protocol it is never
@@ -204,10 +231,29 @@ export async function runRestartImmediate({ keep, modeArg }) {
         const panel = await driver.assertNoContextRebuildChooser("restart-immediate panel after reload");
         assert.equal(panel.mode, null, "after reload the panel offers no mode chooser (the durable self-handoff projection is not selectable)");
         assert.equal(panel.undoDisabled, false, "after reload undo is available from the durable chain (no live store state)");
+        // Row semantics after the handoff-visibility change: a MAIN
+        // handoff is drawn as its own checkpoint row, NEVER as a
+        // `.transcript-rebuild-row` (rebuildRows selects only that class
+        // and correctly returns 0 here; the old length==1/message_flow
+        // assert predated the distinct row). The genuine row is the
+        // visible pane's mainHandoff row, gen 1, anchored at the
+        // installed checkpoint - wait bounded for it to be loaded-ready
+        // (post-reload hydration), then assert exactly one.
         const rows = await driver.rebuildRows();
-        assert.equal(rows.length, 1, "after reload exactly one rebuild row is drawn");
-        assert.equal(rows[0].mode, "message_flow", "the reloaded row names the durable projection");
-        runResult.phases.afterReload = { panelMode: panel.mode, undoDisabled: panel.undoDisabled, rebuildRows: rows };
+        assert.equal(rows.length, 0, "after reload no message-flow rebuild row is drawn for a main handoff (it has its own distinct row)");
+        let reloadedHandoffRows = [];
+        await waitFor(
+          async () => {
+            reloadedHandoffRows = await renderedHandoffRows(driver);
+            return reloadedHandoffRows.some((r) => r.generation === "1" && r.checkpointId === runResult.phases.installed.checkpointId);
+          },
+          30_000,
+          "restart: genuine mainHandoff row loaded-ready after reload (gen 1 at installed checkpoint)",
+        );
+        assert.equal(reloadedHandoffRows.length, 1, `after reload exactly one genuine mainHandoff row is drawn, saw ${JSON.stringify(reloadedHandoffRows)}`);
+        assert.equal(reloadedHandoffRows[0].testid, "main-handoff-checkpoint", "after reload the genuine row is the mainHandoff row");
+        assert.ok(!/message[- ]?flow/i.test(reloadedHandoffRows[0].label ?? ""), `after reload the genuine row label never says message-flow, saw ${JSON.stringify(reloadedHandoffRows[0].label)}`);
+        runResult.phases.afterReload = { panelMode: panel.mode, undoDisabled: panel.undoDisabled, rebuildRows: rows, mainHandoffRows: reloadedHandoffRows };
 
         // Undo from that durable state, through the composer path.
         const undoMark = await undoViaComposer(driver);

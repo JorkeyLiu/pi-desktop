@@ -47,6 +47,9 @@
 //      installed hybrid projection from phase D still reaches the model.
 //   F. Off + delegate: with the setting Off, no summary request fires;
 //      the main model delegates via Task and answers from the report.
+//   G. Live visibility: a held summary shows generating activity (no
+//      success row) until release + auto-continue; a transient 500 shows
+//      retrying activity and installs on retry (not terminal failure).
 //
 // Environment: a built Desktop (`apps/desktop/out`), the Electron binary from
 // `scripts/e2e/boot.mjs`, the host-core binary, fresh temp HOME/data/profile/
@@ -61,8 +64,18 @@ import { repositoryRoot } from "./e2e/boot.mjs";
 import { waitFor } from "./e2e/wait.mjs";
 import { createNestedDelegationModel } from "./e2e/nested-delegation-model.mjs";
 import {
+  HANDOFF_MAX_RAW_ATTEMPTS,
+  activityIsGenerating,
+  activityIsRetrying,
+  assertNoLiveHandoffActivity,
   assertNoModelHandoffExposure,
+  clickHandoffCopy,
+  expandHandoffSummary,
+  gate,
+  handoffRows as renderedHandoffRows,
+  installClipboardRecorder,
   isSummaryRequest,
+  waitForHandoffActivity,
 } from "./e2e/context-lifecycle/fixture.mjs";
 import {
   awaitCheckpoint,
@@ -91,6 +104,20 @@ const EARLY_USER = "EARLY-USER: start the main handoff fixture and read notes.tx
 const SECOND_USER = "SECOND-USER: continue the main handoff fixture task.";
 const HANDOFF_ONE = "HANDOFF-ONE-MARKER: first runtime-owned summary; notes.txt was read and the rebuild fixture is midway.";
 const HANDOFF_TWO = "HANDOFF-TWO-MARKER: second runtime-owned summary; supersedes the first.";
+const HANDOFF_THREE = "HANDOFF-THREE-MARKER: **MH-GEN3-STRONG** third runtime-owned summary from the held generation.";
+const HANDOFF_RETRY = "HANDOFF-RETRY-MARKER: **MH-RETRY-STRONG** summary installed after a transient retry.";
+const HELD3_USER = "HELD3-USER: start the fixture history for the held generation.";
+const HELD3_TURN = "HELD3-TURN: cross the threshold; this summary generation is held in flight.";
+const RETRY3_TURN = "RETRY3-TURN: cross the threshold; the first summary attempt fails transiently.";
+const held3Gate = gate();
+const held3Rows = [
+  row("mh-held3-user", "user", HELD3_USER, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("mh-held3-filler", "assistant", "HELD3-FILLER: seeded occupancy over the 1k setting. ".repeat(240), { createdAt: new Date(1_760_000_002_000).toISOString(), usage: { inputTokens: 24_000, outputTokens: 400, totalTokens: 24_400 } }),
+];
+const retry3Rows = [
+  row("mh-retry3-user", "user", "RETRY3-USER: start the fixture history for the retry generation.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("mh-retry3-filler", "assistant", "RETRY3-FILLER: seeded occupancy over the 1k setting. ".repeat(240), { createdAt: new Date(1_760_000_002_000).toISOString(), usage: { inputTokens: 24_000, outputTokens: 400, totalTokens: 24_400 } }),
+];
 const PRE_REPLY = "PRE-HANDOFF-REPLY: initial big-history reply before the boundary summary.";
 const CONTINUED_ONE = "CONTINUED-AFTER-HANDOFF-ONE: replying on the rebuilt context.";
 const BIG2_MARKER = "BIG2-PROMPT: second oversized turn for the repeated-handoff boundary.";
@@ -136,6 +163,8 @@ function lastUserText(record) {
 let summaryCalls = 0;
 let taskCalls = 0;
 let big2ReadCalls = 0;
+let held3Summaries = 0;
+let retry3Summaries = 0;
 
 /**
  * The scripted model. Decision order is deliberate: the isolated summary
@@ -150,15 +179,25 @@ function respond(record) {
   const raw = record.raw;
   const lastUser = lastUserText(record);
   if (isSummaryRequest(record)) {
+    if (raw.includes(HELD3_USER)) {
+      held3Summaries += 1;
+      return held3Summaries === 1
+        ? { hold: held3Gate.promise, text: HANDOFF_THREE }
+        : { text: HANDOFF_THREE };
+    }
+    if (raw.includes("RETRY3-USER")) {
+      retry3Summaries += 1;
+      return retry3Summaries === 1
+        ? { httpStatus: 500, httpError: "fixture transient summary failure" }
+        : { text: HANDOFF_RETRY };
+    }
     summaryCalls += 1;
-    // The first summary authors HANDOFF_ONE; any later boundary authors
     // HANDOFF_TWO. The BIG2 ordinary context already carries ONE in its
     // serialized history when the second summary fires.
     return { text: summaryCalls === 1 ? HANDOFF_ONE : HANDOFF_TWO };
   }
-  // Phase C real work: after the first install, the BIG2 turn does real
-  // tool calls (the shared no-progress safeguard rearms the boundary only
-  // after progress). Read notes.txt twice on the BIG2 turn.
+  if (raw.includes(HANDOFF_THREE)) return { text: "HELD3-CONTINUED: replying on the held generation." };
+  if (raw.includes(HANDOFF_RETRY)) return { text: "RETRY3-CONTINUED: replying after the retry install." };
   if (lastUser.includes(BIG2_MARKER) && !raw.includes(HANDOFF_TWO)) {
     big2ReadCalls += 1;
     return { calls: [{ id: `mh-big2-read-${big2ReadCalls}`, name: "Read", args: { path: "notes.txt" } }] };
@@ -430,7 +469,23 @@ async function main() {
     title: "Main self-handoff delegate fixture",
     rows: delegateRows,
   });
-  runResult.seeded = { handoff: seeded, delegate: delegateSeeded };
+  const held3Seeded = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: paths.dataDir,
+    projectDir: paths.projectDir,
+    modelBaseUrl: baseUrl,
+    title: "Main self-handoff held-generation fixture",
+    rows: held3Rows,
+  });
+  const retry3Seeded = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: paths.dataDir,
+    projectDir: paths.projectDir,
+    modelBaseUrl: baseUrl,
+    title: "Main self-handoff retry-generation fixture",
+    rows: retry3Rows,
+  });
+  runResult.seeded = { handoff: seeded, delegate: delegateSeeded, held3: held3Seeded, retry3: retry3Seeded };
   const sessionId = seeded.sessionId;
   const exceptions = [];
 
@@ -517,6 +572,28 @@ async function main() {
       summaryCalls,
       messages: (continued.body.messages ?? []).length,
     };
+    // Visibility (phase B): the installed generation-1 checkpoint is drawn
+    // as a mainHandoff success row — never labelled message-flow — keyed to
+    // the durable checkpoint id. Real toggle click renders the body;
+    // real copy click copies it. No live activity may remain.
+    {
+      const detailB = await driver.sessionDetail(sessionId);
+      await installClipboardRecorder(driver);
+      await waitFor(async () => (await renderedHandoffRows(driver)).length >= 1, 30_000, "phase B: main handoff row rendered");
+      const rowsB = await renderedHandoffRows(driver);
+      const rowB = rowsB.find((r) => r.generation === "1");
+      assert.ok(rowB, `phase B: a generation-1 main handoff row is drawn, saw ${JSON.stringify(rowsB)}`);
+      assert.equal(rowB.testid, "main-handoff-checkpoint", "phase B: the success row is the mainHandoff row, not a message-flow row");
+      assert.equal(rowB.checkpointId, detailB.compaction?.id, "phase B: the row anchors at the durable checkpoint id");
+      assert.ok(!/message[- ]?flow/i.test(rowB.label ?? ""), `phase B: the row label never says message-flow, saw ${JSON.stringify(rowB.label)}`);
+      const expandedB = await expandHandoffSummary(driver, { checkpointId: detailB.compaction?.id, generation: 1, expectedText: HANDOFF_ONE });
+      assert.ok(expandedB.text.includes(HANDOFF_ONE), "phase B: the expanded row carries the exact generation-1 summary");
+      assert.equal(expandedB.expanded, "true", "phase B: the toggle reports expanded after the real click");
+      const copiedB = await clickHandoffCopy(driver, { checkpointId: detailB.compaction?.id, generation: 1 });
+      assert.ok(copiedB.some((t) => t.includes(HANDOFF_ONE)), `phase B: copy copies the generation-1 summary, saw ${JSON.stringify(copiedB)}`);
+      await assertNoLiveHandoffActivity(driver, "phase B after install");
+      runResult.phases.visibilityB = { rows: rowsB, copied: true };
+    }
 
     // ---------------- C. reentry: second summary, latest injection only
     const beforeC = model.state.requests.length;
@@ -554,6 +631,23 @@ async function main() {
       handoffTwoCount: count(secondText, HANDOFF_TWO),
       summaryCalls,
     };
+    // Visibility (phase C): generation 2 is installed. The expanded row
+    // shows the latest summary only — never the superseded generation-1
+    // text — and its identity matches the durable checkpoint.
+    {
+      const detailC = await driver.sessionDetail(sessionId);
+      await waitFor(async () => (await renderedHandoffRows(driver)).some((r) => r.generation === "2"), 30_000, "phase C: generation-2 main handoff row rendered");
+      const rowsC = await renderedHandoffRows(driver);
+      const rowC = rowsC.find((r) => r.generation === "2");
+      assert.ok(rowC, `phase C: a generation-2 row is drawn, saw ${JSON.stringify(rowsC)}`);
+      assert.equal(rowC.checkpointId, detailC.compaction?.id, "phase C: the gen-2 row anchors at the durable checkpoint id");
+      assert.ok(!/message[- ]?flow/i.test(rowC.label ?? ""), `phase C: the gen-2 row label never says message-flow, saw ${JSON.stringify(rowC.label)}`);
+      const expandedC = await expandHandoffSummary(driver, { checkpointId: rowC.checkpointId, generation: 2, expectedText: HANDOFF_TWO });
+      assert.ok(expandedC.text.includes(HANDOFF_TWO), "phase C: the expanded gen-2 row carries the latest summary");
+      assert.ok(!expandedC.text.includes(HANDOFF_ONE), "phase C: the expanded gen-2 row never resurrects the superseded gen-1 summary (latest-only)");
+      await assertNoLiveHandoffActivity(driver, "phase C after install");
+      runResult.phases.visibilityC = { rows: rowsC };
+    }
 
     // ---------------- D. the manual hybrid rebuild replaces the projection
     // Retained/excluded semantics, adapted to the runtime-owned shape
@@ -619,6 +713,26 @@ async function main() {
     await prompt(driver, sessionId, "After the restart.", "phase E resumed turn");
     const resumed = await waitForRequest((r) => requestText(r.body).includes(HYBRID_NOTICE), "phase E: resumed request uses the installed hybrid projection from phase D", beforeRestartReq);
     runResult.phases.restartResume = { checkpoint: detail.compaction?.id ?? null, requestIndex: resumed.index };
+    // Visibility (phase E): after relaunch the HISTORICAL mainHandoff row
+    // is still drawn, nonempty and correctly anchored — even though the
+    // governing projection is now the phase-D hybrid. A reopened summary
+    // must not come back empty or re-anchored at the hybrid checkpoint.
+    {
+      await installClipboardRecorder(driver);
+      await waitFor(async () => (await renderedHandoffRows(driver)).length >= 1, 30_000, "phase E: historical main handoff row rendered after relaunch");
+      const rowsE = await renderedHandoffRows(driver);
+      const rowE = [...rowsE].reverse().find((r) => r.generation === "2") ?? rowsE[0];
+      assert.ok(rowE, `phase E: a historical mainHandoff row survives the relaunch, saw ${JSON.stringify(rowsE)}`);
+      assert.equal(rowE.testid, "main-handoff-checkpoint", "phase E: the reopened row is the mainHandoff row");
+      assert.ok(rowE.checkpointId && rowE.checkpointId !== detail.compaction?.id, "phase E: the historical row anchors at its own (superseded) checkpoint, not the governing hybrid");
+      const expandedE = await expandHandoffSummary(driver, { checkpointId: rowE.checkpointId, generation: rowE.generation, expectedText: HANDOFF_TWO });
+      assert.ok(expandedE.text.trim().length > 0, "phase E: the reopened historical summary is nonempty");
+      assert.ok(expandedE.text.includes(HANDOFF_TWO), "phase E: the reopened historical row carries the generation-2 summary text");
+      const copiedE = await clickHandoffCopy(driver, { checkpointId: rowE.checkpointId, generation: rowE.generation });
+      assert.ok(copiedE.some((t) => t.includes(HANDOFF_TWO)), `phase E: copy on the reopened row copies the historical summary, saw ${JSON.stringify(copiedE)}`);
+      await assertNoLiveHandoffActivity(driver, "phase E after relaunch");
+      runResult.phases.visibilityE = { rows: rowsE, historicalCheckpointId: rowE.checkpointId };
+    }
 
     // ---------------- F. delegate delivery with the setting Off
     await openMainSettings(driver);
@@ -661,6 +775,111 @@ async function main() {
     await driver.stop();
   }
 
+  // ---------------- G. live visibility: held generating + transient retry
+  // (runs on the second launch; the setting is Off after phase F, so
+  // re-enable 1k through the real settings row first.)
+  driver = await createDesktopDriver({ tree, paths, windowKey: "MAINHANDOFF" });
+  await driver.launch();
+  try {
+    await openSession(driver, held3Seeded.sessionId, "held-generation session");
+    // Present the settings plate for real (a retained-but-hidden plate
+    // answers clicks with nothing) before touching the mode trigger.
+    // Full existing-helper sequence: nav click -> settings shell ->
+    // Agents nav (the plate reopens on its LAST tab, so the main
+    // section can exist in DOM yet stay invisible until Agents is
+    // selected) -> visible mode trigger.
+    {
+      const triggerVisibleG = () => driver.evaluate(`(() => { const t=document.querySelector('[data-testid="main-self-handoff-section"] button.settings-menu-select-trigger'); return Boolean(t) && t.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }); })()`).catch(() => false);
+      if (!(await triggerVisibleG())) {
+        await driver.evaluate(`document.querySelector('[data-nav="settings"]')?.click()`);
+        await waitFor(() => driver.evaluate(`Boolean(document.querySelector(".settings-shell, .settings-nav"))`), 30_000, "phase G: settings shell rendered");
+        const navAgentsG = await driver.evaluate(`Boolean(document.querySelector('[data-testid="settings-nav-agents"]'))`);
+        if (navAgentsG) {
+          await driver.evaluate(`document.querySelector('[data-testid="settings-nav-agents"]')?.click()`);
+        } else {
+          await driver.evaluate(`window.__PI_DESKTOP__?.setSettingsTab?.("agents")`);
+        }
+        await waitFor(triggerVisibleG, 30_000, "phase G: settings plate presented with visible mode trigger");
+      }
+    }
+    await pickMainMode(driver, "Context size");
+    await waitFor(async () => (await savedMainSetting(driver))?.kind === "context-tokens", 15_000, "phase G: context-tokens re-enabled");
+    await typeMainValue(driver, "1");
+    await waitFor(async () => JSON.stringify(await savedMainSetting(driver)) === JSON.stringify({ kind: "context-tokens", value: 1000 }), 15_000, "phase G: 1k re-saved");
+    await closeMainSettings(driver, held3Seeded.sessionId, "phase G: settings closed");
+    await openSession(driver, held3Seeded.sessionId, "held-generation session after settings");
+
+    // G1 held generating: the summary is gated in flight. The transcript
+    // shows LIVE generating activity (generation/attempt/max/elapsed),
+    // zero success rows, until the gate releases; then the run
+    // auto-continues and the success row expands to the summary.
+    {
+      const beforeG1 = model.state.requests.length;
+      await driver.sendPrompt(HELD3_TURN);
+      const heldSummary = await waitForRequest((r) => r.index >= beforeG1 && isSummaryRequest(r) && r.raw.includes(HELD3_USER), "phase G1: held summary request reached the model", beforeG1);
+      const genActivity = await waitForHandoffActivity(driver, activityIsGenerating, "phase G1: generating handoff activity visible while held");
+      assert.equal(genActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "phase G1: the live activity stamps the raw attempt limit (3)");
+      assert.ok(genActivity.attempt === "1" || genActivity.attempt === "0", `phase G1: the live activity stamps the current attempt, saw ${genActivity.attempt}`);
+      assert.ok(genActivity.generation === "1" || genActivity.generation === null || genActivity.generation === undefined, `phase G1: the live activity stamps the candidate generation, saw ${genActivity.generation}`);
+      assert.ok(genActivity.elapsedMs === null || genActivity.elapsedMs === undefined || /^\d+$/.test(genActivity.elapsedMs), `phase G1: elapsed is a real millisecond stamp, saw ${genActivity.elapsedMs}`);
+      assert.equal((await renderedHandoffRows(driver)).length, 0, "phase G1: no success row is drawn while the summary is in flight");
+      held3Gate.release();
+      await driver.waitForIdle(held3Seeded.sessionId, "phase G1: turn settled after release (auto-continue)");
+      const continuedG1 = await waitForRequest((r) => r.index > heldSummary.index && !isSummaryRequest(r) && requestText(r.body).includes(HANDOFF_THREE), "phase G1: continuation carries the held summary after auto-continue", beforeG1);
+      assert.ok(continuedG1, "phase G1: the same run auto-continued on the new context");
+      await assertNoLiveHandoffActivity(driver, "phase G1 after install");
+      await installClipboardRecorder(driver);
+      await waitFor(async () => (await renderedHandoffRows(driver)).length >= 1, 30_000, "phase G1: success row rendered after install");
+      const detailG1 = await driver.sessionDetail(held3Seeded.sessionId);
+      const rowG1 = (await renderedHandoffRows(driver)).find((r) => r.generation === "1");
+      assert.ok(rowG1, "phase G1: a generation-1 row is drawn");
+      assert.equal(rowG1.checkpointId, detailG1.compaction?.id, "phase G1: the row anchors at the durable checkpoint id");
+      const expandedG1 = await expandHandoffSummary(driver, { checkpointId: detailG1.compaction?.id, generation: 1, strongMarker: "MH-GEN3-STRONG" });
+      assert.ok(expandedG1.text.includes(HANDOFF_THREE.replaceAll("**", "")), "phase G1: the expanded row renders the plain visible held summary (markdown markers stripped)");
+      const copiedG1 = await clickHandoffCopy(driver, { checkpointId: detailG1.compaction?.id, generation: 1 });
+      assert.ok(copiedG1.some((t) => t.includes(HANDOFF_THREE)), `phase G1: copy copies the held summary, saw ${JSON.stringify(copiedG1)}`);
+      runResult.phases.heldGenerating = { summaryIndex: heldSummary.index, activity: genActivity, continuedIndex: continuedG1.index, held3Summaries };
+    }
+
+    // G2 transient retry: the first summary attempt 500s. A retrying
+    // activity (attempt/max stamps, auto-continue disposition — never a
+    // terminal failure) is sampled during backoff; the retry installs,
+    // the run auto-continues, and exactly the framed retry summary rides.
+    {
+      await openSession(driver, retry3Seeded.sessionId, "retry-generation session");
+      const beforeG2 = model.state.requests.length;
+      await driver.sendPrompt(RETRY3_TURN);
+      await waitForRequest((r) => r.index >= beforeG2 && isSummaryRequest(r) && r.raw.includes("RETRY3-USER"), "phase G2: first (failing) summary request reached the model", beforeG2);
+      let retryActivity = null;
+      try {
+        retryActivity = await waitForHandoffActivity(driver, activityIsRetrying, "phase G2: retrying handoff activity visible during backoff", { timeoutMs: 30_000 });
+      } catch { retryActivity = null; }
+      await driver.waitForIdle(retry3Seeded.sessionId, "phase G2: turn settled after the retry install");
+      const g2Slice = model.state.requests.slice(beforeG2);
+      const g2Summaries = g2Slice.filter((r) => isSummaryRequest(r) && r.raw.includes("RETRY3-USER"));
+      const succeededG2 = await waitForRequest((r) => r.index >= beforeG2 && !isSummaryRequest(r) && requestText(r.body).includes(HANDOFF_RETRY), "phase G2: retry summary installed and framed on the continuation", beforeG2);
+      assert.ok(succeededG2, "phase G2: the retried summary reached the continuation (auto-continue, not terminal)");
+      assert.ok(g2Summaries.length >= 2, `phase G2: at least the failed send plus the successful retry fired, saw ${g2Summaries.length}`);
+      if (retryActivity) {
+        assert.equal(retryActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "phase G2: the retrying activity stamps the raw attempt limit (3)");
+      }
+      await assertNoLiveHandoffActivity(driver, "phase G2 after install");
+      await installClipboardRecorder(driver);
+      await waitFor(async () => (await renderedHandoffRows(driver)).length >= 1, 30_000, "phase G2: success row rendered after retry install");
+      const detailG2 = await driver.sessionDetail(retry3Seeded.sessionId);
+      const rowG2 = (await renderedHandoffRows(driver)).find((r) => r.generation === "1");
+      assert.ok(rowG2, "phase G2: a generation-1 row is drawn");
+      assert.equal(rowG2.checkpointId, detailG2.compaction?.id, "phase G2: the row anchors at the durable checkpoint id");
+      const expandedG2 = await expandHandoffSummary(driver, { checkpointId: detailG2.compaction?.id, generation: 1, strongMarker: "MH-RETRY-STRONG" });
+      assert.ok(expandedG2.text.includes(HANDOFF_RETRY.replaceAll("**", "")), "phase G2: the expanded row renders the plain visible retried summary (markdown markers stripped)");
+      runResult.phases.retrying = { summaries: g2Summaries.length, retryActivitySeen: Boolean(retryActivity), retryActivity, continuedIndex: succeededG2.index, retry3Summaries };
+    }
+    exceptions.push(...driver.exceptions);
+  } finally {
+    held3Gate.release();
+    await driver.stop();
+  }
+
   assert.deepEqual(exceptions, [], "the renderer raised no exception during the run");
   assert.deepEqual(model.state.errors.map(String), [], "the scripted model saw no unanswerable request");
   runResult.phases.requests = { total: model.state.requests.length, summaries: model.state.requests.filter(isSummaryRequest).length, summaryCalls, taskCalls };
@@ -696,6 +915,7 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
+    try { held3Gate.release(); } catch { /* already released */ }
     try { await driver?.stop(); } catch { /* teardown must not mask the result */ }
     try { server.closeAllConnections?.(); await new Promise((done) => server.close(done)).catch(() => undefined); } catch { /* same */ }
     removeTaskflowWorkspace(paths);

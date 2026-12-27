@@ -23754,6 +23754,109 @@ recorded trees.
   claimed. A run must record source/base/result/environment per §16.1
   before this scenario is marked run.
 
+### E2E-HANDOFF-observability
+
+- **Goal:** prove the ADR 0360 handoff observability contract end to end
+  without changing any ADR 0357 install, threshold, retry, or undo
+  behavior: the running attempt is visible as a `handoff_activity` event
+  with real per-operation generation/attempt truth and exactly one
+  terminal frame, and an installed main handoff is recognizable,
+  expandable to its exact summary through the narrow per-checkpoint
+  read, and never re-persisted.
+- **Preconditions:** the built Desktop over loopback scripted model (as
+  `E2E-MAIN-SELF-HANDOFF-runtime-owned`), with deterministic gates that
+  hold a summary request in flight and a transcript carrying one
+  installed main handoff (generation known, recorded `contextUsage`
+  estimate present) plus one older still-valid handoff generation in
+  the same validated projection the host serves. No real provider, paid
+  API, user desktop, or `verify:ui:*`; no sleeps — every point is a
+  fixture gate or a recorded request/event.
+- **Steps:**
+  1. Cross the main threshold and hold the summary request at the gate.
+     Read the event stream: `handoff_activity` frames are present with
+     `owner: main`, a stable `operationId`, `attempt: 1`, the boundary's
+     `maxAttempts`, and the candidate generation the attempt will
+     install. Release with a transient failure so the boundary retries
+     behind its backoff: the same operation emits `retrying` with the
+     next attempt number (never an ordinary `retrying` status phase).
+     Release to a valid summary and let the install commit: exactly one
+     terminal frame settles the operation `completed`/`installed` with
+     `continued: true`, no further frame for that operation follows, and
+     exactly one handoff row appears at the mark (below).
+  2. Repeat the held attempt and cancel it (turn abort) before commit:
+     exactly one terminal frame settles it `cancelled`, no checkpoint is
+     filed, no row appears, and the run continues on its original
+     context. Repeat with the delegate owner: a child in-flight summary
+     shows the delegate's operating frames under its own envelope
+     delegation identity (a different `operationId`), and cancelling the
+     child (`TaskStop`) settles it `cancelled`/`disposed` with nothing
+     installed and no child checkpoint row; a cancel landing after a
+     child's commit instead settles `completed`, never `cancelled`.
+  3. In the main transcript, assert the installed mark carries
+     `mainHandoff {version: 1, generation}` and the row states that
+     generation plus the recorded estimate's percent (nothing invented
+     when the estimate recorded no reduction). Expand the new row: the
+     summary is fetched only now, renders as safe Markdown (model markup
+     inert as HTML), and its copy control hands over the whole text.
+     Collapse and reopen: the body is non-empty again. Assert no summary
+     text was written to the transcript, settings, or any durable row
+     (§8.4a — retained tail remains the only home).
+  4. Expand a new row in a delegate transcript whose chain has both a
+     legacy accepted `SubagentHandoff` checkpoint and a runtime-owned
+     rollover: both draw in transcript order with one shared numbering,
+     the runtime-owned row sits after the last absorbed child row and
+     shows the installed summary, and no row appears at a boundary no
+     durable record names. In the parent transcript, the `Task` row
+     still carries only the latest installed checkpoint identity — no
+     synthesized earlier-generation history.
+  5. Negative read cases (host/IPC level): wrong generation, wrong
+     outside both of the host's validated projections (primary active
+     chain, and the same-membership full-live fallback) each answer
+     `null`; a plugin-context attempt to reach the same summary
+     through any plugin surface is refused (no allowlist entry).
+- **Expected:** every frame value is real (operation identity, candidate
+  generation, attempt/limit from the owning boundary's own runner),
+  exactly one terminal frame matches the attempt's truth in every outcome
+  (installed, retries exhausted/failed, cancelled, stale, disposed), the
+  main row's identity/percent come from
+  the mark alone, expansion is lazy and non-empty on reopen, copy is
+  whole-text, nothing is re-persisted, child rows exist only at actual
+  boundaries, and the parent shows latest-only evidence.
+- **Specs linked:** ADR 0360; `03-runtime/02-agent-runtime.md` §5.1c and
+  the delegate self-handoff passage; `03-runtime/01-ipc-protocol.md`
+  §6/§7 (`getHandoffSummary`);
+  `03-runtime/06-host-rpc-protocol.md` §Sessions
+  (`session.getHandoffSummary`); `04-ux/08-component-spec.md`
+  §8.4a/§8.4b.
+- **Status:** Specified 2026-12-27 (ADR 0360). **FINAL PASS — run
+  `f382…`, all checks PASS:** six E2E suites (delegate-running first,
+  main, delegate-self-handoff, summary-failures, percent,
+  restart-immediate) PASS; scoped-history PASS with zero defects;
+  nested/fullstack 65 PASS; clippy exit 0, cargo fmt, lint, and desktop
+  typecheck all exit 0. Earlier scoped evidence is subsumed by this
+  final run (scoped-history 20 phases, summary-failures incl. child
+  in-flight cancellation, delegate-self-handoff gen2 expand + copy,
+  restart-immediate reopened non-empty + undo, main B/C/E/F historical
+  reopening + copy; auditor pass on the proof-overlay root fix
+  `d47…`). Delegate-running exercises that root fix: a checkpoint
+  digest captured against a still-`running` `Task` row survives its
+  settlement snapshot via `resolve_chain_with_overlay` (live-or-raw
+  proof, live structure), with the narrow-read fallback as membership
+  guard only.
+- **Tested source:** final uncommitted candidate on base
+  `9520ccd06`; host binary SHA `3aa60161…`, same built main
+  `d4c74c6b…`, renderer `c01e9692…` — identical across all six suites
+  (only docs + changelog changed mid-run; tested executable identical).
+  Logs under `scratch/logs2`.
+- **Environment:** same-source private Electron 43.6, Node 24.12,
+  pnpm 12.8; fixture-isolated profiles, loopback scripted model only —
+  no `verify:ui:*`, no live/paid provider, no user desktop.
+- **Full-cargo note (not a blanket green):** earlier full cargo run was
+  1403 pass with 1 unrelated review/load-budget failure (exact test
+  passes in isolation on the unchanged module) and 10 ignored — this
+  is recorded as-is; the final-run gate evidence above is clippy/fmt/
+  lint/typecheck exit 0 plus the six E2E suites.
+
 ### E2E-CONTEXT-LIFECYCLE-variants
 
 - **Goal:** cover the true context-lifecycle variants the baseline

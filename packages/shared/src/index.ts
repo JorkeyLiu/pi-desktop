@@ -52,6 +52,7 @@ export * from "./ndjson.js";
 export * from "./subagent-wakeup.js";
 export * from "./subagent-handoff.js";
 export * from "./main-self-handoff.js";
+export * from "./handoff-activity.js";
 export * from "./agent-definition.js";
 export * from "./agent-execution.js";
 export * from "./provider-presets.js";

@@ -1225,12 +1225,14 @@ export class SubagentRun {
       ...(this.opts.handoffRetryDelayMs
         ? { retryDelayMs: this.opts.handoffRetryDelayMs }
         : {}),
+      owner: "delegate",
+      onActivity: (status) => this.emit({ type: "handoff_activity", status }),
       signal: signal ?? this.runSignal(),
       isCurrent: () => this.isHandoffCurrent(identity, modelId, providerId),
       install: (context) =>
         this.installRuntimeHandoff(context.payload, context.generation, snapshot, () =>
           this.isHandoffCurrent(identity, modelId, providerId),
-        ),
+        { startedAt: context.startedAt, attempts: context.attempts, maxAttempts: context.maxAttempts }),
     });
     return outcome.kind === "installed";
   }
@@ -1279,6 +1281,7 @@ export class SubagentRun {
     generation: number,
     snapshot: SubagentHandoffSnapshot,
     isCurrent: () => boolean,
+    activity?: { startedAt: number; attempts: number; maxAttempts: number },
   ): Promise<{ installed: true; occupancyAfterInstall?: number } | false> {
     // Pre-commit freshness: a stale attempt must never write a checkpoint
     // for a context it will not install (nor replace one).
@@ -1311,6 +1314,18 @@ export class SubagentRun {
         absorbedRowIds: this.absorbedRowIds(steering),
         installedAt: now,
         ...(contextTokens !== undefined ? { contextTokens } : {}),
+        // Lightweight generation timing only (epoch ms + send counts):
+        // the summary body already rides in `summary` exactly once.
+        ...(activity
+          ? {
+              handoffActivity: {
+                startedAt: activity.startedAt,
+                endedAt: now,
+                attempts: activity.attempts,
+                maxAttempts: activity.maxAttempts,
+              },
+            }
+          : {}),
       });
       if (!persisted) return false;
       // COMMIT POINT (durable side resolved) -- fall through to the

@@ -169,6 +169,11 @@ export async function writeInstalledHandoffCheckpoint(options: {
     ...(options.installed.contextTokens !== undefined
       ? { contextTokens: options.installed.contextTokens }
       : {}),
+    // Lightweight timing only, copied once — never the summary/retainedTail
+    // again; `summary` above is their single durable home.
+    ...(options.installed.handoffActivity
+      ? { handoffActivity: options.installed.handoffActivity }
+      : {}),
   };
   const row = settledDelegationMessage(
     taskMessage,

@@ -214,12 +214,35 @@ While an active turn has no new transcript row, the runtime emits a normalized
 handoff, `waiting-model` while a provider request waits for its first assistant
 event, `preparing` after a tool batch and before the next request,
 `compacting` during a context checkpoint, `recovering` during a silent-turn
-re-run, `retrying` during a bounded provider backoff, and `waiting-subagents`
+re-run, `retrying` during a bounded provider backoff, and
+`waiting-subagents`
 while the parent waits for delegated work (including each running target's
 latest coarse child action). The renderer keeps the phase scoped to the session
 and clears it when assistant or tool activity starts, or when the turn
 terminates. This is observability only; it does not add a second agent loop or
 a completion percentage.
+
+A running runtime-owned handoff is not one of these phases. It rides its
+own transient `handoff_activity` event (ADR 0360), emitted only from the
+boundary that owns the attempt, for the main session and for a delegate
+alike, and only while a summary send is actually in flight or retrying
+inside the one boundary loop, plus exactly one terminal frame. Each frame
+carries only real runner values: the stable per-attempt `operationId`
+(minted once, reused across retries and the terminal frame), the owner
+(`main` or `delegate`; the envelope carries session/delegation identity),
+the candidate `generation` the attempt would install (installed count + 1,
+confirmed installed only by a `completed` terminal), the 1-based real
+`attempt` and its raw-attempt `maxAttempts` limit (the existing
+at-most-3-sends budget), and `startedAt`, the first send's epoch-ms origin.
+Terminal frames settle truthfully — `completed` (durable install reached;
+a stop after the commit point is still `completed`, never `cancelled`),
+`cancelled`, or `failed`, each with `disposition` (`installed` | `failed`
+| `cancelled` | `stale` | `disposed`), `endedAt`, and for `failed` only the
+short reason category — and no frame claims an install a refused durable
+write did not make. Boundaries that never send emit nothing, the event is
+never persisted as a transcript row and never carries summary text, and a
+backoff inside a handoff boundary stays this event rather than an ordinary
+`retrying` phase.
 
 The runtime constructs exactly one pi `Agent` per durable session. Plan does
 not select a second model, planner service, permission implementation, or
@@ -527,7 +550,7 @@ hard-limit guard uses snapshot or measured full occupancy — never the
 summary-request estimate — and waits (`over-hard-limit`, no send, unknown
 occupancy fails closed) at or over the hard limit; separately, if the
 prepared complete request's estimate exceeds the summary-input limit,
-the boundary fails `summary-input-too-large` without sending, truncating,
+the boundary fails without sending, truncating,
 chunking, or falling back, charging the failure streak once (an identical
 fingerprint is then suppressed). Traditional compaction is untouched by
 this input rule: the delegate protection pass (ADR 0299) and every legacy
@@ -584,14 +607,31 @@ reports the installed checkpoint truthfully as persisted instead of
 claiming a rollback. Before commit, on any failure the run keeps the
 exact context it had, no checkpoint is filed, no user input is
 swallowed, and the boundary is charged once to the shared failure
-streak. Counters reset only after a successful install.
+streak. Counters reset only after a successful install. While an attempt
+is running the runtime emits the `handoff_activity` event above with its
+real operation identity, candidate generation, attempt count, and limit;
+exactly one terminal frame settles it, and a cancellation or staleness
+rejection before commit settles it with nothing installed, exactly as the
+install truth requires (ADR 0360). The renderer reduction is scoped by the
+envelope's own run identity (`turnId` / `parentToolCallId` / delegate
+`agentName`): a run's start clears only its own scope's operations
+(including a previous run's terminal), its end drops only its own scope's
+non-terminal operations and retains its terminals until that same scope
+next starts, and no other run's — main or sibling delegate — operations
+are touched; the first terminal frame for an operation wins over any
+later duplicate or racing frame.
 
 A validated summary installs through the checkpoint transaction below:
 system + the §5.1a message-flow retention (this automatic install is unchanged by the manual rebuild) of the raw transcript
 after the latest real compaction + the boundary notice + exactly the
 latest injection (the summary text, user-role, transient; its only home
 is the retained tail — the durable `details.mainHandoff {version,
-generation}` record is identity-only and never carries the body).
+generation}` record is identity-only and never carries the body). The
+installed checkpoint's mark carries that validated identity as the
+additive `mainHandoff {version: 1, generation}` field (and nothing on any
+other family), so the transcript row can name the handoff and its
+generation from identity alone (ADR 0360,
+`03-runtime/01-ipc-protocol.md` §6).
 The checkpoint is persisted **before** anything observable replaces the
 context (`strategy: "task_flow"`, `rebuildMode: "message_flow"`); a
 failed write installs nothing and the run continues on the old context.
@@ -1744,6 +1784,22 @@ text — so the previous handoff and the segment it absorbed are dropped and han
 generations never concatenate, while the direction the user sent to this run is never
 absorbed. The summary request leaves no tool-call row in the delegate transcript;
 persisted historical `SubagentHandoff` calls keep decoding and rendering as before.
+While its summary attempt runs, the delegate emits the same
+`handoff_activity` event as the main session (§5.1c, ADR 0360), carrying
+its own operation identity under the envelope's delegation identity and
+settled by its one terminal frame; its installed checkpoint persists the
+lightweight timing record (`handoffActivity`: started/ended, sends,
+limit) beside the ADR 0333 record — numbers only, absent on pre-existing
+records, and never judged by checkpoint restore validation (display
+metadata only; readers validate it before showing it). Inside the child's transcript a runtime-owned rollover draws its
+checkpoint row at its actual boundary — after the last persisted child row
+the installed context absorbed, named by the installed record's
+`throughRowId` — numbered together with any legacy accepted
+`SubagentHandoff` checkpoints by transcript position; a boundary no
+durable installed record names draws no row. In the parent transcript the
+evidence stays the ADR 0333 record's latest installed checkpoint only:
+one real generation and boundary on the parent `Task` row, never a
+synthesized history of earlier generations.
 The rebuilt context keeps the delegate's in-flight steering by provenance, not by
 inspection: the run records the exact rows it authored through the child's own steer
 channel and replays those the context still holds, in delivery order and once each.

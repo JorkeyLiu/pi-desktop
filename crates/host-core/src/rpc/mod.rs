@@ -3187,6 +3187,50 @@ async fn handle_request(
             };
             Ok(state)
         }
+        "session.getHandoffSummary" => {
+            // Internal lazy read of one main-handoff checkpoint's authored
+            // summary body, for the renderer's expanded handoff node only.
+            // The caller pins the checkpoint identity it already holds
+            // (`{ sessionId, checkpointId, generation, throughMessageId }`);
+            // the host answers from the session's active effective chain
+            // (the same projection `session.getContextState` serves) and
+            // only when that exact checkpoint still validates there as a
+            // main handoff with the requested generation and anchor. The
+            // answer is the authored payload alone — never the retained
+            // tail, the full compaction source, or the legacy
+            // `details.mainHandoff.text` copy. Any mismatch, including an
+            // unknown session, is `null`, so a stale marker expands to
+            // nothing instead of another checkpoint's body.
+            let session_id = params
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let checkpoint_id = params
+                .get("checkpointId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "checkpointId required", "INVALID_PARAMS"))?;
+            let generation = params
+                .get("generation")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| rpc_err(1002, "generation required", "INVALID_PARAMS"))?;
+            if generation < 1 {
+                return Err(rpc_err(1002, "generation must be >= 1", "INVALID_PARAMS"));
+            }
+            let through_message_id = params
+                .get("throughMessageId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| rpc_err(1002, "throughMessageId required", "INVALID_PARAMS"))?;
+            let st = state.lock().await;
+            let summary = sessions::session_handoff_summary(
+                &st.db,
+                session_id,
+                checkpoint_id,
+                generation,
+                through_message_id,
+            )
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            serde_json::to_value(summary).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+        }
         "session.getCompactionSource" => {
             let session_id = params
                 .get("sessionId")

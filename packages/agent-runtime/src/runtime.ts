@@ -7864,6 +7864,8 @@ export class DesktopAgentRuntime {
       ...(this.handoffRetryDelayMs
         ? { retryDelayMs: this.handoffRetryDelayMs }
         : {}),
+      owner: "main",
+      onActivity: (status) => this.emit({ type: "handoff_activity", status }, turnId),
       hardLimit: budget.hardLimit,
       summaryInputLimit: compactionSummaryInputLimit({
         hardLimit: budget.hardLimit,

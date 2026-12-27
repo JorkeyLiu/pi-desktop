@@ -27,6 +27,7 @@ import type { MessageAttachment } from "./types.js";
  * `runtime`. The conversions live here so the runtime, the renderer, and the
  * settings validators cannot drift apart.
  */
+import type { DelegationHandoffActivityTiming } from "./handoff-activity.js";
 
 /** `context-tokens` is an occupancy estimate, so the floor stays coarse. */
 export const MIN_SUBAGENT_HANDOFF_TOKENS = 1_000;
@@ -276,6 +277,14 @@ export type DelegationHandoffCheckpoint = {
   installedAt: string;
   /** Occupancy measured when the request for this handoff was scheduled. */
   contextTokens?: number;
+  /**
+   * Lightweight generation timing of the send that produced this install
+   * (start/end epoch ms, sends used vs the runner budget). Numbers only:
+   * never the summary body or a retained tail, which already live in
+   * `summary` exactly once. Absent on checkpoints written before this
+   * record existed — older records stay fully restorable.
+   */
+  handoffActivity?: DelegationHandoffActivityTiming;
 };
 
 /** The checkpoint record shape this build reads and writes. */
@@ -355,6 +364,10 @@ export function isDelegationHandoffCheckpoint(
   ) {
     return false;
   }
+  // `handoffActivity` is intentionally NOT judged here: it is display
+  // metadata, never restore authority, so a malformed timing record must
+  // not invalidate an otherwise restorable checkpoint. Readers validate
+  // it with `isDelegationHandoffActivityTiming` before showing it.
   return directives.every(isDelegationHandoffDirective);
 }
 

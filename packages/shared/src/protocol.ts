@@ -157,6 +157,9 @@ export const IPC = {
     sessionMoveProject: "pi-desktop/session/moveProject",
     sessionSearch: "pi-desktop/session/search",
     sessionSearchContext: "pi-desktop/session/searchContext",
+    /** Narrow lazy read of one main-handoff checkpoint's authored summary
+     * body; see `SessionGetHandoffSummaryRequest`. */
+    sessionGetHandoffSummary: "pi-desktop/session/get-handoff-summary",
     sessionGet: "pi-desktop/session/get",
     sessionCollaboration: "pi-desktop/session/collaboration",
     /** Validate and select a durable session from a reviewed host operation. */
@@ -509,3 +512,28 @@ export const IPC_WHITELIST = new Set<string>([
   ...Object.values(IPC.invoke),
   ...Object.values(IPC.event),
 ]);
+
+/** Lazy read of the authored body of one installed main-session handoff
+ * checkpoint. Every field is the identity the renderer already pinned from
+ * the checkpoint's light marker; the host re-validates all of them against
+ * the session's active effective checkpoint chain before answering. */
+export type SessionGetHandoffSummaryRequest = {
+  sessionId: string;
+  checkpointId: string;
+  generation: number;
+  throughMessageId: string;
+};
+
+/** The authored handoff body of one validated main-handoff checkpoint:
+ * the payload after its `[main-session handoff N]` framing line. */
+export type SessionHandoffSummary = {
+  checkpointId: string;
+  generation: number;
+  throughMessageId: string;
+  text: string;
+};
+
+/** `null` when no checkpoint in the active effective chain matches the
+ * requested identity (unknown session, stale or superseded checkpoint, a
+ * non-main-handoff checkpoint, or a malformed retained tail). */
+export type SessionGetHandoffSummaryResult = SessionHandoffSummary | null;

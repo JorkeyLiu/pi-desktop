@@ -14,7 +14,12 @@ import { ImageViewer } from "../../../components/ImageViewer";
 import { useMessageImageViewer } from "./useMessageImageViewer";
 import { openRoutedAttachment } from "./attachment-open-routing";
 import { ToolRow } from "./ToolRow";
-import { SubagentHandoffCheckpointRow, handoffCheckpoint } from "./SubagentHandoffCheckpoint";
+import {
+  RuntimeHandoffCheckpointRow,
+  SubagentHandoffCheckpointRow,
+  handoffCheckpoint,
+} from "./SubagentHandoffCheckpoint";
+import type { RuntimeHandoffCheckpointView } from "../../../lib/handoff-visibility";
 import { getToolAction, isDelegationStartTool } from "../../../lib/tool-display";
 import type { SubagentOutcome, SubagentTiming } from "../../../lib/subagent-topology";
 import { toolResultPayload } from "../../../lib/tool-presentation";
@@ -227,8 +232,14 @@ export type SubagentTranscriptRowsProps = {
   delegationTimings?: ReadonlyMap<string, SubagentTiming>;
   /** The units inside the mounted run, in transcript order. */
   units: readonly SubagentTranscriptUnit[];
-  /** Handoff checkpoint numbers, by source message id. */
+  /** Handoff checkpoint numbers, by source message id (legacy) or runtime key. */
   handoffOrdinals: ReadonlyMap<string, number>;
+  /**
+   * Installed runtime handoff checkpoints by their anchor row id
+   * (`checkpoint.throughRowId`). Each renders immediately after its anchor
+   * unit, only when that unit is mounted in this run of rows.
+   */
+  runtimeHandoffs?: ReadonlyMap<string, readonly RuntimeHandoffCheckpointView[]>;
   /** A live delegate turn: reasoning rows stream. */
   running: boolean;
   /**
@@ -253,6 +264,7 @@ export type SubagentTranscriptRowsProps = {
 export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
   units,
   handoffOrdinals,
+  runtimeHandoffs,
   running,
   registerRow,
   delegationStatuses,
@@ -261,8 +273,8 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
   const elementCacheRef = useRef<ReturnType<typeof createSubagentRowElementCache> | null>(null);
   elementCacheRef.current ??= createSubagentRowElementCache();
   const elementCache = elementCacheRef.current;
-  const elements = units.map((unit) =>
-    elementCache.resolve(
+  const elements = units.flatMap((unit) => {
+    const row = elementCache.resolve(
       unit.key,
       unit,
       unit.kind === "prompt" ? undefined : handoffOrdinals.get(unit.messageId),
@@ -287,8 +299,30 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
         </MeasuredRow>
       ),
       delegationLifecycleKey(unit, delegationStatuses, delegationTimings),
-    ),
-  );
+    );
+    const anchored = runtimeHandoffs?.get(unit.messageId) ?? [];
+    const runtimeRows = anchored.map((view) =>
+      elementCache.resolve(
+        `runtime-handoff:${view.key}`,
+        view,
+        handoffOrdinals.get(view.key),
+        running,
+        () => (
+          <MeasuredRow
+            key={`runtime-handoff:${view.key}`}
+            rowKey={`runtime-handoff:${view.key}`}
+            registerRow={registerRow}
+          >
+            <RuntimeHandoffCheckpointRow
+              checkpoint={view.checkpoint}
+              times={handoffOrdinals.get(view.key)}
+            />
+          </MeasuredRow>
+        ),
+      ),
+    );
+    return [row, ...runtimeRows];
+  });
   elementCache.commit();
   return <>{elements}</>;
 });

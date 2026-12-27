@@ -1683,6 +1683,74 @@
   white-space: pre-wrap;
 }
 
+/* Main-session handoff and restricted-Markdown summary bodies. */
+.handoff-summary-prose {
+  white-space: normal;
+}
+
+.handoff-summary-prose pre {
+  overflow-x: auto;
+}
+
+.handoff-summary-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.handoff-summary-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--ds-tile);
+  color: var(--ds-text-secondary);
+}
+
+.handoff-summary-retry {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.handoff-runtime-timing {
+  margin-bottom: 6px;
+  color: var(--ds-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Live handoff generation attempts: quiet centred lines in the transcript. */
+.handoff-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 8px 0;
+}
+
+.handoff-activity {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.handoff-activity-failed {
+  color: var(--ds-error);
+}
+
+.handoff-activity-error {
+  color: inherit;
+  opacity: 0.85;
+}
+
 /* A subagent's recorded termination is a static centred divider in the same
    muted pattern: one directly readable line states the outcome, with no
    disclosure, caret or tool detail to open. The label keeps its own line and

@@ -451,3 +451,41 @@ describe("contextCompactionMark rebuild mode", () => {
     );
   });
 });
+
+describe("contextCompactionMark main handoff identity", () => {
+  const mainHandoff = { strategy: "task_flow", rebuildMode: "message_flow", mainHandoff: { version: 1, generation: 3 } };
+
+  it("projects an effective mainHandoff record onto the mark unchanged", () => {
+    const mark = contextCompactionMark(record({ details: mainHandoff }));
+    expect(mark.mainHandoff).toEqual({ version: 1, generation: 3 });
+  });
+
+  it("accepts a legacy record carrying text but projects identity only", () => {
+    const mark = contextCompactionMark(
+      record({
+        details: {
+          ...mainHandoff,
+          mainHandoff: { version: 1, generation: 2, text: "legacy body must not project" },
+        },
+      }),
+    );
+    expect(mark.mainHandoff).toEqual({ version: 1, generation: 2 });
+    expect(JSON.stringify(mark)).not.toContain("legacy body must not project");
+  });
+
+  it("never labels an ordinary rebuild, undo, or malformed identity as a handoff", () => {
+    for (const details of [
+      { strategy: "task_flow", rebuildMode: "message_flow" },
+      { strategy: "task_flow", rebuildMode: "hybrid" },
+      { strategy: "context_restore", undoOf: "checkpoint-0", mainHandoff: { version: 1, generation: 3 } },
+      { strategy: "task_flow", mainHandoff: { version: 2, generation: 3 } },
+      { strategy: "task_flow", mainHandoff: { version: 1, generation: 0 } },
+      { strategy: "task_flow", mainHandoff: { version: 1, generation: 1.5 } },
+      { strategy: "task_flow", mainHandoff: { version: 1, generation: "3" } },
+      { strategy: "task_flow", mainHandoff: { version: 1, generation: 3, text: " " } },
+      { strategy: "task_flow", mainHandoff: "nope" },
+    ]) {
+      expect(contextCompactionMark(record({ details }))).not.toHaveProperty("mainHandoff");
+    }
+  });
+});

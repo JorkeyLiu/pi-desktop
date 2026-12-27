@@ -75,6 +75,7 @@ export function createInitialState(): AppStateData {
     latestTurnResults: {},
     sessionOutcomes: {},
     sessionCompactions: {},
+    handoffActivities: {},
     pendingContextRebuilds: {},
     providers: [],
     providerModels: {},

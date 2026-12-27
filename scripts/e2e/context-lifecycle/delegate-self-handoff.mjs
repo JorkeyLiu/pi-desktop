@@ -11,12 +11,18 @@ import {
   seedSession,
 } from "../taskflow-harness.mjs";
 import { openSession } from "../main-handoff-ui.mjs";
+import { waitFor } from "../wait.mjs";
+import { closeSubagentPanel, openSubagentTabByTitle } from "../agent-organization-ui.mjs";
 import {
   ASK_TEXT,
   SCENARIO,
   assertClean,
   assertNoModelHandoffExposure,
+  clickHandoffCopy,
   count,
+  expandHandoffSummary,
+  handoffRows,
+  installClipboardRecorder,
   isSummaryRequest,
   lastUserText,
   promptAndSettle,
@@ -40,10 +46,12 @@ export async function runDelegateSelfHandoff({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-delegate-self-handoff", keep);
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
   const DELEGATE_BRIEF = "DSH-DELEGATE-BRIEF: read notes.txt and report it.";
-  const DSH_SUMMARY = "DSH-SUMMARY: delegate read notes.txt; continue from this handoff and report.";
+  const DSH_SUMMARY = "DSH-SUMMARY-V1: **DSH-GEN1-STRONG** delegate read notes.txt; continue from this handoff and report.";
+  const DSH_SUMMARY_V2 = "DSH-SUMMARY-V2: **DSH-GEN2-STRONG** second delegate segment read notes.txt again; continue from the latest handoff and report.";
   const DSH_REPORT = "DSH-REPORT: delegate finished after the child-owned handoff.";
   const HANDOFF_MARKER = "[Delegated-task handoff 1]";
-  const state = { taskCalls: 0, readCalls: 0, taskWaitCalls: 0, delegationId: null };
+  const HANDOFF_MARKER_V2 = "[Delegated-task handoff 2]";
+  const state = { taskCalls: 0, readCalls: 0, taskWaitCalls: 0, delegationId: null, summaryCalls: 0 };
   // Small seed on purpose: the parent turn must stay well under any
   // context threshold (main handoff is off anyway); the crossing signal
   // is the delegate's single Read tool call, not seeded bulk.
@@ -61,13 +69,20 @@ export async function runDelegateSelfHandoff({ keep, modeArg }) {
     // text branch below could otherwise claim it. Identification is by
     // wire shape only (no tools, handoff-assistant system marker).
     if (isSummaryRequest(record)) {
-      return { text: DSH_SUMMARY };
+      state.summaryCalls += 1;
+      return { text: state.summaryCalls === 1 ? DSH_SUMMARY : DSH_SUMMARY_V2 };
     }
-    // The delegate's post-install continuation: the installed handoff
-    // context rides this request exactly once. The main session never
-    // carries the marker, so this branch is delegate-only by shape.
-    if (raw.includes(HANDOFF_MARKER)) {
+    // The delegate's generation-2 continuation: the second segment's
+    // Read crossed tool-calls=1 again and the latest handoff installed.
+    if (raw.includes(HANDOFF_MARKER_V2)) {
       return { text: DSH_REPORT };
+    }
+    // The delegate's post-install (gen-1) continuation: do the segment's
+    // real work — a SECOND Read, which crosses the threshold again and
+    // installs generation 2 (latest-only on the same Task).
+    if (raw.includes(HANDOFF_MARKER) && state.readCalls === 1) {
+      state.readCalls += 1;
+      return { calls: [{ id: "dsh-read-call-2", name: "Read", args: { path: "notes.txt" } }] };
     }
     // The parent receiving the delegate's settlement through TaskWait:
     // the report text is in this request's tool results, and the turn
@@ -204,9 +219,9 @@ export async function runDelegateSelfHandoff({ keep, modeArg }) {
         await promptPromise;
 
         const slice = model.state.requests.slice(before);
-        assert.equal(slice.filter(isSummaryRequest).length, 1, "exactly one isolated summary fired for the delegate handoff");
+        assert.equal(slice.filter(isSummaryRequest).length, 2, "exactly two isolated summaries fired (gen-1 segment + gen-2 segment, latest-only)");
         assert.equal(state.taskCalls, 1, "exactly one Task was issued");
-        assert.equal(state.readCalls, 1, "exactly one Read was issued by the delegate");
+        assert.equal(state.readCalls, 2, "exactly two Reads were issued by the delegate (one per segment)");
         assert.equal(state.taskWaitCalls, 1, "exactly one TaskWait was issued");
         assert.ok(state.delegationId, "the Task started receipt recorded a delegation id");
         assertNoModelHandoffExposure(slice, "delegate-self-handoff");
@@ -226,9 +241,9 @@ export async function runDelegateSelfHandoff({ keep, modeArg }) {
         };
 
         // Durable checkpoint: the runtime callback persists the installed
-        // boundary onto the main session's Task row details. Read it back
-        // through sessionDetail when accessible; when it is not exposed
-        // there, record the gap honestly instead of inventing evidence.
+        // boundary onto the main session's Task row details. Same-Task
+        // retention is latest-only, so exactly the generation-2 record
+        // survives — the UI must never fabricate a generation-1 history row.
         const detail = await driver.sessionDetail(sessionId);
         const checkpoints = [];
         (function collect(value, seen = new Set()) {
@@ -237,16 +252,53 @@ export async function runDelegateSelfHandoff({ keep, modeArg }) {
           if (value.handoffCheckpoint && typeof value.handoffCheckpoint === "object") checkpoints.push(value.handoffCheckpoint);
           for (const child of Object.values(value)) collect(child, seen);
         })(detail);
-        if (checkpoints.length > 0) {
-          const latest = checkpoints[checkpoints.length - 1];
-          assert.equal(latest.generation, 1, "the durable handoffCheckpoint is generation 1");
-          assert.ok(String(latest.summary ?? "").includes(HANDOFF_MARKER), "the durable handoffCheckpoint summary carries the handoff marker");
-          assert.ok(String(latest.summary ?? "").includes(DSH_SUMMARY), "the durable handoffCheckpoint summary carries the isolated summary text");
-          runResult.phases.durableHandoff = { accessible: true, checkpoints: checkpoints.length, generation: latest.generation, delegationId: latest.delegationId ?? null };
-        } else {
-          console.error("GAP delegate-self-handoff: no handoffCheckpoint found in main session Task row details via sessionDetail");
-          runResult.phases.durableHandoff = { accessible: false, gap: "no handoffCheckpoint in Task row details exposed by sessionDetail" };
-        }
+        assert.ok(checkpoints.length > 0, "the installed handoffCheckpoint is readable from the Task row details via sessionDetail");
+        const latest = checkpoints[checkpoints.length - 1];
+        assert.equal(latest.generation, 2, "the durable handoffCheckpoint retained on the Task is the latest generation 2 (same-Task latest-only)");
+        assert.ok(String(latest.summary ?? "").includes(HANDOFF_MARKER_V2), "the durable handoffCheckpoint summary carries the generation-2 marker");
+        assert.ok(String(latest.summary ?? "").includes(DSH_SUMMARY_V2), "the durable handoffCheckpoint summary carries the generation-2 isolated summary text");
+        assert.equal(latest.delegationId, state.delegationId, "the durable checkpoint belongs to this delegation");
+        assert.ok(typeof latest.throughRowId === "string" && latest.throughRowId.length > 0, "the durable checkpoint anchors at a real throughRowId");
+        runResult.phases.durableHandoff = { accessible: true, checkpoints: checkpoints.length, generation: latest.generation, delegationId: latest.delegationId ?? null, throughRowId: latest.throughRowId };
+
+        // ---- Rendered visibility: open the REAL subagent panel and use it.
+        // The NEW runtime-owned row (not the legacy SubagentHandoff tool
+        // row) must be drawn exactly once, anchored at the durable
+        // throughRowId for this delegation, generation 2 only. Expanding
+        // it renders the retained latest summary as Markdown; copying
+        // copies that exact text.
+        await installClipboardRecorder(driver);
+        await openSubagentTabByTitle(driver, "Read notes via delegate self-handoff");
+        // Panel hydration readiness: opening the tab mounts it before
+        // the transcript rows have hydrated (immediate read can see
+        // []). Bounded-wait for the AUTHORITATIVE row - this
+        // delegation, generation 2, anchored at the durable
+        // throughRowId - before the count/identity asserts below.
+        // Readiness polling only: no retry of the open, no weakening.
+        let panelRows = [];
+        await waitFor(
+          async () => {
+            panelRows = await handoffRows(driver, { scope: "panel" });
+            return panelRows.some(
+              (r) => r.delegationId === state.delegationId && r.generation === "2" && r.throughRowId === latest.throughRowId,
+            );
+          },
+          30_000,
+          "delegate-self-handoff: panel hydrated with the authoritative gen-2 row (delegation/generation/throughRowId)",
+        );
+        assert.equal(panelRows.length, 1, `the subagent panel draws exactly one NEW handoff row (latest-only, no fabricated gen-1 history), saw ${JSON.stringify(panelRows)}`);
+        const panelRow = panelRows[0];
+        assert.equal(panelRow.generation, "2", "the panel handoff row is generation 2");
+        assert.equal(panelRow.throughRowId, latest.throughRowId, "the panel row anchors at the durable throughRowId");
+        assert.equal(panelRow.delegationId, state.delegationId, "the panel row names this delegation");
+        const expanded = await expandHandoffSummary(driver, { scope: "panel", delegationId: state.delegationId, throughRowId: latest.throughRowId, generation: 2, strongMarker: "DSH-GEN2-STRONG", expectedText: DSH_SUMMARY_V2.replaceAll("**", "") });
+        assert.equal(expanded.expanded, "true", "the toggle reports expanded after the real click");
+        assert.ok(expanded.text.includes("DSH-SUMMARY-V2"), "the expanded body carries the retained latest summary text");
+        assert.ok(!expanded.text.includes("DSH-GEN1-STRONG"), "the expanded body never resurrects the superseded generation-1 summary");
+        const copied = await clickHandoffCopy(driver, { scope: "panel", delegationId: state.delegationId, throughRowId: latest.throughRowId, generation: 2 });
+        assert.ok(copied.some((text) => text.includes("DSH-SUMMARY-V2")), `copying the row copies the exact retained summary, saw ${JSON.stringify(copied)}`);
+        runResult.phases.panelVisibility = { rows: panelRows, copiedSummary: true };
+        await closeSubagentPanel(driver, { titleText: "Read notes via delegate self-handoff" });
 
         assertClean(driver, model);
         return runResult;

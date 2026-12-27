@@ -37,6 +37,7 @@ import type { SubagentHistoryBuckets } from "../lib/subagent-history";
 import type { SubagentHistoryActions } from "./runtime/subagent-history-runtime";
 import type { TranscriptSearchTarget, TranscriptView } from "../lib/transcript-reading";
 import type { TranscriptReadingPosition } from "../lib/transcript-reading-position";
+import type { StoredHandoffActivity } from "../lib/handoff-visibility";
 import type {
   ProjectMeta,
   ProjectSort,
@@ -207,6 +208,8 @@ export type AppState = {
   sessionOutcomes: Record<string, SidebarSessionOutcome>;
   /** Every checkpoint a session has installed, oldest first. */
   sessionCompactions: Record<string, (ContextCompactionMark & { summary?: string })[]>;
+  /** Live handoff generation attempts per session, keyed by operation id. */
+  handoffActivities: Record<string, Record<string, StoredHandoffActivity>>;
   /**
    * Rebuilds the runtime accepted that have not reported a task-flow
    * checkpoint outcome yet, keyed by session. A reply to the request only

@@ -1170,3 +1170,249 @@ describe("extension Models compatibility", () => {
     expect(usages).toHaveLength(1);
   });
 });
+
+describe("handoff activity reporting", () => {
+  type Status = {
+    operationId: string;
+    owner: string;
+    phase: string;
+    generation: number;
+    attempt: number;
+    maxAttempts: number;
+    startedAt: number;
+    continued: boolean;
+    disposition?: string;
+    endedAt?: number;
+    errorCode?: string;
+  };
+
+  function collector() {
+    const statuses: Status[] = [];
+    return { statuses, onActivity: (s: Status) => statuses.push({ ...s }) };
+  }
+
+  it("reports generating then a completed auto-continue terminal, and hands timing to install", async () => {
+    const { statuses, onActivity } = collector();
+    let seen: { startedAt?: number; attempt?: number; attempts?: number; maxAttempts?: number } | undefined;
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("handoff body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        onActivity,
+        install: async (ctx) => {
+          seen = ctx as typeof seen;
+          return true;
+        },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "completed"]);
+    const [first, last] = statuses as [Status, Status];
+    expect(first.operationId).toBeTruthy();
+    expect(last.operationId).toBe(first.operationId);
+    expect(first).toMatchObject({
+      owner: "delegate",
+      generation: 1,
+      attempt: 1,
+      maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
+      continued: false,
+    });
+    expect(first.startedAt).toBeGreaterThan(0);
+    expect(first).not.toHaveProperty("endedAt");
+    expect(last).toMatchObject({
+      phase: "completed",
+      generation: 1,
+      attempt: 1,
+      continued: true,
+      disposition: "installed",
+    });
+    expect(last.endedAt).toBeGreaterThanOrEqual(first.startedAt);
+    expect(seen?.startedAt).toBe(first.startedAt);
+    expect(seen?.attempts).toBe(1);
+    expect(seen?.maxAttempts).toBe(RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS);
+    expect(JSON.stringify(statuses)).not.toContain("handoff body");
+  });
+
+  it("reports a retrying phase only when a second send really happens", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models, calls } = scriptedModels([
+      errorReply("503: service temporarily unavailable"),
+      assistant("recovered"),
+    ]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({ models, owner: "main", onActivity, retryDelayMs: () => 0 }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(calls).toHaveLength(2);
+    expect(statuses.map((s) => [s.phase, s.attempt])).toEqual([
+      ["generating", 1],
+      ["retrying", 2],
+      ["completed", 2],
+    ]);
+    expect(new Set(statuses.map((s) => s.operationId)).size).toBe(1);
+    expect(statuses[0]?.startedAt).toBe(statuses[1]?.startedAt);
+  });
+
+  it("reports a terminal failed phase with the short reason code and no continuation", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([
+      errorReply("503: service temporarily unavailable"),
+      errorReply("503: service temporarily unavailable"),
+      errorReply("503: service temporarily unavailable"),
+    ]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({ models, owner: "main", onActivity, retryDelayMs: () => 0 }),
+    );
+    expect(outcome.kind).toBe("failed");
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "retrying", "retrying", "failed"]);
+    const last = statuses.at(-1)!;
+    expect(last).toMatchObject({
+      attempt: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
+      continued: false,
+      disposition: "failed",
+      errorCode: "summary-failed",
+    });
+    expect(last.endedAt).toBeGreaterThanOrEqual(last.startedAt);
+  });
+
+  it("reports cancelled when user stop lands mid-send, charging nothing", async () => {
+    const { statuses, onActivity } = collector();
+    const controller = new AbortController();
+    const runner = createRuntimeHandoffRunner();
+    const seen = deferredActivity();
+    const models = {
+      completeSimple: async (_m: Model<Api>, _c: Context) => {
+        seen.resolve();
+        return new Promise<AssistantMessage>((_resolve, reject) => {
+          controller.signal.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { code: "aborted" })),
+          );
+        });
+      },
+    } as unknown as Models;
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    const pending = runner.attemptHandoff(
+      baseInput({ models, state, owner: "main", onActivity, signal: controller.signal }),
+    );
+    await seen.promise;
+    controller.abort();
+    const outcome = await pending;
+    expect(outcome).toEqual({ kind: "aborted", reason: "cancelled" });
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "cancelled"]);
+    expect(statuses.at(-1)).toMatchObject({ disposition: "cancelled", continued: false });
+    expect(state.failures).toBe(0);
+  });
+
+  it("never reports cancelled after the install commit point", async () => {
+    const { statuses, onActivity } = collector();
+    const controller = new AbortController();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        onActivity,
+        signal: controller.signal,
+        install: async () => {
+          controller.abort();
+          return true;
+        },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "completed"]);
+  });
+
+  it("emits nothing when the over-hard-limit guard refuses the send", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models, calls } = scriptedModels([assistant("must not be sent")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        snapshot: { contextTokens: 250_000, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+      }),
+    );
+    expect(outcome).toEqual({ kind: "wait", reason: "over-hard-limit" });
+    expect(calls).toHaveLength(0);
+    expect(statuses).toEqual([]);
+  });
+
+  it("reports one stale terminal when identity goes stale after the send", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    let probes = 0;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        onActivity,
+        // Current at the pre-send probe, stale at the post-send probe.
+        isCurrent: () => ++probes === 1,
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "stale-identity" });
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "cancelled"]);
+    const terminals = statuses.filter((s) => s.phase === "cancelled");
+    expect(terminals).toHaveLength(1);
+    expect(new Set(statuses.map((s) => s.operationId)).size).toBe(1);
+    expect(statuses.at(-1)).toMatchObject({ disposition: "stale", continued: false });
+    expect(statuses.at(-1)!.endedAt).toBeGreaterThanOrEqual(statuses[0]!.startedAt);
+  });
+
+  it("reports one disposed terminal when the runner is disposed mid-send", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const seen = deferredActivity();
+    const models = {
+      completeSimple: async (_m: Model<Api>, _c: Context, options?: { signal?: AbortSignal }) => {
+        seen.resolve();
+        return new Promise<AssistantMessage>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () =>
+            reject(Object.assign(new Error("aborted"), { code: "aborted" })),
+          );
+        });
+      },
+    } as unknown as Models;
+    const pending = runner.attemptHandoff(
+      baseInput({ models, owner: "main", onActivity }),
+    );
+    await seen.promise;
+    runner.dispose();
+    const outcome = await pending;
+    expect(outcome).toEqual({ kind: "aborted", reason: "disposed" });
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "cancelled"]);
+    const terminals = statuses.filter((s) => s.phase === "cancelled");
+    expect(terminals).toHaveLength(1);
+    expect(new Set(statuses.map((s) => s.operationId)).size).toBe(1);
+    expect(statuses.at(-1)).toMatchObject({ disposition: "disposed", continued: false });
+  });
+
+  it("emits nothing for a wait boundary that never sends", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models, calls } = scriptedModels([assistant("must not be sent")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({ models, owner: "main", onActivity, settings: { kind: "off" } }),
+    );
+    expect(outcome.kind).toBe("wait");
+    expect(calls).toHaveLength(0);
+    expect(statuses).toEqual([]);
+  });
+
+  function deferredActivity() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+});

@@ -212,6 +212,135 @@ describe("AgentHost ingest", () => {
     expect(host.getTurn("rt_1").status).toBe("running");
   });
 
+  it("forwards a generating handoff_activity as transient tool.progress without opening a durable item", async () => {
+    const { host, received } = build();
+    host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));
+    const event: AgentEvent = {
+      type: "handoff_activity",
+      status: {
+        operationId: "op-generating",
+        owner: "main",
+        phase: "generating",
+        generation: 2,
+        attempt: 1,
+        maxAttempts: 3,
+        startedAt: 1_700_000_000_000,
+        continued: false,
+      },
+    };
+    expect(() => host.ingest(envelope("s1", "rt_1", event))).not.toThrow();
+    const forwarded = received.at(-1)!;
+    expect(forwarded).toMatchObject({
+      scope: "session",
+      sessionId: "s1",
+      turnId: "rt_1",
+      kind: "tool.progress",
+      afterSequence: 1,
+      revision: 1,
+    });
+    expect(forwarded.sequence).toBeUndefined();
+    expect(forwarded.payload).toEqual({ event });
+    expect(received.filter((item) => item.kind === "item.started" || item.kind === "item.completed")).toEqual([]);
+    const snapshot = await host.snapshot("s1");
+    expect(snapshot.items).toEqual([]);
+    expect(snapshot.activeItems).toEqual([]);
+    expect(snapshot.cursor.sequence).toBe(1);
+    expect(snapshot.revision).toBe(1);
+    expect(JSON.stringify({ items: snapshot.items, activeItems: snapshot.activeItems })).not.toContain("op-generating");
+    expect(host.getTurn("rt_1").status).toBe("running");
+  });
+
+  it("forwards a completed handoff_activity as transient tool.progress without opening a durable item", async () => {
+    const { host, received } = build();
+    host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));
+    const event: AgentEvent = {
+      type: "handoff_activity",
+      status: {
+        operationId: "op-completed",
+        owner: "main",
+        phase: "completed",
+        generation: 2,
+        attempt: 2,
+        maxAttempts: 3,
+        startedAt: 1_700_000_000_000,
+        continued: true,
+        disposition: "installed",
+        endedAt: 1_700_000_005_000,
+      },
+    };
+    expect(() => host.ingest(envelope("s1", "rt_1", event))).not.toThrow();
+    const forwarded = received.at(-1)!;
+    expect(forwarded).toMatchObject({
+      scope: "session",
+      sessionId: "s1",
+      turnId: "rt_1",
+      kind: "tool.progress",
+      afterSequence: 1,
+      revision: 1,
+    });
+    expect(forwarded.sequence).toBeUndefined();
+    expect(forwarded.payload).toEqual({ event });
+    expect(received.filter((item) => item.kind === "item.started" || item.kind === "item.completed")).toEqual([]);
+    const snapshot = await host.snapshot("s1");
+    expect(snapshot.items).toEqual([]);
+    expect(snapshot.activeItems).toEqual([]);
+    expect(snapshot.cursor.sequence).toBe(1);
+    expect(snapshot.revision).toBe(1);
+    expect(JSON.stringify({ items: snapshot.items, activeItems: snapshot.activeItems })).not.toContain("op-completed");
+    expect(host.getTurn("rt_1").status).toBe("running");
+  });
+
+  it("forwards a delegate handoff_activity preserving envelope meta and role without a durable item", async () => {
+    const { host, received } = build();
+    host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));
+    const event: AgentEvent = {
+      type: "handoff_activity",
+      status: {
+        operationId: "op-delegate",
+        owner: "delegate",
+        phase: "generating",
+        generation: 1,
+        attempt: 1,
+        maxAttempts: 2,
+        startedAt: 1_700_000_001_000,
+        continued: false,
+      },
+    };
+    const delegateEnvelope: AgentEventEnvelope = {
+      ...envelope("s1", "rt_1", event),
+      parentToolCallId: "parent-call",
+      nestedParentToolCallId: "nested-call",
+      agentName: "Manifestor",
+    };
+    expect(() => host.ingest(delegateEnvelope)).not.toThrow();
+    const forwarded = received.at(-1)!;
+    expect(forwarded).toMatchObject({
+      scope: "session",
+      sessionId: "s1",
+      turnId: "rt_1",
+      kind: "tool.progress",
+      afterSequence: 1,
+      revision: 1,
+      parentToolCallId: "parent-call",
+      nestedParentToolCallId: "nested-call",
+      agentName: "Manifestor",
+    });
+    expect(forwarded.sequence).toBeUndefined();
+    expect(forwarded.payload).toEqual({ event });
+    expect((forwarded.payload as { event: AgentEvent }).event).toMatchObject({
+      type: "handoff_activity",
+      status: { owner: "delegate", operationId: "op-delegate" },
+    });
+    expect(received.filter((item) => item.kind === "item.started" || item.kind === "item.completed")).toEqual([]);
+    const snapshot = await host.snapshot("s1");
+    expect(snapshot.items).toEqual([]);
+    expect(snapshot.activeItems).toEqual([]);
+    expect(snapshot.cursor.sequence).toBe(1);
+    expect(snapshot.revision).toBe(1);
+    expect(JSON.stringify({ items: snapshot.items, activeItems: snapshot.activeItems })).not.toContain("op-delegate");
+    expect(host.getTurn("rt_1").status).toBe("running");
+  });
+
   it("maps a full turn to durable and ephemeral RACP events", () => {
     const { host, received } = build();
     host.ingest(envelope("s1", "rt_1", { type: "agent_start" }));

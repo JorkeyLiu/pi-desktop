@@ -7,6 +7,7 @@ import type {
   TaskFlowStats,
   ContextUsageEstimate,
 } from "./types.js";
+import { mainHandoffCheckpointDetails } from "./main-self-handoff.js";
 
 /**
  * Identity of the checkpoint governing a session's next model request, or
@@ -212,6 +213,15 @@ export function contextCompactionMark(
     strategy === "task_flow" ? contextRebuildMode(record.details) : undefined;
   const undoOf = strategy === "context_restore" ? checkpointUndoOf(record.details) : undefined;
   const contextUsage = contextUsageEstimate(record.details);
+  // A main self-handoff install is a message-flow rebuild whose details
+  // carry the durable `{version: 1, generation}` identity. Project it only
+  // when that record is effective (`mainHandoffCheckpointDetails` is the
+  // one structural validator, legacy `text` included): an ordinary
+  // rebuild has no such record, and an undo restore never does, so neither
+  // is ever relabelled a handoff. Identity only — a legacy record's body
+  // text is accepted by the validator and deliberately not projected.
+  const mainHandoff =
+    strategy === "task_flow" ? mainHandoffCheckpointDetails(record.details) : undefined;
   return {
     id: record.id,
     throughMessageId: record.throughMessageId,
@@ -223,6 +233,7 @@ export function contextCompactionMark(
     ...(rebuildMode ? { rebuildMode } : {}),
     ...(undoOf ? { undoOf } : {}),
     ...(contextUsage ? { contextUsage } : {}),
+    ...(mainHandoff ? { mainHandoff } : {}),
     ...(fallback ? { fallback } : {}),
     ...(typeof record.throughCoord === "number" && Number.isFinite(record.throughCoord)
       ? { throughCoord: record.throughCoord }

@@ -48,6 +48,8 @@ import { MessageRow } from "./MessageRow";
 import { MessageRebuildMenu } from "./MessageRebuildMenu";
 import { useTranscriptMenu } from "./TranscriptMenu";
 import { ContextRebuildRow, isContextRebuildMark } from "./ContextRebuildRow";
+import { MainHandoffCheckpointRow } from "./MainHandoffCheckpointRow";
+import { isMainHandoffMark, mainHandoffOf } from "../../../lib/handoff-visibility";
 import {
   getAssistantTurnSummary,
   getAssistantTurnContent,
@@ -115,7 +117,8 @@ export function compactionMarksEqual(
     previous.fallback === next.fallback &&
     checkpointStrategy(previous) === checkpointStrategy(next) &&
     sameContextRebuildStats(previous, next) &&
-    sameContextRebuildMetrics(previous, next)
+    sameContextRebuildMetrics(previous, next) &&
+    mainHandoffOf(previous)?.generation === mainHandoffOf(next)?.generation
   );
 }
 
@@ -147,12 +150,14 @@ export function TranscriptEntryView({
   isActive,
   delegationsLive,
   runtimeActivity,
+  sessionId,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
+  sessionId?: string;
 }) {
   if (entry.kind === "assistant-turn") {
     return (
@@ -166,6 +171,11 @@ export function TranscriptEntryView({
     );
   }
   if (entry.kind === "compaction") {
+    // A main handoff takes precedence over its message_flow rebuildMode:
+    // it is a distinct checkpoint kind, never a rebuild row.
+    if (isMainHandoffMark(entry.mark)) {
+      return <MainHandoffCheckpointRow mark={entry.mark} sessionId={sessionId} />;
+    }
     return isContextRebuildMark(entry.mark) ? (
       <ContextRebuildRow mark={entry.mark} />
     ) : (
@@ -217,6 +227,7 @@ type TranscriptHistoryProps = {
   entries: SnapshotSequence<TranscriptEntry>;
   isRunning: boolean;
   liveDelegations?: ReadonlyMap<string, true>;
+  sessionId?: string;
 };
 
 /**
@@ -228,6 +239,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   entries,
   isRunning,
   liveDelegations,
+  sessionId,
 }: TranscriptHistoryProps) {
   return (
     <>
@@ -237,6 +249,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
           entry={entry}
           isRunning={isRunning}
           isActive={false}
+          sessionId={sessionId}
           delegationsLive={entry.kind === "assistant-turn" && liveDelegations?.has(entry.id)}
         />
       ))}
@@ -246,6 +259,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   if (
     previous.isRunning !== next.isRunning ||
     previous.liveDelegations !== next.liveDelegations ||
+    previous.sessionId !== next.sessionId ||
     previous.entries.length !== next.entries.length
   ) {
     return false;
@@ -266,11 +280,13 @@ export const TranscriptTail = memo(function TranscriptTail({
   isRunning,
   isActive,
   runtimeActivity,
+  sessionId,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   runtimeActivity?: AgentActivity;
+  sessionId?: string;
 }) {
   return (
     <TranscriptEntryView
@@ -278,12 +294,14 @@ export const TranscriptTail = memo(function TranscriptTail({
       isRunning={isRunning}
       isActive={isActive}
       runtimeActivity={runtimeActivity}
+      sessionId={sessionId}
     />
   );
 }, (previous, next) =>
   previous.isRunning === next.isRunning &&
   previous.isActive === next.isActive &&
   previous.runtimeActivity === next.runtimeActivity &&
+  previous.sessionId === next.sessionId &&
   transcriptEntryEqual(previous.entry, next.entry)
 );
 

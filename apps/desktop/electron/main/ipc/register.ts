@@ -30,6 +30,7 @@ import { registerJevIpc } from "./jev-ipc";
 import { registerProviderIpc } from "./provider-ipc";
 import { registerScheduledIpc } from "./scheduled-ipc";
 import { registerSessionIpc } from "./session-ipc";
+import { registerSessionHandoffSummaryIpc } from "./session-handoff-summary-ipc";
 import { registerFastModelTitleIpc } from "./fast-model-title-ipc";
 import { registerSettingsIpc } from "./settings-ipc";
 import { registerStorageIpc } from "../storage/ipc";
@@ -269,6 +270,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     acquireSessionOperation,
     stripWinLongPrefix,
   });
+  registerSessionHandoffSummaryIpc({ registrar, getHost });
   registerFastModelTitleIpc({
     registrar,
     getHost,

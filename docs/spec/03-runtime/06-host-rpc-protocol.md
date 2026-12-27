@@ -572,7 +572,56 @@ to later refresh and inference; the vendor picker does not collect them.
   `sha256-main-v1:` proof tag anchored at the last parent row; legacy
   `sha256:` source-bearing checkpoints keep their mixed meaning and take
   the full mixed-read slow path, never re-interpreted as main-only, and an
-  unknown tag never validates on either path.
+  unknown tag never validates on either path. Proof resolution
+  (`resolve_chain_with_overlay`) accepts a filed digest matching either
+  the live slice or the deduped raw derivation of the same current
+  durable line: a digest captured while a covered `Task` row still read
+  `running` names that row's launch bytes, and the legitimate settlement
+  snapshot later replaces only that row (same `(callId, delegationId)`,
+  no insert/delete/reorder), so the raw derivation is the same line in
+  its pre-overlay bytes. Base-chain, through-anchor, and first-kept
+  structure are still judged on the live slice; tampering with durable
+  bytes changes both derivations and rejects. Capture and candidate
+  verification are unchanged (no schema or algorithm change), and undo
+  semantics are unchanged.
+- `session.getHandoffSummary` — Electron-main-internal read (ADR 0360):
+  `{ sessionId, checkpointId, generation, throughMessageId }` → `null`
+  or `{ checkpointId, generation, throughMessageId, text }`. A missing
+  (non-string) id or generation is `INVALID_PARAMS` (1002). Every other
+  mismatch answers `null`, including an unknown session. The host
+  answers the text only when the identity validates exactly against
+  durable state: that checkpoint is the requested one and a member of a
+  validated projection the host already serves — first the primary
+  active chain (the host's `active_compactions`: main-fast validation,
+  with the full mixed read for legacy proofs — the same projection
+  `session.getContextState` serves, in filing order, so every still-valid
+  generation there, not only the latest, is eligible), and only when the
+  primary chain does not carry the requested checkpoint, the full-live
+  projection `session.get` serves its marks from (`TranscriptPreimage`
+  `live_records` → `project_compactions` — the same membership that
+  produced the visible mark; the fallback alone is not the root fix for
+  a checkpoint filed while a delegate was running, because both
+  projections validate proofs through the overlay rule above
+  (`resolve_chain_with_overlay`). That fallback is a
+  compatibility/security guard, not a
+  widening: it reaches no arbitrary persisted record and no database
+  shortcut — a record dropped as stale by that same full-live projection,
+  including one an undo/restore filed after it displaced, is absent there
+  too — and in either chain its `details.mainHandoff`
+  record is valid with `{ version: 1, generation }` equal to the
+  requested generation under the shared structural rule (a legacy
+  `text`, when present, must be a non-blank string and is never read),
+  its filed `throughMessageId` is the requested boundary, and its
+  retained tail's last message is the user-role main-handoff injection
+  opening with the exact `[main-session handoff <generation>]` framing
+  string, a blank line, and a non-blank payload. The returned `text`
+  is that payload alone; the framing is runtime-fixed text the host
+  compares exactly and never returns. Every mismatch answers `null`,
+  never a partial extract. No messages,
+  retained tail, summary marker, or full source crosses; one checkpoint,
+  one text, or null. This method is not exposed to plugins or extensions
+  (no plugin allowlist or host-service registration). Additive read; no
+  protocol version bump, no schema or persisted-format change.
 - `session.delete` — for an isolated session, also removes its worktree and
   branch (discarding unmerged work)
 - `session.getScratchPath` — the session's scratch directory (D114), created

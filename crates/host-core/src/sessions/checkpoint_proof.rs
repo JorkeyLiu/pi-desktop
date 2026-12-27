@@ -194,10 +194,11 @@ impl ChainProofs {
     }
 }
 
-fn resolve_with_proofs(
+fn resolve_with_proofs_and_raw(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
     proofs: &ChainProofs,
+    raw_proofs: Option<&ChainProofs>,
 ) -> Vec<CompactionRecord> {
     let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
     for record in compactions {
@@ -211,7 +212,7 @@ fn resolve_with_proofs(
                 base_matches
                     && source.through_message_id == record.through_message_id
                     && compaction_valid_for_records(record, records)
-                    && proofs.matches(source)
+                    && (proofs.matches(source) || raw_proofs.is_some_and(|raw| raw.matches(source)))
             }
         };
         if keep {
@@ -228,12 +229,44 @@ fn resolve_with_proofs(
 /// proofs hash `records` as-is; main-only proofs hash its parent
 /// subsequence (computed inside the digest pass), so extra child rows in
 /// `records` cannot move a v1 proof.
+// Single-derivation entry kept for tests and callers holding no raw slice.
+#[allow(dead_code)]
 pub(crate) fn resolve_chain(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
+    resolve_chain_with_overlay(records, None, compactions)
+}
+
+/// [`resolve_chain`] plus the snapshot-overlay derivation of the same
+/// durable rows: `raw_records` is the deduped line *before* Task snapshot
+/// overlay. A source proof filed while a covered Task row still read
+/// `running` names that row's launch bytes; the accepted settlement
+/// snapshot later replaces the row in the live slice, so the filed digest
+/// can only ever match the raw derivation. Either derivation proves the
+/// same durable line — tampering with a row matches neither — so a record
+/// also validates when its digest matches `raw_records`, with every other
+/// check (through anchor, first-kept, base chain) still judged on the
+/// live slice. Callers that never overlay (or hold no raw slice) pass
+/// `None` and keep the single-derivation rule.
+pub(crate) fn resolve_chain_with_overlay(
+    records: &[MessageRecord],
+    raw_records: Option<&[MessageRecord]>,
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
     let proofs = ChainProofs::capture(records, compactions, None)?;
-    Ok(resolve_with_proofs(records, compactions, &proofs))
+    let raw_proofs = match raw_records {
+        Some(raw) if !std::ptr::eq(raw, records) => {
+            Some(ChainProofs::capture(raw, compactions, None)?)
+        }
+        _ => None,
+    };
+    Ok(resolve_with_proofs_and_raw(
+        records,
+        compactions,
+        &proofs,
+        raw_proofs.as_ref(),
+    ))
 }
 
 /// Capture the boundary a new checkpoint is phrased against: the last
@@ -303,7 +336,7 @@ pub(crate) fn verify_candidate(
     let extra = prefix_digest::proof_scheme(&source.prefix_digest)
         .map(|scheme| (source.through_message_id.as_str(), scheme));
     let proofs = ChainProofs::capture(records, compactions, extra)?;
-    let resolved = resolve_with_proofs(records, compactions, &proofs);
+    let resolved = resolve_with_proofs_and_raw(records, compactions, &proofs, None);
     let base_matches = match &source.base_checkpoint_id {
         None => resolved.is_empty(),
         Some(id) => resolved.last().is_some_and(|base| &base.id == id),

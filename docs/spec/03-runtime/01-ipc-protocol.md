@@ -67,6 +67,7 @@ Examples:
 - `pi-desktop/session/getScratchPath`
 - `pi-desktop/session/openScratchPath`
 - `pi-desktop/session/collaboration`
+- `pi-desktop/session/get-handoff-summary`
 
 ## 3.1 Logical project groups
 
@@ -1003,6 +1004,21 @@ assistant or tool activity starts, or when the turn reaches a terminal event.
 These phases explain quiet intervals; they do not replace message/tool
 lifecycle events or imply a percentage of completion.
 
+Separate from these phases, a running runtime-owned handoff summary
+attempt emits the transient `handoff_activity` event (ADR 0360):
+operating frames (`generating` first send, `retrying` later sends) only
+while a summary send is actually in flight, plus exactly one terminal
+frame (`completed` | `cancelled` | `failed` with `disposition`).
+`HandoffActivityStatus` carries the stable `operationId`, `owner`
+(`main` | `delegate`), candidate `generation`, real 1-based `attempt`
+and `maxAttempts`, and `startedAt`; terminal frames add `endedAt`,
+`continued` (true only on `completed`), and, for `failed`, the short
+`errorCode` category (`summary-failed` | `invalid-output` |
+`install-failed` — a boundary that sends nothing emits no frame, so no
+no-send outcome ever appears here). The envelope carries session/delegation identity.
+The event is never persisted as a transcript row and never carries
+summary text; boundaries that never send emit nothing.
+
 `planning_state` is the agent-runtime's local planning projection. Its optional
 proposal and execution fields mirror the shared `PlanningStateEvent` shape
 (`proposal`, `executionId`, and `executionState`). The full approved execution
@@ -1058,7 +1074,12 @@ value rather than a fabricated zero. The mark is built only after the append
 succeeds, so a refused or failed checkpoint emits no estimate. The
 record itself is not carried — its summary and retained tail are far larger
 than an event should be — and is instead read from `SessionDetail.compactions`
-on session open or fork. A `context_restore` mark installs the inverse but is
+on session open or fork. A mark for an installed main-session handoff
+additionally carries `mainHandoff: { version: 1, generation }` — the
+validated identity projection of the checkpoint's `details.mainHandoff`
+record, present on no other family (a manual rebuild in the same
+`task_flow`/`message_flow` family carries none) — so the handoff row can
+precede the manual-rebuild rendering without reading the record (ADR 0360). A `context_restore` mark installs the inverse but is
 not an actual compaction: readers exclude it from the ordinary compaction count
 and it draws no rebuild row.
 
@@ -1713,6 +1734,38 @@ breaking the v6 handshake.
 emitted `turn_end` of the same durable turn. Parent `message.usage` stays the
 provider-reported assistant usage (D103). Electron sums parent-message usages
 plus `subagentUsage` into `session.endTurn.usage`.
+
+### getHandoffSummary (internal, ADR 0360)
+
+- `pi-desktop/session/get-handoff-summary({ sessionId, checkpointId, generation, throughMessageId }) -> { checkpointId, generation, throughMessageId, text } | null`
+
+Electron main forwards this read to the host's `session.getHandoffSummary`
+and returns its answer unchanged; the renderer must not fabricate a
+summary this read answers `null` for. The request type is
+`SessionGetHandoffSummaryRequest`; the result is
+`SessionHandoffSummary | null`. `null` means no validated text exists
+for that exact identity — unknown session, unknown/stale checkpoint,
+generation or boundary mismatch, a checkpoint in neither of the host's
+validated projections (first the primary active chain
+`active_compactions`, the same projection `session.getContextState`
+serves, in filing order — every still-valid generation there, not only
+the latest; and, only when the primary chain does not carry the
+requested checkpoint, the full-live projection `session.get` serves its
+marks from — `TranscriptPreimage` `live_records` →
+`project_compactions`, the same membership that produced the visible
+mark; both projections validate checkpoint proofs against the live
+slice or the deduped raw derivation of the same durable line
+(`resolve_chain_with_overlay` — a proof filed while a covered `Task`
+row still read `running` survives its legitimate settlement snapshot;
+structure still judged live, tampered bytes reject on both), so the
+fallback is a membership guard, never an arbitrary-record read), or a
+retained tail whose last message is not the framed
+main-handoff injection for that generation. No retained tail, messages,
+or full source cross
+this channel. It is an Electron-main-internal Desktop channel only: it
+is not registered for plugins or extensions, carries no plugin
+allowlist entry, and no plugin host service exposes it. Additive; no
+protocol version bump, no persisted-format change.
 
 ### stats
 

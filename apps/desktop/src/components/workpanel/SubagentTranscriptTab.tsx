@@ -53,6 +53,12 @@ import {
   subagentLatestReplyStartedAt,
 } from "../../lib/subagent-transcript";
 import { handoffCheckpoint } from "../../features/chat/transcript/SubagentHandoffCheckpoint";
+import { HandoffActivityList } from "../../features/chat/transcript/HandoffActivity";
+import {
+  delegateHandoffActivities,
+  runtimeHandoffCheckpoints,
+  type RuntimeHandoffCheckpointView,
+} from "../../lib/handoff-visibility";
 import { WorkingIndicator } from "../../features/chat/transcript/ActivityGroup";
 import { SubagentTranscriptRows } from "../../features/chat/transcript/SubagentTranscriptRows";
 import {
@@ -348,6 +354,62 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     }
     return ordinals;
   }, [transcriptResult]);
+  // Runtime self-handoff checkpoints ride the root `Task` records (entry
+  // context) and live Task rows. Each is anchored at its real
+  // `throughRowId` and only renders when that row is loaded; numbering is
+  // unified with the legacy checkpoints by physical transcript position.
+  const runtimeHandoffs = useMemo(() => {
+    const entry = history.entry;
+    const allowed = new Set<string>([
+      delegationId,
+      activeDelegationId,
+      ...(entry ? [entry.tabKey, entry.canonicalId, ...entry.aliases] : []),
+    ]);
+    const taskRows = [
+      ...(entry?.context ?? []),
+      ...messages,
+      ...history.liveActivity,
+    ];
+    const loadedIds = new Set(history.transcriptMessages.map((m) => m.id));
+    const views = runtimeHandoffCheckpoints(taskRows, allowed)
+      .filter((view) => loadedIds.has(view.checkpoint.throughRowId));
+    const byAnchor = new Map<string, RuntimeHandoffCheckpointView[]>();
+    for (const view of views) {
+      const list = byAnchor.get(view.checkpoint.throughRowId) ?? [];
+      list.push(view);
+      byAnchor.set(view.checkpoint.throughRowId, list);
+    }
+    return { byAnchor, views };
+  }, [history.entry, history.liveActivity, history.transcriptMessages, messages, delegationId, activeDelegationId]);
+  const unifiedHandoffOrdinals = useMemo(() => {
+    if (runtimeHandoffs.views.length === 0) return handoffOrdinals;
+    const ordinals = new Map<string, number>();
+    const position = new Map(history.transcriptMessages.map((m, i) => [m.id, i] as const));
+    const events: { at: number; key: string }[] = [];
+    for (const [messageId] of handoffOrdinals) {
+      const at = position.get(messageId);
+      if (at !== undefined) events.push({ at, key: messageId });
+    }
+    for (const ordinalKey of handoffOrdinals.keys()) {
+      if (!position.has(ordinalKey)) {
+        // Legacy rows outside the loaded window keep their relative order
+        // after all loaded rows, matching the previous numbering input.
+        events.push({ at: Number.MAX_SAFE_INTEGER, key: ordinalKey });
+      }
+    }
+    for (const view of runtimeHandoffs.views) {
+      events.push({ at: position.get(view.checkpoint.throughRowId) ?? 0, key: view.key });
+    }
+    events.sort((a, b) => a.at - b.at);
+    events.forEach((event, index) => {
+      if (!ordinals.has(event.key)) ordinals.set(event.key, index + 1);
+    });
+    // Any legacy ordinal the loop above somehow missed keeps a number.
+    for (const [key, value] of handoffOrdinals) {
+      if (!ordinals.has(key)) ordinals.set(key, value);
+    }
+    return ordinals;
+  }, [handoffOrdinals, runtimeHandoffs, history.transcriptMessages]);
 
   // A child that is genuinely working shows the transcript's own working
   // indicator at the end of its rows. It is suppressed while the child waits on
@@ -377,6 +439,36 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     return false;
   }, [activeSessionId, childToolCallIds, pendingAsks, pendingPermissions]);
   const showWorking = running && !waitingOnUser;
+  // Delegate handoff attempts for this chain only: frames whose envelope
+  // parent is a Task call in this tab's chain. Main-session frames and
+  // other delegates' frames never appear here.
+  const sessionHandoffActivities = useAppStore((state) =>
+    activeSessionId ? state.handoffActivities[activeSessionId] : undefined,
+  );
+  const delegateActivities = useMemo(() => {
+    // Exact attribution: only the Task calls that spawned THIS tab's chain
+    // (the selected delegation or its chain-latest continuation) count as
+    // parents. Every other tool call — nested grandchildren this child
+    // spawned, sibling delegations — is a different delegation's parent
+    // and its handoff frames must never surface in this tab.
+    const parents = new Set<string>();
+    const chainIds = new Set([delegationId, activeDelegationId]);
+    const sources = [
+      ...(history.entry?.context ?? []),
+      ...messages,
+      ...history.liveActivity,
+    ];
+    for (const message of sources) {
+      if (message.role !== "tool" || !message.toolCallId) continue;
+      const payload = toolResultPayload(message);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) continue;
+      const ownerId = (payload as { delegationId?: unknown }).delegationId;
+      if (typeof ownerId === "string" && chainIds.has(ownerId)) {
+        parents.add(message.toolCallId);
+      }
+    }
+    return delegateHandoffActivities(sessionHandoffActivities, parents);
+  }, [sessionHandoffActivities, messages, history.liveActivity, history.entry, delegationId, activeDelegationId]);
   // The working baseline is the chain's newest child reply: a new reply id
   // resets it, streaming tokens keep it, and the same transcript restores it
   // after unmount. Only before the first reply does the delegation's own
@@ -1135,7 +1227,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                       />
                       <SubagentTranscriptRows
                         units={[promptUnit]}
-                        handoffOrdinals={handoffOrdinals}
+                        handoffOrdinals={unifiedHandoffOrdinals}
+                        runtimeHandoffs={runtimeHandoffs.byAnchor}
                         running={running}
                         delegationStatuses={nestedDelegationStatuses}
                         delegationTimings={delegationTimings}
@@ -1156,7 +1249,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
                   )}
                   <SubagentTranscriptRows
                     units={visibleUnits}
-                    handoffOrdinals={handoffOrdinals}
+                    handoffOrdinals={unifiedHandoffOrdinals}
+                        runtimeHandoffs={runtimeHandoffs.byAnchor}
                     running={running}
                     delegationStatuses={nestedDelegationStatuses}
                     delegationTimings={delegationTimings}
@@ -1179,6 +1273,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
               )}
 
               {showWorking ? <WorkingIndicator startedAt={workingStartedAt} /> : null}
+              <HandoffActivityList activities={delegateActivities} />
             </div>
           </div>
           {/*
@@ -1212,7 +1307,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
             <div className="subagent-transcript-live-activity-rows">
               <SubagentTranscriptRows
                 units={liveActivityUnits}
-                handoffOrdinals={handoffOrdinals}
+                handoffOrdinals={unifiedHandoffOrdinals}
+                        runtimeHandoffs={runtimeHandoffs.byAnchor}
                 running={running}
                 delegationStatuses={nestedDelegationStatuses}
                 delegationTimings={delegationTimings}

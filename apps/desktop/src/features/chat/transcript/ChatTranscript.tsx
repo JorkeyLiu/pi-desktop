@@ -14,6 +14,8 @@ import {
   WorkingIndicator,
 } from "./ActivityGroup";
 import { TranscriptHistory, TranscriptTail } from "./AssistantTurn";
+import { HandoffActivityList } from "./HandoffActivity";
+import { mainHandoffActivities } from "../../../lib/handoff-visibility";
 import { collectLiveDelegationEntries } from "../../../lib/live-delegation-entries";
 import { reuseReadonlyMap } from "../../../lib/assistant-turns";
 import { useTranscriptScroll } from "./hooks/useTranscriptScroll";
@@ -104,6 +106,13 @@ function TranscriptBody({
   );
   const compactions = useAppStore((state) =>
     sessionId ? state.sessionCompactions[sessionId] : undefined,
+  );
+  const handoffActivities = useAppStore((state) =>
+    sessionId ? state.handoffActivities[sessionId] : undefined,
+  );
+  const mainActivities = useMemo(
+    () => mainHandoffActivities(handoffActivities),
+    [handoffActivities],
   );
   const {
     scrollRef,
@@ -256,15 +265,19 @@ function TranscriptBody({
             // view, which is exactly the jitter this avoids.
             <div className="transcript-hydration-spacer" aria-hidden />
           ) : null}
-          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} />
+          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} sessionId={sessionId} />
           {tailEntry ? (
             <TranscriptTail
               entry={tailEntry}
               isRunning={isRunning}
               isActive={transcriptRunning && tailEntry.kind === "assistant-turn"}
               runtimeActivity={specializedActivity}
+              sessionId={sessionId}
             />
           ) : null}
+          {/* Live/terminal main handoff attempts: outside the running lane so
+              a failed or cancelled attempt stays truthful after a stop. */}
+          <HandoffActivityList activities={mainActivities} />
           <div
             ref={laterBoundaryRef}
             className="transcript-later-boundary"

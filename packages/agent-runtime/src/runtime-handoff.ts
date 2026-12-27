@@ -111,7 +111,13 @@ import {
   type SubagentHandoffState,
   type SubagentHandoffWaitReason,
 } from "./subagent-handoff.js";
-import type { ResolvedSubagentSelfHandoffSettings } from "@pi-desktop/shared";
+import type {
+  HandoffActivityDisposition,
+  HandoffActivityOwner,
+  HandoffActivityStatus,
+  ResolvedSubagentSelfHandoffSettings,
+} from "@pi-desktop/shared";
+import { randomUUID } from "node:crypto";
 
 /** Raw summary sends one boundary may make before the attempt fails. */
 export const RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS = 3;
@@ -158,6 +164,15 @@ export type RuntimeHandoffOutcome =
     };
 
 export type RuntimeHandoffInstallContext = {
+  /**
+   * Real generation timing of the send that produced this payload, for
+   * owners that persist lightweight checkpoint metadata. Epoch ms.
+   */
+  startedAt: number;
+  /** Sends actually made (1-based last send number). */
+  attempts: number;
+  /** The raw-attempt budget this boundary ran under. */
+  maxAttempts: number;
   payload: SubagentHandoffPayload;
   generation: number;
   /** Occupancy measured at the decision boundary, when measurable. */
@@ -229,6 +244,22 @@ export type RuntimeHandoffAttemptInput = {
    * it. Tests inject `() => 0` (or a gated delay) instead of sleeping.
    */
   retryDelayMs?: (retryAttempt: number) => number;
+  /**
+   * Which session owns this attempt, stamped onto every activity frame.
+   * Owners that emit frames pass it; the runner defaults to `main`.
+   */
+  owner?: HandoffActivityOwner;
+  /**
+   * Live activity sink: called synchronously with a bounded status when a
+   * summary send really starts (`generating`), when a retry send really
+   * starts (`retrying`), and exactly once when the operation settles
+   * (terminal phase). Never called for a wait/aborted-before-send
+   * boundary, and never with `cancelled` after the install commit point.
+   * A throwing sink must not fail the handoff.
+   */
+  onActivity?: (status: HandoffActivityStatus) => void;
+  /** Clock seam for tests; defaults to `Date.now`. */
+  now?: () => number;
   /**
    * Install the validated summary. Owns ordering and durability: return
    * false (or throw) when nothing was installed. May report the occupancy
@@ -396,6 +427,87 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         ? disposals[0]!
         : AbortSignal.any(disposals);
 
+    // Live activity for this boundary (see `HandoffActivityStatus` in
+    // shared): minted only once every pre-send guard above has passed, so
+    // a wait/stale-before-send boundary emits nothing. `operationId` is
+    // stable across this boundary's retries and its one terminal frame;
+    // `startedAt` is stamped by the first real send below. A throwing sink
+    // must never fail the handoff, so every emit swallows sink errors.
+    const nowFn = input.now ?? Date.now;
+    const operationId = randomUUID();
+    const activityGeneration = nextSelfHandoffGeneration(state);
+    const activityOwner = input.owner ?? "main";
+    let activityStartedAt = 0;
+    let sendsMade = 0;
+    let terminalEmitted = false;
+    const emitActivity = (status: HandoffActivityStatus): void => {
+      if (!input.onActivity) return;
+      try {
+        input.onActivity(status);
+      } catch {
+        // Observability must never break generation/install.
+      }
+    };
+    const emitOperating = (phase: "generating" | "retrying", attempt: number): void => {
+      emitActivity({
+        operationId,
+        owner: activityOwner,
+        phase,
+        generation: activityGeneration,
+        attempt,
+        maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
+        startedAt: activityStartedAt,
+        continued: false,
+      });
+    };
+    const emitTerminal = (
+      phase: "completed" | "cancelled" | "failed",
+      disposition: HandoffActivityDisposition,
+      attempt: number,
+      extra: { continued: boolean; errorCode?: string },
+    ): void => {
+      if (terminalEmitted || sendsMade === 0) return;
+      terminalEmitted = true;
+      emitActivity({
+        operationId,
+        owner: activityOwner,
+        phase,
+        generation: activityGeneration,
+        attempt,
+        maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
+        startedAt: activityStartedAt,
+        continued: extra.continued,
+        disposition,
+        endedAt: nowFn(),
+        ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+      });
+    };
+    // Settlement for an abort-discard exit after at least one send. The
+    // pre-send loop-top abort emits nothing (no frame was ever opened).
+    // A dispose dominates; a user stop that also tripped the owner's
+    // freshness probe is truthfully `cancelled`, not `stale`.
+    const emitCancelledTerminal = (stale: boolean): void => {
+      if (disposeController.signal.aborted) {
+        emitTerminal("cancelled", "disposed", sendsMade, { continued: false });
+      } else if (signal.aborted) {
+        emitTerminal("cancelled", "cancelled", sendsMade, { continued: false });
+      } else if (stale) {
+        emitTerminal("cancelled", "stale", sendsMade, { continued: false });
+      } else {
+        emitTerminal("cancelled", "cancelled", sendsMade, { continued: false });
+      }
+    };
+    const abortedOutcome = (): RuntimeHandoffOutcome => {
+      const outcome = abortOutcome(input, discardChargedRequest);
+      emitCancelledTerminal(false);
+      return outcome;
+    };
+    const staleOutcome = (): RuntimeHandoffOutcome => {
+      discardChargedRequest();
+      emitCancelledTerminal(true);
+      return { kind: "aborted", reason: "stale-identity" };
+    };
+
     let payload: SubagentHandoffPayload | undefined;
     let lastError = "Handoff summarization failed";
     let lastReason: "summary-failed" | "invalid-output" = "summary-failed";
@@ -405,7 +517,10 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     // the transport carries; the failure budget is NOT charged here, only
     // once below when the boundary as a whole has failed.
     for (let attempt = 0; attempt < RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS; attempt++) {
-      if (signal.aborted) return abortOutcome(input, discardChargedRequest);
+      if (signal.aborted) return abortedOutcome();
+      sendsMade = attempt + 1;
+      if (attempt === 0) activityStartedAt = nowFn();
+      emitOperating(attempt === 0 ? "generating" : "retrying", sendsMade);
       const result = await generateHandoffSummaryWithUsage(
         [...input.messages],
         input.models,
@@ -415,13 +530,10 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         signal,
         { preparedRequest },
       );
-      if (input.isCurrent && !input.isCurrent()) {
-        discardChargedRequest();
-        return { kind: "aborted", reason: "stale-identity" };
-      }
-      if (signal.aborted) return abortOutcome(input, discardChargedRequest);
+      if (input.isCurrent && !input.isCurrent()) return staleOutcome();
+      if (signal.aborted) return abortedOutcome();
       if (!result.ok) {
-        if (result.error.code === "aborted") return abortOutcome(input, discardChargedRequest);
+        if (result.error.code === "aborted") return abortedOutcome();
         lastError = result.error.message;
         lastReason = "summary-failed";
         // Invalid OUTPUT from the transport itself (empty/thinking-only
@@ -454,13 +566,10 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
             try {
               await delayWithAbort(waitMs, signal);
             } catch {
-              return abortOutcome(input, discardChargedRequest);
+              return abortedOutcome();
             }
-            if (input.isCurrent && !input.isCurrent()) {
-              discardChargedRequest();
-              return { kind: "aborted", reason: "stale-identity" };
-            }
-            if (signal.aborted) return abortOutcome(input, discardChargedRequest);
+            if (input.isCurrent && !input.isCurrent()) return staleOutcome();
+            if (signal.aborted) return abortedOutcome();
           }
         }
         continue;
@@ -490,13 +599,14 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
       // a later completed install resets the streak at the commit point.)
       recordInvalidSelfHandoffSubmission(state, "revoke-request");
       lastFailureFingerprint = fingerprint;
+      emitTerminal("failed", "failed", sendsMade, {
+        continued: false,
+        errorCode: lastReason,
+      });
       return { kind: "failed", reason: lastReason, error: lastError };
     }
-    if (input.isCurrent && !input.isCurrent()) {
-      discardChargedRequest();
-      return { kind: "aborted", reason: "stale-identity" };
-    }
-    if (signal.aborted) return abortOutcome(input, discardChargedRequest);
+    if (input.isCurrent && !input.isCurrent()) return staleOutcome();
+    if (signal.aborted) return abortedOutcome();
 
     // A valid summary is not an accepted submission yet: the install
     // below is the acceptance. Resetting the failure streak (and
@@ -516,6 +626,9 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     let installResult: RuntimeHandoffInstallResult;
     try {
       installResult = await input.install({
+        startedAt: activityStartedAt,
+        attempts: sendsMade,
+        maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
         payload,
         generation,
         ...(snapshot.contextTokens !== undefined
@@ -525,6 +638,10 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     } catch (error) {
       recordInvalidSelfHandoffSubmission(state, "revoke-request");
       lastFailureFingerprint = fingerprint;
+      emitTerminal("failed", "failed", sendsMade, {
+        continued: false,
+        errorCode: "install-failed",
+      });
       return { kind: "failed", reason: "install-failed", error: errorText(error) };
     }
     const installed =
@@ -533,6 +650,10 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     if (!installed) {
       recordInvalidSelfHandoffSubmission(state, "revoke-request");
       lastFailureFingerprint = fingerprint;
+      emitTerminal("failed", "failed", sendsMade, {
+        continued: false,
+        errorCode: "install-failed",
+      });
       return {
         kind: "failed",
         reason: "install-failed",
@@ -555,10 +676,11 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         : undefined;
     completeSelfHandoffInstall(state, {
       generation,
-      now: Date.now(),
+      now: nowFn(),
       noProgress: noProgressOutcome(settings, occupancyAfterInstall),
     });
     lastFailureFingerprint = undefined;
+    emitTerminal("completed", "installed", sendsMade, { continued: true });
     return { kind: "installed", payload, generation };
   }
 

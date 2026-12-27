@@ -40,6 +40,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  DelegationHandoffActivityTiming,
   ResolvedSubagentSelfHandoffSettings,
   SubagentSelfHandoffKind,
 } from "@pi-desktop/shared";
@@ -128,6 +129,13 @@ export type InstalledSubagentHandoff = {
   installedAt: number;
   /** Occupancy measured at the boundary that requested this handoff. */
   contextTokens?: number;
+  /**
+   * Lightweight generation timing of the send that produced this install
+   * (epoch ms + sends used/budget). Numbers only — never a second copy of
+   * the summary or any retained tail. Absent for installs that ran before
+   * the record existed; older checkpoints stay fully restorable.
+   */
+  handoffActivity?: DelegationHandoffActivityTiming;
 };
 
 /** A checkpoint write that failed before any context replacement (durable-first). */

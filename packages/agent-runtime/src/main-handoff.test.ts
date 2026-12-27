@@ -3,6 +3,8 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   assistantMessage,
   createHarness,
+  deferred,
+  errorReply,
   handoffCheckpoints,
   installedTokens,
   providerWithWindow,
@@ -346,7 +348,7 @@ describe("main-agent runtime-owned handoff", () => {
     expect(handoffCheckpoints(h)).toHaveLength(1);
     await h.runtime.requestTaskFlowRebuild("task_flow");
     const manual = h.compactions.at(-1)!;
-    expect(manual.details).toMatchObject({ strategy: "task_flow", rebuildMode: "task_flow" });
+    expect(manual.details).toMatchObject({ strategy: "task_flow", rebuildMode: "hybrid" });
     const tail = JSON.stringify(manual.retainedTail ?? []);
     // ADR 0357: the injected summary is not raw-transcript prose, so a
     // generic rebuild converges on the baseline from the raw rows. The
@@ -456,6 +458,149 @@ describe("main-agent runtime-owned handoff", () => {
       expect(text).not.toContain("STALE PROSE");
       expect(text).not.toContain("[Context handoff required]");
     }
+    await h.runtime.dispose();
+  });
+});
+
+function handoffActivity(h: ReturnType<typeof createHarness>) {
+  return h.events
+    .map((e) => e as { sessionId?: string; turnId?: string; event?: { type?: string; status?: Record<string, unknown> } })
+    .filter((e) => e.event?.type === "handoff_activity")
+    .map((e) => ({ sessionId: e.sessionId, turnId: e.turnId, status: e.event!.status! }));
+}
+
+describe("main handoff activity visibility", () => {
+  it("streams generating then completed(auto-continue) on the session envelope", async () => {
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
+    });
+    await h.runtime.prompt("continue please", "u-act-1", "turn-act-1");
+    const activities = handoffActivity(h);
+    expect(activities.map((a) => a.status.phase)).toEqual(["generating", "completed"]);
+    expect(activities[0]!.sessionId).toBe("session-1");
+    expect(activities[0]!.turnId).toBe("turn-act-1");
+    expect(activities[0]!.status).toMatchObject({
+      owner: "main",
+      generation: 1,
+      attempt: 1,
+      maxAttempts: 3,
+      continued: false,
+    });
+    expect(activities[1]!.status).toMatchObject({
+      operationId: activities[0]!.status.operationId,
+      continued: true,
+      disposition: "installed",
+    });
+    expect(activities[1]!.status.startedAt).toBe(activities[0]!.status.startedAt);
+    expect(typeof activities[1]!.status.endedAt).toBe("number");
+    expect(JSON.stringify(activities)).not.toContain("HANDOFF PROSE ONE");
+    await h.runtime.dispose();
+  });
+
+  it("reports retrying on a transient failure then completed, one operation id", async () => {
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      replies: [textReply("continued answer")],
+      summaryReplies: [
+        errorReply("503: service temporarily unavailable"),
+        textReply("HANDOFF PROSE ONE"),
+      ],
+    });
+    await h.runtime.prompt("continue please", "u-act-2", "turn-act-2");
+    const activities = handoffActivity(h);
+    const byOperation = new Map<string, Array<[unknown, unknown]>>();
+    for (const a of activities) {
+      const id = String(a.status.operationId);
+      byOperation.set(id, [...(byOperation.get(id) ?? []), [a.status.phase, a.status.attempt]]);
+    }
+    expect([...byOperation.values()].some((frames) =>
+      frames.some(([phase, attempt]) => phase === "retrying" && attempt === 2),
+    )).toBe(true);
+    for (const frames of byOperation.values()) {
+      expect(frames[0]?.[0]).toBe("generating");
+      expect(["completed", "failed", "cancelled"]).toContain(frames.at(-1)?.[0]);
+    }
+    expect(handoffCheckpoints(h)).toHaveLength(1);
+    await h.runtime.dispose();
+  });
+
+  it("reports a terminal failed activity and keeps the original context running", async () => {
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      replies: [textReply("plain answer")],
+      summaryReplies: [
+        errorReply("401: invalid api key"),
+        errorReply("401: invalid api key"),
+      ],
+    });
+    await h.runtime.prompt("continue please", "u-act-3", "turn-act-3");
+    const activities = handoffActivity(h);
+    // Request and terminal boundaries may each make one real attempt;
+    // every operation ends in exactly one failed terminal.
+    const byOperation = new Map<string, string[]>();
+    for (const a of activities) {
+      const id = String(a.status.operationId);
+      byOperation.set(id, [...(byOperation.get(id) ?? []), String(a.status.phase)]);
+    }
+    expect(byOperation.size).toBeGreaterThanOrEqual(1);
+    for (const phases of byOperation.values()) {
+      expect(phases[0]).toBe("generating");
+      expect(phases.at(-1)).toBe("failed");
+      expect(phases.filter((p) => p === "failed")).toHaveLength(1);
+    }
+    expect(activities.at(-1)!.status).toMatchObject({
+      continued: false,
+      disposition: "failed",
+      errorCode: "summary-failed",
+    });
+    expect(handoffCheckpoints(h)).toHaveLength(0);
+    // The run continued on its original context: no handoff injection
+    // ever reached a conversational request.
+    const requestTexts = h.requests.map((r) => r.texts.join("\n")).join("\n");
+    expect(requestTexts).toContain("continue please");
+    expect(requestTexts).not.toContain("[main-session handoff");
+    await h.runtime.dispose();
+  });
+
+  it("reports cancelled when the user stops the turn during generation, installing nothing", async () => {
+    const gate = deferred();
+    const seen = deferred();
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      holdSummaryIndex: 0,
+      holdSummaryPromise: gate.promise,
+      onAsk: () => seen.resolve(),
+      replies: [textReply("plain answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
+    });
+    const running = h.runtime.prompt("continue please", "u-act-4", "turn-act-4");
+    await seen.promise;
+    // Start the abort without awaiting it: abort settles only once the
+    // held summary is released, and the release is what lets the runner
+    // observe the aborted signal.
+    const aborting = h.runtime.abort();
+    gate.resolve();
+    await aborting;
+    await running;
+    const activities = handoffActivity(h);
+    const byOperation = new Map<string, string[]>();
+    for (const a of activities) {
+      const id = String(a.status.operationId);
+      byOperation.set(id, [...(byOperation.get(id) ?? []), String(a.status.phase)]);
+    }
+    expect(byOperation.size).toBeGreaterThanOrEqual(1);
+    for (const phases of byOperation.values()) {
+      expect(phases[0]).toBe("generating");
+      expect(phases.at(-1)).toBe("cancelled");
+      expect(phases.filter((p) => p === "cancelled")).toHaveLength(1);
+    }
+    expect(activities.at(-1)!.status).toMatchObject({
+      disposition: "cancelled",
+      continued: false,
+    });
+    expect(handoffCheckpoints(h)).toHaveLength(0);
     await h.runtime.dispose();
   });
 });

@@ -1413,3 +1413,112 @@ describe("checkpoint persistence failure is observable", () => {
     await runtime.dispose();
   });
 });
+
+describe("delegate handoff activity visibility", () => {
+  it("streams activity on the delegation envelope and carries lightweight timing into the installed record", async () => {
+    const envelopes: Array<Record<string, unknown>> = [];
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
+    const harness = createRun({
+      onHandoffInstalled,
+      onEvent: (envelope) => envelopes.push(envelope as unknown as Record<string, unknown>),
+    });
+    seed(harness.agent);
+    emitSettledAssistant(harness.run, "assistant-1");
+    recordToolCalls(harness.run, 1);
+    await submit(harness.run, HANDOFF_TEXT);
+    await boundary(harness.agent);
+
+    const activities = envelopes.filter(
+      (e) => (e.event as { type?: string } | undefined)?.type === "handoff_activity",
+    );
+    expect(
+      activities.map((e) => (e.event as { status: { phase: string } }).status.phase),
+    ).toEqual(["generating", "completed"]);
+    for (const envelope of activities) {
+      expect(envelope).toMatchObject({
+        sessionId: "session-1",
+        parentToolCallId: FIRST_CALL,
+        agentName: AGENT,
+      });
+    }
+    const [first, last] = activities.map(
+      (e) => (e.event as { status: Record<string, unknown> }).status,
+    ) as [Record<string, unknown>, Record<string, unknown>];
+    expect(first).toMatchObject({
+      owner: "delegate",
+      generation: 1,
+      attempt: 1,
+      maxAttempts: 3,
+      continued: false,
+    });
+    expect(last).toMatchObject({
+      operationId: first.operationId,
+      continued: true,
+      disposition: "installed",
+    });
+    expect(JSON.stringify(activities)).not.toContain(HANDOFF_TEXT);
+
+    expect(onHandoffInstalled).toHaveBeenCalledTimes(1);
+    const installed = onHandoffInstalled.mock.calls[0]![0];
+    expect(installed.handoffActivity).toMatchObject({
+      startedAt: first.startedAt,
+      attempts: 1,
+      maxAttempts: 3,
+    });
+    expect(typeof installed.handoffActivity!.endedAt).toBe("number");
+    expect(installed.handoffActivity!.endedAt).toBeGreaterThanOrEqual(
+      installed.handoffActivity!.startedAt,
+    );
+  });
+
+  it("writes only the lightweight activity timing into the Task row checkpoint", async () => {
+    const task: UiMessage = {
+      id: FIRST_CALL,
+      role: "tool",
+      content: "",
+      createdAt: CREATED,
+      toolCallId: FIRST_CALL,
+      toolName: "Task",
+      toolArgs: { agent: AGENT, task: "Find the permission dialog." },
+      toolResult: {
+        content: [],
+        details: { delegationId: "delegation-1", agent: AGENT, status: "running" },
+      },
+    };
+    const child = row("child-1", "assistant", "work");
+    const chain = rebuildChainsFromTranscript([task, child])[0]!;
+    const call = vi.fn(async (_method: string, _params: unknown) => undefined);
+    const host = { call } as unknown as Parameters<
+      typeof writeInstalledHandoffCheckpoint
+    >[0]["host"];
+    const written = await writeInstalledHandoffCheckpoint({
+      host,
+      sessionId: "session-1",
+      transcriptHistory: [task, child],
+      chain,
+      task: {
+        delegationId: "delegation-1",
+        sourceToolCallId: FIRST_CALL,
+        taskMessage: task,
+        details: { delegationId: "delegation-1", agent: AGENT, status: "running" },
+      },
+      recorded: [],
+      installed: {
+        generation: 1,
+        summary: "[Delegated-task handoff 1]\nSummary text.",
+        absorbedRowIds: ["child-1"],
+        installedAt: Date.parse(CREATED),
+        handoffActivity: { startedAt: 1_700_000_000_000, endedAt: 1_700_000_001_500, attempts: 2, maxAttempts: 3 },
+      },
+    });
+    expect(written.checkpoint.handoffActivity).toEqual({
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_001_500,
+      attempts: 2,
+      maxAttempts: 3,
+    });
+    const payload = JSON.stringify(call.mock.calls[0]?.[1]);
+    expect(payload).toContain('"handoffActivity"');
+    expect(payload).not.toContain("retainedTail");
+  });
+});

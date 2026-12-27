@@ -13,16 +13,24 @@ import {
 import { waitFor } from "../wait.mjs";
 import { closeMainSettings, openSession } from "../main-handoff-ui.mjs";
 import {
+  HANDOFF_MAX_RAW_ATTEMPTS,
   SCENARIO,
+  activityIsGenerating,
   assertClean,
+  assertNoLiveHandoffActivity,
   assertNoModelHandoffExposure,
+  clickHandoffCopy,
+  expandHandoffSummary,
   framedInjections,
   gate,
+  handoffRows,
+  installClipboardRecorder,
   isSummaryRequest,
   lastUserText,
   promptAndSettle,
   setMainHandoff,
   startedDelegationId,
+  waitForHandoffActivity,
   waitForRequest,
   withServer,
 } from "./fixture.mjs";
@@ -32,8 +40,9 @@ export async function runDelegateRunning({ keep, modeArg }) {
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
   const DELEGATE_BRIEF = "GATED-DELEGATE-BRIEF: read notes.txt and report it.";
   const DELEGATE_REPORT = "GATED-DELEGATE-REPORT: the gated notes contents.";
-  const HANDOFF = "HANDOFF-WHILE-DELEGATE-RUNNING: the gated delegate is still reading notes.txt; wait for its report before answering.";
+  const HANDOFF = "HANDOFF-WHILE-DELEGATE-RUNNING: **DR-STRONG** the gated delegate is still reading notes.txt; wait for its report before answering.";
   const delegateGate = gate();
+  const mainSummaryGate = gate();
   const state = { taskCalls: 0, taskWaitCalls: 0, delegationId: null };
   // Small seed on purpose: with the setting ON from the start, the first
   // (delegate-starting) turn must stay UNDER the threshold so no summary
@@ -53,6 +62,14 @@ export async function runDelegateRunning({ keep, modeArg }) {
     // text-based branch below could otherwise claim it (and even hold it
     // at the delegate gate). Identification is by wire shape only.
     if (isSummaryRequest(record)) {
+      // Hold ONLY the prompt-2 crossing summary (its serialized history
+      // carries DR-BIG-BODY). Holding turn 1's summary (if one fires)
+      // would deadlock the parent-parked wait below, whose release is
+      // sequenced after that wait.
+      if (record.raw.includes("DR-BIG-BODY") && !(state.mainSummaries ?? 0)) {
+        state.mainSummaries = 1;
+        return { hold: mainSummaryGate.promise, text: HANDOFF };
+      }
       return { text: HANDOFF };
     }
     // The delegate's own request: held at the gate until the scenario
@@ -167,6 +184,14 @@ export async function runDelegateRunning({ keep, modeArg }) {
           parked.executingDelegationIds?.includes(delegationId),
           "the gated delegation is the one executing while the parent waits",
         );
+        // Baseline success rows BEFORE the prompt-2 request: turn 1
+        // may have legitimately installed a handoff row of its own.
+        // The held-summary assert below is therefore identity-based
+        // (no NEW checkpoint id while in flight), not an absolute 0 -
+        // an absolute count would condemn that prior real row.
+        const baselineRows = await handoffRows(driver);
+        const rowIdentity = (r) => r.checkpointId ?? `${r.generation}:${r.messageId}`;
+        const baselineIds = new Set(baselineRows.map(rowIdentity));
         const prompt2Promise = promptAndSettle(driver, model, sessionId, `DR-AFTER-SETTINGS: continue, then wait for the gated delegate. ${"DR-BIG-BODY: ".repeat(600)}`, "delegate-running crossing turn");
         const summaryReq = await waitForRequest(
           model,
@@ -175,6 +200,15 @@ export async function runDelegateRunning({ keep, modeArg }) {
           beforeTask,
         );
         assert.deepEqual(summaryReq.toolNames ?? [], [], "the summary request declares no tools, even with a delegate running");
+        // Visibility while the main summary is held AND the delegate is
+        // still gated: live generating activity in the MAIN transcript,
+        // no success row yet — the two live states must not be conflated.
+        const heldMainActivity = await waitForHandoffActivity(driver, activityIsGenerating, "delegate-running: main generating handoff activity visible while the delegate is gated");
+        assert.equal(heldMainActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "delegate-running: the held activity stamps the raw attempt limit (3)");
+        const rowsWhileHeld = await handoffRows(driver);
+        const newRowsWhileHeld = rowsWhileHeld.filter((r) => !baselineIds.has(rowIdentity(r)));
+        assert.equal(newRowsWhileHeld.length, 0, `delegate-running: no NEW main success row while the summary is in flight (baseline=${JSON.stringify(baselineRows.map(rowIdentity))}, saw new=${JSON.stringify(newRowsWhileHeld)})`);
+        mainSummaryGate.release();
         // The summary-input delegation fact is asserted at the END of
         // this scenario (see below): inside the serialized conversation
         // the Task started receipt already names the delegation, so any
@@ -228,6 +262,27 @@ export async function runDelegateRunning({ keep, modeArg }) {
           (r) => r.index > waitCall.index && JSON.stringify(r.body.messages ?? []).includes("TaskWait") && JSON.stringify(r.body.messages ?? []).includes(delegationId),
         );
         assert.ok(echoReq, `a later request echoes the TaskWait call naming delegation ${delegationId}`);
+        // Visibility after install: the main success row for this
+        // boundary is drawn (not message-flow), expandable to the exact
+        // summary, with no live activity left while TaskWait converged.
+        // Sync to idle FIRST: the delivery turn may still be streaming
+        // (transcript remounts / disclosure resets under a live turn),
+        // which swallows a toggle click through no fault of the row.
+        await driver.waitForIdle(sessionId, "delegate-running: settled before row visibility");
+        {
+          await installClipboardRecorder(driver);
+          await waitFor(async () => (await handoffRows(driver)).length >= 1, 30_000, "delegate-running: main handoff row rendered after install");
+          const drRows = await handoffRows(driver);
+          const drRow = drRows.find((r) => !baselineIds.has(rowIdentity(r)));
+          assert.ok(drRow, `delegate-running: the NEW (prompt-2) main handoff row is drawn, baseline=${JSON.stringify(baselineRows)} saw ${JSON.stringify(drRows)}`);
+          assert.ok(!/message[- ]?flow/i.test(drRow.label ?? ""), `delegate-running: the new row label never says message-flow, saw ${JSON.stringify(drRow.label)}`);
+          const expanded = await expandHandoffSummary(driver, { checkpointId: drRow.checkpointId, generation: drRow.generation, strongMarker: "DR-STRONG" });
+          assert.ok(expanded.text.includes(HANDOFF.replaceAll("**", "")), "delegate-running: the expanded row renders the plain visible summary text (markdown markers stripped)");
+          const copied = await clickHandoffCopy(driver, { checkpointId: drRow.checkpointId, generation: drRow.generation });
+          assert.ok(copied.some((t) => t.includes(HANDOFF)), `delegate-running: copy copies the summary, saw ${JSON.stringify(copied)}`);
+          await assertNoLiveHandoffActivity(driver, "delegate-running after install");
+          runResult.phases.mainRowVisibility = { baselineRows, rows: drRows, newRow: drRow, heldActivity: heldMainActivity };
+        }
         runResult.phases.delivery = {
           deliveredIndex: waited.index,
           waitCallIndex: waitCall.index,
@@ -260,6 +315,8 @@ export async function runDelegateRunning({ keep, modeArg }) {
         );
         return runResult;
       } finally {
+        mainSummaryGate.release();
+        delegateGate.release();
         await driver.stop();
       }
     });

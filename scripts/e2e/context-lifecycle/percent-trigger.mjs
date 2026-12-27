@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 
+import { waitFor } from "../wait.mjs";
+
 import {
   createDesktopDriver,
   createTaskflowWorkspace,
@@ -18,8 +20,17 @@ import {
   waitSavedMainSetting,
 } from "../main-handoff-ui.mjs";
 import {
+  HANDOFF_MAX_RAW_ATTEMPTS,
+  activityIsGenerating,
   assertClean,
+  assertNoLiveHandoffActivity,
   assertNoModelHandoffExposure,
+  clickHandoffCopy,
+  expandHandoffSummary,
+  gate,
+  handoffRows,
+  installClipboardRecorder,
+  waitForHandoffActivity,
   count,
   framedInjections,
   isSummaryRequest,
@@ -49,7 +60,9 @@ import {
 export async function runPercentTrigger({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-percent", keep);
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
-  const HANDOFF = "HANDOFF-PERCENT-TRIGGER: percent mode fired at 1% of the configured 250k window.";
+  const HANDOFF = "HANDOFF-PERCENT-TRIGGER: **PC-STRONG** percent mode fired at 1% of the configured 250k window.";
+  const percentGate = gate();
+  let percentSummaries = 0;
   const WINDOW = 250_000;
   // Both sessions carry the same ~20k-token seeded history (usage rows
   // of 24,400): under 100% of 250k it is far below threshold; under 1%
@@ -66,6 +79,13 @@ export async function runPercentTrigger({ keep, modeArg }) {
   ];
   function respond(record) {
     if (isSummaryRequest(record)) {
+      percentSummaries += 1;
+      // Hold ONLY the trigger session's summary (its seeded history
+      // carries PC-BIG) so live generating activity is observable; a
+      // later re-evaluation answers immediately.
+      if (record.raw.includes("PC-BIG") && percentSummaries === 1) {
+        return { hold: percentGate.promise, text: HANDOFF };
+      }
       return { text: HANDOFF };
     }
     if (record.raw.includes("[main-session handoff")) return { text: "PC-CONTINUED: percent continuation." };
@@ -122,7 +142,14 @@ export async function runPercentTrigger({ keep, modeArg }) {
         await openSession(driver, trigger.sessionId, "percent trigger session after relaunch");
         assert.deepEqual(await savedMainSetting(driver), { kind: "context-percent", value: 1 }, "the percent setting survives the relaunch");
         const before = model.state.requests.length;
-        await promptAndSettle(driver, model, trigger.sessionId, "PC-TRIGGER-TURN: cross the percent threshold.", "percent trigger turn");
+        const triggerSettle = promptAndSettle(driver, model, trigger.sessionId, "PC-TRIGGER-TURN: cross the percent threshold.", "percent trigger turn");
+        triggerSettle.catch(() => undefined);
+        await waitForRequest(model, (r) => r.index >= before && isSummaryRequest(r) && r.raw.includes("PC-BIG"), "percent held summary reached the gate", before);
+        const heldActivity = await waitForHandoffActivity(driver, activityIsGenerating, "percent: generating handoff activity visible while held");
+        assert.equal(heldActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "percent: the held activity stamps the raw attempt limit (3)");
+        assert.equal((await handoffRows(driver)).length, 0, "percent: no success row while the summary is in flight");
+        percentGate.release();
+        await triggerSettle;
         const summaryReq = await waitForRequest(model, (r) => isSummaryRequest(r), "percent isolated summary fired on the trigger turn", before);
         // The configured-window pair is the wire proof: the same ~20k
         // history that stayed silent at 100% fires exactly one isolated
@@ -140,10 +167,29 @@ export async function runPercentTrigger({ keep, modeArg }) {
         const detail = await driver.sessionDetail(trigger.sessionId);
         assert.deepEqual(detail.compaction?.details?.mainHandoff, { version: 1, generation: 1 }, "the percent handoff installed the identity record {version:1,generation:1} durably (no text field)");
         assert.ok(JSON.stringify(detail.compaction?.retainedTail ?? []).includes(HANDOFF), "the percent checkpoint's retained tail carries the exact handoff body");
+        // Visibility: the installed percent handoff is a mainHandoff row
+        // (never message-flow), anchored at the durable checkpoint; the
+        // real toggle renders it as Markdown and copy copies it.
+        {
+          await installClipboardRecorder(driver);
+          await waitFor(async () => (await handoffRows(driver)).some((r) => r.generation === "1"), 30_000, "percent: main handoff row rendered");
+          const pRows = await handoffRows(driver);
+          const pRow = pRows.find((r) => r.generation === "1") ?? pRows[0];
+          assert.ok(pRow, `percent: a main handoff row is drawn, saw ${JSON.stringify(pRows)}`);
+          assert.equal(pRow.checkpointId, detail.compaction?.id, "percent: the row anchors at the durable checkpoint id");
+          assert.ok(!/message[- ]?flow/i.test(pRow.label ?? ""), `percent: the row label never says message-flow, saw ${JSON.stringify(pRow.label)}`);
+          const expanded = await expandHandoffSummary(driver, { checkpointId: detail.compaction?.id, generation: 1, strongMarker: "PC-STRONG" });
+          assert.ok(expanded.text.includes(HANDOFF.replaceAll("**", "")), "percent: the expanded row renders the plain visible summary text (markdown markers stripped)");
+          const copied = await clickHandoffCopy(driver, { checkpointId: detail.compaction?.id, generation: 1 });
+          assert.ok(copied.some((t) => t.includes(HANDOFF)), `percent: copy copies the percent summary, saw ${JSON.stringify(copied)}`);
+          await assertNoLiveHandoffActivity(driver, "percent after install");
+          runResult.phases.triggerVisibility = { rows: pRows, heldActivity };
+        }
         runResult.phases.trigger = { summaryIndex: summaryReq.index, percent: 1, fullWindowTokens: WINDOW, resolvedThresholdTokens: Math.ceil(WINDOW * 1 / 100), continuedIndex: continued.index, checkpointId: detail.compaction?.id ?? null };
         assertClean(driver, model);
         return runResult;
       } finally {
+        percentGate.release();
         await driver.stop();
       }
     });

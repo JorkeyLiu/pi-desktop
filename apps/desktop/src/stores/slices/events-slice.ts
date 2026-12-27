@@ -32,6 +32,11 @@ import {
 } from "@pi-desktop/shared";
 import { createFrameBatcher } from "../../lib/frame-batcher";
 import {
+  parseHandoffActivityStatus,
+  pruneHandoffActivities,
+  reduceHandoffActivity,
+} from "../../lib/handoff-visibility";
+import {
   clearSessionAsks,
   enqueueAsk,
   removeAskForToolCall,
@@ -345,6 +350,69 @@ export function createEventsSlice({
             [envelope.sessionId]: event.status,
           },
         }));
+      }
+      // One live activity stream for real handoff generation attempts,
+      // main and delegate alike: validate the frame whole, then reduce it
+      // per operation under its envelope identity. Lifecycle pruning is
+      // scoped to the envelope's own run (its parentToolCallId for a
+      // delegate, the main owner otherwise): a delegate's turn/agent
+      // events never wipe a concurrent main or sibling attempt, a run's
+      // start clears only its own scope, and its end drops only scoped
+      // non-terminals so the terminal outcome stays displayed until that
+      // same scope next starts. No residue crosses sessions (keyed by
+      // session) or runs of another scope.
+      if (event.type === "handoff_activity") {
+        const status = parseHandoffActivityStatus(event.status);
+        if (status) {
+          set((state) => {
+            const next = reduceHandoffActivity(state.handoffActivities[envelope.sessionId], {
+              status,
+              ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
+              ...(envelope.parentToolCallId
+                ? { parentToolCallId: envelope.parentToolCallId }
+                : {}),
+              ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+            });
+            return next === state.handoffActivities[envelope.sessionId]
+              ? state
+              : {
+                  handoffActivities: {
+                    ...state.handoffActivities,
+                    [envelope.sessionId]: next,
+                  },
+                };
+          });
+        }
+      } else if (
+        event.type === "turn_start" ||
+        event.type === "agent_start" ||
+        event.type === "agent_end" ||
+        event.type === "error"
+      ) {
+        const mode =
+          event.type === "agent_end" || event.type === "error" ? "end" : "start";
+        set((state) => {
+          const current = state.handoffActivities[envelope.sessionId];
+          if (!current) return state;
+          const next = pruneHandoffActivities(
+            current,
+            {
+              ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
+              ...(envelope.parentToolCallId
+                ? { parentToolCallId: envelope.parentToolCallId }
+                : {}),
+              ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+            },
+            mode,
+          );
+          if (next === current) return state;
+          return {
+            handoffActivities: {
+              ...state.handoffActivities,
+              [envelope.sessionId]: next ?? {},
+            },
+          };
+        });
       }
       // A context operation the runtime accepted moves to "applying" on that
       // session's own start event for its own strategy — emitted when the

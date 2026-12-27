@@ -6,6 +6,7 @@ import type {
 } from "@pi-desktop/shared";
 import {
   contextCompactionMark,
+  mainHandoffCheckpointDetails,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { preferredAgentId } from "../../lib/agent-preferences";
@@ -154,7 +155,18 @@ export function createSessionCoordination({
     const records =
       session?.compactions ??
       (session?.compaction ? [session.compaction] : []);
-    const marks = records.map((record) => ({ ...contextCompactionMark(record), summary: record.summary }));
+    const marks = records.map((record) => {
+      const mark = contextCompactionMark(record);
+      // Belt-and-braces: attach the validated main-handoff identity from the
+      // record itself even if the shared projection predates it in this
+      // build — the validator is the one authority either way.
+      const mainHandoff = mark.mainHandoff ?? mainHandoffCheckpointDetails(record.details);
+      return {
+        ...mark,
+        ...(mainHandoff ? { mainHandoff } : {}),
+        summary: record.summary,
+      };
+    });
     set((state) => ({
       sessionCompactions:
         marks.length > 0
