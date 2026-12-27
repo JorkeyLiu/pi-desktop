@@ -33,9 +33,9 @@ Two kinds of evidence are kept separate throughout:
 
 - **Custom scratch probes** (Python, driven over the real host RPC, synthetic
   fixtures seeded through `session.import`/`session.appendMessage`). These
-  produced the numbers in §§1–4. Sample sizes are stated per probe.
-- **Committed, runnable checks in this repository** (§5). These are not the
-  source of §§1–4 numbers.
+  produced the numbers in §§1–5. Sample sizes are stated per probe.
+- **Committed, runnable checks in this repository** (§6). These are not the
+  source of §§1–5 numbers.
 
 ## 1. ABBA: first `projectChildFacts` read on the huge fixture
 
@@ -129,9 +129,69 @@ same fixture: owner file 239,590 B vs 173,302 B (+66,288 B of ref-line growth;
 52,549,981 B (+35,200 B), i.e. +101,488 B total (+0.19% of the 52,723,283 B
 combined packed size). The base migration wrote no hints.
 
-## 5. Committed scaling checks (separate from the custom probes above)
+## 5. Genuinely unhinted old v2 reads, and warmed appends (caveats)
 
-The numbers in §§1–4 come from the custom scratch probes. For reproducible
+Protocol (custom probe): the `big` and `huge` templates here are the genuine
+old-format v2 fixtures — verified on disk before the run to contain zero
+`childFactsHint` occurrences — unlike the candidate-seeded huge fixture in
+§1. Same ABBA fresh-copy/fresh-host shape as §1 (2 legs per label, layout
+caches cleared, first call plus 3 warm calls), at 1-minute load averages of
+roughly 10–12 on 8 CPUs. Template facts digests matched the stored base
+digests and were equal across base and candidate for both cases.
+
+| Case | Label | First (ms, per leg) | First median (ms) | Warm median-of-medians (ms) |
+| --- | --- | --- | --- | --- |
+| big | Base | 256.72, 188.44 | 222.58 | 204.97 |
+| big | Candidate | 404.08, 207.47 | 305.77 | 205.50 |
+| huge | Base | 1091.33, 734.57 | 912.95 | 795.98 |
+| huge | Candidate | 709.97, 784.16 | 747.07 | 634.08 |
+
+The direction is inconsistent between the two cases (candidate slower on
+`big` first calls, essentially equal warm; candidate faster on `huge`), with
+only 2 legs per label under load. **No stable change is claimed for unhinted
+reads.** What this probe does prove is the no-read-time-rewrite property: in
+every leg the owner file SHA-256 was identical before and after the reads,
+the pack file bytes and mtime were unchanged, and the on-disk hint count
+remained 0 after reading. A candidate read of an unhinted v2 corpus does not
+backfill hints; rows keep materializing through the legacy path until
+rewritten by a writer path. (This is the measured form of the limitation
+stated below.)
+
+Warmed appends (same probe, separate legs): each leg appends 5 warmup rows
+(excluded from timing), then three segments of identical prepared inputs —
+mixed (32 pairs = 64 messages, 8,493,653 B input), small-only (64 messages,
+17,984 B), large-only (32 × 256 KiB tool rows, 8,398,592 B) — timed as
+segment wall totals over sequential `session.appendMessage` calls, ABBA
+order, 2 legs per label.
+
+| Segment | Messages (n) | Base total median (ms) | Candidate total median (ms) |
+| --- | --- | --- | --- |
+| mixed | 64 | 700.76 | 752.38 |
+| small-only | 64 | 615.90 | 597.74 |
+| large-only | 32 | 421.20 | 384.26 |
+
+Directions again differ by segment, per-call medians sat around 9–10 ms for
+both labels in every segment, and the runs were taken under load. These are
+noisy segment totals from 2 legs per label: **no append-parity claim is made**
+in either direction (neither "append is unchanged" nor a regression or an
+improvement).
+
+Equality scope for the append legs, kept distinct: in a supplementary verify
+on copies (3 identical tail rows appended untimed, then the bounded MAIN
+facts read), the folded `childRunFacts` were equal across all checks — base
+legs, candidate legs, and the base binary reading a candidate-seeded copy.
+That equality is scoped to those folded facts. The whole-result canonical
+digests were *not* all equal (they differed even between the two base legs,
+with identical facts and response byte counts), the owner content modulo
+stripped hints was not all equal across labels (base legs equalled each
+other, candidate legs equalled each other, the two groups differed), and the
+persisted pack was larger on candidate legs (16,945,873 B vs 16,931,441 B;
+164 stamped hints vs 0). No byte-identical-raw-records claim is made for
+append output.
+
+## 6. Committed scaling checks (separate from the custom probes above)
+
+The numbers in §§1–5 come from the custom scratch probes. For reproducible
 scaling checks from this repository tree:
 
 Wall-clock scaling over a real isolated host (fixed parent, growing delegated
@@ -149,8 +209,27 @@ PI_DESKTOP_HOST_BIN=<path-to-built-pi-desktop-host-core> \
 Verified for this report: `node scripts/e2e-heavy-session-main-compare.mjs
 --dry-run` exits 0 and prints the default scenario plan (baseline
 100 rows × 1,024 B; rows axis 0/100/1,000; body-bytes axis 65,536 and
-1,048,576 at 100 rows). The full command above was the script's documented
-usage; the §1–§4 timings were not produced by it.
+1,048,576 at 100 rows).
+
+The full harness above was also actually run earlier for **both** binaries
+(separate sequential runs, not ABBA: base binary generated
+2026-12-27T02:29:10Z, candidate binary 2026-12-27T03:47:01Z; default
+scenarios, 3 reps per projection, fixed parent of 40 main + 3 tail rows,
+`messageLimit: 100`). Facts/plain duration medians (ms) and persisted bytes:
+
+| Scenario | Base facts | Base plain | Base persisted (B) | Candidate facts | Candidate plain | Candidate persisted (B) |
+| --- | --- | --- | --- | --- | --- | --- |
+| baseline (100 × 1,024 B) | 3.01 | 4.39 | 178,664 | 2.88 | 4.38 | 204,019 |
+| rows-0 | 1.51 | 1.39 | 8,243 | 0.75 | 0.86 | 8,243 |
+| rows-1000 | 12.39 | 28.82 | 1,717,444 | 10.52 | 23.89 | 1,970,997 |
+| bytes-65536 (100 rows) | 15.06 | 54.96 | 6,630,131 | 9.60 | 38.87 | 6,655,531 |
+
+Because the two full runs were sequential (~78 minutes apart, machine load
+not recorded for them), cross-binary differences here are *not* paired ABBA
+evidence in the sense of §§1–2; the within-run facts-vs-plain comparison is
+the like-for-like part. Persisted bytes were identical at rows-0 and higher
+on the candidate for child-bearing scenarios, consistent with stamped hint
+bytes. The §1–§5 custom-probe timings were not produced by this harness.
 
 Frame/deserialization count scaling (counts, not wall clock) in the committed
 host tests — 100, 1,000 and 10,000 packed children, asserting 0 pack-frame
@@ -180,19 +259,24 @@ Verified for this report: 1 passed.
   simply materialize and fold through the legacy path on every read. Hints
   are stamped when frames are written through the pack writer (new appends,
   rewrites, repacks, and the first-use migration measured in §4); a plain
-  eligible read does not rewrite refs to add them, so an existing unhinted v2
-  corpus keeps paying full materialization until its rows are rewritten
-  through those paths.
+  eligible read does not rewrite refs to add them (measured directly in §5:
+  owner hash and pack bytes/mtime unchanged, hint count still 0 after
+  candidate reads), so an existing unhinted v2 corpus keeps paying full
+  materialization until its rows are rewritten through those paths.
 - **Eligibility is narrow.** The fast path applies only to the bounded
   latest-`main` `projectChildFacts` read of a page-local, non-nested exact
   `Task` parent with hinted, single-block-category, singly-occurring rows.
   Hintless, nested, aliased (`functions.Task`/`subagent`), multi-block,
   unsupported-shape, and duplicated-id rows are served full and folded by the
   legacy path, byte-identically.
-- **Small samples, loaded machine.** ABBA legs: 2 per label; cross-session:
+- **Small samples, loaded machine.** ABBA legs: 2 per label (also 2 per
+  label per case for the unhinted reads and per append leg); cross-session:
   6 pairs per label; migration: 3 pairs. Absolute times were taken at load
-  average 11–12 on 8 CPUs. Re-running on a quiet machine will give different
-  absolute (and possibly different relative) numbers.
+  average roughly 10–12 on 8 CPUs. Re-running on a quiet machine will give
+  different absolute (and possibly different relative) numbers. The
+  committed-harness runs in §6 were sequential across binaries, not
+  interleaved, so they carry weaker cross-binary timing weight than the
+  ABBA probes.
 - **Scope.** Host RPC over synthetic fixtures only. No Electron, renderer,
   paint, provider, or whole-session-open latency is claimed, and no E2E suite
   result is asserted by this report.
