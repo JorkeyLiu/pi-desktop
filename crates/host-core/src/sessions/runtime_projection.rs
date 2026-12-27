@@ -219,7 +219,7 @@ fn runtime_coords_and_compactions(
         // parent slice before snapshot overlay.
         let raw_main_slice: Vec<MessageRecord> = dedupe_records(raw_runtime.to_vec())
             .into_iter()
-            .filter(|record| is_parent_record(record))
+            .filter(is_parent_record)
             .collect();
         let validated = super::checkpoint_proof::resolve_chain_with_overlay(
             &main_slice,

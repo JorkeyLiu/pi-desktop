@@ -278,6 +278,7 @@ import {
   } from "./subagent-handoff.js";
 import {
   createRuntimeHandoffRunner,
+  type RuntimeHandoffInstallResult,
   type RuntimeHandoffRunner,
   } from "./runtime-handoff.js";
 import { withCompactionRequestHeaders } from "./compaction-request.js";
@@ -1955,6 +1956,15 @@ export class DesktopAgentRuntime {
    * this; the runner's bounded default applies.
    */
   private handoffRetryDelayMs?: (retryAttempt: number) => number;
+  /**
+   * Test seam (same precedent as `handoffRetryDelayMs` above): fired
+   * synchronously at the top of the checkpoint preparation reader
+   * (`tailTokens`), i.e. inside a transaction's preparation and before
+   * its post-preparation cancel check. Fixture tests land an explicit
+   * `abort()` in that exact precommit window deterministically instead
+   * of racing sleeps. Production never sets this.
+   */
+  private checkpointPreparationReadHook?: () => void;
   /**
    * Size and message count of the provider attempt in flight. A failed request
    * has to be correlatable with how much context it carried, and on a network
@@ -7906,7 +7916,7 @@ export class DesktopAgentRuntime {
     payload: MainHandoffPayload,
     generation: number,
     capture: CompactionCapture,
-  ): Promise<{ installed: true; occupancyAfterInstall: number } | false> {
+  ): Promise<RuntimeHandoffInstallResult> {
     // Manual priority and steering priority at install time are belt
     // guards behind the attempt's freshness probe: an operation queued,
     // or steering admitted, while the isolated summary was in flight
@@ -7930,7 +7940,26 @@ export class DesktopAgentRuntime {
       },
       capture,
     );
-    if (outcome.kind !== "installed") return false;
+    if (outcome.kind !== "installed") {
+      // Preserve the transaction's OWN typed cancellation: its
+      // failed/cancelled outcome means an explicit abort/dispose landed
+      // before the commit point and nothing was created or appended.
+      // Carry it to the runner as an explicit cancelled install result
+      // so the attempt settles cancelled (uncharged, streak unreset)
+      // instead of being collapsed into a charged install failure.
+      // Every other non-installed outcome (capture/persist/preparation/
+      // oversized failures) stays plain `false` -- a genuine failure,
+      // even one racing an abort, must never masquerade as cancellation.
+      // A disposed runtime reports `disposed` upstream of this same
+      // typed outcome (the transaction's isCancelled includes disposal).
+      if (outcome.kind === "failed" && outcome.reason === "cancelled") {
+        return {
+          installed: false,
+          reason: this.disposed ? "disposed" : "cancelled",
+        };
+      }
+      return false;
+    }
     // Provenance for carried-steering suppression: exactly the durable
     // user rows this install's tail rendered -- never the whole captured
     // window. A steer whose echo had not reached the durable line at
@@ -8266,6 +8295,7 @@ export class DesktopAgentRuntime {
    * before/after pair comparable instead of charging two different frames.
    */
   private tailTokens(tail: AgentMessage[]): number {
+    this.checkpointPreparationReadHook?.();
     return this.contextBudget(
       this.liveSessionContext(
         this.checkpointWithSystemJournal(this.contextTailProbe(tail)),

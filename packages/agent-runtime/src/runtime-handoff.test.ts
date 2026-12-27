@@ -723,6 +723,93 @@ describe("runtime handoff runner", () => {
     expect(state.requested).toBe(false);
   });
 
+  it("an explicit cancelled install result settles aborted/cancelled, charging nothing and resetting nothing", async () => {
+    // The main transaction adapter maps its typed failed/cancelled
+    // outcome to this explicit variant; the runner must discard the
+    // attempt (rollback its own request charge) without charging the
+    // failure budget or resetting an existing streak -- exactly like
+    // a cancel observed before the install callback. Seeded streak 2
+    // makes a wrongful charge visible (it would spend the budget).
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("valid but cancelled at install")]);
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    state.failures = 2;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        state,
+        install: async () => ({ installed: false, reason: "cancelled" as const }),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "cancelled" });
+    expect(state.failures).toBe(2);
+    expect(state.handoffs).toBe(0);
+    expect(state.requested).toBe(false);
+  });
+
+  it("an explicit stale install result settles aborted/stale-identity, charging nothing and resetting nothing", async () => {
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("valid but stale at install")]);
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    state.failures = 2;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        state,
+        install: async () => ({ installed: false, reason: "stale-identity" as const }),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "stale-identity" });
+    expect(state.failures).toBe(2);
+    expect(state.handoffs).toBe(0);
+    expect(state.requested).toBe(false);
+  });
+
+  it("an explicit disposed install result settles aborted/disposed, charging nothing", async () => {
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("valid but disposed at install")]);
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    state.failures = 2;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        state,
+        install: async () => ({ installed: false, reason: "disposed" as const }),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "disposed" });
+    expect(state.failures).toBe(2);
+    expect(state.handoffs).toBe(0);
+    expect(state.requested).toBe(false);
+  });
+
+  it("a genuine install failure after an explicit abort signal still charges install-failed (no signal-based reclassification)", async () => {
+    // The adapter never infers cancellation from an aborted signal: a
+    // plain `false` (genuine persistence failure) stays a charged
+    // install failure even when the signal aborted during the install.
+    const runner = createRuntimeHandoffRunner();
+    const controller = new AbortController();
+    const { models } = scriptedModels([assistant("body")]);
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    state.failures = 2;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        state,
+        signal: controller.signal,
+        install: async () => {
+          controller.abort();
+          return false;
+        },
+      }),
+    );
+    expect(outcome.kind).toBe("failed");
+    if (outcome.kind === "failed") expect(outcome.reason).toBe("install-failed");
+    expect(state.failures).toBe(3);
+    expect(state.handoffs).toBe(0);
+    expect(state.requested).toBe(false);
+  });
+
   it("sends nothing at or over the hard limit", async () => {
     const runner = createRuntimeHandoffRunner();
     const { models, calls } = scriptedModels([assistant("body")]);
@@ -1366,6 +1453,29 @@ describe("handoff activity reporting", () => {
     expect(new Set(statuses.map((s) => s.operationId)).size).toBe(1);
     expect(statuses.at(-1)).toMatchObject({ disposition: "stale", continued: false });
     expect(statuses.at(-1)!.endedAt).toBeGreaterThanOrEqual(statuses[0]!.startedAt);
+  });
+
+  it("reports exactly one cancelled terminal for an explicit cancelled install result", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const state: SubagentHandoffState = createSubagentHandoffState(0);
+    state.failures = 2;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        state,
+        owner: "main",
+        onActivity,
+        install: async () => ({ installed: false, reason: "cancelled" as const }),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "cancelled" });
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "cancelled"]);
+    const terminals = statuses.filter((s) => s.phase === "cancelled");
+    expect(terminals).toHaveLength(1);
+    expect(statuses.at(-1)).toMatchObject({ disposition: "cancelled", continued: false });
+    expect(state.failures).toBe(2);
   });
 
   it("reports one disposed terminal when the runner is disposed mid-send", async () => {

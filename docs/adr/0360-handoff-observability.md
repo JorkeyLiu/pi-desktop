@@ -6,6 +6,12 @@
   tested source/base/environment per §16.1). Clippy, formatting, lint,
   and desktop typecheck all exit 0. This claims the scoped E2E/gate
   evidence only — not a blanket full-cargo green (see the E2E record).
+  Follow-up on HEAD `760b15668…` (runtime cancellation settlement): final
+  validator `451…` COMPLETE — scoped FINAL PASS for that source only
+  (root JS/lint/typechecks, six E2E suites exit 0, runtime 8 suites /
+  154 tests; exact runtime `cancelled` proven deterministically, the
+  Electron summary-failures UI check remains terminal-or-absent). Not a
+  blanket full-suite pass (see the E2E record for rerun limits).
 - Date: 2026-12-27
 - Deciders: PI-Desktop core
 - Amends: ADR 0357 (only its "no new surface" conclusion: the one internal
@@ -88,7 +94,15 @@ accepted `SubagentHandoff` calls still draw theirs.
   result rejected before commit. A stop landing after the commit point
   is still `completed` — committed work is never reported cancelled —
   and no frame ever claims an install a refused durable write did not
-  make. A delegate's installed checkpoint additionally persists the
+  make. A pre-commit refusal settles as cancelled/stale/disposed only
+  when the owner explicitly types it — the main checkpoint
+  transaction's cancelled outcome through its runtime adapter, or a
+  delegate's pre-write freshness gate
+  (`{installed:false, reason: cancelled|stale-identity|disposed}`) —
+  discarding the attempt uncharged (the failure streak neither charged
+  nor reset, no checkpoint); a plain refusal or throw is a genuine
+  failed install charged once, never reclassified as cancellation
+  from a later signal state. A delegate's installed checkpoint additionally persists the
   lightweight `handoffActivity` timing record (started/ended, sends,
   limit — numbers only, never a second copy of the summary) beside its
   ADR 0333 record.

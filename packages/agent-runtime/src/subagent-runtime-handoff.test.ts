@@ -256,6 +256,74 @@ describe("SubagentRun runtime-owned handoff guards", () => {
     expect(agent.state.messages.map(textOf).join("\n")).not.toContain("[Delegated-task handoff");
   });
 
+  // The install callback's own pre-write freshness gate is the child's
+  // counterpart of the main transaction's typed outcome: when identity
+  // goes stale or the run is cancelled BETWEEN the runner's last probe
+  // and that gate, the refusal must settle aborted (uncharged, streak
+  // unreset) rather than charge as a failed install. The runner probes
+  // `isCurrent` three times on a single-send success path (pre-send,
+  // post-send, pre-install); the gate is the fourth probe.
+  function staleAtInstallGate(run: SubagentRunInstance, action: () => void): void {
+    const internal = run as unknown as {
+      isHandoffCurrent: (identity: number, modelId: string, providerId: string) => boolean;
+    };
+    const original = internal.isHandoffCurrent.bind(run);
+    let probes = 0;
+    internal.isHandoffCurrent = (identity, modelId, providerId) => {
+      probes += 1;
+      if (probes === 4) action();
+      return original(identity, modelId, providerId);
+    };
+  }
+
+  it("identity going stale at the pre-write gate settles stale uncharged and never writes", async () => {
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
+    const { run, agent } = createRun(undefined, onHandoffInstalled);
+    seed(agent);
+    recordToolCalls(run, 1);
+    handoffState(run).failures = 2;
+    const before = agent.state.messages;
+    installModels(run, async () => reply(BODY));
+    staleAtInstallGate(run, () => {
+      (run as unknown as { invalidateHandoffIdentity: () => void }).invalidateHandoffIdentity();
+    });
+
+    await boundary(agent);
+
+    expect(onHandoffInstalled).not.toHaveBeenCalled();
+    expect(agent.state.messages).toBe(before);
+    expect(handoffState(run).handoffs).toBe(0);
+    // Discarded stale attempt: neither charged nor reset.
+    expect(handoffState(run).failures).toBe(2);
+    expect(handoffState(run).requested).toBe(false);
+  });
+
+  it("a cancel at the pre-write gate settles cancelled uncharged and never writes", async () => {
+    const controller = new AbortController();
+    const onHandoffInstalled = vi.fn(async (_installed: InstalledSubagentHandoff) => {});
+    const { run, agent } = createRun(controller.signal, onHandoffInstalled);
+    seed(agent);
+    recordToolCalls(run, 1);
+    handoffState(run).failures = 2;
+    const before = agent.state.messages;
+    installModels(run, async () => reply(BODY));
+    staleAtInstallGate(run, () => {
+      // The run settles cancelled at the gate: finished and its signal
+      // aborted, with the runner itself undisposed -- the explicit
+      // `cancelled` variant (not `disposed`, not stale-identity).
+      (run as unknown as { finished: boolean }).finished = true;
+      controller.abort();
+    });
+
+    await boundary(agent, controller.signal);
+
+    expect(onHandoffInstalled).not.toHaveBeenCalled();
+    expect(agent.state.messages).toBe(before);
+    expect(handoffState(run).handoffs).toBe(0);
+    expect(handoffState(run).failures).toBe(2);
+    expect(handoffState(run).requested).toBe(false);
+  });
+
   it("missing persistence in durable mode refuses instead of silently installing", async () => {
     // No onHandoffInstalled and no ephemeral declaration -- the shape a
     // production wiring bug would take. The install must refuse: context
@@ -362,9 +430,12 @@ describe("SubagentRun runtime-owned handoff guards", () => {
 
     // Pre-commit: nothing was validly saved, so the original context
     // stands untouched and no generation is claimed -- even though the
-    // cancel raced the write.
+    // cancel raced the write. The write REJECTED, so this is a genuine
+    // pre-commit failure: charged exactly once (no generic masking of a
+    // write rejection as a cancellation just because a cancel raced it).
     expect(agent.state.messages).toBe(before);
     expect(handoffState(run).handoffs).toBe(0);
+    expect(handoffState(run).failures).toBe(1);
     expect(agent.state.messages.map(textOf).join("\n")).not.toContain("[Delegated-task handoff");
   });
 

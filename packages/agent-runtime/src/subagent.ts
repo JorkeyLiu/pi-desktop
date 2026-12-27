@@ -86,7 +86,10 @@ import {
   providerForThinkingIntent,
   type RuntimeProviderConfig,
 } from "./provider-binding.js";
-import { createRuntimeHandoffRunner } from "./runtime-handoff.js";
+import {
+  createRuntimeHandoffRunner,
+  type RuntimeHandoffInstallResult,
+} from "./runtime-handoff.js";
 import type { HandoffDelegationSnapshot } from "./pi-runtime-compaction-summary.js";
 import { RunControl, SteerLifecycle } from "./run-control.js";
 import { resolveThinkingIntent } from "./model-capabilities.js";
@@ -1245,9 +1248,11 @@ export class SubagentRun {
    * configured (`onHandoffInstalled`), the ADR 0333 record is written
    * BEFORE anything observable changes:
    *
-   * 1. Freshness is checked pre-write; a stale attempt returns false and
-   *    the helper charges it as a failed install with the original
-   *    context retained.
+   * 1. Freshness is checked pre-write; a stale attempt returns the
+   *    explicit stale/cancelled/disposed install result and the helper
+   *    settles it aborted (uncharged, streak unreset) with the original
+   *    context retained -- it is a discarded attempt, not a failed
+   *    install.
    * 2. The steering set and absorbed-row cursor are captured from the
    *    context as it stands NOW, and the durable record is written. A
    *    write rejection (host failure) or a writer-side boundary refusal
@@ -1282,10 +1287,26 @@ export class SubagentRun {
     snapshot: SubagentHandoffSnapshot,
     isCurrent: () => boolean,
     activity?: { startedAt: number; attempts: number; maxAttempts: number },
-  ): Promise<{ installed: true; occupancyAfterInstall?: number } | false> {
+  ): Promise<RuntimeHandoffInstallResult> {
     // Pre-commit freshness: a stale attempt must never write a checkpoint
-    // for a context it will not install (nor replace one).
-    if (!isCurrent()) return false;
+    // for a context it will not install (nor replace one). Report WHY it
+    // is stale, explicitly: a disposed runner (`dispose()` from the
+    // run's abort listener) settles `disposed`; an aborted run signal is
+    // an explicit user cancel; anything else (identity/model drift) is a
+    // stale-identity discard. The runner settles all three aborted and
+    // uncharged -- none of them is a failed install, and none is inferred
+    // from a later signal state: this gate runs before any write, so a
+    // durable-write rejection below remains a genuine charged failure
+    // even when a cancel raced it.
+    if (!isCurrent()) {
+      if (this.handoffRunner.disposed) {
+        return { installed: false, reason: "disposed" };
+      }
+      if (this.runSignal().aborted) {
+        return { installed: false, reason: "cancelled" };
+      }
+      return { installed: false, reason: "stale-identity" };
+    }
     const now = Date.now();
     const header = this.handoffHeader ?? this.dispatchHeader();
     const steering = handoffSteeringMessages({

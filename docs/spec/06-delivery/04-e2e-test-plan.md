@@ -23792,6 +23792,16 @@ recorded trees.
      child (`TaskStop`) settles it `cancelled`/`disposed` with nothing
      installed and no child checkpoint row; a cancel landing after a
      child's commit instead settles `completed`, never `cancelled`.
+    Level split: the exact terminal `cancelled`/`disposition`, no
+    failure budget charged, and no checkpoint are asserted by the
+    deterministic runtime tests (main precommit typed transaction
+    outcome through the adapter to the runner, and the delegate
+    pre-write gate; a seeded streak stays unchanged). The Electron
+    `summary-failures` fixture may only assert terminal-or-absent
+    after the scope lifecycle clears its operations — absent UI alone
+    never proves the exact runtime `cancelled` settlement. A stop
+    after the durable append instead settles `completed`/`installed`
+    with the checkpoint filed (postcommit truth).
   3. In the main transcript, assert the installed mark carries
      `mainHandoff {version: 1, generation}` and the row states that
      generation plus the recorded estimate's percent (nothing invented
@@ -23817,7 +23827,9 @@ recorded trees.
 - **Expected:** every frame value is real (operation identity, candidate
   generation, attempt/limit from the owning boundary's own runner),
   exactly one terminal frame matches the attempt's truth in every outcome
-  (installed, retries exhausted/failed, cancelled, stale, disposed), the
+  (installed, retries exhausted/failed, cancelled, stale, disposed;
+  the Electron summary-failures fixture is the weaker
+  terminal-or-absent UI-level check — see the step 2 level split), the
   main row's identity/percent come from
   the mark alone, expansion is lazy and non-empty on reopen, copy is
   whole-text, nothing is re-persisted, child rows exist only at actual
@@ -23828,8 +23840,26 @@ recorded trees.
   `03-runtime/06-host-rpc-protocol.md` §Sessions
   (`session.getHandoffSummary`); `04-ux/08-component-spec.md`
   §8.4a/§8.4b.
-- **Status:** Specified 2026-12-27 (ADR 0360). **FINAL PASS — run
-  `f382…`, all checks PASS:** six E2E suites (delegate-running first,
+- **Status:** Specified 2026-12-27 (ADR 0360). Run `f382…` PASS for its
+  recorded source; a follow-up runtime cancellation-settlement fix on
+  top of HEAD `760b15668…` supersedes that source for this candidate.
+  Deterministic runtime tests pass (8 suites / 154 tests; the seeded
+  streak-2 integration test was red at 3 before the fix and green at
+  2 after — zero checkpoints, exactly one `cancelled` terminal; a
+  postcommit held append installs `completed`). Final validator
+  `451…` COMPLETE: root build:js/lint/desktop+runtime typecheck all
+  PASS; six E2E suites (main, summary-failures, delegate-self-handoff,
+  delegate-running, restart-immediate, percent) all exit 0. This is a
+  scoped FINAL PASS for the follow-up source only — the exact runtime
+  `cancelled` settlement is proven by the deterministic runtime tests,
+  while the Electron summary-failures fixture remains the weaker
+  terminal-or-absent UI check (step 2 level split). It is not a
+  blanket full-suite pass: nested/fullstack was rerun as F17 only
+  (5/5 PASS, not the entire 65), scoped-history was not rerun
+  (unaffected prior PASS), and full cargo was not rerun (user-provided
+  prior serial record below; current Rust focused 19, fmt/clippy
+  0 warnings, release build PASS). Historical `f382…` evidence: six E2E
+  suites (delegate-running first,
   main, delegate-self-handoff, summary-failures, percent,
   restart-immediate) PASS; scoped-history PASS with zero defects;
   nested/fullstack 65 PASS; clippy exit 0, cargo fmt, lint, and desktop
@@ -23843,7 +23873,13 @@ recorded trees.
   settlement snapshot via `resolve_chain_with_overlay` (live-or-raw
   proof, live structure), with the narrow-read fallback as membership
   guard only.
-- **Tested source:** final uncommitted candidate on base
+- **Tested source (final validator `451…`):** HEAD `760b15668…` + 8-file runtime diff, base
+  `9520ccd06cc4…` (explicitly this base, not the harness-mistaken
+  `origin/main` provenance); release host
+  `8d91faf2375f00108df8e0213721e63c2a105555ddd8c3f9b477f9fa015cf138`,
+  main `8253c5fd…`, renderer index `3aa76762…`, runtime `f8bd…` —
+  stable actual executable across the run (only docs changed during).
+- **Tested source (`f382…`):** final uncommitted candidate on base
   `9520ccd06`; host binary SHA `3aa60161…`, same built main
   `d4c74c6b…`, renderer `c01e9692…` — identical across all six suites
   (only docs + changelog changed mid-run; tested executable identical).
@@ -23851,11 +23887,15 @@ recorded trees.
 - **Environment:** same-source private Electron 43.6, Node 24.12,
   pnpm 12.8; fixture-isolated profiles, loopback scripted model only —
   no `verify:ui:*`, no live/paid provider, no user desktop.
-- **Full-cargo note (not a blanket green):** earlier full cargo run was
-  1403 pass with 1 unrelated review/load-budget failure (exact test
-  passes in isolation on the unchanged module) and 10 ignored — this
-  is recorded as-is; the final-run gate evidence above is clippy/fmt/
-  lint/typecheck exit 0 plus the six E2E suites.
+- **Full-cargo note (not a blanket green for the follow-up source):**
+  user-provided prior full Cargo run (serial): 1408 pass, 0 fail,
+  10 ignored — after a parallel run with 2 load-review failures; the
+  earlier superseded record is not cited for this candidate. The
+  follow-up source's gates are the runtime suites above, final
+  validator `451…` (Rust focused 19 / fmt / clippy 0 warnings /
+  release build PASS), and the user-provided prior serial full-Cargo
+  record; full cargo was not rerun for the follow-up, so no blanket
+  full-suite pass is claimed.
 
 ### E2E-CONTEXT-LIFECYCLE-variants
 

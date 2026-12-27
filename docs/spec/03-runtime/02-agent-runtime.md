@@ -604,10 +604,19 @@ context, run identity, or model binding changed after the request
 captured its input — is rejected before commit, never installed. Once
 the checkpoint has committed, a late cancellation or staleness signal
 reports the installed checkpoint truthfully as persisted instead of
-claiming a rollback. Before commit, on any failure the run keeps the
+claiming a rollback. Before commit, on any genuine failure the run keeps the
 exact context it had, no checkpoint is filed, no user input is
 swallowed, and the boundary is charged once to the shared failure
-streak. Counters reset only after a successful install. While an attempt
+streak. Counters reset only after a successful install. An explicit
+pre-commit cancellation/staleness/disposal is not a failure: the main
+transaction's typed cancelled outcome is carried through the runtime
+adapter as `{installed:false, reason: cancelled|stale-identity|disposed}`
+to the shared runner, which discards the attempt uncharged — its own
+request charge rolled back, the failure streak neither charged nor
+reset, no checkpoint filed. A plain `false` or throw from the install
+callback is a genuine install failure charged once, even if an abort
+signal fired during the install; cancellation is never inferred from
+signal state. While an attempt
 is running the runtime emits the `handoff_activity` event above with its
 real operation identity, candidate generation, attempt count, and limit;
 exactly one terminal frame settles it, and a cancellation or staleness
@@ -1829,9 +1838,13 @@ estimate is used guard-only for that check, and an unknown/unmeasurable estimate
 closed (no send). Cancellation (abort, `TaskStop`, or dispose) before the install
 discards the attempt, and a stale result — the source context, run identity, or model
 binding changed after the request captured its input — is rejected before install,
-never installed. Before install, on any failure the delegate keeps the exact context
+never installed. Before install, on any genuine failure the delegate keeps the exact context
 it had: no install, no lost direction, and the boundary is charged once to the shared
-failure streak. Successful rollovers are unlimited; only the failure side is bounded,
+failure streak. A pre-write freshness refusal is typed explicitly
+(`{installed:false, reason: cancelled|stale-identity|disposed}` from the
+delegate's own gate) and settles aborted uncharged — the streak neither
+charged nor reset; a durable-write rejection stays a plain `false`, a
+genuine failure charged once even if a cancel raced the write. Successful rollovers are unlimited; only the failure side is bounded,
 and every streak counter resets on a valid, useful rollover: at most 3 consecutive
 failed boundaries and 2 consecutive no-progress rollovers (the fixed header alone
 exceeds the threshold, so re-asking after one requires real work). At most one summary

@@ -222,6 +222,108 @@ describe("main-agent runtime-owned handoff", () => {
     await h.runtime.dispose();
   });
 
+  it("an explicit abort in the precommit preparation window settles cancelled: no checkpoint, no failure budget charged, no reset", async () => {
+    // Deterministic precommit seam: the fixture fires the preparation
+    // reader hook synchronously inside `prepareMainHandoff` (the
+    // transaction's post-preparation cancel check at its ~822 line is
+    // what then refuses the commit). The abort's synchronous prefix
+    // (`contextCheckpoints.cancel()` bumps the transaction generation)
+    // lands before anything is created or appended, so the typed
+    // transaction outcome is failed/cancelled and the runtime adapter
+    // must carry that explicit cancellation to the runner -- settling
+    // it as cancelled, never charged as an install failure. The seeded
+    // streak (2) makes a wrongful charge visible: install-failed would
+    // drive it to 3 and spend the finite budget.
+    let aborted = false;
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      onCheckpointPreparationRead: (runtime) => {
+        if (aborted) return;
+        aborted = true;
+        // Synchronous prefix only: abort()'s settlement awaits this
+        // very prompt, so awaiting it here would deadlock. The cancel
+        // generation bump is part of the synchronous prefix.
+        void runtime.abort();
+      },
+      replies: [textReply("first answer"), textReply("second answer")],
+      summaryReplies: [textReply("CANCELLED PROSE"), textReply("FRESH PROSE")],
+    });
+    const state = (h.runtime as unknown as {
+      mainHandoffState: { failures: number; handoffs: number; requested: boolean };
+    }).mainHandoffState;
+    state.failures = 2;
+
+    await h.runtime.prompt("continue please", "u-pre-1", "turn-pre-1");
+
+    expect(aborted).toBe(true);
+    expect(handoffCheckpoints(h)).toHaveLength(0);
+    // The abort also stops the conversational request itself: the turn
+    // was cancelled, so no request ever carried anything for this prompt.
+    expect(h.requests).toHaveLength(0);
+    // Uncharged and unreset: the seeded streak stands exactly as seeded.
+    expect(state.failures).toBe(2);
+    expect(state.handoffs).toBe(0);
+    expect(state.requested).toBe(false);
+    const cancelledActivities = handoffActivity(h);
+    expect(cancelledActivities.map((a) => a.status.phase)).toEqual(["generating", "cancelled"]);
+    expect(cancelledActivities.at(-1)!.status).toMatchObject({
+      disposition: "cancelled",
+      continued: false,
+    });
+
+    // The next prompt over threshold makes its own fresh attempt and
+    // installs: cancellation neither poisoned the budget nor parked
+    // the cancelled attempt's summary.
+    await h.runtime.prompt("again please", "u-pre-2", "turn-pre-2");
+    expect(handoffCheckpoints(h)).toHaveLength(1);
+    const tail = JSON.stringify(handoffCheckpoints(h)[0]!.retainedTail ?? []);
+    expect(tail).toContain("FRESH PROSE");
+    expect(tail).not.toContain("CANCELLED PROSE");
+    expect(state.handoffs).toBe(1);
+    await h.runtime.dispose();
+  });
+
+  it("a stop during the durable append keeps the committed install: completed, checkpoint filed, no failure charged", async () => {
+    // Postcommit window: the host append is held in flight while the
+    // user stops. The append is the commit point -- once it resolves,
+    // the transaction reports the installed checkpoint exactly as
+    // persisted and the runner completes; the late cancel must never
+    // fake-roll-back or report the install as failed/cancelled.
+    const gate = deferred();
+    const appendSeen = deferred();
+    const h = createHarness({
+      mainSelfHandoff: { kind: "context-tokens", value: 1_000 },
+      holdCompactionAppendIndex: 0,
+      holdCompactionAppendPromise: gate.promise,
+      onCompactionAppend: (count) => {
+        if (count === 0) appendSeen.resolve();
+      },
+      replies: [textReply("continued answer")],
+      summaryReplies: [textReply("HANDOFF PROSE ONE")],
+    });
+    const state = (h.runtime as unknown as {
+      mainHandoffState: { failures: number; handoffs: number };
+    }).mainHandoffState;
+
+    const running = h.runtime.prompt("continue please", "u-post-1", "turn-post-1");
+    await appendSeen.promise;
+    const aborting = h.runtime.abort();
+    gate.resolve();
+    await aborting;
+    await running;
+
+    expect(handoffCheckpoints(h)).toHaveLength(1);
+    expect(state.handoffs).toBe(1);
+    expect(state.failures).toBe(0);
+    const activities = handoffActivity(h);
+    expect(activities.map((a) => a.status.phase)).toEqual(["generating", "completed"]);
+    expect(activities.at(-1)!.status).toMatchObject({
+      disposition: "installed",
+      continued: true,
+    });
+    await h.runtime.dispose();
+  });
+
   it("an explicit abort after a soft-failed install discards that attempt: the next prompt installs only its own fresh summary", async () => {
     // The checkpoint write is down for the whole first run, so both
     // boundary attempts soft-fail. The user then aborts. Cancellation is

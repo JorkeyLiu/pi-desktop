@@ -118,6 +118,8 @@ export type Harness = {
   failCompactionSource: { current: boolean };
   /** How many durable compaction-source reads the runtime has started. */
   compactionSourceReads: { current: number };
+  /** How many durable compaction appends the runtime has started. */
+  compactionAppendReads: { current: number };
   requests: Array<{
     texts: string[];
     tools: string[];
@@ -230,6 +232,29 @@ export function createHarness(opts: {
   /** Fired synchronously inside the fake stream for every request, with its 0-based index. */
   onRequest?: (index: number, runtime: DesktopAgentRuntime) => void;
   /**
+   * Fired synchronously inside the runtime's preparation reader
+   * (`contextCheckpoints.tailTokens`) -- i.e. inside `prepareMainHandoff`,
+   * after the transaction's cancel generation was snapshotted and BEFORE
+   * its post-preparation cancel check. A test may synchronously call
+   * `runtime.abort()` here to land an explicit user cancel in that exact
+   * precommit window, deterministically, with no sleeps. Fires on EVERY
+   * preparation reader call (manual rebuild/undo preparations price their
+   * tails through the same reader), so tests gate on their own one-shot
+   * flag. The return value feeds nothing; the real reader still runs.
+   */
+  onCheckpointPreparationRead?: (runtime: DesktopAgentRuntime) => void;
+  /**
+   * When set, the durable compaction append at this 0-based count is held
+   * until the promise resolves (its row is filed only after the hold, so
+   * a cancel landing during the hold races an in-flight append -- the
+   * postcommit window, where the transaction still reports the installed
+   * checkpoint exactly as persisted).
+   */
+  holdCompactionAppendIndex?: number;
+  holdCompactionAppendPromise?: Promise<unknown>;
+  /** Fired synchronously when the durable compaction append at this count starts. */
+  onCompactionAppend?: (count: number) => void;
+  /**
    * When set, the first summary request's reply is held until this promise
    * resolves: the boundary attempt stays in flight while the test cancels,
    * steers, or queues against the running turn, with no timers.
@@ -255,7 +280,9 @@ export function createHarness(opts: {
   const failHandoffCheckpoint = { current: false };
   const failCompactionSource = { current: false };
   const compactionSourceReads = { current: 0 };
+  const compactionAppendReads = { current: 0 };
   let indexedHoldUsed = false;
+  let compactionAppendHoldUsed = false;
   const requests: Harness["requests"] = [];
   const summaryRequests: Harness["summaryRequests"] = [];
   const replies = [...(opts.replies ?? [])];
@@ -287,6 +314,17 @@ export function createHarness(opts: {
       return { ok: true };
     }
     if (method === "session.appendCompaction") {
+      const appendIndex = compactionAppendReads.current;
+      compactionAppendReads.current += 1;
+      opts.onCompactionAppend?.(appendIndex);
+      const heldAppend =
+        opts.holdCompactionAppendIndex !== undefined &&
+        !compactionAppendHoldUsed &&
+        appendIndex === opts.holdCompactionAppendIndex;
+      if (opts.holdCompactionAppendIndex !== undefined && appendIndex === opts.holdCompactionAppendIndex) {
+        compactionAppendHoldUsed = true;
+      }
+      if (heldAppend) await (opts.holdCompactionAppendPromise ?? opts.holdAskRequest);
       const compaction = params.compaction as ContextCompactionRecord;
       const details = compaction.details as { mainHandoff?: unknown } | undefined;
       if (failHandoffCheckpoint.current && details?.mainHandoff) {
@@ -523,6 +561,10 @@ export function createHarness(opts: {
   // providerRetryHeaders precedent in main-handoff-provider-retry).
   (runtime as unknown as { handoffRetryDelayMs?: (a: number) => number }).handoffRetryDelayMs =
     () => 0;
+  if (opts.onCheckpointPreparationRead) {
+    (runtime as unknown as { checkpointPreparationReadHook?: () => void }).checkpointPreparationReadHook =
+      () => opts.onCheckpointPreparationRead?.(runtime);
+  }
   Object.defineProperty(runtime as unknown as Record<string, unknown>, "models", {
     configurable: true,
     get: () => fakeModels,
@@ -538,6 +580,7 @@ export function createHarness(opts: {
     failHandoffCheckpoint,
     failCompactionSource,
     compactionSourceReads,
+    compactionAppendReads,
     requests,
     summaryRequests,
     events,

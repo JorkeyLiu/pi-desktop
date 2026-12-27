@@ -179,9 +179,24 @@ export type RuntimeHandoffInstallContext = {
   contextTokens?: number;
 };
 
+/**
+ * What an install callback reports. `true` / `{ installed: true }` is the
+ * commit point. `false` (or a throw) is a refused install: a genuine
+ * pre-commit failure the runner charges once. The explicit
+ * `{ installed: false, reason }` variant is reserved for an owner that
+ * refused the install because THIS attempt was cancelled, went stale, or
+ * was disposed before its commit point (the main checkpoint transaction
+ * already types that outcome; a delegate's freshness gate is the other
+ * source): the runner settles it as that aborted outcome -- the attempt's
+ * own request charge rolled back, no failure budget charged, no streak
+ * reset, exactly like a cancel/stale observed before the callback. It is
+ * never inferred from a signal state: a genuine persistence failure
+ * during an abort still reports plain `false` and stays charged.
+ */
 export type RuntimeHandoffInstallResult =
   | boolean
-  | { installed: true; occupancyAfterInstall?: number };
+  | { installed: true; occupancyAfterInstall?: number }
+  | { installed: false; reason: "cancelled" | "stale-identity" | "disposed" };
 
 export type RuntimeHandoffAttemptInput = {
   /** Resolved trigger the decision runs on (owner-shaped, see header). */
@@ -647,6 +662,30 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     const installed =
       installResult === true ||
       (typeof installResult === "object" && installResult !== null && installResult.installed === true);
+    if (
+      !installed &&
+      typeof installResult === "object" &&
+      installResult !== null &&
+      installResult.installed === false
+    ) {
+      // The owner explicitly refused this install because the attempt was
+      // cancelled, went stale, or was disposed BEFORE its commit point
+      // (for main, the checkpoint transaction's own typed cancelled
+      // outcome arriving through the runtime adapter; for a delegate, its
+      // pre-write freshness gate). That is an aborted boundary, not a
+      // failed install: discard this attempt's own request charge, emit
+      // the one cancelled terminal, and charge/reset nothing -- exactly
+      // the pre-callback cancel/stale settlement above. A plain `false`
+      // never reaches here, so a genuine persistence failure (even one
+      // racing an abort) still charges below.
+      if (installResult.reason === "stale-identity") return staleOutcome();
+      if (installResult.reason === "disposed") {
+        discardChargedRequest();
+        emitTerminal("cancelled", "disposed", sendsMade, { continued: false });
+        return { kind: "aborted", reason: "disposed" };
+      }
+      return abortedOutcome();
+    }
     if (!installed) {
       recordInvalidSelfHandoffSubmission(state, "revoke-request");
       lastFailureFingerprint = fingerprint;
@@ -671,7 +710,9 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     // and the outcome is `installed`. Pre-commit stale/cancel stays
     // aborted above and installs nothing.
     const occupancyAfterInstall =
-      typeof installResult === "object" && installResult !== null
+      typeof installResult === "object" &&
+      installResult !== null &&
+      installResult.installed === true
         ? installResult.occupancyAfterInstall
         : undefined;
     completeSelfHandoffInstall(state, {
