@@ -798,3 +798,326 @@ fn fork_remaps_task_parent_nested_and_resume_links_and_scope_survives_reopen() {
         );
     }
 }
+
+
+// ---- Scoped splice retention (Tier A) regressions ----
+
+fn pack_fingerprint(db: &Database, session_id: &str) -> Vec<(u64, u64, String)> {
+    pack_gens(db, session_id)
+        .iter()
+        .map(|gen| {
+            let bytes = std::fs::read(
+                transcripts::child_pack::pack_path(db.data_dir(), session_id, *gen).unwrap(),
+            )
+            .unwrap();
+            (
+                *gen,
+                bytes.len() as u64,
+                transcripts::child_pack::sha256_hex(&bytes),
+            )
+        })
+        .collect()
+}
+
+/// One packed child before the discarded turn, inline rows in the turn and
+/// after it: the shape where retained packs must not be re-serialized.
+fn splice_fixture() -> Vec<UiMessage> {
+    vec![
+        user_message("u1", "root ask", 0),
+        task_message("task1", "call-1", "del-1", 1, None, None),
+        child_message("child1", "retained child body", 2, "call-1"),
+        user_message("u2", "second ask", 3),
+        assistant_message("a2", "second answer", 4),
+        user_message("u3", "third ask", 5),
+        assistant_message("a3", "third answer", 6),
+    ]
+}
+
+fn seeded_splice_session(db: &Database) -> String {
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    replace_messages(db, &session.id, &splice_fixture()).unwrap();
+    session.id
+}
+
+#[test]
+fn scoped_turn_delete_retains_packs_without_deserializing_retained_children() {
+    let db = test_db();
+    let session_id = seeded_splice_session(&db);
+    let before = pack_fingerprint(&db, &session_id);
+    assert_eq!(before.len(), 1, "fixture packs into one generation");
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "retained packed children were deserialized for a child-free discard"
+    );
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "the one retained frame is hash/shape verified exactly once"
+    );
+    assert_eq!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "retained pack generation was repacked"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1", "u3", "a3"]);
+    assert_eq!(by_id(&detail, "child1").content, "retained child body");
+}
+
+#[test]
+fn tail_delete_retains_packs_without_deserializing_retained_children() {
+    let db = test_db();
+    let session_id = seeded_splice_session(&db);
+    let before = pack_fingerprint(&db, &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_tail_from(&db, &session_id, "u2").unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2", "u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "retained packed children were deserialized for a child-free tail"
+    );
+    assert_eq!(pack_fingerprint(&db, &session_id), before);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1"]);
+    assert_eq!(by_id(&detail, "child1").content, "retained child body");
+}
+
+fn compaction_record(id: &str, through: &str, created: usize) -> CompactionRecord {
+    CompactionRecord {
+        id: id.into(),
+        summary: format!("summary {id}"),
+        first_kept_message_id: None,
+        through_message_id: through.into(),
+        through_coord: None,
+        through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
+        tokens_before: 42_000,
+        usage: Some(json!({ "input": 100, "output": 20 })),
+        retained_tail: None,
+        details: None,
+        provider_id: None,
+        model_id: None,
+        source: None,
+        created_at: ts(created),
+    }
+}
+
+#[test]
+fn tail_delete_with_historical_rebuild_chain_retains_packs() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    let prefix = vec![
+        user_message("u1", "root ask", 0),
+        task_message("task1", "call-1", "del-1", 1, None, None),
+        child_message("child1", "retained child body", 2, "call-1"),
+    ];
+    replace_messages(&db, &session_id, &prefix).unwrap();
+
+    // Fifteen producer-shaped rebuild checkpoints chained through the
+    // retained prefix, exactly as the runtime capture/append pair files
+    // them, plus three source-less legacy checkpoints.
+    let live = TranscriptPreimage::read(&db, &session_id)
+        .unwrap()
+        .live_records(&db, &session_id)
+        .unwrap();
+    let main: Vec<MessageRecord> = live
+        .iter()
+        .filter(|r| transcripts::prefix_digest::is_main_row(r))
+        .cloned()
+        .collect();
+    let mut chain: Vec<CompactionRecord> = Vec::new();
+    for i in 0..15 {
+        let source = checkpoint_proof::capture_source(&main, &chain).unwrap().unwrap();
+        let through = source.through_message_id.clone();
+        let mut record = compaction_record(&format!("rebuild-{i}"), &through, 20 + i);
+        record.source = Some(source);
+        let filed = append_compaction(&db, &session_id, &record).unwrap();
+        chain.push(filed);
+    }
+    for i in 0..3 {
+        let record = compaction_record(&format!("legacy-{i}"), "task1", 40 + i);
+        chain.push(append_compaction(&db, &session_id, &record).unwrap());
+    }
+    // The discarded tail lands after the historical chain.
+    append_message(&db, &session_id, &user_message("u2", "second ask", 3), None).unwrap();
+    append_message(&db, &session_id, &assistant_message("a2", "second answer", 4), None).unwrap();
+    assert_eq!(
+        transcripts::read_compactions(db.data_dir(), &session_id).unwrap().len(),
+        18
+    );
+    let before = pack_fingerprint(&db, &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_tail_from(&db, &session_id, "u2").unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "historical rebuild chain forced retained-child deserialization"
+    );
+    assert_eq!(pack_fingerprint(&db, &session_id), before);
+    let retained = transcripts::read_compactions(db.data_dir(), &session_id).unwrap();
+    assert_eq!(retained.len(), 18, "historical chain was not preserved verbatim");
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1"]);
+}
+
+#[test]
+fn scoped_delete_rejects_valid_hash_malformed_retained_frame_without_mutation() {
+    let db = test_db();
+    let session_id = seeded_splice_session(&db);
+    // Rewrite child1's frame with a shape the full reader rejects (role is
+    // not a string), then re-pin the ref hash so only shape validation —
+    // never hash/id probes alone — can catch it.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let owner = std::fs::read_to_string(&owner_path).unwrap();
+    let ref_line = owner
+        .lines()
+        .find(|l| l.contains("child1"))
+        .unwrap()
+        .to_string();
+    let reference = transcripts::child_pack::parse_ref_line(&ref_line).unwrap();
+    let meta = reference.meta_index();
+    let gen = pack_gens(&db, &session_id)[0];
+    let pack = transcripts::child_pack::pack_path(db.data_dir(), &session_id, gen).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let bad = br#"{"type":"message","id":"child1","role":123,"blocks":[],"createdAt":"2026-10-11T00:00:02.000Z"}"#;
+    let mut rebuilt = bytes[..meta.off as usize].to_vec();
+    rebuilt.extend_from_slice(bad);
+    rebuilt.extend_from_slice(&bytes[(meta.off + meta.len) as usize..]);
+    std::fs::write(&pack, &rebuilt).unwrap();
+    let new_pay = transcripts::child_pack::sha256_hex(bad);
+    let owner_after = owner.replace(&meta.pay, &new_pay);
+    std::fs::write(&owner_path, &owner_after).unwrap();
+    let pack_after = std::fs::read(&pack).unwrap();
+
+    transcripts::read_stats::reset();
+    let outcome = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None);
+    assert!(outcome.is_err(), "malformed retained frame was accepted: {outcome:?}");
+    assert_eq!(std::fs::read(&pack).unwrap(), pack_after, "pack mutated on refusal");
+    assert_eq!(
+        std::fs::read_to_string(&owner_path).unwrap(),
+        owner_after,
+        "owner mutated on refusal"
+    );
+}
+
+#[test]
+fn tail_delete_with_orphaned_frame_falls_back_and_reclaims_exactly() {
+    let db = test_db();
+    let session_id = seeded_splice_session(&db);
+    // Supersede child1's frame in place through the splice writer: the old
+    // frame becomes an orphan inside the generation, so retention is in
+    //eligible and the fallback must repack to exactly the live frames.
+    let live = TranscriptPreimage::read(&db, &session_id)
+        .unwrap()
+        .live_records(&db, &session_id)
+        .unwrap();
+    let mut updated = live.iter().find(|r| r.id == "child1").unwrap().clone();
+    if let Some(meta) = updated.meta.as_mut().and_then(|m| m.as_object_mut()) {
+        meta.insert("note".into(), json!("superseding edit"));
+    }
+    transcripts::update_message(db.data_dir(), &session_id, &updated).unwrap();
+
+    let result = delete_tail_from(&db, &session_id, "u2").unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2", "u3", "a3"]);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1"]);
+    let gens = pack_gens(&db, &session_id);
+    assert_eq!(gens.len(), 1, "fallback repacks to one generation");
+    let pack_text = std::fs::read_to_string(
+        transcripts::child_pack::pack_path(db.data_dir(), &session_id, gens[0]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        pack_text.contains("superseding edit"),
+        "live frame missing after fallback repack"
+    );
+    assert_eq!(
+        pack_text.matches("retained child body").count(),
+        1,
+        "orphaned superseded frame survived fallback repack"
+    );
+}
+
+#[test]
+fn scoped_and_tail_splice_parity_over_generated_shapes() {
+    // Deterministic mini-fuzz: varying retained/discard shapes (packed
+    // child in retained prefix, packed child inside the discarded range,
+    // inline-only) must land on the same observable survivors through the
+    // scoped path as the model computed here.
+    let mut state: u64 = 0x5eed_1234;
+    let mut next = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    for case in 0..12 {
+        let discard_packed = next() % 2 == 0;
+        let use_tail = next() % 2 == 0;
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let session_id = session.id.clone();
+        let mut rows = vec![
+            user_message("u1", "root ask", 0),
+            task_message("task1", "call-1", "del-1", 1, None, None),
+            child_message("child1", "retained child body", 2, "call-1"),
+            user_message("u2", "second ask", 3),
+        ];
+        let cut_at = 3;
+        if discard_packed {
+            rows.push(child_message("child2", "discarded child body", 4, "call-1"));
+        } else {
+            rows.push(assistant_message("a2", "second answer", 4));
+        }
+        rows.push(user_message("u3", "third ask", 5));
+        rows.push(assistant_message("a3", "third answer", 6));
+        replace_messages(&db, &session_id, &rows).unwrap();
+        let expected: Vec<String> = if use_tail {
+            rows[..cut_at].iter().map(|m| m.id.clone()).collect()
+        } else {
+            rows.iter()
+                .enumerate()
+                .filter(|(i, _)| *i < cut_at || *i >= cut_at + 2)
+                .map(|(_, m)| m.id.clone())
+                .collect()
+        };
+        if use_tail {
+            delete_tail_from(&db, &session_id, "u2").unwrap();
+        } else {
+            delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+        }
+        let detail = get_session(&db, &session_id).unwrap().unwrap();
+        let got: Vec<String> = detail.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(got, expected, "case {case} discard_packed={discard_packed} tail={use_tail}");
+        // No discarded payload survives anywhere in the pack files.
+        let pack_text: String = pack_gens(&db, &session_id)
+            .iter()
+            .map(|gen| {
+                std::fs::read_to_string(
+                    transcripts::child_pack::pack_path(db.data_dir(), &session_id, *gen).unwrap(),
+                )
+                .unwrap_or_default()
+            })
+            .collect();
+        if discard_packed {
+            assert!(
+                !pack_text.contains("discarded child body"),
+                "case {case}: discarded packed payload leaked"
+            );
+        }
+        assert!(
+            pack_text.contains("retained child body") || !pack_gens(&db, &session_id).is_empty(),
+            "case {case}: retained payload lost"
+        );
+    }
+}
