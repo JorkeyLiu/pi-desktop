@@ -20,6 +20,15 @@
 //! file-shape mismatch, any line the light decode rejects, ambiguous turn
 //! ownership, a snapshot overlay that changes a relevant row's light
 //! fields, and a relevant window too large to retain for overlay validation.
+//!
+//! A packed child's frame body is retained only when a snapshot overlay
+//! could change that row. The overlay applies only to a running Task row
+//! whose `(callId, delegationId)` identity has an accepted sidecar line,
+//! so a packed row whose identity is proven complete and consistent
+//! across the layout task index and the child ref — and named by no
+//! accepted sidecar line — retains nothing and its frame is never read.
+//! Any missing, incomplete, or disagreeing identity reads the frame and
+//! lets the overlay validation below decide, falling back on divergence.
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
@@ -45,18 +54,42 @@ const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static LIGHT_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACKED_FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACKED_FRAMES_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn reset_counters() {
     #[cfg(test)]
     {
         LIGHT_LINES.with(|counter| counter.set(0));
+        PACKED_FRAMES_READ.with(|counter| counter.set(0));
+        PACKED_FRAMES_SKIPPED.with(|counter| counter.set(0));
     }
 }
 
 #[cfg(test)]
 pub(super) fn light_lines_parsed() -> usize {
     LIGHT_LINES.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn packed_frames_read() -> usize {
+    PACKED_FRAMES_READ.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn packed_frames_skipped() -> usize {
+    PACKED_FRAMES_SKIPPED.with(|counter| counter.get())
+}
+
+fn count_packed_frame_read() {
+    #[cfg(test)]
+    PACKED_FRAMES_READ.with(|counter| counter.set(counter.get() + 1));
+}
+
+fn count_packed_frame_skipped() {
+    #[cfg(test)]
+    PACKED_FRAMES_SKIPPED.with(|counter| counter.set(counter.get() + 1));
 }
 
 fn count_light_line() {
@@ -113,6 +146,10 @@ pub(super) struct LightRow {
     /// Raw line, retained only for rows from the anchor slot onward so the
     /// snapshot overlay can be re-run over exactly the relevant window.
     line: Option<String>,
+    /// Proven snapshot irrelevance for a packed-child row: no accepted
+    /// sidecar line can overlay it, so it needs no retained line. Inline
+    /// rows are never marked (their line is already in hand).
+    overlay_irrelevant: bool,
 }
 
 impl LightRow {
@@ -139,6 +176,7 @@ impl LightRow {
                 active_revision: meta_get("activeRevision").and_then(Value::as_i64),
             },
             line: None,
+            overlay_irrelevant: false,
         }
     }
 }
@@ -194,13 +232,142 @@ pub(super) fn projection_from_child_ref(
     }
 }
 
+/// Accepted snapshot identities from the sidecar, for the prefilter.
+///
+/// Mirrors the overlay cache's acceptance exactly: a complete line that
+/// parses as schema 1 for this session contributes its
+/// `(callId, delegationId)` key; garbage, foreign-session, newer-schema,
+/// and torn-tail lines contribute nothing. `None` (any I/O failure other
+/// than a missing sidecar, which proves an empty key set) means the
+/// prefilter cannot prove anything and every packed frame is read.
+#[allow(dead_code)] // `message` presence gates acceptance; its body is never read here.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotLineKeyProbe {
+    schema: i64,
+    session_id: String,
+    call_id: String,
+    delegation_id: String,
+    message: serde::de::IgnoredAny,
+}
+
+fn snapshot_overlay_keys(
+    db: &Database,
+    session_id: &str,
+) -> Option<std::collections::HashSet<String>> {
+    let path = transcripts::snapshots::snapshot_path(db.data_dir(), session_id).ok()?;
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(std::collections::HashSet::new());
+        }
+        Err(_) => return None,
+    };
+    let mut keys = std::collections::HashSet::new();
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, &mut file);
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        // A torn tail is never an accepted overlay (the cache leaves it
+        // for a completed append), so nothing past it can be accepted
+        // either: it is the final line.
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        if let Ok(probe) = serde_json::from_str::<SnapshotLineKeyProbe>(text.trim()) {
+            if probe.schema == transcripts::snapshots::SNAPSHOT_SCHEMA
+                && probe.session_id == session_id
+            {
+                keys.insert(format!("{}\u{0}{}", probe.call_id, probe.delegation_id));
+                // Either identity alone also blocks the prefilter: a
+                // proven row key is a pair, and a sidecar line naming
+                // only its call or only its delegation hints at a row
+                // whose other identity field the ref may have lost.
+                keys.insert(probe.call_id);
+                keys.insert(probe.delegation_id);
+            }
+        }
+    }
+    Some(keys)
+}
+
+/// Whether no accepted snapshot line can overlay this packed-child row.
+///
+/// Identity must be *proven*, never assumed from one source: the ref
+/// line just parsed, the layout's indexed child meta (already required
+/// to equal the ref's meta index by the caller), and the layout task
+/// index must all agree, with non-empty call and delegation ids for a
+/// Task row. A non-Task row is overlay-irrelevant when the indexed meta
+/// agrees with the ref and no task index entry claims the row. In every
+/// other shape — missing or incomplete identity, disagreement between
+/// sources, a matched sidecar key — the answer is `false` and the frame
+/// is read, exactly as before the prefilter existed.
+fn packed_child_overlay_irrelevant(
+    layout: &transcripts::TranscriptLayout,
+    index: usize,
+    reference: &transcripts::child_pack::ChildRef,
+    meta: &transcripts::child_pack::ChildRefMeta,
+    sidecar_keys: &std::collections::HashSet<String>,
+) -> bool {
+    // The indexed meta is the layout-time copy of the ref's identity
+    // fields; disagreement means the layout is stale for this row.
+    if meta.id != reference.id
+        || meta.call_id != reference.call_id
+        || meta.tool_name != reference.tool_name
+    {
+        return false;
+    }
+    let task_entries: Vec<&transcripts::layout::TaskCallIndex> = layout
+        .task_calls()
+        .iter()
+        .filter(|task| task.message_index == index)
+        .collect();
+    if reference.tool_name.as_deref() == Some("Task") {
+        if reference.role != "tool" || task_entries.len() != 1 {
+            return false;
+        }
+        let (Some(call_id), Some(delegation_id)) = (&reference.call_id, &reference.delegation_id)
+        else {
+            return false;
+        };
+        if call_id.is_empty() || delegation_id.is_empty() {
+            return false;
+        }
+        let task = task_entries[0];
+        if task.call_id != *call_id
+            || task.delegation_id.as_ref() != Some(delegation_id)
+            || task.call_id.is_empty()
+        {
+            return false;
+        }
+        let pair_key = format!("{call_id}\u{0}{delegation_id}");
+        !sidecar_keys.contains(&pair_key)
+            && !sidecar_keys.contains(call_id.as_str())
+            && !sidecar_keys.contains(delegation_id.as_str())
+    } else {
+        // The overlay's identity gate is Task-only, so a row both of
+        // whose proven identities say non-Task (and which the task
+        // index never claimed) cannot be overlaid.
+        task_entries.is_empty()
+    }
+}
+
 /// The retained raw line for one row in the overlay-validation window.
 /// Outer `None` falls back to the full path. Inline rows retain their literal
 /// line; a packed-child row retains its resolved frame line (via the existing
 /// indexed transcript reader, the one transcripts resolver) re-serialized, so
-/// the snapshot overlay re-runs over the same record the full path sees. When
-/// no snapshot sidecar exists the overlay is a proven no-op, so a child row
-/// retains nothing and its frame is never read.
+/// the snapshot overlay re-runs over the same record the full path sees. A
+/// packed child proven overlay-irrelevant (see
+/// [`packed_child_overlay_irrelevant`]) — including every child when no
+/// snapshot sidecar exists — retains nothing and its frame is never read.
 fn retained_line(
     db: &Database,
     session_id: &str,
@@ -208,14 +375,16 @@ fn retained_line(
     index: usize,
     is_child: bool,
     raw_line: &str,
-    overlay_relevant: bool,
+    overlay_irrelevant: bool,
 ) -> Option<Option<String>> {
     if !is_child {
         return Some(Some(raw_line.to_string()));
     }
-    if !overlay_relevant {
+    if overlay_irrelevant {
+        count_packed_frame_skipped();
         return Some(None);
     }
+    count_packed_frame_read();
     let read = transcripts::read_transcript_indices_with_layout(
         db.data_dir(),
         session_id,
@@ -410,8 +579,14 @@ fn overlay_may_change_light(db: &Database, session_id: &str, rows: &[LightRow]) 
     if !snapshot_sidecar_nonempty(db, session_id) {
         return false;
     }
+    if rows.iter().all(|row| row.overlay_irrelevant) {
+        return false;
+    }
     let mut records: Vec<MessageRecord> = Vec::with_capacity(rows.len());
     for row in rows {
+        if row.overlay_irrelevant {
+            continue;
+        }
         let Some(line) = &row.line else {
             return true;
         };
@@ -423,9 +598,11 @@ fn overlay_may_change_light(db: &Database, session_id: &str, rows: &[LightRow]) 
     if transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records).is_err() {
         return true;
     }
+    // Records were built in row order with irrelevant rows skipped, so
+    // they zip exactly against the retained rows.
     records
         .iter()
-        .zip(rows)
+        .zip(rows.iter().filter(|row| !row.overlay_irrelevant))
         .any(|(record, row)| projection_from_record(record) != row.projection)
 }
 
@@ -540,7 +717,10 @@ pub(super) fn try_delete_message_options(
         return None;
     }
     let mut reader = OffsetReader::new(&path)?;
-    let overlay_relevant = snapshot_sidecar_nonempty(db, session_id);
+    // Accepted snapshot identities, scanned lazily on the first packed
+    // child: an inline-only transcript never pays for the sidecar scan,
+    // and a sidecar read failure (outer `None`) disables the prefilter.
+    let mut snapshot_keys: Option<Option<std::collections::HashSet<String>>> = None;
 
     let mut rows: Vec<LightRow> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -566,14 +746,25 @@ pub(super) fn try_delete_message_options(
         // parser and take the light fields from its verbatim meta. The
         // layout index and the ref line must agree, or fall back.
         let child_meta = layout.child_ref(index).cloned();
+        let mut overlay_irrelevant = false;
         let mut row = if let Some(meta) = &child_meta {
             let reference = transcripts::child_pack::parse_ref_line(reader.line.trim()).ok()?;
             if reference.meta_index() != *meta {
                 return None;
             }
+            if snapshot_keys.is_none() {
+                snapshot_keys = Some(snapshot_overlay_keys(db, session_id));
+            }
+            overlay_irrelevant = match snapshot_keys.as_ref() {
+                Some(Some(keys)) => {
+                    packed_child_overlay_irrelevant(&layout, index, &reference, meta, keys)
+                }
+                _ => false,
+            };
             LightRow {
                 projection: projection_from_child_ref(&reference),
                 line: None,
+                overlay_irrelevant,
             }
         } else {
             let light: LightLine = serde_json::from_str(reader.line.trim()).ok()?;
@@ -597,7 +788,7 @@ pub(super) fn try_delete_message_options(
                     index,
                     is_child,
                     &reader.line,
-                    overlay_relevant,
+                    overlay_irrelevant,
                 )?;
                 if let Some(old) = &rows[slot].line {
                     retained_bytes -= old.len();
@@ -634,7 +825,7 @@ pub(super) fn try_delete_message_options(
                 index,
                 is_child,
                 &reader.line,
-                overlay_relevant,
+                overlay_irrelevant,
             )?;
             if let Some(line) = &retained {
                 retained_bytes += line.len();
@@ -684,3 +875,7 @@ pub(super) fn try_delete_message_options(
     let boundary = compute_boundary(db, session_id, &rows, anchor, &owner, &mut owner_cache)?;
     finalize(db, session_id, message_id, &rows, anchor, boundary, &owner)
 }
+
+#[cfg(test)]
+#[path = "delete_options_snapshot_prefilter_tests.rs"]
+mod snapshot_prefilter_tests;
