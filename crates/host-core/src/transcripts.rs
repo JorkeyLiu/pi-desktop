@@ -1303,8 +1303,8 @@ pub fn read_transcript_indices_with_layout(
 
 /// The result of an indexed read that omits verified packed children:
 /// the served messages/compactions plus the physical indexes whose
-/// packed frames were verified (SHA-256 + id) and omitted instead of
-/// deserialized.
+/// packed frames were verified (SHA-256 + id + hint bind) and omitted
+/// instead of deserialized.
 pub struct ProjectedTranscriptRead {
     pub messages: Vec<MessageRecord>,
     pub compactions: Vec<CompactionRecord>,
@@ -1315,9 +1315,10 @@ pub struct ProjectedTranscriptRead {
 /// `omit` (physical indexes) instead of deserializing them. Every
 /// omitted frame is still verified fail-closed on this read — pack
 /// present and not a symlink, SHA-256 against the ref, frame id against
-/// the ref id — through `PackReader::verify_frame_id`; a mismatch is a
-/// hard error exactly like a resolved read of a corrupt frame. Rows not
-/// in `omit` resolve and deserialize exactly as
+/// the ref id, and the frame's hint bind against the ref's hint and
+/// identity — through `PackReader::verify_frame_for_hint_omission`; a
+/// mismatch is a hard error exactly like a resolved read of a corrupt
+/// frame. Rows not in `omit` resolve and deserialize exactly as
 /// [`read_transcript_indices_with_layout`]. The caller owns the hint
 /// evidence that named the omissions and folds their facts itself.
 pub fn read_transcript_indices_projected(
@@ -1394,14 +1395,7 @@ pub fn read_transcript_indices_projected(
                 }
                 let index = message_index.expect("message index present");
                 if omit.contains(&index) {
-                    let frame_id = pack.verify_frame_id(meta)?;
-                    if frame_id != reference.id {
-                        return Err(anyhow::anyhow!(
-                            "packed child frame id mismatch: ref {:?}, frame {:?}",
-                            reference.id,
-                            frame_id
-                        ));
-                    }
+                    pack.verify_frame_for_hint_omission(meta, &reference)?;
                     out.omitted.push(index);
                 } else {
                     out.messages.push(pack.read_record(meta, &reference.id)?);
@@ -1762,7 +1756,7 @@ pub fn write_transcript_with_compactions(
             let effective = effective_of(&overlays, index, record);
             child_pack::refuse_shell(effective)?;
             if child_pack::is_child_record(effective) {
-                let frame = tagged("message", effective)?;
+                let frame = child_pack::frame_for_record(effective)?;
                 pack_writer.write_all(frame.as_bytes())?;
                 let reference = child_pack::build_ref(
                     effective,

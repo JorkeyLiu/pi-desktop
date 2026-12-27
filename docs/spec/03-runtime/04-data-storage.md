@@ -540,7 +540,7 @@ frame, unknown reference version, or header `schema` > 2. The one
 exception is the bounded latest-`main` `projectChildFacts` display read
 below, which may omit a packed child row before pack deserialization
 from the hint its ref carries — but only after verifying that row's
-frame (SHA-256 + id) against the same ref on that read; every retained
+frame (SHA-256 + id + hint bind) against the same ref on that read; every retained
 row on that same read is resolved and verified as above.
 The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
@@ -584,6 +584,20 @@ nested-parent lineage). There is no process-global or persisted cache:
 the hint is durable evidence on the ref line, survives restart, and
 rows written before it existed simply carry none.
 
+When a hinted frame is stamped, the frame itself carries an extra
+top-level `childFactsHintBind` field placed ahead of the body: a
+SHA-256 (existing frame integrity tooling, no new crypto) over a
+domain-separated, length-prefixed canonical encoding of the frame id,
+the ref's parent call, its nested-parent presence and value (so absent
+and empty-string lineage differ), and the canonical hint. Because the
+bind lives inside the frame bytes, the ref's existing `pay` covers it,
+and a hint copied onto an older unstamped frame has no bind to match.
+Readers that never name the field ignore it on deserialize (the record
+type has no unknown-field rejection), so a new writer's frames read
+normally with older readers; the field is never served in a message
+and never enters the prefix-digest projection (both operate on the
+record value, not frame bytes). Frames without a hint stay unstamped.
+
 The planner reads all of this from the layout (which indexes each
 ref's frame locator, id, parentage, nested flag and hint at scan time;
 the on-disk layout cache format 7 carries the same fields and older
@@ -598,15 +612,22 @@ no copy is omitted). Presence verdicts are then re-capped for the
 read's `contentLimit` from the stored lengths, exactly as the
 materialized path caps them.
 
-**Integrity is per-read, not per-prime.** The projected read verifies
-every omitted frame against its own ref before folding — pack present
-and not a symlink, frame SHA-256 equal to `pay`, and the frame's
-top-level id equal to the ref id (a bounded depth-one probe, no body
-deserialization) — and errors fail-closed exactly like a resolved read
-of a corrupt frame: a body tamper after any prior read, a changed
-`pay`/`off`/`len`, a foreign frame, or an owner-id mismatch all error
-and never fold foreign facts. There is no fallback that re-materializes
-a failed omission; the read errors. Rows the plan does not omit
+**Integrity is per-read — no prime, no cached trust.** Planning itself
+does no pack IO; verification does read every omitted frame, but
+deserializes zero packed records for eligible rows. The projected read
+verifies every omitted frame against its own ref before folding — pack
+present and not a symlink, frame SHA-256 equal to `pay`, the frame's
+top-level id equal to the ref id, and, when the ref carries a hint, the
+frame's `childFactsHintBind` equal to the bind recomputed from that
+ref's id, parent, nested lineage, and hint (bounded depth-one probes,
+no body deserialization) — and errors fail-closed exactly like a
+resolved read of a corrupt frame: a body tamper after any prior read, a
+changed `pay`/`off`/`len`, a foreign frame, an owner-id mismatch, a
+hint-only tamper (usage, first-agent name, or content/thinking/error
+verdicts edited on the owner line), a parent tamper, or a hint
+transplanted onto an unstamped frame all error and never fold foreign
+facts. There is no fallback that re-materializes a failed omission;
+the read errors. Rows the plan does not omit
 (hintless older refs, ineligible/unsupported shapes, multi-block rows,
 nested rows, aliased/duplicated parents, duplicated ids) resolve and
 deserialize exactly as before. The one repair case is a duplicated id

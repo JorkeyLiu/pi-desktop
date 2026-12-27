@@ -490,10 +490,10 @@ to later refresh and inference; the vendor picker does not collect them.
   shape, multi-block row, non-`tool` row carrying a `tool_call` block,
   oversized agent/usage values, nested/duplicated/aliased parent,
   duplicated id) is served full and folded by the legacy path. Every
-  omitted frame is verified on that same read (SHA-256 + id against its
-  ref, fail-closed — corruption after a prior read, a tampered ref, or
-  an owner-id mismatch errors instead of folding), so the hint never
-  substitutes for verification and no second materializing pass stands
+  omitted frame is verified on that same read (SHA-256 + id + hint bind
+  against its ref, fail-closed — corruption after a prior read, a
+  tampered ref or hint, a transplanted hint, or an owner-id mismatch
+  errors instead of folding), so the hint never
   behind the read. `runtimeProjection` below is unaffected and still
   resolves every frame it retains. An older Host ignores the unknown
   field and answers the legacy full span, which the renderer detects by

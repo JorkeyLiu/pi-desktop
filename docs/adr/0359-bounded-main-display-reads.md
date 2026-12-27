@@ -198,7 +198,9 @@ index persistence is proposed to chase it. (Pre-pack planning update:
 eligible rows on this one read may now be omitted from a compact hint
 stamped on their existing `child_ref` line at pack time, without
 deserializing their pack frames; every omitted frame is still read and
-SHA-256 + id verified fail-closed on that read, and every row the hint
+SHA-256 + id + hint-bind verified fail-closed on that read (planning
+does no pack IO; verification reads each omitted frame but
+deserializes zero packed records for eligible rows), and every row the hint
 cannot prove still parses full. The hint is a derived display fact on
 the existing ref line — no DB truth, index, or persisted copy of facts
 is introduced, and no retained row's parsing is skipped.)

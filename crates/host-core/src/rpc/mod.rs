@@ -3115,8 +3115,9 @@ async fn handle_request(
                 }
             }
             // Child-facts projection is applied inside the scoped read
-            // (packed omissions planned before pack IO, legacy fallback
-            // otherwise); nothing to apply here.
+            // (packed omissions planned from the layout and verified
+            // without body deserialization, legacy fallback otherwise);
+            // nothing to apply here.
             let mut session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)

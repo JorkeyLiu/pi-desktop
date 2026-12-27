@@ -75,11 +75,13 @@ pub(crate) struct ChildRefMeta {
 /// `sessions::child_facts::derive_packed_child_hint`. It carries only
 /// the primitives the shared fact rules are pure functions of, plus the
 /// uncapped content/thinking lengths the display cap verdicts are
-/// re-derived from. It is evidence, not authority: a read that omits a
-/// row from its hint still verifies the frame (SHA-256 + frame id
-/// against the ref) fail-closed first, and any mismatch serves the row
-/// full through the normal verified read — or errors when the frame
-/// itself is corrupt. Older readers ignore the field entirely.
+/// re-derived from. It is evidence, not authority: the hinted frame
+/// itself carries a bind over the hint and this row's identity, and a
+/// read that omits a row from its hint still verifies that bind (plus
+/// SHA-256 + frame id against the ref) fail-closed first — a hint-only
+/// owner edit or a hint transplanted onto an unstamped older frame
+/// errors instead of folding. Older readers ignore the hint field
+/// entirely, and older frames carry no bind.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PackedChildHint {
@@ -372,13 +374,7 @@ pub(crate) fn build_ref(
         announce_order: record.announce_order,
         context_anchor: record.context_anchor,
         parent_tool_call_id: parent_tool_call_id(record).unwrap_or_default().to_string(),
-        nested_parent_tool_call_id: record
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("nestedParentToolCallId"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned),
+        nested_parent_tool_call_id: nested_parent_tool_call_id(record),
         call_id: identity.call_id,
         delegation_id: identity.delegation_id,
         resume: identity.resume,
@@ -439,6 +435,97 @@ pub(crate) fn shell_record(reference: &ChildRef) -> MessageRecord {
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Top-level frame field carrying the hint bind (see `hint_bind`) on
+/// hinted frames. Additive: older readers never name it, so it is
+/// ignored by `MessageRecord` deserialization, by `record_to_ui`, and
+/// by the prefix-digest projection (which hashes `MessageRecord`
+/// values, not frame bytes).
+pub(crate) const HINT_BIND_KEY: &str = "childFactsHintBind";
+const HINT_BIND_DOMAIN: &[u8] = b"pi-desktop.child-facts-hint.v1\0";
+
+/// The record's `meta.nestedParentToolCallId`, verbatim when it is a
+/// string — including `Some("")`: legacy parity treats any present
+/// string as nested lineage, so the ref must carry the empty spelling
+/// too for every nested guard to block identically.
+pub(crate) fn nested_parent_tool_call_id(record: &MessageRecord) -> Option<String> {
+    record
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("nestedParentToolCallId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The bind stamped inside a hinted frame: SHA-256 over the domain,
+/// the record id, its parent call, its nested-parent lineage and the
+/// canonical serialization of the derived hint. A tampered owner hint
+/// fails against it on every projected read; a hint transplanted onto
+/// an unstamped (older) frame finds no bind and also fails.
+fn hint_bind(id: &str, parent: &str, nested: Option<&str>, hint: &PackedChildHint) -> String {
+    fn part(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(HINT_BIND_DOMAIN);
+    part(&mut hasher, id.as_bytes());
+    part(&mut hasher, parent.as_bytes());
+    part(&mut hasher, &[u8::from(nested.is_some())]);
+    part(&mut hasher, nested.unwrap_or_default().as_bytes());
+    part(
+        &mut hasher,
+        serde_json::to_string(hint).unwrap_or_default().as_bytes(),
+    );
+    hex::encode(hasher.finalize())
+}
+
+/// The exact pack frame for `record`: the plain tagged line, plus —
+/// when the record derives a hint — the bind as one extra top-level
+/// field ahead of the body fields, so the existing frame checksum
+/// (`pay`) covers it and the fast probe finds it without scanning the
+/// body. The record itself is serialized once, as before.
+pub(crate) fn frame_for_record(record: &MessageRecord) -> Result<String> {
+    let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) else {
+        return tagged("message", record);
+    };
+    let bind = hint_bind(
+        &record.id,
+        parent_tool_call_id(record).unwrap_or_default(),
+        nested_parent_tool_call_id(record).as_deref(),
+        &hint,
+    );
+    let body = tagged("message", record)?;
+    let prefix = "{\"type\":\"message\",";
+    let rest = body
+        .strip_prefix(prefix)
+        .ok_or_else(|| anyhow!("tagged message frame lacks expected prefix"))?;
+    Ok(format!(
+        "{prefix}\"{HINT_BIND_KEY}\":{bind_json},{rest}",
+        bind_json = Value::String(bind).to_string()
+    ))
+}
+/// The relocation twin of [`frame_for_record`]: stamp the bind onto an
+/// already-remapped tagged frame value for `record`, then serialize.
+/// Records deriving no hint serialize unchanged.
+pub(crate) fn frame_value_for_record(
+    record: &MessageRecord,
+    frame_value: &mut Value,
+) -> Result<String> {
+    if let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) {
+        let bind = hint_bind(
+            &record.id,
+            parent_tool_call_id(record).unwrap_or_default(),
+            nested_parent_tool_call_id(record).as_deref(),
+            &hint,
+        );
+        let object = frame_value
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("tagged message frame value must be an object"))?;
+        object.insert(HINT_BIND_KEY.into(), Value::String(bind));
+    }
+    Ok(frame_value.to_string())
 }
 
 pub(crate) fn pack_path(data_dir: &Path, session_id: &str, gen: u64) -> Result<PathBuf> {
@@ -744,22 +831,52 @@ impl PackReader {
         }
     }
 
-    /// Resolve and verify one frame's identity without deserializing its
-    /// body: the frame bytes must hash to `meta.pay` (SHA-256) and carry
-    /// exactly this id (fast top-level probe — the `tagged` frame layout
-    /// puts `id` ahead of the body). Returns the frame id found. Any
-    /// failure is a hard error (missing/short/symlinked pack, hash or id
-    /// mismatch): a projected omission errors exactly like a resolved
-    /// read of a corrupt frame, never silently serves from the hint.
-    pub(crate) fn verify_frame_id(&mut self, meta: &ChildRefMeta) -> Result<String> {
+    /// Verify one frame before its hint may fold, without deserializing
+    /// its body: the frame bytes must hash to `meta.pay`, carry exactly
+    /// this id, and — when the ref carries a hint — carry the bind for
+    /// that hint plus this ref's id/parent/nested lineage as its
+    /// top-level `childFactsHintBind` field. A hint-only owner edit
+    /// (usage, name, verdicts, parent) therefore fails closed here, and
+    /// a hint transplanted onto an older unstamped frame finds no bind
+    /// and fails too. Any failure is a hard error exactly like a
+    /// resolved read of a corrupt frame.
+    pub(crate) fn verify_frame_for_hint_omission(
+        &mut self,
+        meta: &ChildRefMeta,
+        reference: &ChildRef,
+    ) -> Result<()> {
         let frame = self.read_frame_bytes(meta)?;
-        frame_id_probe(&frame).ok_or_else(|| {
+        let frame_id = frame_string_field_probe(&frame, "id").ok_or_else(|| {
             anyhow!(
                 "packed child frame carries no readable top-level id at gen {} off {}",
                 meta.gen,
                 meta.off
             )
-        })
+        })?;
+        if frame_id != reference.id {
+            return Err(anyhow!(
+                "packed child frame id mismatch: ref {:?}, frame {:?}",
+                reference.id,
+                frame_id
+            ));
+        }
+        if let Some(hint) = &reference.child_facts_hint {
+            let expected = hint_bind(
+                &reference.id,
+                &reference.parent_tool_call_id,
+                reference.nested_parent_tool_call_id.as_deref(),
+                hint,
+            );
+            let found = frame_string_field_probe(&frame, HINT_BIND_KEY);
+            if found.as_deref() != Some(expected.as_str()) {
+                return Err(anyhow!(
+                    "packed child frame hint bind mismatch at gen {} off {}",
+                    meta.gen,
+                    meta.off
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve and verify one frame. Any failure is a hard error: a resolved
@@ -841,15 +958,13 @@ impl PackReader {
     }
 }
 
-/// Fast top-level `id` probe over one verified frame's bytes: scan the
-/// outer object for its `"id"` string field at depth one, skipping
-/// nested values and string contents, so a tampered id anywhere in the
-/// body or a missing id fails the probe instead of being trusted. The
-/// frame is a `tagged("message", record)` line, so `id` sits at depth
-/// one ahead of the (potentially large) `blocks` body.
-fn frame_id_probe(frame: &str) -> Option<String> {
+/// Fast top-level string-field probe over one verified frame's bytes:
+/// scan the outer object for the named key at depth one, skipping
+/// nested values and string contents, so a tampered value anywhere in
+/// the body or a missing field fails the probe instead of being
+/// trusted. Stamp fields sit ahead of the (potentially large) body.
+fn frame_string_field_probe(frame: &str, key: &str) -> Option<String> {
     fn scan_string(bytes: &[u8], mut index: usize) -> Option<usize> {
-        // bytes[index] == b'"'
         index += 1;
         while index < bytes.len() {
             match bytes[index] {
@@ -860,17 +975,19 @@ fn frame_id_probe(frame: &str) -> Option<String> {
         }
         None
     }
+    fn quoted(key: &str) -> String {
+        serde_json::to_string(key).unwrap_or_default()
+    }
+    let wanted = quoted(key);
     let bytes = frame.as_bytes();
     let mut depth = 0usize;
     let mut index = 0usize;
-    // Strip the leading {"type":"message", wrapper the tagger adds, by
-    // simply scanning at depth one for the "id" key.
     while index < bytes.len() {
         match bytes[index] {
             b'"' => {
                 let start = index;
                 let end = scan_string(bytes, index)?;
-                if depth == 1 && bytes[start..end].eq(&br#""id""#[..]) {
+                if depth == 1 && &bytes[start..end] == wanted.as_bytes() {
                     let mut cursor = end;
                     while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                         cursor += 1;
@@ -973,7 +1090,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                             // dropped like every other torn child_ref.
                             continue;
                         }
-                        let frame = tagged("message", &record)?;
+                        let frame = frame_for_record(&record)?;
                         pack.write_all(frame.as_bytes())?;
                         let reference = build_ref(
                             &record,
@@ -1011,6 +1128,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                             record.id
                         ));
                     }
+                    let frame = frame_for_record(&record)?;
                     pack.write_all(frame.as_bytes())?;
                     let repacked = build_ref(
                         &record,
@@ -1242,7 +1360,7 @@ pub(crate) fn append_child_line(
         migrate_locked(data_dir, session_id, session_created_at)?;
     }
     let gen = current_gen(data_dir, session_id).unwrap_or(0);
-    let frame = tagged("message", record)?;
+    let frame = frame_for_record(record)?;
     let (off, len, pay) = append_frame(data_dir, session_id, gen, &frame)?;
     let reference = build_ref(record, gen, off, len, &pay);
     let header = if schema.is_some() {
@@ -1267,7 +1385,7 @@ pub(crate) fn append_frame_for_splice(
     record: &MessageRecord,
 ) -> Result<String> {
     let gen = current_gen(data_dir, session_id).unwrap_or(0);
-    let frame = tagged("message", record)?;
+    let frame = frame_for_record(record)?;
     let (off, len, pay) = append_frame(data_dir, session_id, gen, &frame)?;
     tagged("child_ref", &build_ref(record, gen, off, len, &pay))
 }

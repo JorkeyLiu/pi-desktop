@@ -2966,13 +2966,14 @@ fn child_run_facts_projection_bounds_the_page_at_every_child_scale() {
     }
 }
 
-/// Pre-pack savings regression: a bounded MAIN page whose Task span
-/// carries many eligible packed children must not DESERIALIZE their pack
-/// frames — the stored hints fold without materializing the bodies.
-/// Frames are still read and verified (SHA == pack frames read), and
-/// corrupt frames fail closed (see the corruption test below).
+/// Omission savings regression: a bounded MAIN page whose Task span
+/// carries many eligible packed children must not DESERIALIZE their
+/// pack frames — the stored hints fold without materializing the
+/// bodies. Frames are still read and verified on that read
+/// (pack frames read == omitted count), and corrupt frames fail
+/// closed (see the corruption test below).
 #[test]
-fn child_facts_main_read_skips_pack_frames_for_eligible_children() {
+fn child_facts_main_read_omits_without_deserializing_eligible_children() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     let mut messages = vec![
@@ -3150,7 +3151,7 @@ fn assert_differential(optimized: &SessionDetail, legacy: &SessionDetail) {
 }
 
 #[test]
-fn child_facts_optimized_scaling_skips_all_pack_frames() {
+fn child_facts_optimized_scaling_omits_all_without_deserializing() {
     for count in [100usize, 1000, 10000] {
         let db = test_db();
         let (id, _created) = child_facts_fixture(&db, count);
@@ -3213,7 +3214,7 @@ fn child_facts_appended_child_carries_hint_from_writer() {
 }
 
 #[test]
-fn child_facts_rewrite_repack_primes_and_corrupt_frame_fails_closed() {
+fn child_facts_rewrite_repack_and_corrupt_frame_fails_closed() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     let records = [
@@ -3393,6 +3394,346 @@ fn child_facts_owner_line_corruption_fails_closed() {
     assert!(
         result.is_err(),
         "owner id corruption must fail closed, got ok"
+    );
+}
+
+fn tamper_first_child_ref_hint(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+    tamper: impl Fn(&mut Value),
+) {
+    let path = transcript_path(db.data_dir(), id).unwrap();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| line.to_string())
+        .collect();
+    let mut done = false;
+    for line in lines.iter_mut() {
+        if let Ok(mut value) = serde_json::from_str::<Value>(line) {
+            if value.get("type").and_then(Value::as_str) == Some("child_ref")
+                && value.get("childFactsHint").is_some()
+            {
+                tamper(&mut value);
+                *line = serde_json::to_string(&value).unwrap();
+                done = true;
+                break;
+            }
+        }
+    }
+    assert!(done, "fixture ref must carry a hint to tamper");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    transcripts::layout::invalidate(db.data_dir(), id);
+}
+
+fn optimized_read_result(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+) -> Result<Option<SessionDetail>, anyhow::Error> {
+    get_session_scoped(
+        db,
+        id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+}
+
+#[test]
+fn child_facts_hint_only_tamper_fails_closed_on_every_read() {
+    // Editing only the owner hint (usage name, verdicts, or parent)
+    // must fail closed even though the frame itself is untouched and
+    // was verified by a prior read: the frame carries a bind over the
+    // hint plus this ref's identity, checked on every projected read.
+    for tamper in [
+        (|hint: &mut Value| {
+            hint["validUsage"]["accounting"]["operationId"] = json!("op-forged");
+        }) as fn(&mut Value),
+        (|hint: &mut Value| {
+            hint["firstAgentName"] = json!("forged-agent");
+        }) as fn(&mut Value),
+        (|hint: &mut Value| {
+            hint["hasContent"] = json!(false);
+            hint["errorPresent"] = json!(true);
+        }) as fn(&mut Value),
+    ] {
+        let db = test_db();
+        let (id, _created) = child_facts_fixture(&db, 3);
+        optimized_read(&db, &id);
+        tamper_first_child_ref_hint(&db, &id, |value| {
+            let hint = value.get_mut("childFactsHint").unwrap().clone();
+            let mut hint = hint;
+            tamper(&mut hint);
+            value["childFactsHint"] = hint;
+        });
+        assert!(
+            optimized_read_result(&db, &id).is_err(),
+            "hint-only tamper must fail closed"
+        );
+    }
+    // Parent tamper: the bind covers the ref's parent call too. Tamper
+    // toward a second qualified Task so the forged parent still plans
+    // an omission and the bind check (not materialization) decides.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let child = |id: &str, parent: &str| {
+        ui(json!({
+            "id": id, "role": "assistant", "content": "answer",
+            "createdAt": timestamp(2), "parentToolCallId": parent,
+            "agentName": "worker",
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                      "operationId": "op-1"},
+        }))
+    };
+    let messages = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-1",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        task_message(
+            "task-2",
+            "call-2",
+            "d2",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child("child-a", "call-1"),
+        child("child-b", "call-2"),
+        user_message("tail", "t", &timestamp(3)),
+    ];
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    optimized_read(&db, &session.id);
+    tamper_first_child_ref_hint(&db, &session.id, |value| {
+        value["parentToolCallId"] = json!("call-2");
+    });
+    assert!(
+        optimized_read_result(&db, &session.id).is_err(),
+        "parent tamper against the bind must fail closed"
+    );
+}
+
+#[test]
+fn child_facts_hint_transplanted_to_unstamped_frame_fails_closed() {
+    // A hint copied onto an older, unstamped frame (no bind field)
+    // must not fold: the projected read finds no bind and errors.
+    // The same row without the hint materializes normally.
+    let db = test_db();
+    let (id, _created) = child_facts_fixture(&db, 3);
+    let path = transcript_path(db.data_dir(), &id).unwrap();
+    let owner = std::fs::read_to_string(&path).unwrap();
+    // Pack frames are concatenated with no separator; slice by ref.
+    let refs: Vec<Value> = owner
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| v.get("type").and_then(Value::as_str) == Some("child_ref"))
+        .collect();
+    assert!(!refs.is_empty(), "fixture carries child refs");
+    let hints: Vec<Value> = refs.iter().map(|r| r["childFactsHint"].clone()).collect();
+    let gens = crate::transcripts::child_pack::list_gens(db.data_dir(), &id);
+    let pack = crate::transcripts::child_pack::pack_path(db.data_dir(), &id, gens[0]).unwrap();
+    let pack_bytes = std::fs::read(&pack).unwrap();
+    let mut frames: Vec<Value> = refs
+        .iter()
+        .map(|reference| {
+            let off = reference["off"].as_u64().unwrap() as usize;
+            let len = reference["len"].as_u64().unwrap() as usize;
+            let mut frame: Value = serde_json::from_slice(&pack_bytes[off..off + len]).unwrap();
+            frame
+                .as_object_mut()
+                .unwrap()
+                .remove(crate::transcripts::child_pack::HINT_BIND_KEY);
+            frame
+        })
+        .collect();
+    // Unstamped frames back-to-back, exactly like the real pack layout.
+    let frame_texts: Vec<String> = frames
+        .iter_mut()
+        .map(|frame| serde_json::to_string(frame).unwrap())
+        .collect();
+    let unstamped: Vec<u8> = frame_texts.concat().into_bytes();
+    let mut offs: Vec<u64> = Vec::new();
+    let mut acc = 0u64;
+    for text in &frame_texts {
+        offs.push(acc);
+        acc += text.len() as u64;
+    }
+    let mut frame_index = 0usize;
+    let lines: Vec<String> = owner
+        .lines()
+        .map(|line| {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            if value.get("type").and_then(Value::as_str) == Some("child_ref") {
+                let frame_len = frame_texts[frame_index].len() as u64;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("off".into(), json!(offs[frame_index]));
+                    object.insert("len".into(), json!(frame_len));
+                    object.insert(
+                        "pay".into(),
+                        json!(crate::transcripts::child_pack::sha256_hex(
+                            frame_texts[frame_index].as_bytes()
+                        )),
+                    );
+                    object.insert("childFactsHint".into(), hints[frame_index].clone());
+                }
+                frame_index += 1;
+            }
+            serde_json::to_string(&value).unwrap()
+        })
+        .collect();
+    std::fs::write(&pack, &unstamped).unwrap();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    assert!(
+        optimized_read_result(&db, &id).is_err(),
+        "a hint on an unstamped frame must fail closed, never fold"
+    );
+}
+
+#[test]
+fn child_facts_empty_nested_parent_never_folds() {
+    // SOME("") nested lineage blocks folding exactly like a non-empty
+    // one, on both the packed plan and the legacy fold: the row stays
+    // full and a Task parent carrying SOME("") is never a facts target.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut empty_nested_child = ui(json!({
+        "id": "child-empty-nested", "role": "assistant", "content": "nested answer",
+        "createdAt": timestamp(2), "parentToolCallId": "call-1",
+        "agentName": "nested-worker",
+        "nestedParentToolCallId": "",
+    }));
+    empty_nested_child.nested_parent_tool_call_id = Some(String::new());
+    let mut empty_nested_task = task_message(
+        "task-empty",
+        "call-2",
+        "d2",
+        "completed",
+        &timestamp(2),
+        None,
+        None,
+    );
+    empty_nested_task.nested_parent_tool_call_id = Some(String::new());
+    let mut child_of_empty_task = child_message("child-of-empty", "x", &timestamp(2), "call-2");
+    child_of_empty_task.agent_name = Some("w2".to_string());
+    let messages = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        empty_nested_child,
+        child_message("child-plain", "plain", &timestamp(2), "call-1"),
+        empty_nested_task,
+        child_of_empty_task,
+        user_message("tail", "t", &timestamp(3)),
+    ];
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    transcripts::read_stats::reset();
+    let optimized = optimized_read(&db, &session.id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        2,
+        "the empty-nested child and the empty-nested Task's child materialize"
+    );
+    assert_differential(&optimized, &legacy_projected(&db, &session.id));
+    assert!(
+        optimized
+            .messages
+            .iter()
+            .any(|m| m.id == "child-empty-nested"),
+        "empty-nested row stays served full"
+    );
+    assert!(
+        optimized.messages.iter().any(|m| m.id == "child-of-empty"),
+        "child of an empty-nested Task stays served full"
+    );
+}
+
+#[test]
+fn child_facts_stamped_frame_reads_as_plain_record() {
+    // New-writer frames carry the bind as an extra top-level field;
+    // readers that never name it (the pre-bind reader shape) still
+    // deserialize the identical MessageRecord, and the bind never
+    // reaches UiMessage or the digest projection (both hash/serve
+    // MessageRecord values, not frame bytes).
+    let db = test_db();
+    let (id, _created) = child_facts_fixture(&db, 2);
+    let owner = std::fs::read_to_string(transcript_path(db.data_dir(), &id).unwrap()).unwrap();
+    let first_ref: Value = owner
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v.get("type").and_then(Value::as_str) == Some("child_ref"))
+        .expect("fixture carries a child ref");
+    let gens = crate::transcripts::child_pack::list_gens(db.data_dir(), &id);
+    let pack = crate::transcripts::child_pack::pack_path(db.data_dir(), &id, gens[0]).unwrap();
+    let pack_bytes = std::fs::read(&pack).unwrap();
+    let off = first_ref["off"].as_u64().unwrap() as usize;
+    let len = first_ref["len"].as_u64().unwrap() as usize;
+    let frame_text = String::from_utf8(pack_bytes[off..off + len].to_vec()).unwrap();
+    let frame_value: Value = serde_json::from_str(&frame_text).unwrap();
+    assert!(
+        frame_value
+            .get(crate::transcripts::child_pack::HINT_BIND_KEY)
+            .is_some(),
+        "hinted frames carry the bind field"
+    );
+    let record: MessageRecord = serde_json::from_str(&frame_text).unwrap();
+    let digest_with = transcripts::prefix_digest_of(std::slice::from_ref(&record)).unwrap();
+    let mut unstamped = frame_value;
+    unstamped
+        .as_object_mut()
+        .unwrap()
+        .remove(crate::transcripts::child_pack::HINT_BIND_KEY);
+    let plain_text = unstamped.to_string();
+    let plain: MessageRecord = serde_json::from_str(&plain_text).unwrap();
+    assert_eq!(record.id, plain.id);
+    assert_eq!(
+        serde_json::to_value(&record).unwrap(),
+        serde_json::to_value(&plain).unwrap()
+    );
+    let digest_without = transcripts::prefix_digest_of(std::slice::from_ref(&plain)).unwrap();
+    assert_eq!(
+        digest_with, digest_without,
+        "bind must not enter the digest projection"
+    );
+    let ui = record_to_ui(record);
+    assert!(ui.child_run_facts.is_none());
+    let wire = serde_json::to_string(&ui).unwrap();
+    assert!(
+        !wire.contains(crate::transcripts::child_pack::HINT_BIND_KEY),
+        "bind must never appear in a served message"
     );
 }
 

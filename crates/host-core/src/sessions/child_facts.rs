@@ -19,14 +19,14 @@
 //! Facts are derived only from rows already inside this page's span — a
 //! call's children outside the page are not aggregated here.
 //!
-//! The same policy also runs BEFORE pack IO for packed children
+//! The same policy also plans packed omissions before any pack read
 //! ([`plan_packed_child_facts`]): new `child_ref` lines carry a compact
 //! hint ([`crate::transcripts::child_pack::PackedChildHint`]) derived
 //! once from the full record at pack time, the layout carries it (with
 //! the owner id, parentage and nested flag) into the read, and the
 //! planner omits a packed row only when the layout proves its page-local
 //! parentage and the hint proves the row's single-block shape. The read
-//! still verifies every omitted frame (SHA-256 + id, fail-closed) before
+//! still verifies every omitted frame (SHA-256 + id + hint bind,
 //! folding the hint in page order through the one apply core; rows with
 //! no hint (older refs) simply materialize and fold the legacy way.
 
@@ -45,7 +45,7 @@ pub(crate) fn apply_child_run_facts_projection(messages: &mut Vec<UiMessage>) ->
     apply_child_run_facts_inner(messages, None, &[])
 }
 
-/// One packed child row a bounded MAIN facts read omits before pack IO:
+/// One packed child row a bounded MAIN facts read plans to omit:
 /// its position in the sorted return set, its qualified parent call, and
 /// the stored hint with its presence verdicts already capped for the
 /// read's `contentLimit`. The frame itself is verified by the projected
@@ -431,7 +431,9 @@ fn capped_presence(len_chars: usize, has: bool, content_limit: Option<usize>) ->
 }
 
 /// Plan the packed omissions of one bounded MAIN return set from the
-/// layout alone — no pack IO, no owner-line re-reads. Parentage and exact
+/// layout alone — planning itself does no pack IO; the projected read
+/// then reads and verifies each omitted frame without deserializing
+/// it. Parentage and exact
 /// -`Task` identity come from the layout index (the same facts page
 /// selection used); each candidate's shape and fact primitives come from
 /// the hint its ref carried; the nested-parent guard comes from the
@@ -441,7 +443,7 @@ fn capped_presence(len_chars: usize, has: bool, content_limit: Option<usize>) ->
 /// byte-identically. A row with no hint (an older ref) is simply served
 /// full. `None` means nothing is provable here: the read serves every
 /// row full. The projected reader still verifies every omitted frame
-/// (SHA-256 + id, fail-closed) before these omissions fold.
+/// (SHA-256 + id + hint bind, fail-closed) before these omissions fold.
 pub(crate) fn plan_packed_child_facts(
     layout: &crate::transcripts::TranscriptLayout,
     return_indices: &[usize],
@@ -510,10 +512,12 @@ pub(crate) fn plan_packed_child_facts(
         if !qualified_calls.contains(parent_call_id) {
             continue;
         }
-        // The hint is bound to this ref's frame by construction (the ref
-        // carries both `pay` and the hint); the read verifies the frame
-        // against that same ref before folding, so a mismatched owner id
-        // or changed frame errors instead of folding foreign facts.
+        // The hint is bound to this ref's frame: the frame carries a
+        // bind over the hint plus this ref's id/parent/nested lineage,
+        // covered by `pay`; the read verifies that bind against this
+        // same ref before folding, so a hint-only owner edit, a
+        // mismatched owner id, or a transplant onto an unstamped frame
+        // errors instead of folding foreign facts.
         let mut facts = hint.clone();
         facts.has_content = capped_presence(
             usize::try_from(facts.content_len_chars).unwrap_or(usize::MAX),

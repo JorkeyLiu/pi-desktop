@@ -612,7 +612,8 @@ pub struct SessionReadOptions {
     /// Uncapped reads stay physical.
     pub announce_order: bool,
     /// Opt-in bounded MAIN latest-page child-run-facts projection. The
-    /// scoped read then plans packed omissions before pack IO and applies
+    /// scoped read then plans packed omissions from the layout, verifies
+    /// each omitted frame without deserializing its body, and applies
     /// the shared `child_facts` policy itself; unset is the legacy read.
     pub project_child_facts: bool,
 }
@@ -2939,10 +2940,10 @@ fn scoped_read_parts(
         && !canonical;
     // One projected read owns the whole path: the planner names the
     // packed rows whose hints the layout proves, the reader verifies
-    // each named frame (SHA-256 + id, fail-closed) and omits it without
-    // deserializing, and everything else resolves exactly as before.
-    // A hint row whose frame fails verification errors — there is no
-    // second, materializing pass behind this read.
+    // each named frame (SHA-256 + id + hint bind, fail-closed) and
+    // omits it without deserializing, and everything else resolves
+    // exactly as before. A hint row whose frame fails verification
+    // errors — there is no second, materializing pass behind this read.
     let plan = if facts_eligible {
         child_facts::plan_packed_child_facts(layout, &read_indices, options.content_limit)
     } else {
