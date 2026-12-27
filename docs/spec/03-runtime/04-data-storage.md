@@ -699,8 +699,8 @@ session binds failing closed). Limits: retained final assistant row
 ≤256 KiB (larger ⇒ run ineligible ⇒ legacy fallback, never truncated into
 the record); the serialized snapshot is writer-bounded to the 64 MiB loader
 maximum (`MAX_RUN_LOG_BYTES`) — a run that does not fit is demoted to a slim
-terminal-ineligible record (`snapshot-too-large`, final row and covered refs
-cleared) if that slim line fits, otherwise omitted (the legacy fold serves it),
+terminal-ineligible record (`snapshot-too-large`, final row and covered
+digest cleared) if that slim line fits, otherwise omitted (the legacy fold serves it),
 so a published snapshot is always readable and an over-budget header publishes
 nothing, leaving the previous snapshot authoritative; `readFiles` per run is
 bounded by total distinct-target bytes (64 MiB global max, deduped first-seen
@@ -720,12 +720,26 @@ once from the live canonical source under the locks above and serves the
 fresh view (a movement during the walk aborts the publish and serves
 legacy for that read). On rebuild from a `Stale` (but checksum-valid) v4
 snapshot, a prior run is reused without pack IO only when its stamp/pack-gen
-gate passes and every covered child ref still matches the live layout exactly
-(id/gen/off/len/pay/nested/hint bind, Task row before the covered count, no new
-child for that call) — an unrelated append (e.g. a new `Task` B) therefore does not
+gate passes and the run's one ordered `coveredDigest` still matches a
+digest recomputed from the fresh layout in one pass (each covered entry
+hashes index/id/gen/off/len/pay/nested/kind/hint, domain-separated and
+length-delimited; Task row before the covered count, no new child for
+that call) — an unrelated append (e.g. a new `Task` B) therefore does not
 discard a provably stable Task A, and repeated opens of A do not re-read the pack;
 anything not proven (changed refs, inline children, older schema) refolds or takes
-the legacy fallback, never trusting changed refs. Publication revalidates the
+the legacy fallback, never trusting changed refs. Each record carries
+exactly one compact `coveredDigest` (64 hex chars) instead of one stored
+ref per child, so the snapshot footprint is fixed per call and does not
+scale with the number of covered child bodies (a 23,406-message synthetic
+fixture otherwise stored 22,068 redundant covered entries as 95.6% of a
+7.535 MB snapshot). The digest is built from the verified records as they
+fold and recomputed only when revalidating a prior subset against an
+append suffix; unrelated appends do no pack IO. An older unshipped
+sidecar carrying the per-child `coveredChildren` list remains readable:
+on load the equivalent digest is rebuilt from its entries in memory
+(inline lists rebuild to no digest and refold) and the list is never
+written again. No schema bump: the owner/DB schema and the v28 gate are
+unchanged. Publication revalidates the
 owner stamp and pack generation captured before the fold walk, never adopting a
 concurrent mutation. Build/delete/invalidate rendezvous on a fixed stripe set
 hashed by key (same key ⇒ same stripe, always locked — including delete; a single

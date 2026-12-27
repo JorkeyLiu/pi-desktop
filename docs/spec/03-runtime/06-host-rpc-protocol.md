@@ -601,8 +601,9 @@ to later refresh and inference; the vendor picker does not collect them.
   closed; still-active, duplicate, dispatch-refused (no delegation id),
   or ambiguous calls keep the legacy answer — see 04 §2.1). A stale source
   fence never serves the stale snapshot: the opted-in read rebuilds from
-  the live source, or serves legacy if the walk aborts; a prior run whose covered
-  child refs still match the live layout exactly is reused without re-reading its
+  the live source, or serves legacy if the walk aborts; a prior run whose
+  one ordered `coveredDigest` still matches the digest recomputed from the
+  fresh layout is reused without re-reading its
   pack, so an unrelated append does not force a full re-read of stable calls. While any
   checksum, bind, coverage, or symlink failure under a present v4 head
   fails closed, session delete, owner rewrite/migration, and fork

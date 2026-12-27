@@ -1969,7 +1969,13 @@ fn delegation_runs_unrelated_child_append_reuses_stable_prior_run() {
         "Task A run reused eligible: {:?}",
         record.reason
     );
-    assert_eq!(record.covered_children.len() as u64, record.child_count);
+    assert!(
+        record
+            .covered_digest
+            .as_deref()
+            .is_some_and(|d| !d.is_empty()),
+        "reused run carries its compact covered digest"
+    );
     assert_eq!(
         transcripts::read_stats::pack_record_deserializes(),
         0,
@@ -1980,4 +1986,105 @@ fn delegation_runs_unrelated_child_append_reuses_stable_prior_run() {
     let again = ensure_runs(&db, &id, &[CALL]).expect("Task A view served again");
     assert!(again.by_call[CALL].eligible);
     assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+}
+
+/// The published snapshot stays compact as covered children grow:
+/// one fixed-size `coveredDigest` per `Task` call, no per-child
+/// entries. With the call count fixed and >=1000 child bodies, the
+/// snapshot grows only through the folded facts themselves (here
+/// the retained final row is absent — tool rows only — so every
+/// per-call line is fixed-size and the whole snapshot must stay
+/// within a small constant bound independent of child count).
+#[test]
+fn delegation_runs_snapshot_footprint_is_fixed_per_call() {
+    let (db, id) = fresh_session();
+    append(&db, &id, &user_message("root-user", 0));
+    append(&db, &id, &task_message("running", 1));
+    for i in 0..1200usize {
+        append(
+            &db,
+            &id,
+            &child_tool(&format!("scale-child-{i}"), "Read", 2 + i % 50, CALL),
+        );
+    }
+    append(&db, &id, &task_message("completed", 60));
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true),
+        "many-child call still serves from records"
+    );
+    let snap_path = if run_file(&db, &id, ".delegation-runs.gen1.snap").exists() {
+        run_file(&db, &id, ".delegation-runs.gen1.snap")
+    } else {
+        run_file(&db, &id, ".delegation-runs.gen0.snap")
+    };
+    let snap = std::fs::read_to_string(&snap_path).unwrap();
+    assert!(
+        !snap.contains("coveredChildren"),
+        "no per-child covered entries in the snapshot"
+    );
+    assert!(
+        snap.contains("coveredDigest"),
+        "one compact covered digest per call: {snap}"
+    );
+    // Header + one fixed-size record line: a generous constant bound
+    // that a per-child list (1200 entries) would blow past many times
+    // over, independent of the child count.
+    assert!(
+        snap.len() < 4096,
+        "snapshot footprint must not scale with child bodies: {} bytes",
+        snap.len()
+    );
+    let view = ensure_runs(&db, &id, &[CALL]).expect("record view served");
+    let record = &view.by_call[CALL];
+    assert_eq!(record.child_count, 1200);
+    assert!(
+        record
+            .covered_digest
+            .as_deref()
+            .is_some_and(|d| d.len() == 64),
+        "one 64-hex digest covers all children"
+    );
+}
+
+/// A covered ref altered after publication must reject stale-reuse:
+/// the digest recomputed from the altered fresh layout no longer
+/// matches, so Task A refolds from the live source instead of
+/// serving the prior run — and the rebuilt record digests the
+/// altered refs. The alteration (stripping the stamped child hints)
+/// passes the stamp/pack-gen gate once an unrelated append grows
+/// the owner past the published length, and a hintless ref still
+/// folds from the derived hint, so the digest mismatch is the sole
+/// rejector of reuse.
+#[test]
+fn delegation_runs_altered_covered_ref_rejects_reuse() {
+    let (db, id) = fresh_session();
+    standard_flow(&db, &id);
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
+    let before = ensure_runs(&db, &id, &[CALL]).expect("initial view");
+    let digest_before = before.by_call[CALL].covered_digest.clone().expect("digest");
+    drop(before);
+    // Alter the covered refs in place: drop every stamped hint.
+    strip_child_hints(&db, &id);
+    // Unrelated append so the rebuild runs under a moved fence.
+    append(
+        &db,
+        &id,
+        &task_row("task-msg-2", CALL2, "delegation-2", "running", 7),
+    );
+    let view = ensure_runs(&db, &id, &[CALL]).expect("Task A view after alteration");
+    let record = &view.by_call[CALL];
+    assert!(
+        record.eligible,
+        "refolded run eligible: {:?}",
+        record.reason
+    );
+    assert_ne!(
+        record.covered_digest.as_deref(),
+        Some(digest_before.as_str()),
+        "altered covered ref must not reuse the prior digest"
+    );
 }

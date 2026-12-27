@@ -9,7 +9,7 @@
   opted-in read from the canonical source instead of maintained per
   child. Schema 4 (replacing the likewise unshipped schema 3) adds a writer-bounded
   64 MiB snapshot (demotion/omission instead of publishing unreadable state),
-  covered-child refs so a fence-stale rebuild reuses provably stable runs
+  one compact ordered covered-children digest per call so a fence-stale rebuild reuses provably stable runs
   without pack IO instead of discarding every run on any append, striped
   build locks that always rendezvous, and per-run `readFiles` bounded by total
   distinct-target bytes rather than a file count. The schema-2 files were never shipped; a v2 head fences as
@@ -80,7 +80,15 @@ header pay — is explicitly scoped by session id and generation in its
 digest inputs, so a snapshot or head transplanted across sessions or
 generations never verifies. Each record additionally carries a
 `taskBind` binding it to its `Task` row (`taskMessageId`, `callId`,
-`delegationId`). The head carries its own self-pay plus `sessionId` and
+`delegationId`), and one ordered `coveredDigest` per call: a
+domain-separated, length-delimited SHA-256 over every covered child
+row's layout entry (index/id/pack gen/off/len/pay, nested lineage,
+packed-vs-inline kind, and hint), built from the verified records at
+fold time. The digest replaces one stored covered ref per child, so
+the snapshot footprint is fixed per call instead of scaling with
+child count; a fence-stale rebuild recomputes the digest from the
+fresh layout in one pass and reuses the run only on an exact match.
+The head carries its own self-pay plus `sessionId` and
 generation, and binds the generation it names: snapshot hash and
 length, the physical message count covered, the pack generation, and an
 `ownerStamp` source fence (owner file identity, length, `mtime_ns`, and

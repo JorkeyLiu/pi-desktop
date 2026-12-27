@@ -35,10 +35,11 @@
 //!   per-child syncs. Later appends are picked up by the fence (covered
 //!   count / owner stamp / pack gen / final-row revalidation): a moved
 //!   fence is `Stale` and the next opted-in read rebuilds. On rebuild, a
-//!   prior run whose covered child refs still match the live layout
-//!   exactly (and whose stamp/pack-gen gate passes) is reused without
-//!   re-reading its pack frames; anything not provably append-only
-//!   refolds. Stale never serves stale facts and never publishes.
+//!   prior run whose covered-children digest still matches a digest
+//!   recomputed from the fresh layout (and whose stamp/pack-gen gate
+//!   passes) is reused without re-reading its pack frames; anything not
+//!   provably append-only refolds. Stale never serves stale facts and
+//!   never publishes.
 //!   Pre-existing data (recorded before any snapshot, or a schema-2/3
 //!   snapshot) is covered by the same build path: an older head fences
 //!   as `Stale` and the next build replaces it wholesale.
@@ -257,49 +258,228 @@ fn open_nofollow(path: &Path, _write: bool) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// One covered child row's layout ref, as folded at build time. A later
-/// build may keep this run only when the fresh layout carries the
-/// identical ref (same index, id, pack generation/offset/length/pay,
-/// nested lineage, and hint) for every covered row — `pay` binds the
-/// frame bytes, so an unchanged ref proves the folded row unchanged
-/// without re-reading the pack.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CoveredChildRef {
-    pub(crate) index: usize,
-    pub(crate) id: String,
-    pub(crate) gen: u64,
-    pub(crate) off: u64,
-    pub(crate) len: u64,
-    pub(crate) pay: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) nested_parent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) inline: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) hint: Option<child_pack::PackedChildHint>,
+/// Incremental SHA-256 over the ordered covered-child entries of one
+/// `Task` call: the compact reuse proof a later build revalidates
+/// against the fresh layout instead of storing one ref per child.
+/// Every entry is length-delimited and domain-separated, and carries
+/// the same distinctions the former per-child refs compared: position
+/// (physical index), message id, pack generation/offset/length/pay,
+/// nested lineage, inline-vs-packed kind, and the packed hint. `pay`
+/// binds the frame bytes, so an unchanged digest proves the folded
+/// rows unchanged without re-reading the pack.
+#[derive(Clone)]
+struct CoveredDigestBuilder {
+    hasher: Sha256,
 }
 
-impl CoveredChildRef {
-    fn from_layout(layout: &super::TranscriptLayout, index: usize) -> Option<Self> {
-        // Inline rows carry no pack ref: only the layout's parentage and
-        // the physical index can prove them, and the caller verifies
-        // parentage separately. The message id is not in the layout for
-        // inline rows, so an inline covered ref never proves reuse on
-        // its own unless the folded record supplied the id (see
-        // `fold_settled_call`); hence `None` without a child ref.
-        layout.child_ref(index).map(|meta| Self {
-            index,
-            id: meta.id.clone(),
-            gen: meta.gen,
-            off: meta.off,
-            len: meta.len,
-            pay: meta.pay.clone(),
-            nested_parent: meta.nested_parent.clone(),
-            inline: None,
-            hint: meta.hint.clone(),
-        })
+impl CoveredDigestBuilder {
+    fn new() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(DOMAIN);
+        hasher.update(b"covered-children");
+        Self { hasher }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_packed(
+        &mut self,
+        index: usize,
+        id: &str,
+        gen: u64,
+        off: u64,
+        len: u64,
+        pay: &str,
+        nested_parent: Option<&str>,
+        hint: Option<&child_pack::PackedChildHint>,
+    ) {
+        hash_packed_entry(
+            &mut self.hasher,
+            index,
+            id,
+            gen,
+            off,
+            len,
+            pay,
+            nested_parent,
+            hint,
+        );
+    }
+
+    fn push_inline(&mut self, index: usize, id: &str) {
+        self.hasher.update([0u8]);
+        self.hasher.update((index as u64).to_le_bytes());
+        part(&mut self.hasher, id.as_bytes());
+    }
+
+    fn finish(self, count: u64) -> String {
+        let mut hasher = self.hasher;
+        hasher.update(count.to_le_bytes());
+        hex::encode(hasher.finalize())
+    }
+}
+
+fn part_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update([1u8]);
+            part(hasher, text.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn part_opt_i64(hasher: &mut Sha256, value: Option<i64>) {
+    match value {
+        Some(number) => {
+            hasher.update([1u8]);
+            hasher.update(number.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn hash_usage(hasher: &mut Sha256, usage: &crate::sessions::MessageUsage) {
+    for number in [usage.input_tokens, usage.output_tokens, usage.total_tokens] {
+        hasher.update(number.to_le_bytes());
+    }
+    part_opt_i64(hasher, usage.cache_read_tokens);
+    part_opt_i64(hasher, usage.cache_write_tokens);
+    part_opt_i64(hasher, usage.reasoning_tokens);
+    // Flattened accounting keys are hashed in sorted order so the
+    // digest is a pure function of the map contents.
+    let mut keys: Vec<&String> = usage.accounting.keys().collect();
+    keys.sort();
+    hasher.update((keys.len() as u64).to_le_bytes());
+    for key in keys {
+        part(hasher, key.as_bytes());
+        part(
+            hasher,
+            serde_json::to_string(&usage.accounting[key])
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
+}
+
+fn hash_hint(hasher: &mut Sha256, hint: &child_pack::PackedChildHint) {
+    part(hasher, hint.role.as_bytes());
+    part_opt_str(hasher, hint.first_agent_name.as_deref());
+    hasher.update([
+        u8::from(hint.has_content),
+        u8::from(hint.has_thinking),
+        u8::from(hint.error_present),
+    ]);
+    hasher.update(hint.content_len_chars.to_le_bytes());
+    hasher.update(hint.thinking_len_chars.to_le_bytes());
+    match &hint.valid_usage {
+        Some(usage) => {
+            hasher.update([1u8]);
+            hash_usage(hasher, usage);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_packed_entry(
+    hasher: &mut Sha256,
+    index: usize,
+    id: &str,
+    gen: u64,
+    off: u64,
+    len: u64,
+    pay: &str,
+    nested_parent: Option<&str>,
+    hint: Option<&child_pack::PackedChildHint>,
+) {
+    hasher.update([1u8]);
+    hasher.update((index as u64).to_le_bytes());
+    part(hasher, id.as_bytes());
+    hasher.update(gen.to_le_bytes());
+    hasher.update(off.to_le_bytes());
+    hasher.update(len.to_le_bytes());
+    part(hasher, pay.as_bytes());
+    part_opt_str(hasher, nested_parent);
+    match hint {
+        Some(hint) => {
+            hasher.update([1u8]);
+            hash_hint(hasher, hint);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// The previous on-disk per-child shape. Schema 4 shipped in no
+/// release, so these entries are read only to rebuild the equivalent
+/// `coveredDigest` in memory on load (see `normalize_covered_digest`);
+/// they are never written again.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyCoveredChildRef {
+    index: usize,
+    id: String,
+    gen: u64,
+    off: u64,
+    len: u64,
+    pay: String,
+    #[serde(default)]
+    nested_parent: Option<String>,
+    #[serde(default)]
+    inline: Option<bool>,
+    #[serde(default)]
+    hint: Option<child_pack::PackedChildHint>,
+}
+
+/// Rebuild the covered digest from a legacy per-child list. An inline
+/// entry (or a mid-list inline entry) yields `None`: inline rows have
+/// no pack ref, so no digest over them is provable from the list
+/// alone beyond the folded id the entry carries — the former check
+/// refused inline reuse on layout evidence alone, and so does this.
+fn legacy_covered_digest(entries: &[LegacyCoveredChildRef]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut builder = CoveredDigestBuilder::new();
+    for entry in entries {
+        if entry.inline == Some(true) {
+            return None;
+        }
+        builder.push_packed(
+            entry.index,
+            &entry.id,
+            entry.gen,
+            entry.off,
+            entry.len,
+            &entry.pay,
+            entry.nested_parent.as_deref(),
+            entry.hint.as_ref(),
+        );
+    }
+    Some(builder.finish(entries.len() as u64))
+}
+
+/// Digest recomputed from a fresh layout over `indices` in order.
+/// `None` when any row is inline (no pack ref binds it) — inline
+/// coverage is never provable from layout evidence alone.
+fn covered_digest_from_layout(
+    layout: &super::TranscriptLayout,
+    indices: &[usize],
+) -> Option<String> {
+    let mut builder = CoveredDigestBuilder::new();
+    for &index in indices {
+        let meta = layout.child_ref(index)?;
+        builder.push_packed(
+            index,
+            &meta.id,
+            meta.gen,
+            meta.off,
+            meta.len,
+            &meta.pay,
+            meta.nested_parent.as_deref(),
+            meta.hint.as_ref(),
+        );
+    }
+    Some(builder.finish(indices.len() as u64))
 }
 /// One run's folded state. Presence aggregates keep, per category, the
 /// has-verdict inputs the legacy page fold is a pure function of, plus
@@ -360,14 +540,22 @@ pub(crate) struct DelegationRunRecord {
     /// with `task_agent_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) final_agent_name: Option<String>,
-    /// Every child row folded into this run, with its layout ref at
-    /// build time. Empty for records built before covered-ref reuse
-    /// (and for the no-delegation-id record, which folds no children,
-    /// proven instead by its Task row/index binding). Reuse across an
-    /// append-only suffix requires every entry to still match the
-    /// fresh layout exactly; any mismatch drops the run to a refold.
-    #[serde(default)]
-    pub(crate) covered_children: Vec<CoveredChildRef>,
+    /// Ordered SHA-256 digest over every covered child row's layout
+    /// entry at build time (index/id/gen/off/len/pay/nested/hint,
+    /// dispatched over the packed-vs-inline kind), length-delimited
+    /// and domain-separated; `coveredCount` (the `childCount` beside
+    /// it) is part of the digest input. One compact digest per call
+    /// replaces one stored ref per child. Absent for records built
+    /// before covered reuse (and for the no-delegation-id record,
+    /// which folds no children, proven instead by its Task
+    /// row/index binding). Reuse across an append-only suffix
+    /// requires the digest recomputed from the fresh layout to match
+    /// exactly; any mismatch drops the run to a refold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) covered_digest: Option<String>,
+    /// Pre-digest per-child list, read only to rebuild `coveredDigest`
+    #[serde(default, skip_serializing, alias = "coveredChildren")]
+    legacy_covered_children: Vec<LegacyCoveredChildRef>,
 }
 
 /// Append `target` to `files` (first-seen order) unless already seen
@@ -441,7 +629,8 @@ impl DelegationRunRecord {
             last_row_at_ms: None,
             task_agent_name: None,
             final_agent_name: None,
-            covered_children: Vec::new(),
+            covered_digest: None,
+            legacy_covered_children: Vec::new(),
         }
     }
 
@@ -881,6 +1070,20 @@ fn verify_record(session_id: &str, record: &DelegationRunRecord) -> Result<()> {
     Ok(())
 }
 
+/// Rebuild `covered_digest` from a legacy per-child list on load, so an
+/// older (unshipped) sidecar stays readable and its runs stay reusable
+/// by the same digest proof. A present digest wins; a list that cannot
+/// rebuild (empty, or any inline entry) leaves the digest absent, so
+/// the run refolds instead of trusting layout evidence alone. The
+/// list is then dropped: the digest is the only coverage state kept.
+fn normalize_covered_digest(record: &mut DelegationRunRecord) {
+    if record.covered_digest.is_none() && !record.legacy_covered_children.is_empty() {
+        record.covered_digest = legacy_covered_digest(&record.legacy_covered_children);
+    }
+    record.legacy_covered_children.clear();
+    record.legacy_covered_children.shrink_to_fit();
+}
+
 /// Outcome of loading the run snapshot: absent (never built — legacy),
 /// stale (verified snapshot whose fence moved — legacy for this read;
 /// `ensure_runs` may reuse individually proven-stable runs from it when
@@ -1020,9 +1223,10 @@ pub(crate) fn load_runs(
         if line.is_empty() {
             continue;
         }
-        let record: DelegationRunRecord =
+        let mut record: DelegationRunRecord =
             serde_json::from_str(line).context("decode delegation-runs snapshot record")?;
         verify_record(id, &record)?;
+        normalize_covered_digest(&mut record);
         if by_call.insert(record.call_id.clone(), record).is_some() {
             return Err(anyhow!("delegation-runs snapshot duplicates a call id"));
         }
@@ -1048,21 +1252,22 @@ pub(crate) fn load_runs(
     Ok(LoadedRuns::Ready(view))
 }
 
-/// Whether `record` from a verified-but-stale snapshot is provably
 /// unchanged in `fresh`: the snapshot fence moved only by appends
 /// (owner identity preserved and length not shrunk), the record's
 /// Task row is still the unique task row for its call at the same
 /// covered message count, its own call gained no child beyond the
-/// covered count, and every covered child ref still matches the
-/// fresh layout exactly. Any doubt is `false` (refold or legacy).
-/// Pack bytes are never read here: `pay` in a matched ref binds the
-/// frame bytes that ref names, and a repack bumps the pack generation
-/// and rewrites refs, which fails the exact match.
+/// covered count, and the digest recomputed from the fresh layout
+/// over this call's covered children still matches. Any doubt is
+/// `false` (refold or legacy). Pack bytes are never read here: the
+/// `pay` inside every hashed entry binds the frame bytes it names,
+/// and a repack bumps the pack generation and rewrites refs, which
+/// fails the digest match.
 fn prior_run_reusable(
     record: &DelegationRunRecord,
     head: &RunHead,
     fresh: &super::TranscriptLayout,
     children_by_call: &HashMap<String, Vec<usize>>,
+    covered_digests: &HashMap<String, Option<String>>,
 ) -> bool {
     // Append-only prefix: owner identity preserved (stamp prefix before
     // first '|'), never shrunk below the covered count.
@@ -1110,43 +1315,26 @@ fn prior_run_reusable(
     }
     // Empty coverage is provable only for the no-delegation record
     // (it folds no children by construction).
-    if record.covered_children.is_empty() {
-        return record.delegation_id.is_none() && record.child_count == 0;
+    if record.child_count == 0 {
+        return record.delegation_id.is_none() && record.covered_digest.is_none();
     }
-    if record.covered_children.len() as u64 != record.child_count {
+    // The one-pass digest recomputed from the fresh layout is the
+    // proof: every covered row is packed (an inline row recomputes
+    // to `None`, never reusable on layout evidence alone) and every
+    // hashed distinction still matches. The parentage of each live
+    // child above comes from this same layout grouping, so a row
+    // reparented away also shrinks this call's child list and fails
+    // the count check.
+    let Some(digest) = record.covered_digest.as_deref() else {
+        return false;
+    };
+    if digest.is_empty() {
         return false;
     }
-    for covered in &record.covered_children {
-        if (covered.index as u64) >= head.message_count {
-            return false;
-        }
-        if fresh.parent_call_id(covered.index) != Some(record.call_id.as_str()) {
-            return false;
-        }
-        match fresh.child_ref(covered.index) {
-            Some(meta) => {
-                if covered.inline == Some(true)
-                    || meta.id != covered.id
-                    || meta.gen != covered.gen
-                    || meta.off != covered.off
-                    || meta.len != covered.len
-                    || meta.pay != covered.pay
-                    || meta.nested_parent != covered.nested_parent
-                    || meta.hint != covered.hint
-                {
-                    return false;
-                }
-            }
-            None => {
-                // Inline covered row: no pack ref binds its bytes, so
-                // reuse is proven only when the fold itself verified
-                // the row id against the record read. The layout alone
-                // cannot name an inline row's id, so this is not proven.
-                return false;
-            }
-        }
+    match covered_digests.get(&record.call_id) {
+        Some(Some(recomputed)) => recomputed == digest,
+        _ => false,
     }
-    true
 }
 
 /// The append-only gate for reusing runs from a stale snapshot: the
@@ -1203,7 +1391,7 @@ fn snapshot_header_line(
 
 /// Serialize `built` within `limit` bytes (the loader's hard bound).
 /// Runs that do not fit are demoted to terminal ineligible records
-/// (final row and covered refs stripped) when even that fits; a run
+/// (final row and covered digest stripped) when even that fits; a run
 /// that cannot fit in any form is omitted, which the read path
 /// treats as not-yet-built (legacy fold) — never truncated facts.
 /// If the header alone exceeds the limit this is an error and the
@@ -1230,7 +1418,8 @@ fn bounded_snapshot_bytes(id: &str, gen: u64, built: &BuiltRuns, limit: u64) -> 
         let mut slim = run.clone();
         slim.final_assistant = None;
         slim.final_assistant_index = None;
-        slim.covered_children.clear();
+        slim.covered_digest = None;
+        slim.legacy_covered_children.clear();
         slim.read_files.clear();
         slim.eligible = false;
         slim.reason = Some(REASON_TOO_LARGE_FOR_SNAPSHOT.to_string());
@@ -1555,6 +1744,12 @@ fn fold_settled_call(
     }
     let mut read_seen: HashSet<String> = HashSet::new();
     let mut read_bytes: u64 = 0;
+    // Ordered coverage digest, built from the verified records as
+    // they fold (packed rows hash their layout meta; inline rows hash
+    // their folded kind/index/id). Finished into `covered_digest`
+    // only for an eligible run; an ineligible run keeps no digest.
+    let mut covered = CoveredDigestBuilder::new();
+    let mut covered_count: u64 = 0;
     for (index, record) in child_indices.iter().copied().zip(records.iter()) {
         let meta = layout.child_ref(index);
         if let Some(meta) = meta {
@@ -1603,26 +1798,33 @@ fn fold_settled_call(
             run.mark_ineligible("oversized-final-assistant");
             break;
         }
-        // Record the layout ref this fold binds, for append-only reuse
-        // proof by a later build (packed rows only prove reuse; inline
-        // rows are marked and never reused on layout evidence alone).
-        let covered =
-            CoveredChildRef::from_layout(layout, index).unwrap_or_else(|| CoveredChildRef {
+        // Hash the layout entry this fold binds, for append-only
+        // reuse proof by a later build. Packed rows hash their pack
+        // meta (the same values a fresh-layout recompute hashes);
+        // inline rows hash kind/index/id, which a later layout-only
+        // recompute can never reproduce, so inline coverage stays
+        // non-reusable exactly as before.
+        match meta {
+            Some(meta) => covered.push_packed(
                 index,
-                id: record.id.clone(),
-                gen: 0,
-                off: 0,
-                len: 0,
-                pay: String::new(),
-                nested_parent: None,
-                inline: Some(true),
-                hint: None,
-            });
-        run.covered_children.push(covered);
+                &record.id,
+                meta.gen,
+                meta.off,
+                meta.len,
+                &meta.pay,
+                meta.nested_parent.as_deref(),
+                meta.hint.as_ref(),
+            ),
+            None => covered.push_inline(index, &record.id),
+        }
+        covered_count += 1;
         run.fold_child(record, &hint, index, &mut read_seen, &mut read_bytes);
         if !run.eligible {
             break;
         }
+    }
+    if run.eligible {
+        run.covered_digest = Some(covered.finish(covered_count));
     }
     Ok(BackfillOutcome::Settled(Box::new(run)))
 }
@@ -1801,10 +2003,9 @@ pub(crate) fn ensure_runs(
         ),
         LoadedRuns::Stale(view) => {
             // Verified snapshot, moved fence. Reuse only runs proven
-            // stable under an append-only suffix (same owner identity,
-            // same pack generation, every covered ref unchanged in the
-            // fresh layout, their own call gained no child); all other
-            // prior runs fall back to a refold of the wanted calls.
+            // same pack generation, covered-children digest unchanged
+            // in the fresh layout, their own call gained no child); all
+            // other prior runs fall back to a refold of the wanted calls.
             // An older-schema stale view carries no records to reuse.
             let is_current = view.head.v == RUN_SCHEMA;
             let prior_head = view.head.clone();
@@ -1819,8 +2020,24 @@ pub(crate) fn ensure_runs(
                 pack_gen: pack_gen_before,
             };
             if gate {
+                // One pass over the fresh layout recomputes each prior
+                // run's covered digest; per-run checks below are then
+                // map lookups, not a re-hash per run.
+                let mut covered_digests: HashMap<String, Option<String>> = HashMap::new();
+                for (call, children) in &children_all {
+                    if view.by_call.contains_key(call) {
+                        covered_digests
+                            .insert(call.clone(), covered_digest_from_layout(&fresh, children));
+                    }
+                }
                 for record in view.by_call.into_values() {
-                    if prior_run_reusable(&record, &prior_head, &fresh, &children_all) {
+                    if prior_run_reusable(
+                        &record,
+                        &prior_head,
+                        &fresh,
+                        &children_all,
+                        &covered_digests,
+                    ) {
                         if !prior_preexisting.contains(&record.call_id) {
                             built.preexisting_calls.remove(&record.call_id);
                         }
@@ -2335,6 +2552,145 @@ mod crash_fix_tests {
             load_runs(&dir, id, &layout).unwrap(),
             LoadedRuns::Absent
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn covered_digest_distinguishes_every_field() {
+        let base = || LegacyCoveredChildRef {
+            index: 3,
+            id: "child-1".to_string(),
+            gen: 2,
+            off: 100,
+            len: 50,
+            pay: "a".repeat(64),
+            nested_parent: None,
+            inline: None,
+            hint: Some(tool_hint()),
+        };
+        let digest = legacy_covered_digest(&[base()]).expect("packed entry digests");
+        let mut variants: Vec<LegacyCoveredChildRef> = Vec::new();
+        let mut v = base();
+        v.index = 4;
+        variants.push(v);
+        let mut v = base();
+        v.id = "child-2".to_string();
+        variants.push(v);
+        let mut v = base();
+        v.gen = 3;
+        variants.push(v);
+        let mut v = base();
+        v.off = 101;
+        variants.push(v);
+        let mut v = base();
+        v.len = 51;
+        variants.push(v);
+        let mut v = base();
+        v.pay = "b".repeat(64);
+        variants.push(v);
+        let mut v = base();
+        v.nested_parent = Some("call-parent".to_string());
+        variants.push(v);
+        let mut v = base();
+        v.inline = Some(true);
+        assert_eq!(legacy_covered_digest(&[v]), None, "inline never digests");
+        let mut v = base();
+        v.hint = None;
+        variants.push(v);
+        let mut v = base();
+        v.hint.as_mut().unwrap().content_len_chars = 9;
+        variants.push(v);
+        let mut v = base();
+        v.hint.as_mut().unwrap().role = "user".to_string();
+        variants.push(v);
+        for variant in &variants {
+            assert_ne!(
+                legacy_covered_digest(std::slice::from_ref(variant)).as_deref(),
+                Some(digest.as_str()),
+                "every covered distinction must change the digest"
+            );
+        }
+        // Order and count are bound too.
+        let mut swapped = vec![base(), base()];
+        swapped[0].id = "child-0".to_string();
+        let forward = legacy_covered_digest(&swapped).unwrap();
+        swapped.reverse();
+        assert_ne!(legacy_covered_digest(&swapped).unwrap(), forward);
+        assert_ne!(
+            legacy_covered_digest(&[base(), base()]).unwrap(),
+            digest,
+            "count is part of the digest input"
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_record_rebuilds_digest_on_load() {
+        let dir = tmpdir("legacy-digest");
+        let id = "sess-legacy-digest";
+        let owner = super::super::transcript_path(&dir, id).unwrap();
+        fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        fs::write(&owner, b"{\"type\":\"session\"}\n").unwrap();
+        let mut run = DelegationRunRecord::new(id, "call-1", "task-1", Some("d1".to_string()));
+        run.child_count = 1;
+        run.legacy_covered_children = vec![LegacyCoveredChildRef {
+            index: 1,
+            id: "child-1".to_string(),
+            gen: 1,
+            off: 0,
+            len: 10,
+            pay: "a".repeat(64),
+            nested_parent: None,
+            inline: None,
+            hint: None,
+        }];
+        publish_snapshot(&dir, id, &built_with(run), 0).unwrap();
+        let snap = fs::read_to_string(snap_path(&dir, id, 0).unwrap()).unwrap();
+        assert!(
+            !snap.contains("legacyCoveredChildren"),
+            "the per-child list is never written again: {snap}"
+        );
+        // An older sidecar carrying the list still loads and the digest
+        // is rebuilt in memory.
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(snap.lines().nth(1).unwrap()).unwrap();
+        legacy["coveredDigest"] = Value::Null;
+        legacy["coveredChildren"] = serde_json::json!([{
+            "index": 1, "id": "child-1", "gen": 1, "off": 0, "len": 10,
+            "pay": "a".repeat(64),
+        }]);
+        let legacy_line = legacy.to_string();
+        let mut text = String::new();
+        for (index, line) in snap.lines().enumerate() {
+            text.push_str(if index == 1 { &legacy_line } else { line });
+            text.push('\n');
+        }
+        // Re-seal the head over the rewritten snapshot bytes.
+        let head_file = head_path(&dir, id).unwrap();
+        let mut head: RunHead = serde_json::from_slice(&fs::read(&head_file).unwrap()).unwrap();
+        head.snap_pay = sha256_hex(text.as_bytes());
+        head.snap_len = text.len() as u64;
+        head.pay = scoped_pay(id, head.gen, &head_body(&head));
+        fs::write(snap_path(&dir, id, 0).unwrap(), text).unwrap();
+        fs::write(
+            &head_file,
+            format!("{}\n", serde_json::to_string(&head).unwrap()),
+        )
+        .unwrap();
+        let layout = super::super::layout::session_layout(&dir, id).unwrap();
+        match load_runs(&dir, id, &layout).unwrap() {
+            LoadedRuns::Ready(view) => {
+                let record = &view.by_call["call-1"];
+                assert!(
+                    record
+                        .covered_digest
+                        .as_deref()
+                        .is_some_and(|d| d.len() == 64),
+                    "legacy list rebuilds the digest: {:?}",
+                    record.covered_digest
+                );
+                assert!(record.legacy_covered_children.is_empty());
+            }
+            _ => panic!("expected Ready for legacy-list record"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
