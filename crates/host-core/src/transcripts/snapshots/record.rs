@@ -22,7 +22,7 @@ pub(super) struct SnapshotLine {
     pub(super) message: MessageRecord,
 }
 
-pub(super) fn snapshot_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
+pub(crate) fn snapshot_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
     super::super::path_for(data_dir, session_id, ".snapshots.jsonl")
 }
 

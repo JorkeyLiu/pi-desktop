@@ -2,6 +2,7 @@ mod config_sync_rpc;
 mod remote_tools;
 mod scheduled_rpc;
 mod scheduled_tools;
+mod session_get;
 mod todos;
 mod window_corner_rpc;
 mod worktree_rpc;
@@ -3113,7 +3114,6 @@ async fn handle_request(
             let delegation_runs_requested =
                 matches!(params.get("delegationRuns"), Some(Value::Bool(true)))
                     && (project_child_facts || runtime_projection);
-            let st = state.lock().await;
             let read_options = sessions::SessionReadOptions {
                 message_around,
                 message_before,
@@ -3123,6 +3123,22 @@ async fn handle_request(
                 project_child_facts,
                 delegation_runs: delegation_runs_requested,
             };
+            // Eligible opted-in delegation-runs reads run their fold and
+            // filesystem reads off the global state lock (see
+            // `session_get`); every other shape keeps the under-lock
+            // legacy path below exactly.
+            if delegation_runs_requested {
+                return session_get::delegated_session_get(
+                    state.clone(),
+                    id.to_string(),
+                    read_options,
+                    history_scope,
+                    runtime_projection,
+                    project_child_payloads,
+                )
+                .await;
+            }
+            let st = state.lock().await;
             let mut read_line_counts: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
             let mut session = if runtime_projection {

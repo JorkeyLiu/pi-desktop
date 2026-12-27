@@ -60,6 +60,24 @@ crates/host-core/
 
 Frozen: **stdio JSON-RPC NDJSON** with Electron main (see `06-host-rpc-protocol.md`).
 
+Expensive opt-in `session.get` delegation-run generation (ADR 0360,
+`rpc/session_get.rs`) must not hold the global RPC `AppState` lock:
+capture only summary + exact source epoch + `data_dir` briefly, finish
+in `spawn_blocking` holding no db reference (admission semaphore 4),
+and revalidate summary + epoch whole-response before serving, retrying
+under the existing request budget. Inside the finish, a per-session
+singleflight (followers wait holding no global/session lock,
+uninterruptibly, then reload the winner) folds off-lock in batches
+bounded by 128 rows and a target of 8 MiB encoded frame bytes plus the
+largest frame — encoded accounting, not a RAM promise — stages
+serialize/write/sync outside the locks, and publishes only in the
+short final session → snapshot-guard → build-stripe window. A blocking
+finish already running at budget expiry is noninterruptible and may
+still publish a current-epoch derived snapshot, never stale facts.
+Page and run facts from different source epochs are never combined,
+and unrelated-session and same-session RPCs remain servable while a
+fold is in flight.
+
 ### 5a. Control-pipe resource isolation
 
 The host's stdin reader and stdout writer each run on one named, dedicated OS

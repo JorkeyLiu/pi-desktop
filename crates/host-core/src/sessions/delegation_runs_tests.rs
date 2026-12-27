@@ -2088,3 +2088,320 @@ fn delegation_runs_altered_covered_ref_rejects_reuse() {
         "altered covered ref must not reuse the prior digest"
     );
 }
+
+// ------------------------------------------------------- fold concurrency
+//
+// The fold gate parks a builder inside the real fold loop. These tests
+// pin the lock topology around that region: the fold must not hold the
+// session write lock, the global snapshot guard, or the build stripe,
+// and a source that moved (or vanished) during the fold must never be
+// published over.
+
+#[test]
+fn delegation_runs_concurrent_same_session_builders_share_singleflight() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    let dir = db.data_dir().to_path_buf();
+    use transcripts::delegation_runs::fold_gate as gate;
+    gate::arm(&dir, &id);
+    // Per-session singleflight: one builder leads the expensive
+    // capture/fold (and parks at the gate); the follower waits
+    // lock-free before capture, then reloads the winner.
+    let (entered, views, entered_total) = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let dir = dir.clone();
+            let id = id.clone();
+            handles.push(scope.spawn(move || {
+                let layout = transcripts::layout::session_layout(&dir, &id).unwrap();
+                transcripts::delegation_runs::ensure_preexisting_runs(
+                    &dir,
+                    &id,
+                    &layout,
+                    &[CALL.to_string()],
+                )
+                .unwrap()
+            }));
+        }
+        let leader_entered = gate::wait_entered(&dir, &id, 1, std::time::Duration::from_secs(5));
+        gate::open_key(&dir, &id);
+        let mut views = Vec::new();
+        for handle in handles {
+            views.push(handle.join().unwrap());
+        }
+        let entered_total = gate::entered(&dir, &id);
+        (leader_entered, views, entered_total)
+    });
+    gate::disarm_key(&dir, &id);
+    assert!(entered, "the singleflight leader reached the fold");
+    assert_eq!(views.len(), 2);
+    for view in &views {
+        let view = view.as_ref().expect("both builders serve a view");
+        assert!(
+            view.by_call[CALL].eligible,
+            "leader and follower serve the eligible record"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&views[0].as_ref().unwrap().by_call[CALL]).unwrap(),
+        serde_json::to_value(&views[1].as_ref().unwrap().by_call[CALL]).unwrap(),
+        "follower serves the winner's identical record"
+    );
+    assert_eq!(
+        entered_total, 1,
+        "exactly one builder folded; the follower reused the winner"
+    );
+    let view = ensure_runs(&db, &id, &[CALL]).expect("view after concurrent build");
+    assert!(view.by_call[CALL].eligible, "built record is eligible");
+}
+
+#[test]
+fn delegation_runs_edit_during_fold_completes_and_never_publishes_stale() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    let dir = db.data_dir().to_path_buf();
+    use transcripts::delegation_runs::fold_gate as gate;
+    gate::arm(&dir, &id);
+    let (entered, edit_completed) = std::thread::scope(|scope| {
+        let dir_builder = dir.clone();
+        let id_builder = id.clone();
+        let builder = scope.spawn(move || {
+            let layout = transcripts::layout::session_layout(&dir_builder, &id_builder).unwrap();
+            let _ = transcripts::delegation_runs::ensure_preexisting_runs(
+                &dir_builder,
+                &id_builder,
+                &layout,
+                &[CALL.to_string()],
+            )
+            .unwrap();
+        });
+        let entered = gate::wait_entered(&dir, &id, 1, std::time::Duration::from_secs(5));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_edit = dir.clone();
+        let id_edit = id.clone();
+        let editor = scope.spawn(move || {
+            let record = ui_to_record(&child_assistant_full(
+                "child-late",
+                "late final",
+                CALL,
+                8,
+                ChildExtra {
+                    agent_name: Some(AGENT),
+                    ..ChildExtra::default()
+                },
+            ))
+            .0;
+            let done = transcripts::append_message(&dir_edit, &id_edit, &stamp(0), &record).is_ok();
+            let _ = tx.send(done);
+        });
+        let edit_completed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false);
+        gate::open_key(&dir, &id);
+        let _ = builder.join();
+        let _ = editor.join();
+        (entered, edit_completed)
+    });
+    gate::disarm_key(&dir, &id);
+    assert!(entered, "builder reached the fold");
+    assert!(
+        edit_completed,
+        "same-session edit must not wait behind the fold"
+    );
+    // The parked builder must not have published its captured source over
+    // the edit: no Ready view fences the pre-edit stamp.
+    let layout = transcripts::layout::session_layout(&dir, &id).unwrap();
+    assert!(
+        !matches!(
+            transcripts::delegation_runs::load_runs(&dir, &id, &layout).unwrap(),
+            transcripts::delegation_runs::LoadedRuns::Ready(_)
+        ),
+        "no stale Ready publication after a concurrent edit"
+    );
+    // The next build sees the late child.
+    let view = ensure_runs(&db, &id, &[CALL]).expect("rebuild after edit");
+    assert_eq!(
+        view.by_call[CALL]
+            .final_assistant
+            .as_ref()
+            .map(|row| row.id.as_str()),
+        Some("child-late"),
+        "rebuilt record folds the late child"
+    );
+}
+
+#[test]
+fn delegation_runs_delete_during_fold_never_resurrects() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    let dir = db.data_dir().to_path_buf();
+    use transcripts::delegation_runs::fold_gate as gate;
+    gate::arm(&dir, &id);
+    let (entered, delete_completed, builder_view) = std::thread::scope(|scope| {
+        let dir_builder = dir.clone();
+        let id_builder = id.clone();
+        let builder = scope.spawn(move || {
+            let layout = transcripts::layout::session_layout(&dir_builder, &id_builder).unwrap();
+            transcripts::delegation_runs::ensure_preexisting_runs(
+                &dir_builder,
+                &id_builder,
+                &layout,
+                &[CALL.to_string()],
+            )
+            .unwrap()
+            .map(|view| view.by_call.contains_key(CALL))
+        });
+        let entered = gate::wait_entered(&dir, &id, 1, std::time::Duration::from_secs(5));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir_delete = dir.clone();
+        let id_delete = id.clone();
+        let deleter = scope.spawn(move || {
+            transcripts::remove_session_files(&dir_delete, &id_delete);
+            let _ = tx.send(());
+        });
+        let delete_completed = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        gate::open_key(&dir, &id);
+        let builder_view = builder.join().unwrap();
+        let _ = deleter.join();
+        (entered, delete_completed, builder_view)
+    });
+    gate::disarm_key(&dir, &id);
+    assert!(entered, "builder reached the fold");
+    assert!(delete_completed, "delete must not wait behind the fold");
+    assert_ne!(
+        builder_view,
+        Some(true),
+        "builder serves no record for the deleted source"
+    );
+    assert!(
+        !run_file(&db, &id, ".delegation-runs.head").exists(),
+        "no delegation-runs head resurrected after delete"
+    );
+}
+
+/// A tail-appended same-id `Task` parent replacement (the
+/// `update_message` fast path) changes parent-derived record fields
+/// (here the persisted agent name) while the owner stamp only grows,
+/// so the fence alone cannot reject the published record. The update
+/// must invalidate the snapshot like a child splice does.
+#[test]
+fn delegation_runs_tail_task_parent_update_invalidates_stale_record() {
+    let updated_agent = ui(json!({
+        "id": TASK_MSG, "role": "tool", "content": "", "createdAt": stamp(9),
+        "toolName": "Task", "toolCallId": CALL, "toolStatus": "success",
+        "toolArgs": { "agent": AGENT, "task": "do the thing" },
+        "toolResult": { "details": {
+            "delegationId": "delegation-1", "agent": "reviewer", "status": "completed",
+            "startedAt": 1_700_000_000_000i64,
+        }},
+    }));
+    // Physical order puts the Task row last, so `update_message` takes
+    // its canonical tail-append fast path for the same-id replacement.
+    let (db, id) = import_v2_session(vec![
+        user_message("root-user", 0),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+        task_message("completed", 1),
+    ]);
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true),
+        "record serves the first read"
+    );
+    assert_eq!(
+        task_facts(&display_read(&db, &id, true, None), TASK_MSG)
+            .first_agent_name
+            .as_deref(),
+        Some(AGENT)
+    );
+    let updated =
+        transcripts::update_message(db.data_dir(), &id, &ui_to_record(&updated_agent).0).unwrap();
+    assert!(updated, "task row updated");
+    let after = display_read(&db, &id, true, None);
+    // The tail append leaves two physical Task rows for one call, so
+    // the fold skips the call (ambiguous attribution) and the read
+    // serves legacy from the current source. The one forbidden
+    // outcome is the stale published record: it would echo
+    // `delegationRuns: true` with parent facts from the pre-edit row.
+    assert_eq!(
+        after.delegation_runs, None,
+        "stale record must not be served after a Task parent replacement"
+    );
+    assert_eq!(
+        task_facts_opt(&after).and_then(|facts| facts.first_agent_name.as_deref()),
+        Some(AGENT),
+        "legacy facts derive from current rows"
+    );
+}
+
+/// Splice-path twin of the tail test: the Task row is not the last
+/// line, so `update_message` rewrites it in place (one physical Task
+/// row remains) and the next build refolds from the updated parent.
+/// The parent-derived recovery gate is the observable: the child's
+/// agent no longer equals the Task-recorded agent, so the published
+/// record must carry no final assistant. A stale record would keep
+/// the old gate result.
+#[test]
+fn delegation_runs_splice_task_parent_update_refolds_parent_facts() {
+    let updated_agent = ui(json!({
+        "id": TASK_MSG, "role": "tool", "content": "", "createdAt": stamp(9),
+        "toolName": "Task", "toolCallId": CALL, "toolStatus": "success",
+        "toolArgs": { "agent": AGENT, "task": "do the thing" },
+        "toolResult": { "details": {
+            "delegationId": "delegation-1", "agent": "reviewer", "status": "completed",
+            "startedAt": 1_700_000_000_000i64,
+        }},
+    }));
+    let (db, id) = import_v2_session(vec![
+        user_message("root-user", 0),
+        task_message("completed", 1),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    ]);
+    let before = ensure_runs(&db, &id, &[CALL]).expect("initial view");
+    assert_eq!(
+        before.by_call[CALL]
+            .final_assistant
+            .as_ref()
+            .map(|row| row.id.as_str()),
+        Some("child-final"),
+        "initial record recovers the final under the original parent gate"
+    );
+    let updated =
+        transcripts::update_message(db.data_dir(), &id, &ui_to_record(&updated_agent).0).unwrap();
+    assert!(updated, "task row updated");
+    let after = ensure_runs(&db, &id, &[CALL]).expect("view after splice");
+    let record = &after.by_call[CALL];
+    assert!(record.eligible, "refolded record stays eligible");
+    assert_eq!(
+        record.task_agent_name.as_deref(),
+        Some("reviewer"),
+        "record must bind the updated Task parent"
+    );
+    assert_eq!(
+        record.final_assistant.as_ref().map(|row| row.id.as_str()),
+        None,
+        "parent-derived recovery gate must use the updated agent name"
+    );
+}
+
+fn task_facts_opt(detail: &SessionDetail) -> Option<&ChildRunFacts> {
+    detail
+        .messages
+        .iter()
+        .find(|message| message.id == TASK_MSG)
+        .and_then(|message| message.child_run_facts.as_ref())
+}

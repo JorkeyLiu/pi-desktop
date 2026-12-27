@@ -666,7 +666,9 @@ append — writes nothing to the run files; the fence (covered count,
 `ownerStamp`, pack generation, retained-final revalidation) moves, so a
 superseded facts or final row is never served, and the next opted-in read
 rebuilds once from the live source. In-place child splices/replacements
-drop the snapshot wholesale (under the session write lock).
+and canonical `Task` parent replacements (e.g. a tail `update_message`,
+whose parent-derived record fields can change while the owner fence
+only grows) drop the snapshot wholesale (under the session write lock).
 
 Format (schema 4, domain `pi-desktop.delegation-runs.v4`, beside the owner
 transcript): `<id>.delegation-runs.head` (one JSON line, self-paying,
@@ -677,13 +679,33 @@ run; the whole file is bound by the head's snapshot hash+length). There is
 no tail/journal: child appends and `Task` snapshot settlements write
 nothing to the run files. A snapshot is built once, on an opted-in read
 that needs it (absent, fence-stale, or a wanted call not yet terminal),
-under the session write lock, the shared snapshot write guard, and the
-per-session build lock, by folding each needed settled call from the
-canonical layout + pack + snapshot overlay in bounded batches (`ensure_runs`);
-the whole snapshot is then published as one generation — snapshot temp +
-sync + rename, directory sync, head temp + sync + rename, directory sync,
-then the superseded generation is deleted — after rechecking the live
-owner stamp, pack generation, and layout extent. A crash before the head
+behind a per-session singleflight registered before capture
+(followers wait holding no global/session lock — an uninterruptible
+wait, but the leader always releases it — then reload the winner), in
+three phases (`ensure_runs`): capture the fresh layout facts and the
+exact source epoch (owner stamp, pack generation, and the `Task`
+snapshot sidecar stamp) under a short session write lock; fold each
+needed settled call off-lock from the canonical layout + pack +
+snapshot overlay, streaming child bodies in batches bounded by 128
+rows and a target of 8 MiB encoded frame bytes plus the largest
+single frame (encoded-byte accounting, not a RAM promise — parsed
+overhead is additional) so a whole history need not be resident — no
+global RPC `AppState` lock, root `.snapshots.lock`, shared snapshot
+write guard, or per-session build lock is held across the fold
+(capture and fold take no snapshot guard); serialize/write/sync the
+snapshot temp outside those locks (bounded by the existing 64 MiB
+`MAX_RUN_LOG_BYTES` slimming); then publish in the short final
+session → snapshot guard → build-stripe window, which allocates the
+next generation, revalidates the captured epoch and head generation
+exactly, and does atomic renames only — the root guard is not held
+across the full snapshot write, and the sidecar stamp is checked under
+the guard so no `snapshots::accept` settlement can land between the
+check and the head rename. A builder that loses the final window to a
+competing builder over the same captured epoch reloads the winner's
+generation when the epoch is still intact. No in-memory run cache is
+added: verified disk records remain the repeat-read authority, so a
+ready snapshot serves a
+repeat opted-in read without re-folding. A crash before the head
 rename leaves the previous head+generation authoritative; an orphaned
 newer snapshot is unreferenced until a later build overwrites it. Each
 record carries a `taskBind` to its `Task` row
@@ -716,9 +738,12 @@ tools only, order-preserving dedup, `details.agent` authoritative), and
 children. Stale-vs-invalid: a source-fence mismatch (owner stamp, covered
 count, pack generation — e.g. an outside writer, rewrite, or fork
 replacement) never serves the stale snapshot; the opted-in read rebuilds
-once from the live canonical source under the locks above and serves the
-fresh view (a movement during the walk aborts the publish and serves
-legacy for that read). On rebuild from a `Stale` (but checksum-valid) v4
+once from the live canonical source (short capture/publication locks,
+off-lock fold) and serves the fresh view. A movement during capture or
+the walk aborts the publish; the whole response retries from one
+coherent captured source or serves legacy for that read — a page and
+run records from different source epochs are never combined. On rebuild
+from a `Stale` (but checksum-valid) v4
 snapshot, a prior run is reused without pack IO only when its stamp/pack-gen
 gate passes and the run's one ordered `coveredDigest` still matches a
 digest recomputed from the fresh layout in one pass (each covered entry
@@ -739,13 +764,22 @@ sidecar carrying the per-child `coveredChildren` list remains readable:
 on load the equivalent digest is rebuilt from its entries in memory
 (inline lists rebuild to no digest and refold) and the list is never
 written again. No schema bump: the owner/DB schema and the v28 gate are
-unchanged. Publication revalidates the
-owner stamp and pack generation captured before the fold walk, never adopting a
-concurrent mutation. Build/delete/invalidate rendezvous on a fixed stripe set
-hashed by key (same key ⇒ same stripe, always locked — including delete; a single
-stripe is taken per operation after the session write lock and snapshot guard, so
-no lock-order inversion arises). Any checksum/bind/coverage/symlink failure under a
+unchanged. Publication, in the short final session → snapshot guard →
+build-stripe window only, revalidates the exact source epoch captured
+before the fold walk (owner stamp, pack generation, `Task` snapshot
+sidecar stamp, and head generation), allocating the next generation
+there, never adopting a concurrent mutation; holding the root
+`.snapshots.lock` guard across the sidecar recheck and head rename
+makes that component atomic against `snapshots::accept`. Capture and
+fold take no snapshot guard. Build publication rendezvouses on a fixed
+stripe set hashed by key (same key ⇒ same stripe, always locked; a
+single stripe is taken per operation last in that window, after the
+session write lock and snapshot guard, so no lock-order inversion
+arises). Any checksum/bind/coverage/symlink failure under a
 present v4 head fails closed (checksums verified before the fence).
+The one load retry is bounded and race-only: a snapshot missing under
+a just-read head retries only when the head changed or disappeared
+meanwhile; an unchanged head with a missing snapshot fails closed.
 Schema versions: a schema-2 interim (journal-format), schema-3, or schema-1 record
 set is `Stale` — never served, replaced wholesale by the next build; a
 schema newer than 4 is a hard error. Canonical child frames are verified
@@ -757,9 +791,11 @@ call becomes eligible, or terminally ineligible (recorded once, cheap to
 revisit with no pack IO); still-active, duplicate, dispatch-refused (no
 delegation id), or otherwise ambiguous calls keep the exact legacy
 fallback. Session delete, owner rewrite/migration, and fork replacement
-remove every run file with the owner — head first, under the per-session
-build lock, so an in-flight build can never resurrect deleted files; the
-`ownerStamp` fence is the second defence. Write cost: zero extra syncs
+remove every run file with the owner — head first, joining the session
+mutation lock that serializes edits/deletes against a builder's short
+publication ownership — so an in-flight build can never resurrect deleted
+files or publish stale records after an edit/delete; the `ownerStamp`
+fence is the second defence. Write cost: zero extra syncs
 per child append (the canonical append's own syncs are the only ones);
 one snapshot publish per opted-in build. Backward compatibility: these
 additive sibling files change no schema gate; no older-build/downgrade
@@ -1648,6 +1684,15 @@ races that deployment can still produce, without changing startup or
 adding an application-wide lock. The fold never changes which line a
 reader resolves, never touches the newest line for a key, and never
 drops an entry whose launch row a rewrite dropped.
+Delegation-run records are not snapshot-sidecar writes, but their final
+publication does take this lock: only in the short session →
+snapshot-guard → build-stripe window, protecting the sidecar source
+check through the head rename against `snapshots::accept`. Capture and
+the off-lock fold take no `.snapshots.lock` acquisition and hold no
+such lock across the fold; they are fenced by exact
+owner/pack/`Task`-sidecar source-epoch revalidation (see “Opt-in
+delegation run records” above). The shared lock's cross-process role
+for `.snapshots.jsonl` append/fold/rewrite is unchanged.
 A torn tail, another session's line, a `schema` this build cannot
 interpret, and a complete line with invalid UTF-8 are skipped on read —
 the reader is byte-based, so one garbage line is never fatal and never

@@ -1002,8 +1002,17 @@ fn header_line_with_schema(
 /// a spliced/replaced row can change covered content without moving
 /// the fence, so the snapshot is dropped wholesale here (under the
 /// caller's session write lock) and rebuilt on the next opted-in read.
-fn note_run_child_replaced(data_dir: &Path, session_id: &str) {
-    delegation_runs::note_child_replaced(data_dir, session_id);
+fn note_run_row_replaced(data_dir: &Path, session_id: &str, record: &MessageRecord) {
+    // A replaced child row moves covered content directly. A replaced
+    // Task parent row is just as load-bearing: published records carry
+    // parent-derived facts (agent name, settlement), and a same-id
+    // replacement only grows the owner stamp, which the fence allows —
+    // without invalidation the stale parent facts would be served
+    // forever. Both drop the snapshot wholesale (build lock only; the
+    // caller holds the session write lock).
+    if child_pack::is_child_record(record) || record.tool_name.as_deref() == Some("Task") {
+        delegation_runs::note_child_replaced(data_dir, session_id);
+    }
 }
 
 /// Append one message to the live transcript, creating the file (with its
@@ -1903,9 +1912,7 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
             // This row is the caller's explicit content for its Task call, so
             // any accepted overlay for the same call is now stale.
             snapshots::forget(data_dir, session_id, record)?;
-            if child_pack::is_child_record(effective) {
-                note_run_child_replaced(data_dir, session_id);
-            }
+            note_run_row_replaced(data_dir, session_id, effective);
             return Ok(true);
         }
     }
@@ -1988,9 +1995,7 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // Same rule as the append fast path: the row just written is the authority
     // for its Task call, so its accepted overlay is discarded.
     snapshots::forget(data_dir, session_id, record)?;
-    if child_pack::is_child_record(record) {
-        note_run_child_replaced(data_dir, session_id);
-    }
+    note_run_row_replaced(data_dir, session_id, record);
     Ok(true)
 }
 /// The stamp pair stored on one transcript line, when the line is the `id`
@@ -2312,6 +2317,15 @@ pub fn read_revision(
 /// (idempotent, best-effort). Called only from session deletion — transcript
 /// files are user data and have no age/orphan sweep.
 pub fn remove_session_files(data_dir: &Path, session_id: &str) {
+    // Whole removal under the session write lock: a concurrent
+    // delegation-runs publish (session + build locks, exact source
+    // recheck) serializes against deletion instead of interleaving
+    // with it, so a parked builder can neither resurrect files nor
+    // publish over a half-removed session. Lock order matches the
+    // existing writers: session, then snapshot guard (in `discard`),
+    // then the build stripe (in `invalidate`). No caller holds the
+    // session lock across this call (the lock is non-reentrant).
+    let _guard = child_pack::session_write_lock(data_dir, session_id);
     layout::invalidate(data_dir, session_id);
     let Ok(transcript) = transcript_path(data_dir, session_id) else {
         return;

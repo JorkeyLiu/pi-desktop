@@ -71,11 +71,11 @@ use append::append_snapshot_line;
 use cache::with_cache;
 use fold::maybe_fold_after_append;
 pub(crate) use lock::snapshot_write_guard;
-pub(crate) use record::record_status;
 use record::{
-    checkpoint_generation, index_key, record_key, snapshot_equivalent, snapshot_path, task_block,
-    task_identity, SnapshotLine,
+    checkpoint_generation, index_key, record_key, snapshot_equivalent, task_block, task_identity,
+    SnapshotLine,
 };
+pub(crate) use record::{record_status, snapshot_path};
 
 // Test builds reach the child modules' helpers through this module, exactly
 // as they reached them when everything lived in one file.

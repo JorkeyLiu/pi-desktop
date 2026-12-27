@@ -2498,7 +2498,7 @@ pub fn get_session_with_options(
                 let mut records = dedupe_records(read.messages);
                 transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
                 let compactions = bounded_window_compactions(
-                    db,
+                    db.data_dir(),
                     id,
                     layout,
                     page_span(&records),
@@ -2781,10 +2781,11 @@ struct ScopedReadParts {
 /// the legacy path with no echo; present-but-invalid already failed
 /// inside `load_runs`.
 pub(crate) fn delegation_runs_for_display_page(
-    db: &Database,
+    data_dir: &std::path::Path,
     id: &str,
     layout: &transcripts::TranscriptLayout,
     read_indices: &[usize],
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>> {
     let in_page: std::collections::HashSet<usize> = read_indices.iter().copied().collect();
     let page_calls: std::collections::HashSet<&str> = layout
@@ -2796,14 +2797,21 @@ pub(crate) fn delegation_runs_for_display_page(
     // Load/backfill first: a present-but-invalid head fails closed even
     // when this page happens to carry no Task call. Absent/ready views
     // backfill only this page's preexisting calls (settled ones); stale
-    // or an aborted publish falls back to the legacy path.
+    // or an aborted publish falls back to the legacy path. When the
+    // caller captured an exact source epoch (`expected`), the fold is
+    // gated on it: a source that moved since capture serves legacy for
+    // this attempt and the caller's revalidation retries the whole
+    // read, never combining this page with newer live facts.
     let wanted: Vec<String> = page_calls.iter().map(|call| (*call).to_string()).collect();
-    let view = match transcripts::delegation_runs::ensure_preexisting_runs(
-        db.data_dir(),
-        id,
-        layout,
-        &wanted,
-    )? {
+    let ensured = match expected {
+        Some(expected) => transcripts::delegation_runs::ensure_runs_expected(
+            data_dir, id, layout, &wanted, expected,
+        )?,
+        None => {
+            transcripts::delegation_runs::ensure_preexisting_runs(data_dir, id, layout, &wanted)?
+        }
+    };
+    let view = match ensured {
         Some(view) => view,
         None => return Ok(None),
     };
@@ -2850,11 +2858,12 @@ fn compaction_window_offsets(
 }
 
 fn scoped_read_parts(
-    db: &Database,
+    data_dir: &std::path::Path,
     id: &str,
     layout: &transcripts::TranscriptLayout,
     options: &SessionReadOptions,
     scope: &transcripts::scope::HistoryScope,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<Option<ScopedReadParts>> {
     use transcripts::scope::{self, HistoryScope, ScopedPage};
 
@@ -2903,8 +2912,7 @@ fn scoped_read_parts(
     let mut navigation_call = None;
     let mut around_physical = None;
     if let Some(target_id) = options.message_around.as_deref() {
-        let Some(position) =
-            transcripts::find_message_position(db.data_dir(), id, layout, target_id)?
+        let Some(position) = transcripts::find_message_position(data_dir, id, layout, target_id)?
         else {
             // A named search target that is not in the transcript is an
             // explicit miss; never silently fall back to the physical tail.
@@ -3016,7 +3024,7 @@ fn scoped_read_parts(
         && options.message_before.is_none()
         && options.message_around.is_none();
     let run_records = if runs_eligible {
-        delegation_runs_for_display_page(db, id, layout, &selected_physical)?
+        delegation_runs_for_display_page(data_dir, id, layout, &selected_physical, expected)?
     } else {
         None
     };
@@ -3124,7 +3132,7 @@ fn scoped_read_parts(
         }
     }
     let projected = transcripts::read_transcript_indices_projected(
-        db.data_dir(),
+        data_dir,
         id,
         layout,
         &read_indices,
@@ -3135,7 +3143,7 @@ fn scoped_read_parts(
         messages: projected.messages,
         compactions: projected.compactions,
     };
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut read.messages)?;
+    transcripts::snapshots::overlay(data_dir, id, &mut read.messages)?;
     // Duplicate-id repair: an omitted packed id that also occurs as a
     // served row would break keep-last dedupe (the served copy would
     // suppress or be suppressed by a row that was never served), so
@@ -3170,13 +3178,13 @@ fn scoped_read_parts(
             .map(|&position| read_indices[position])
             .collect();
         let mut repaired = transcripts::read_transcript_indices_with_layout(
-            db.data_dir(),
+            data_dir,
             id,
             layout,
             &repair_indices,
             &[],
         )?;
-        transcripts::snapshots::overlay(db.data_dir(), id, &mut repaired.messages)?;
+        transcripts::snapshots::overlay(data_dir, id, &mut repaired.messages)?;
         let omitted_set: std::collections::HashSet<usize> =
             projected.omitted.iter().copied().collect();
         let mut by_position: std::collections::HashMap<usize, MessageRecord> =
@@ -3256,7 +3264,7 @@ fn scoped_read_parts(
                 page_span(&read.messages).map(|(first, last)| (first.to_string(), last.to_string()))
             };
             bounded_window_compactions(
-                db,
+                data_dir,
                 id,
                 layout,
                 span.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
@@ -3265,7 +3273,7 @@ fn scoped_read_parts(
         }
         // Without a page the scope carries the whole chain, which is the same
         // projection an unbounded read takes.
-        None => projected_window_compactions(db, id, &read.compactions)?,
+        None => projected_window_compactions(data_dir, id, &read.compactions)?,
     };
     let mut coords: HashMap<String, (CanonicalPosition, i64)> = HashMap::new();
     for (record, &position) in read.messages.iter().zip(served_positions_all.iter()) {
@@ -3317,7 +3325,7 @@ fn scoped_read_parts(
         Vec::new()
     } else {
         transcripts::read_transcript_indices_with_layout(
-            db.data_dir(),
+            data_dir,
             id,
             layout,
             &context_indices,
@@ -3325,7 +3333,7 @@ fn scoped_read_parts(
         )?
         .messages
     };
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut context)?;
+    transcripts::snapshots::overlay(data_dir, id, &mut context)?;
     for (record, &physical) in context.iter().zip(context_indices.iter()) {
         coords.entry(record.id.clone()).or_insert_with(|| {
             (
@@ -3402,8 +3410,26 @@ pub fn get_session_scoped(
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
-    let Some(parts) = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
-        scoped_read_parts(db, id, layout, &options, &scope)
+    get_session_scoped_captured(db.data_dir(), id, summary, options, scope, None)
+}
+
+/// The scoped read over an already-captured summary and data directory,
+/// for finishes that run outside the state lock: the summary lookup is
+/// the only database work and it already happened under the lock, so
+/// this half touches the filesystem only. `expected` gates the
+/// delegation-runs fold on the caller's captured source epoch (see
+/// `delegation_runs_for_display_page`); `None` is the existing wrapper
+/// behaviour.
+pub fn get_session_scoped_captured(
+    data_dir: &std::path::Path,
+    id: &str,
+    summary: SessionSummary,
+    options: SessionReadOptions,
+    scope: transcripts::scope::HistoryScope,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
+) -> Result<Option<SessionDetail>> {
+    let Some(parts) = transcripts::layout::with_layout_recovery(data_dir, id, |layout| {
+        scoped_read_parts(data_dir, id, layout, &options, &scope, expected)
     })?
     else {
         return Ok(None);
@@ -3461,12 +3487,12 @@ pub fn get_session_scoped(
     fill_canonical_positions(&mut history_context, &parts.coords);
     let navigation_parent = match parts.navigation_call {
         Some(call_id) => {
-            let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
+            let record = transcripts::layout::with_layout_recovery(data_dir, id, |layout| {
                 let Some(task) = layout.last_task_for_call(&call_id) else {
                     return Ok(None);
                 };
                 Ok(transcripts::read_transcript_indices_with_layout(
-                    db.data_dir(),
+                    data_dir,
                     id,
                     layout,
                     &[task.message_index],
@@ -3479,7 +3505,7 @@ pub fn get_session_scoped(
             match record {
                 Some(mut record) => {
                     transcripts::snapshots::overlay(
-                        db.data_dir(),
+                        data_dir,
                         id,
                         std::slice::from_mut(&mut record),
                     )?;
@@ -5239,7 +5265,7 @@ fn project_compactions(
 /// A bounded page cannot answer from its carried subset and goes through
 /// [`bounded_window_compactions`] instead.
 fn projected_window_compactions(
-    db: &Database,
+    data_dir: &std::path::Path,
     session_id: &str,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
@@ -5252,8 +5278,8 @@ fn projected_window_compactions(
     }) {
         return Ok(compactions.to_vec());
     }
-    let preimage = TranscriptPreimage::read(db, session_id)?;
-    let records = preimage.live_records(db, session_id)?;
+    let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
+    let records = preimage.live_records_dir(data_dir, session_id)?;
     project_compactions(&records, &preimage.records, compactions)
 }
 
@@ -5274,7 +5300,7 @@ fn projected_window_compactions(
 /// scanned for that marker alone, and the page keeps the selection the layout
 /// already made.
 fn bounded_window_compactions(
-    db: &Database,
+    data_dir: &std::path::Path,
     session_id: &str,
     layout: &transcripts::TranscriptLayout,
     page: Option<(&str, &str)>,
@@ -5283,14 +5309,14 @@ fn bounded_window_compactions(
     let proven = carried.iter().any(|record| record.source.is_some());
     if !proven
         && !layout.coords_overlap()
-        && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)?
+        && !transcripts::chain_carries_source(data_dir, session_id, layout)?
     {
         // Even on the layout-fast path, throughPosition is served by id
         // from the layout's canonical positions (filed values never win).
         let mut served = carried.to_vec();
         for record in served.iter_mut() {
             if let Some(pos) = transcripts::find_first_message_position(
-                db.data_dir(),
+                data_dir,
                 session_id,
                 layout,
                 &record.through_message_id,
@@ -5301,10 +5327,7 @@ fn bounded_window_compactions(
             // position+coord; unknown row or absent id -> both None.
             let logical_pos = match record.logical_through_message_id.as_deref() {
                 Some(logical_id) => transcripts::find_first_message_position(
-                    db.data_dir(),
-                    session_id,
-                    layout,
-                    logical_id,
+                    data_dir, session_id, layout, logical_id,
                 )?,
                 None => None,
             };
@@ -5321,20 +5344,20 @@ fn bounded_window_compactions(
     // The helper returns the result plus its store gate (no running Task
     // row in the raw chain, so the snapshot overlay cannot have shaped it).
     bounded_compaction_memo::bounded_window_compactions_cached(
-        db.data_dir(),
+        data_dir,
         session_id,
         layout,
         (first_row, last_row),
         carried,
         || {
-            let preimage = TranscriptPreimage::read(db, session_id)?;
+            let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
             // The chain and the layout must describe the same file: the page was
             // selected at a layout boundary, and the offsets below place that chain back
             // onto it. A length mismatch is the same torn read as a stale offset.
             if preimage.compactions.len() != layout.compaction_offsets.len() {
                 return Err(transcripts::layout::invalid_boundary());
             }
-            let records = preimage.live_records(db, session_id)?;
+            let records = preimage.live_records_dir(data_dir, session_id)?;
             let store_gate =
                 !bounded_compaction_memo::overlay_may_change_records(&preimage.records);
             let resolved = resolve_compactions(&records, &preimage.compactions)?;
@@ -5421,7 +5444,7 @@ fn bounded_window_compactions(
             lines.sort_unstable();
             lines.dedup();
             let read = transcripts::read_transcript_indices_with_layout(
-                db.data_dir(),
+                data_dir,
                 session_id,
                 layout,
                 &[],
@@ -5528,7 +5551,14 @@ struct TranscriptPreimage {
 
 impl TranscriptPreimage {
     fn read(db: &Database, session_id: &str) -> Result<Self> {
-        let read = transcripts::read_transcript_with_compactions(db.data_dir(), session_id)?;
+        Self::read_dir(db.data_dir(), session_id)
+    }
+
+    /// The `data_dir`-only preimage read for finishes that run outside the
+    /// state lock (see `get_session_scoped_captured`): the transcript file
+    /// is the only input, so no database resource is carried off-lock.
+    fn read_dir(data_dir: &std::path::Path, session_id: &str) -> Result<Self> {
+        let read = transcripts::read_transcript_with_compactions(data_dir, session_id)?;
         Ok(Self {
             records: read.messages,
             compactions: read.compactions,
@@ -5538,8 +5568,17 @@ impl TranscriptPreimage {
     /// The records as a live read presents them: duplicate ids collapsed onto
     /// their newest row, accepted Task snapshots overlaid.
     fn live_records(&self, db: &Database, session_id: &str) -> Result<Vec<MessageRecord>> {
+        self.live_records_dir(db.data_dir(), session_id)
+    }
+
+    /// `live_records` over an explicit data directory (see `read_dir`).
+    fn live_records_dir(
+        &self,
+        data_dir: &std::path::Path,
+        session_id: &str,
+    ) -> Result<Vec<MessageRecord>> {
         let mut records = dedupe_records(self.records.clone());
-        transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
+        transcripts::snapshots::overlay(data_dir, session_id, &mut records)?;
         Ok(records)
     }
 

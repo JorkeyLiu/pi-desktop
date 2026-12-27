@@ -24,9 +24,14 @@
 //! * No tail/journal and no per-child publication: child appends and
 //!   Task progress snapshots write nothing here. A snapshot is built
 //!   once, atomically, on an opted-in read when the calls that read needs
-//!   are settled (or otherwise terminal), under the session write lock
-//!   and the shared snapshot write guard, after rechecking the live
-//!   owner stamp / pack generation / layout extent. Writers bound the
+//!   are settled (or otherwise terminal), in three phases: capture the
+//!   pinned layout descriptors and the exact source version under the
+//!   short session write lock; fold off-lock in bounded batches of
+//!   child bodies (one batch resident at a time, epoch-revalidated
+//!   after every read, nothing held across the fold); then publish in
+//!   a short session -> snapshot guard -> build stripe window that
+//!   rechecks the captured version exactly. A competing builder that
+//!   loses the window reloads the winner's generation. Writers bound the
 //!   serialized snapshot to the loader maximum (`MAX_RUN_LOG_BYTES`): a
 //!   run that does not fit is demoted to a slim ineligible record (or
 //!   omitted, leaving the legacy fold) instead of publishing unreadable
@@ -44,9 +49,10 @@
 //!   snapshot) is covered by the same build path: an older head fences
 //!   as `Stale` and the next build replaces it wholesale.
 //!
-//! Publication per snapshot (session write lock, shared snapshot guard,
-//! and build-lock stripe held): the publisher revalidates the stamp and
-//! pack generation captured before the fold walk; a mismatch publishes
+//! Publication per snapshot (only in the final window: session write
+//! lock, shared snapshot guard, and build-lock stripe held): the
+//! publisher revalidates the captured source version (owner stamp,
+//! pack generation, sidecar stamp); a mismatch publishes
 //! nothing (the previous head stays authoritative). Otherwise: write
 //! generation N+1's snapshot to a unique temp, sync it, rename it into
 //! place, sync the directory, publish the head naming N+1, then delete
@@ -1133,6 +1139,14 @@ fn verify_head_pay(head: &RunHead) -> Result<()> {
     Ok(())
 }
 
+fn is_not_found_chain(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// Load and verify the run view against `layout`'s fence. `Ok(None)`-shaped
 /// outcomes are the legacy answer (no head, or a provably stale fence); any
 /// checksum, bind, or coverage failure under a present head is a hard error.
@@ -1143,52 +1157,75 @@ pub(crate) fn load_runs(
 ) -> Result<LoadedRuns> {
     let head_file = head_path(data_dir, id)?;
     refuse_symlink(&head_file)?;
-    let head_bytes = match open_nofollow(&head_file, false) {
-        Ok(mut file) => {
-            let mut bytes = Vec::new();
-            Read::by_ref(&mut file)
-                .take(1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .with_context(|| format!("read {}", head_file.display()))?;
-            if bytes.len() > 1024 * 1024 {
-                return Err(anyhow!("delegation-runs head exceeds 1 MiB bound"));
+    // Head read -> snapshot open races a concurrent invalidation or
+    // generation reclaim (head removed first, then the snapshot it
+    // named): the snapshot open can fail NotFound for a head that was
+    // valid when read. Retry is bounded and taken only when the head
+    // actually changed or disappeared meanwhile; an unchanged head
+    // with a missing snapshot is corruption and stays fail-closed.
+    let mut head_attempts = 0usize;
+    let (head, snap) = loop {
+        head_attempts += 1;
+        let head_bytes = match open_nofollow(&head_file, false) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                Read::by_ref(&mut file)
+                    .take(1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("read {}", head_file.display()))?;
+                if bytes.len() > 1024 * 1024 {
+                    return Err(anyhow!("delegation-runs head exceeds 1 MiB bound"));
+                }
+                bytes
             }
-            bytes
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedRuns::Absent),
+            Err(e) => return Err(e).with_context(|| format!("read {}", head_file.display())),
+        };
+        if head_bytes.last() != Some(&b'\n') {
+            return Err(anyhow!("delegation-runs head is torn"));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedRuns::Absent),
-        Err(e) => return Err(e).with_context(|| format!("read {}", head_file.display())),
+        let head = parse_head(head_bytes.trim_ascii())?;
+        // Older heads (schema 2 interim journal, schema 3) carry no
+        // current-format binding: legacy read, never trusted or reused.
+        // A present current head must name this session and carry a valid
+        // digest — transplant/tamper is a hard error, not stale.
+        if head.v < RUN_SCHEMA {
+            return Ok(LoadedRuns::Stale(Box::new(RunsView {
+                by_call: HashMap::new(),
+                preexisting_calls: HashSet::new(),
+                head,
+            })));
+        }
+        if head.session_id.is_empty() {
+            return Err(anyhow!("delegation-runs head carries no session binding"));
+        }
+        if head.session_id != id {
+            return Err(anyhow!(
+                "delegation-runs head session mismatch: head {}, requested {id}",
+                head.session_id
+            ));
+        }
+        verify_head_pay(&head)?;
+        match read_verified(
+            &snap_path(data_dir, id, head.gen)?,
+            head.snap_len,
+            &head.snap_pay,
+            "snapshot",
+        ) {
+            Ok(snap) => break (head, snap),
+            Err(error) if is_not_found_chain(&error) => {
+                // Missing snapshot under a just-read head: retry only
+                // when the head has since changed or disappeared.
+                // `current_gen` is None for a vanished/invalid head; a
+                // torn replacement head fails closed on the retry read.
+                if head_attempts < 3 && current_gen(data_dir, id) != Some(head.gen) {
+                    continue;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
     };
-    if head_bytes.last() != Some(&b'\n') {
-        return Err(anyhow!("delegation-runs head is torn"));
-    }
-    let head = parse_head(head_bytes.trim_ascii())?;
-    // Older heads (schema 2 interim journal, schema 3) carry no
-    // current-format binding: legacy read, never trusted or reused.
-    // A present current head must name this session and carry a valid
-    // digest — transplant/tamper is a hard error, not stale.
-    if head.v < RUN_SCHEMA {
-        return Ok(LoadedRuns::Stale(Box::new(RunsView {
-            by_call: HashMap::new(),
-            preexisting_calls: HashSet::new(),
-            head,
-        })));
-    }
-    if head.session_id.is_empty() {
-        return Err(anyhow!("delegation-runs head carries no session binding"));
-    }
-    if head.session_id != id {
-        return Err(anyhow!(
-            "delegation-runs head session mismatch: head {}, requested {id}",
-            head.session_id
-        ));
-    }
-    verify_head_pay(&head)?;
-    let snap = read_verified(
-        &snap_path(data_dir, id, head.gen)?,
-        head.snap_len,
-        &head.snap_pay,
-        "snapshot",
-    )?;
     let mut by_call: HashMap<String, DelegationRunRecord> = HashMap::new();
     let snap_text = String::from_utf8(snap).context("delegation-runs snapshot is not UTF-8")?;
     let mut snap_lines = snap_text.lines();
@@ -1396,6 +1433,21 @@ fn snapshot_header_line(
 /// treats as not-yet-built (legacy fold) — never truncated facts.
 /// If the header alone exceeds the limit this is an error and the
 /// caller must publish nothing (any previous snapshot stays readable).
+/// The writer's over-bound demotion, shared by snapshot
+/// serialization and the fold's early output bound: strip the heavy
+/// fields and record the terminal too-large verdict. No other
+/// storage behavior changes.
+fn slim_for_snapshot(mut run: DelegationRunRecord) -> DelegationRunRecord {
+    run.final_assistant = None;
+    run.final_assistant_index = None;
+    run.covered_digest = None;
+    run.legacy_covered_children.clear();
+    run.read_files.clear();
+    run.eligible = false;
+    run.reason = Some(REASON_TOO_LARGE_FOR_SNAPSHOT.to_string());
+    run
+}
+
 fn bounded_snapshot_bytes(id: &str, gen: u64, built: &BuiltRuns, limit: u64) -> Result<Vec<u8>> {
     let mut preexisting: Vec<String> = built.preexisting_calls.iter().cloned().collect();
     preexisting.sort();
@@ -1415,14 +1467,7 @@ fn bounded_snapshot_bytes(id: &str, gen: u64, built: &BuiltRuns, limit: u64) -> 
             continue;
         }
         // Demote to a small terminal ineligible record.
-        let mut slim = run.clone();
-        slim.final_assistant = None;
-        slim.final_assistant_index = None;
-        slim.covered_digest = None;
-        slim.legacy_covered_children.clear();
-        slim.read_files.clear();
-        slim.eligible = false;
-        slim.reason = Some(REASON_TOO_LARGE_FOR_SNAPSHOT.to_string());
+        let slim = slim_for_snapshot(run.clone());
         let slim_line = format!("{}\n", serde_json::to_string(&slim)?);
         if out.len() as u64 + slim_line.len() as u64 <= limit {
             out.push_str(&slim_line);
@@ -1457,10 +1502,12 @@ fn stamp_len_identity(stamp: &str) -> (u64, String) {
 /// (`built`), revalidated unchanged immediately before the head is
 /// written — concurrent canonical mutations are never adopted into
 /// this generation's fence. Over-bound builds publish nothing.
+#[cfg(test)]
 fn publish_snapshot(data_dir: &Path, id: &str, built: &BuiltRuns, gen: u64) -> Result<()> {
     publish_snapshot_limited(data_dir, id, built, gen, MAX_RUN_LOG_BYTES)
 }
 
+#[cfg(test)]
 fn publish_snapshot_limited(
     data_dir: &Path,
     id: &str,
@@ -1468,6 +1515,30 @@ fn publish_snapshot_limited(
     gen: u64,
     limit: u64,
 ) -> Result<()> {
+    let staged = stage_snapshot(data_dir, id, built, gen, limit)?;
+    commit_staged_snapshot(data_dir, id, built, gen, &staged)
+}
+
+/// A fully serialized, synced snapshot temp awaiting its atomic
+/// rename + head publication. Staging (serialization, temp write,
+/// sync — the expensive parts) happens before any publication lock;
+/// the commit window only renames and revalidates.
+struct StagedSnapshot {
+    tmp: PathBuf,
+    snap: PathBuf,
+    snap_pay: String,
+    snap_len: u64,
+    owner_stamp: String,
+    pack_gen: u64,
+}
+
+fn stage_snapshot(
+    data_dir: &Path,
+    id: &str,
+    built: &BuiltRuns,
+    gen: u64,
+    limit: u64,
+) -> Result<StagedSnapshot> {
     let bytes = bounded_snapshot_bytes(id, gen, built, limit)?;
     if bytes.len() as u64 > limit {
         return Err(anyhow!(
@@ -1485,36 +1556,53 @@ fn publish_snapshot_limited(
         (built.owner_stamp.clone(), built.pack_gen)
     };
     let snap = snap_path(data_dir, id, gen)?;
-    let snap_tmp = child_pack::unique_tmp_path(&snap);
-    write_synced(&snap_tmp, &bytes)?;
-    fs::rename(&snap_tmp, &snap)
+    let tmp = child_pack::unique_tmp_path(&snap);
+    write_synced(&tmp, &bytes)?;
+    Ok(StagedSnapshot {
+        tmp,
+        snap,
+        snap_pay: sha256_hex(&bytes),
+        snap_len: bytes.len() as u64,
+        owner_stamp,
+        pack_gen,
+    })
+}
+
+fn commit_staged_snapshot(
+    data_dir: &Path,
+    id: &str,
+    built: &BuiltRuns,
+    gen: u64,
+    staged: &StagedSnapshot,
+) -> Result<()> {
+    fs::rename(&staged.tmp, &staged.snap)
         .with_context(|| format!("publish delegation-runs snapshot for {id}"))?;
-    if let Some(parent) = snap.parent() {
+    if let Some(parent) = staged.snap.parent() {
         fsync_dir(parent);
     }
     // Revalidate the captured fence before naming it in the head: a
     // source that moved during the walk/write aborts publication
     // (orphan snapshot only; previous head stays authoritative).
-    if live_owner_stamp(data_dir, id) != owner_stamp
-        || child_pack::current_gen(data_dir, id).unwrap_or(0) != pack_gen
+    if live_owner_stamp(data_dir, id) != staged.owner_stamp
+        || child_pack::current_gen(data_dir, id).unwrap_or(0) != staged.pack_gen
     {
         return Err(anyhow!(
             "delegation-runs publish aborted for {id}: source moved during publish"
         ));
     }
-    let (owner_len, owner_identity) = stamp_len_identity(&owner_stamp);
+    let (owner_len, owner_identity) = stamp_len_identity(&staged.owner_stamp);
     let mut head = RunHead {
         v: RUN_SCHEMA,
         session_id: id.to_string(),
         gen,
         pay: String::new(),
-        snap_pay: sha256_hex(&bytes),
-        snap_len: bytes.len() as u64,
+        snap_pay: staged.snap_pay.clone(),
+        snap_len: staged.snap_len,
         message_count: built.message_count,
-        pack_gen,
+        pack_gen: staged.pack_gen,
         owner_len,
         owner_identity,
-        owner_stamp,
+        owner_stamp: staged.owner_stamp.clone(),
     };
     head.pay = scoped_pay(id, gen, &head_body(&head));
     let head_file = head_path(data_dir, id)?;
@@ -1573,9 +1661,10 @@ fn current_gen(data_dir: &Path, id: &str) -> Option<u64> {
 /// unlocked. Stripes only ever add false sharing between unrelated
 /// sessions that collide, never a missed rendezvous for the same key.
 /// A single stripe is taken per operation, always after the session
-/// write lock and (in builds) the shared snapshot guard, so lock
-/// ordering cannot deadlock: no path holds two stripes, and no path
-/// takes a stripe before those earlier locks.
+/// write lock and — inside the short publication window only — the
+/// shared snapshot guard, so lock ordering cannot deadlock: no path
+/// holds two stripes, and no path takes a stripe before those earlier
+/// locks. The fold itself holds no stripe (or any other lock).
 const BUILD_LOCK_STRIPES: usize = 64;
 static BUILD_LOCKS: OnceLock<Vec<std::sync::Arc<Mutex<()>>>> = OnceLock::new();
 
@@ -1603,6 +1692,207 @@ fn cache_key(data_dir: &Path, id: &str) -> PathBuf {
     head_path(data_dir, id).unwrap_or_else(|_| data_dir.join(id))
 }
 
+/// Per-session build singleflight: concurrent cold builders for the
+/// same session share one expensive capture/fold instead of each
+/// materializing their own copy. The first caller becomes leader;
+/// followers wait on a condition variable holding no session, build,
+/// or snapshot lock (admission happens before any of those locks),
+/// then retry and normally reload the leader's published generation
+/// through the ready fast path. Registration is keyed independently
+/// by the session's head path in a weak map (dead flights prune on
+/// insert; the leader removes its entry on drop), so unrelated
+/// sessions never rendezvous and no global stripe collision applies.
+/// Panic-safe: the guard releases waiters from `Drop`.
+struct BuildFlight {
+    owner: std::thread::ThreadId,
+    done: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+struct BuildFlightGuard {
+    key: PathBuf,
+    flight: std::sync::Arc<BuildFlight>,
+}
+
+impl Drop for BuildFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = build_flights()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mine = map
+                .get(&self.key)
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|flight| std::sync::Arc::ptr_eq(&flight, &self.flight));
+            if mine {
+                map.remove(&self.key);
+            }
+        }
+        let mut done = self
+            .flight
+            .done
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *done = true;
+        drop(done);
+        self.flight.ready.notify_all();
+    }
+}
+
+fn build_flights() -> &'static Mutex<HashMap<PathBuf, std::sync::Weak<BuildFlight>>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<BuildFlight>>>> =
+        OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum FlightJoin {
+    Leader(Option<BuildFlightGuard>),
+    Follower,
+}
+
+fn join_build_flight(key: &Path) -> FlightJoin {
+    let flight = {
+        let mut map = build_flights()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
+            drop(map);
+            if existing.owner == std::thread::current().id() {
+                // Re-entrant call from the leader thread itself: run
+                // unguarded instead of deadlocking on our own flight.
+                return FlightJoin::Leader(None);
+            }
+            let mut done = existing
+                .done
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            while !*done {
+                done = existing
+                    .ready
+                    .wait(done)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+            return FlightJoin::Follower;
+        }
+        map.retain(|_, weak| weak.upgrade().is_some());
+        let flight = std::sync::Arc::new(BuildFlight {
+            owner: std::thread::current().id(),
+            done: Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        });
+        map.insert(key.to_path_buf(), std::sync::Arc::downgrade(&flight));
+        flight
+    };
+    FlightJoin::Leader(Some(BuildFlightGuard {
+        key: key.to_path_buf(),
+        flight,
+    }))
+}
+
+/// Deterministic test gate parked inside the fold loop: while armed for a
+/// `(data_dir, session_id)` key, each fold entry increments the entered
+/// count and waits until [`fold_gate::open_key`] for its key. Tests use it to prove which
+/// locks are (not) held across the expensive fold — the wait is
+/// condition-based, never time-based.
+#[cfg(test)]
+pub(crate) mod fold_gate {
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct State {
+        armed: HashSet<(PathBuf, String)>,
+        entered: HashMap<(PathBuf, String), usize>,
+        open: HashSet<(PathBuf, String)>,
+    }
+
+    fn gate() -> &'static (Mutex<State>, Condvar) {
+        static GATE: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
+        GATE.get_or_init(|| (Mutex::new(State::default()), Condvar::new()))
+    }
+
+    fn key(data_dir: &Path, id: &str) -> (PathBuf, String) {
+        (data_dir.to_path_buf(), id.to_string())
+    }
+
+    pub(crate) fn arm(data_dir: &Path, id: &str) {
+        let (lock, cv) = gate();
+        let mut state = lock.lock().unwrap();
+        state.armed.insert(key(data_dir, id));
+        state.entered.entry(key(data_dir, id)).or_insert(0);
+        state.open.remove(&key(data_dir, id));
+        cv.notify_all();
+    }
+
+    /// Per-key cleanup only: independently parallel tests key their
+    /// gates by (data_dir, session_id), so no test may clear or open
+    /// another test's gate.
+    pub(crate) fn disarm_key(data_dir: &Path, id: &str) {
+        let (lock, cv) = gate();
+        let mut state = lock.lock().unwrap();
+        let k = key(data_dir, id);
+        state.armed.remove(&k);
+        state.entered.remove(&k);
+        state.open.remove(&k);
+        cv.notify_all();
+    }
+
+    pub(crate) fn open_key(data_dir: &Path, id: &str) {
+        let (lock, cv) = gate();
+        let mut state = lock.lock().unwrap();
+        state.open.insert(key(data_dir, id));
+        cv.notify_all();
+    }
+
+    pub(crate) fn entered(data_dir: &Path, id: &str) -> usize {
+        let (lock, _) = gate();
+        lock.lock()
+            .unwrap()
+            .entered
+            .get(&key(data_dir, id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn wait_entered(
+        data_dir: &Path,
+        id: &str,
+        wanted: usize,
+        timeout: Duration,
+    ) -> bool {
+        let (lock, cv) = gate();
+        let deadline = Instant::now() + timeout;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if state.entered.get(&key(data_dir, id)).copied().unwrap_or(0) >= wanted {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = cv.wait_timeout(state, deadline - now).unwrap();
+            state = next;
+        }
+    }
+
+    pub(crate) fn hook(data_dir: &Path, id: &str) {
+        let (lock, cv) = gate();
+        let mut state = lock.lock().unwrap();
+        let k = key(data_dir, id);
+        if !state.armed.contains(&k) {
+            return;
+        }
+        *state.entered.entry(k.clone()).or_insert(0) += 1;
+        cv.notify_all();
+        while !state.open.contains(&k) {
+            state = cv.wait(state).unwrap();
+        }
+    }
+}
+
 /// Remove this session's run files (schema-3 snapshot/head, schema-2
 /// interim generations and tails, and any publication temps) and any
 /// in-process build lock registration that is no longer referenced.
@@ -1610,10 +1900,9 @@ fn cache_key(data_dir: &Path, id: &str) -> PathBuf {
 /// session write lock; taking the per-session build lock here as well
 /// serializes against a concurrent opted-in build, so a deletion can
 /// never be undone by a build that started before it. Ordering matches
-/// `ensure_runs`: session write lock (held by caller if any), then the
-/// shared snapshot guard is NOT taken here — deletion paths that hold
-/// it (snapshot discard) already serialize builds; paths that do not
-/// take the snapshot guard rely on the build lock + the fence. The disk
+/// the publication window in `publish_captured`: session write lock
+/// (held by caller if any), then the shared snapshot guard where the
+/// caller took it (snapshot discard), then this build lock. The disk
 /// head is removed first so a racing reader can never verify a fresh
 /// snapshot against a deleted owner after the head is gone.
 pub(crate) fn invalidate(data_dir: &Path, id: &str) {
@@ -1687,146 +1976,215 @@ enum BackfillOutcome {
     Skip,
 }
 
-/// Fold one settled call from the canonical transcript + pack +
-/// snapshot overlay, reusing the same fold semantics as the live hooks.
-/// Only a settled Task row qualifies; anything else is `Skip`.
-#[allow(clippy::too_many_lines)]
-fn fold_settled_call(
+/// Capture one call's Task record for the fold: the layout's unique
+/// Task row for the call, read from the canonical transcript and
+/// snapshot-overlaid. Called off-lock; the caller revalidates the
+/// captured [`SourceVersion`] immediately after the read and aborts
+/// the whole epoch on any move, so the record can never be combined
+/// with a newer source. `None` (zero or duplicate Task rows, or the
+/// row vanished) folds as `Skip` — ambiguous attribution stays legacy.
+fn capture_task_record(
     data_dir: &Path,
     id: &str,
     layout: &super::TranscriptLayout,
     call_id: &str,
-    child_indices: &[usize],
-) -> Result<BackfillOutcome> {
+) -> Result<Option<MessageRecord>> {
     let task_entries: Vec<_> = layout
         .task_calls()
         .iter()
         .filter(|task| task.call_id == call_id)
         .collect();
     if task_entries.len() != 1 {
-        // Zero (not a Task call in layout) or duplicate Task rows for one
-        // call: ambiguous attribution stays legacy.
-        return Ok(BackfillOutcome::Skip);
+        return Ok(None);
     }
     let task_index = task_entries[0].message_index;
     let mut task_records = read_records_batched(data_dir, id, layout, &[task_index])?;
     super::snapshots::overlay(data_dir, id, &mut task_records)?;
-    let Some(task_record) = task_records.into_iter().next() else {
-        return Ok(BackfillOutcome::Skip);
-    };
-    let Some((identity_call, delegation_id)) = child_pack::exact_task_identity(&task_record) else {
-        return Ok(BackfillOutcome::Skip);
-    };
-    if identity_call != call_id {
-        return Ok(BackfillOutcome::Skip);
-    }
-    // Settled only: running / unknown status means the call may still
-    // gain children, so no disposition is recorded yet.
-    if !matches!(
-        super::snapshots::record_status(&task_record),
-        Some("completed" | "stopped" | "aborted" | "failed" | "timed_out")
-    ) {
-        return Ok(BackfillOutcome::Skip);
-    }
-    // A Task row with no delegation id never dispatched (dispatch refused):
-    // it has no chain and no replayable identity, so it can never become a
-    // run record. Terminal ineligible, recorded once.
-    let Some(delegation_id) = delegation_id else {
-        let mut run = DelegationRunRecord::new(id, call_id, &task_record.id, None);
-        run.mark_ineligible("no-delegation-id");
-        return Ok(BackfillOutcome::Settled(Box::new(run)));
-    };
-    let mut run = DelegationRunRecord::new(id, call_id, &task_record.id, Some(delegation_id));
-    run.task_agent_name = task_agent_name(&task_record);
-    let records = read_records_batched(data_dir, id, layout, child_indices)?;
-    if records.len() != child_indices.len() {
-        return Ok(BackfillOutcome::Skip);
-    }
-    let mut read_seen: HashSet<String> = HashSet::new();
-    let mut read_bytes: u64 = 0;
-    // Ordered coverage digest, built from the verified records as
-    // they fold (packed rows hash their layout meta; inline rows hash
-    // their folded kind/index/id). Finished into `covered_digest`
-    // only for an eligible run; an ineligible run keeps no digest.
-    let mut covered = CoveredDigestBuilder::new();
-    let mut covered_count: u64 = 0;
-    for (index, record) in child_indices.iter().copied().zip(records.iter()) {
-        let meta = layout.child_ref(index);
-        if let Some(meta) = meta {
-            if meta.nested_parent.is_some() {
-                run.mark_ineligible("nested");
-                break;
-            }
-            if record.id != meta.id {
-                run.mark_ineligible("identity-mismatch");
-                break;
-            }
-        }
-        // Never attribute a foreign row to this call.
-        if child_pack::parent_tool_call_id(record) != Some(call_id) {
-            run.mark_ineligible("foreign-child");
-            break;
-        }
-        if child_pack::nested_parent_tool_call_id(record).is_some() {
-            run.mark_ineligible("nested");
-            break;
-        }
-        if is_structural_child(record) {
-            if record.tool_name.as_deref() == Some("Task") {
-                run.mark_ineligible("nested-task");
-                break;
-            }
-            // TaskWait structural rows are not folded (mirrors the hook).
-            continue;
-        }
-        let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) else {
-            run.mark_ineligible("unsupported-shape");
-            break;
+    Ok(task_records.into_iter().next())
+}
+
+/// Incremental folder for one settled call, fed one bounded batch of
+/// captured child records at a time. Only the run accumulator (and
+/// its read-dedup set) lives across batches; child bodies are dropped
+/// after each batch folds, so peak resident memory is one batch —
+/// never the whole pack or all wanted calls at once.
+struct CallFolder {
+    run: DelegationRunRecord,
+    covered: CoveredDigestBuilder,
+    covered_count: u64,
+    read_seen: HashSet<String>,
+    read_bytes: u64,
+    stopped: bool,
+}
+
+enum FolderInit {
+    /// Caller records this outcome verbatim (Skip, or the terminal
+    /// no-delegation-id Settled).
+    Done(BackfillOutcome),
+    Active(Box<CallFolder>),
+}
+
+impl CallFolder {
+    /// Begin folding `call_id` from its captured (snapshot-overlaid)
+    /// Task record. Pure; reads no files.
+    fn begin(id: &str, call_id: &str, task_record: Option<MessageRecord>) -> FolderInit {
+        let Some(task_record) = task_record else {
+            return FolderInit::Done(BackfillOutcome::Skip);
         };
-        if let Some(meta) = meta {
-            if let Some(stamped) = &meta.hint {
-                if stamped != &hint {
-                    run.mark_ineligible("hint-mismatch");
+        let Some((identity_call, delegation_id)) = child_pack::exact_task_identity(&task_record)
+        else {
+            return FolderInit::Done(BackfillOutcome::Skip);
+        };
+        if identity_call != call_id {
+            return FolderInit::Done(BackfillOutcome::Skip);
+        }
+        // Settled only: running / unknown status means the call may still
+        // gain children, so no disposition is recorded yet.
+        if !matches!(
+            super::snapshots::record_status(&task_record),
+            Some("completed" | "stopped" | "aborted" | "failed" | "timed_out")
+        ) {
+            return FolderInit::Done(BackfillOutcome::Skip);
+        }
+        // A Task row with no delegation id never dispatched (dispatch refused):
+        // it has no chain and no replayable identity, so it can never become a
+        // run record. Terminal ineligible, recorded once.
+        let Some(delegation_id) = delegation_id else {
+            let mut run = DelegationRunRecord::new(id, call_id, &task_record.id, None);
+            run.mark_ineligible("no-delegation-id");
+            return FolderInit::Done(BackfillOutcome::Settled(Box::new(run)));
+        };
+        let mut run = DelegationRunRecord::new(id, call_id, &task_record.id, Some(delegation_id));
+        run.task_agent_name = task_agent_name(&task_record);
+        FolderInit::Active(Box::new(CallFolder {
+            run,
+            covered: CoveredDigestBuilder::new(),
+            covered_count: 0,
+            read_seen: HashSet::new(),
+            read_bytes: 0,
+            stopped: false,
+        }))
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Fold one captured batch. Returns `false` when the batch does
+    /// not cover exactly `indices` (the call folds as Skip, exactly
+    /// as a whole-call length mismatch did).
+    fn fold_batch(
+        &mut self,
+        layout: &super::TranscriptLayout,
+        call_id: &str,
+        indices: &[usize],
+        records: &[MessageRecord],
+    ) -> bool {
+        if records.len() != indices.len() {
+            return false;
+        }
+        if self.stopped {
+            return true;
+        }
+        let Self {
+            run,
+            covered,
+            covered_count,
+            read_seen,
+            read_bytes,
+            stopped,
+        } = self;
+        for (index, record) in indices.iter().copied().zip(records.iter()) {
+            let meta = layout.child_ref(index);
+            if let Some(meta) = meta {
+                if meta.nested_parent.is_some() {
+                    run.mark_ineligible("nested");
+                    *stopped = true;
+                    break;
+                }
+                if record.id != meta.id {
+                    run.mark_ineligible("identity-mismatch");
+                    *stopped = true;
                     break;
                 }
             }
+            // Never attribute a foreign row to this call.
+            if child_pack::parent_tool_call_id(record) != Some(call_id) {
+                run.mark_ineligible("foreign-child");
+                *stopped = true;
+                break;
+            }
+            if child_pack::nested_parent_tool_call_id(record).is_some() {
+                run.mark_ineligible("nested");
+                *stopped = true;
+                break;
+            }
+            if is_structural_child(record) {
+                if record.tool_name.as_deref() == Some("Task") {
+                    run.mark_ineligible("nested-task");
+                    *stopped = true;
+                    break;
+                }
+                // TaskWait structural rows are not folded (mirrors the hook).
+                continue;
+            }
+            let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) else {
+                run.mark_ineligible("unsupported-shape");
+                *stopped = true;
+                break;
+            };
+            if let Some(meta) = meta {
+                if let Some(stamped) = &meta.hint {
+                    if stamped != &hint {
+                        run.mark_ineligible("hint-mismatch");
+                        *stopped = true;
+                        break;
+                    }
+                }
+            }
+            if hint.role == "assistant"
+                && serde_json::to_string(record).map_or(usize::MAX, |s| s.len())
+                    > SNAPSHOT_MAX_FINAL_BYTES
+            {
+                run.mark_ineligible("oversized-final-assistant");
+                *stopped = true;
+                break;
+            }
+            // Hash the layout entry this fold binds, for append-only
+            // reuse proof by a later build. Packed rows hash their pack
+            // meta (the same values a fresh-layout recompute hashes);
+            // inline rows hash kind/index/id, which a later layout-only
+            // recompute can never reproduce, so inline coverage stays
+            // non-reusable exactly as before.
+            match meta {
+                Some(meta) => covered.push_packed(
+                    index,
+                    &record.id,
+                    meta.gen,
+                    meta.off,
+                    meta.len,
+                    &meta.pay,
+                    meta.nested_parent.as_deref(),
+                    meta.hint.as_ref(),
+                ),
+                None => covered.push_inline(index, &record.id),
+            }
+            *covered_count += 1;
+            run.fold_child(record, &hint, index, read_seen, read_bytes);
+            if !run.eligible {
+                *stopped = true;
+                break;
+            }
         }
-        if hint.role == "assistant"
-            && serde_json::to_string(record).map_or(usize::MAX, |s| s.len())
-                > SNAPSHOT_MAX_FINAL_BYTES
-        {
-            run.mark_ineligible("oversized-final-assistant");
-            break;
-        }
-        // Hash the layout entry this fold binds, for append-only
-        // reuse proof by a later build. Packed rows hash their pack
-        // meta (the same values a fresh-layout recompute hashes);
-        // inline rows hash kind/index/id, which a later layout-only
-        // recompute can never reproduce, so inline coverage stays
-        // non-reusable exactly as before.
-        match meta {
-            Some(meta) => covered.push_packed(
-                index,
-                &record.id,
-                meta.gen,
-                meta.off,
-                meta.len,
-                &meta.pay,
-                meta.nested_parent.as_deref(),
-                meta.hint.as_ref(),
-            ),
-            None => covered.push_inline(index, &record.id),
-        }
-        covered_count += 1;
-        run.fold_child(record, &hint, index, &mut read_seen, &mut read_bytes);
-        if !run.eligible {
-            break;
-        }
+        true
     }
-    if run.eligible {
-        run.covered_digest = Some(covered.finish(covered_count));
+
+    fn finish(mut self) -> Box<DelegationRunRecord> {
+        if self.run.eligible {
+            self.run.covered_digest = Some(self.covered.finish(self.covered_count));
+        }
+        Box::new(self.run)
     }
-    Ok(BackfillOutcome::Settled(Box::new(run)))
 }
 
 /// Whether an existing record needs no backfill attempt: already eligible,
@@ -1842,33 +2200,142 @@ fn record_is_terminal(preexisting_calls: &HashSet<String>, record: &DelegationRu
     record.reason.as_deref() != Some("preexisting")
 }
 
+/// Exact source version one captured read binds: the owner transcript
+/// stamp (`identity|len|mtime_ns|ctime_ns`), the current child-pack
+/// generation, and the snapshot sidecar's file stamp (empty when no
+/// sidecar exists). Any canonical mutation that can change a fold
+/// input — owner append/rewrite/splice, pack repack, snapshot
+/// settlement/forget — moves at least one component, so equality is
+/// the coherence proof for a captured fold and for its publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceVersion {
+    pub(crate) owner_stamp: String,
+    pub(crate) pack_gen: u64,
+    pub(crate) sidecar_stamp: String,
+}
+
+fn file_stamp(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => owner_stamp_for(path, &metadata),
+        Err(_) => String::new(),
+    }
+}
+
+/// The live [`SourceVersion`] of one session's canonical source.
+/// Metadata only; never reads file bodies.
+pub(crate) fn source_version(data_dir: &Path, id: &str) -> SourceVersion {
+    SourceVersion {
+        owner_stamp: live_owner_stamp(data_dir, id),
+        pack_gen: child_pack::current_gen(data_dir, id).unwrap_or(0),
+        sidecar_stamp: super::snapshots::snapshot_path(data_dir, id)
+            .map(|path| file_stamp(&path))
+            .unwrap_or_default(),
+    }
+}
+
+fn serve_loaded(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+) -> Result<Option<Box<RunsView>>> {
+    Ok(match load_runs(data_dir, id, layout)? {
+        LoadedRuns::Ready(view) => Some(view),
+        _ => None,
+    })
+}
+
+/// Exact-epoch check for an off-lock batch read and for callers
+/// revalidating a captured read before serving it: the transcript
+/// still exists and its live [`SourceVersion`] still equals the
+/// captured one. Metadata only; reads no bodies and takes no locks.
+pub(crate) fn source_version_matches(data_dir: &Path, id: &str, version: &SourceVersion) -> bool {
+    !super::transcript_path(data_dir, id).map_or(true, |path| !path.exists())
+        && source_version(data_dir, id) == *version
+}
+
+/// Publish `built` as the next generation, but only over the exact
+/// captured source. The three locks are taken only for this final
+/// check-and-rename window — never across the fold — in the order
+/// session write lock, shared snapshot guard, build stripe (the
+/// same order every other writer uses, so no inversion is possible;
+/// `snapshots::accept` takes only the snapshot guard under it, and
+/// settled overlays are immutable once accepted). Holding the
+/// snapshot guard across the recheck and the head rename makes the
+/// sidecar component of the captured [`SourceVersion`] atomic with
+/// publication: a settlement landing in the window either lands
+/// before the recheck (publish aborts) or after the rename (the
+/// published records were folded from the captured epoch and the
+/// next read refolds the newly settled call). The head generation
+/// is allocated here from the current head — never rewritten over
+/// a generation a reader may already reference. `Ok(false)` means
+/// the source moved, vanished, or a competing builder already
+/// published this epoch: nothing was published by this call.
+fn publish_captured(
+    data_dir: &Path,
+    id: &str,
+    captured: &SourceVersion,
+    prior_gen: Option<u64>,
+    built: &BuiltRuns,
+) -> Result<bool> {
+    let gen = prior_gen.map_or(0, |gen| gen + 1);
+    // Stage first, holding nothing: serialization, the bounded
+    // snapshot write, and its sync are the expensive parts and must
+    // not run under the global snapshot guard.
+    let staged = stage_snapshot(data_dir, id, built, gen, MAX_RUN_LOG_BYTES)?;
+    // Final window only, in the established writer order: session
+    // write lock, shared snapshot guard, build stripe. Under all
+    // three, recheck the exact captured source and head generation,
+    // then commit by atomic renames (snapshot, then head) — no
+    // serialization or bulk IO remains under the guard.
+    let _session_guard = child_pack::session_write_lock(data_dir, id);
+    let _snapshot_guard = super::snapshots::snapshot_write_guard(data_dir)?;
+    let build_lock = build_lock_for(&cache_key(data_dir, id));
+    let _build_guard = lock_build(&build_lock);
+    let publishable = !super::transcript_path(data_dir, id).map_or(true, |path| !path.exists())
+        && source_version(data_dir, id) == *captured
+        && current_gen(data_dir, id) == prior_gen;
+    if !publishable {
+        let _ = fs::remove_file(&staged.tmp);
+        return Ok(false);
+    }
+    // The staged fence is the captured epoch by construction
+    // (`built` binds it); commit revalidates owner/pack once more
+    // before naming the head.
+    commit_staged_snapshot(data_dir, id, built, gen, &staged)?;
+    Ok(true)
+}
+
 /// Build-once-on-opted-in-read for delegation runs.
 ///
 /// Called only from gated display/runtime reads. A present-but-invalid
 /// v3 snapshot fails closed in the initial `load_runs`. `Stale` never
 /// publishes here: the caller serves legacy for this read, and any later
-/// append that moves the fence further keeps it stale until... nothing
-/// rebuilds a stale-but-verified snapshot except this same path on a
-/// later read — which must be able to: a stale fence only means the
-/// canonical source moved (e.g. a late child appended after settlement, or
-/// an old build wrote children). The next opted-in read that finds the
-/// fence stale rebuilds from the live canonical source under the locks
-/// below and publishes one fresh generation; until that publish lands,
-/// every read serves legacy, never the stale facts. (Rebuilding here is
-/// safe precisely because the fold reads the live source under the
-/// session write lock and rechecks its stamp before publishing.)
+/// append that moves the fence further keeps it stale until the next
+/// opted-in read rebuilds from the live canonical source; until that
+/// publish lands, every read serves legacy, never the stale facts.
+///
+/// The build runs in three phases so no lock that can slow another
+/// session (or a same-session writer) is held across the expensive
+/// fold:
+///
+/// 1. *Capture* (short session write lock): fresh layout, the exact
+///    [`SourceVersion`], the reload skeleton, and every fold input
+///    owned — each needed call's snapshot-overlaid Task record and
+///    child records. When `expected` is given and the live source
+///    version differs, the build serves legacy (`None`) immediately:
+///    a caller that already captured an older coherent page must
+///    never combine it with newer live facts.
+/// 2. *Fold* (no locks): pure, over the captured records only.
+/// 3. *Publish* (session write lock + snapshot guard + build stripe,
+///    final window only):
+///    [`publish_captured`] revalidates the captured source version
+///    exactly and allocates the generation under the build lock.
 ///
 /// Absent (including a schema-2 interim snapshot) starts from an empty
 /// built set whose preexisting calls are the layout's current call pool.
 /// Ready starts from the verified view: prior records are preserved,
 /// terminal ones are kept verbatim, and only wanted non-terminal calls
-/// are refolded. The builder folds each needed settled call from the
-/// canonical layout + pack + snapshot overlay in bounded batches,
-/// reusing the same fold semantics as the read-time derivation, then
-/// publishes the whole snapshot as ONE generation under the session
-/// write lock, the shared snapshot guard, and the per-session build
-/// lock, after rechecking the live owner stamp / pack generation /
-/// layout extent. Nothing is published per call or per child. A settled
+/// are refolded. Nothing is published per call or per child. A settled
 /// call becomes eligible, or terminally ineligible (recorded once); a
 /// still-running call gets no record yet (or keeps its preexisting
 /// marker), so a later read after settlement builds it. If nothing
@@ -1879,6 +2346,161 @@ pub(crate) fn ensure_runs(
     id: &str,
     layout: &super::TranscriptLayout,
     wanted_calls: &[String],
+) -> Result<Option<Box<RunsView>>> {
+    ensure_runs_inner(data_dir, id, layout, wanted_calls, None)
+}
+
+/// [`ensure_runs`] gated on an exact captured [`SourceVersion`]: when
+/// the live source has moved since the caller's capture, serves
+/// legacy (`None`) without folding or publishing.
+#[allow(dead_code)] // stable epoch seam for the RPC capture/finish split
+pub(crate) fn ensure_runs_expected(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    wanted_calls: &[String],
+    expected: &SourceVersion,
+) -> Result<Option<Box<RunsView>>> {
+    ensure_runs_inner(data_dir, id, layout, wanted_calls, Some(expected))
+}
+
+/// One wanted call awaiting its streaming fold: identity plus the
+/// pinned layout child ranges only (metadata — no bodies). Bodies
+/// are read one bounded batch at a time off-lock (epoch-revalidated
+/// after each read), folded, and dropped.
+struct PendingCall {
+    call_id: String,
+    child_indices: Vec<usize>,
+}
+
+/// Child records captured/folded per batch in the streaming build,
+/// bounded by count AND by pinned frame bytes: one batch's bodies
+/// resident per builder is at most `FOLD_BATCH` records and at most
+/// `FOLD_BATCH_MAX_BYTES` of frames, plus the largest single frame
+/// (a batch always admits at least one record so oversized rows
+/// still progress; individual records keep their existing limits).
+/// Retained output on top of the batch is itself bounded: the
+/// skeleton comes from a loaded snapshot (<= MAX_RUN_LOG_BYTES) and
+/// newly settled records are early-bounded near the same limit.
+const FOLD_BATCH: usize = 128;
+const FOLD_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Pinned frame length for one physical row: pack frame length for
+/// packed children, owner-line span for inline rows. Metadata only.
+fn frame_len(layout: &super::TranscriptLayout, index: usize) -> u64 {
+    if let Some(meta) = layout.child_ref(index) {
+        return meta.len;
+    }
+    let start = layout.message_offsets.get(index).copied().unwrap_or(0);
+    let end = layout
+        .message_offsets
+        .get(index + 1)
+        .copied()
+        .unwrap_or(layout.file_len);
+    end.saturating_sub(start)
+}
+
+/// Split `indices` (ascending) into fold batches bounded by count
+/// and by summed frame bytes. A slice always contains at least one
+/// index, so a single oversized frame forms its own batch.
+fn fold_batches(indices: &[usize], frame_len: impl Fn(usize) -> u64) -> Vec<&[usize]> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    for (pos, &index) in indices.iter().enumerate() {
+        let len = frame_len(index);
+        if count > 0 && (count >= FOLD_BATCH || bytes.saturating_add(len) > FOLD_BATCH_MAX_BYTES) {
+            batches.push(&indices[start..pos]);
+            start = pos;
+            bytes = 0;
+            count = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        count += 1;
+    }
+    if start < indices.len() {
+        batches.push(&indices[start..]);
+    }
+    batches
+}
+
+/// Append one settled record under the early output bound: once the
+/// newly folded records approach the writer's `MAX_RUN_LOG_BYTES`
+/// semantics, further records are demoted with the exact
+/// `slim_for_snapshot` treatment the serializer applies. A record
+/// that cannot fit even slimmed is dropped — the same omission the
+/// serializer would make — so retained settled output stays within
+/// the bound instead of growing with the call count. Dropped records
+/// are never claimed as served: the call stays absent from the built
+/// set, so the read falls back to the legacy fold for it, exactly as
+/// a serializer-omitted run does. Retained records keep fold order.
+fn push_settled(
+    settled: &mut Vec<DelegationRunRecord>,
+    settled_bytes: &mut u64,
+    record: DelegationRunRecord,
+) {
+    let mut record = record;
+    let mut len = serde_json::to_string(&record).map_or(MAX_RUN_LOG_BYTES, |s| s.len() as u64 + 1);
+    if settled_bytes.saturating_add(len) > MAX_RUN_LOG_BYTES {
+        record = slim_for_snapshot(record);
+        len = serde_json::to_string(&record).map_or(MAX_RUN_LOG_BYTES, |s| s.len() as u64 + 1);
+        if settled_bytes.saturating_add(len) > MAX_RUN_LOG_BYTES {
+            return;
+        }
+    }
+    *settled_bytes = settled_bytes.saturating_add(len);
+    settled.push(record);
+}
+
+enum CaptureOutcome {
+    /// Fold the captured calls off-lock, then publish.
+    Fold {
+        fresh: std::sync::Arc<super::TranscriptLayout>,
+        version: SourceVersion,
+        built: BuiltRuns,
+        was_stale: bool,
+        prior_gen: Option<u64>,
+        folds: Vec<PendingCall>,
+    },
+    /// No call needs a fold, but proven-stable runs were recovered
+    /// from a stale snapshot: advance the fence by publishing the
+    /// recovered built set over the captured source.
+    AdvanceFence {
+        fresh: std::sync::Arc<super::TranscriptLayout>,
+        version: SourceVersion,
+        built: BuiltRuns,
+        prior_gen: Option<u64>,
+    },
+}
+
+fn ensure_runs_inner(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    wanted_calls: &[String],
+    expected: Option<&SourceVersion>,
+) -> Result<Option<Box<RunsView>>> {
+    // Singleflight admission before any capture work or lock: the
+    // leader builds; followers wait lock-free and retry, reloading
+    // the winner's generation through the ready path.
+    loop {
+        match join_build_flight(&cache_key(data_dir, id)) {
+            FlightJoin::Leader(_guard) => {
+                return ensure_runs_build(data_dir, id, layout, wanted_calls, expected);
+            }
+            FlightJoin::Follower => continue,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_runs_build(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    wanted_calls: &[String],
+    expected: Option<&SourceVersion>,
 ) -> Result<Option<Box<RunsView>>> {
     // Load first: a present-but-invalid snapshot fails closed even when
     // no call is wanted, exactly as a plain `load_runs` read would.
@@ -1939,243 +2561,346 @@ pub(crate) fn ensure_runs(
     let was_stale = matches!(loaded, LoadedRuns::Stale(_));
     drop(loaded);
 
-    // Serialize against canonical writers in the existing lock order:
-    // session write lock, then the shared snapshot guard, then the
-    // per-session build lock. `invalidate` takes only the build lock
-    // (its callers hold the session lock where it matters), so this
-    // order never inverts.
-    let _session_guard = child_pack::session_write_lock(data_dir, id);
-    let _snapshot_guard = super::snapshots::snapshot_write_guard(data_dir)?;
-    let key = cache_key(data_dir, id);
-    let build_lock = build_lock_for(&key);
-    let _build_guard = lock_build(&build_lock);
-
-    // Fresh layout + reload under the locks: decide from current state.
-    // A missing owner (session deleted under us) serves legacy, never a
-    // resurrected snapshot.
-    if super::transcript_path(data_dir, id).map_or(true, |path| !path.exists()) {
-        return Ok(None);
-    }
-    let fresh = super::layout::session_layout(data_dir, id)?;
-    // Captured fence, taken before any fold walk and validated again
-    // at publish: the published head binds exactly this stamp, never
-    // state adopted from a concurrent mutation mid-build.
-    let stamp_before = live_owner_stamp(data_dir, id);
-    let pack_gen_before = child_pack::current_gen(data_dir, id).unwrap_or(0);
-    let mut children_all: HashMap<String, Vec<usize>> = HashMap::new();
-    for index in 0..fresh.message_count() {
-        if let Some(parent) = fresh.parent_call_id(index) {
-            children_all
-                .entry(parent.to_string())
-                .or_default()
-                .push(index);
-        }
-    }
-    let (mut built, was_absent, prior_gen) = match load_runs(data_dir, id, &fresh)? {
-        LoadedRuns::Ready(view) => {
-            let gen = view.head.gen;
-            let mut built = BuiltRuns {
-                message_count: view.head.message_count,
-                preexisting_calls: view.preexisting_calls.clone(),
-                runs: Vec::new(),
-                index_by_call: HashMap::new(),
-                owner_stamp: stamp_before.clone(),
-                pack_gen: pack_gen_before,
-            };
-            for record in view.by_call.into_values() {
-                let slot = built.runs.len();
-                built.index_by_call.insert(record.call_id.clone(), slot);
-                built.runs.push(record);
-            }
-            (built, false, Some(gen))
-        }
-        LoadedRuns::Absent => (
-            BuiltRuns {
-                runs: Vec::new(),
-                index_by_call: HashMap::new(),
-                preexisting_calls: fresh.parent_call_pool().iter().cloned().collect(),
-                message_count: fresh.message_count() as u64,
-                owner_stamp: stamp_before.clone(),
-                pack_gen: pack_gen_before,
-            },
-            true,
-            None,
-        ),
-        LoadedRuns::Stale(view) => {
-            // Verified snapshot, moved fence. Reuse only runs proven
-            // same pack generation, covered-children digest unchanged
-            // in the fresh layout, their own call gained no child); all
-            // other prior runs fall back to a refold of the wanted calls.
-            // An older-schema stale view carries no records to reuse.
-            let is_current = view.head.v == RUN_SCHEMA;
-            let prior_head = view.head.clone();
-            let prior_preexisting = view.preexisting_calls.clone();
-            let gate = is_current && stable_prefix_reusable(data_dir, id, &prior_head);
-            let mut built = BuiltRuns {
-                runs: Vec::new(),
-                index_by_call: HashMap::new(),
-                preexisting_calls: fresh.parent_call_pool().iter().cloned().collect(),
-                message_count: fresh.message_count() as u64,
-                owner_stamp: stamp_before.clone(),
-                pack_gen: pack_gen_before,
-            };
-            if gate {
-                // One pass over the fresh layout recomputes each prior
-                // run's covered digest; per-run checks below are then
-                // map lookups, not a re-hash per run.
-                let mut covered_digests: HashMap<String, Option<String>> = HashMap::new();
-                for (call, children) in &children_all {
-                    if view.by_call.contains_key(call) {
-                        covered_digests
-                            .insert(call.clone(), covered_digest_from_layout(&fresh, children));
-                    }
-                }
-                for record in view.by_call.into_values() {
-                    if prior_run_reusable(
-                        &record,
-                        &prior_head,
-                        &fresh,
-                        &children_all,
-                        &covered_digests,
-                    ) {
-                        if !prior_preexisting.contains(&record.call_id) {
-                            built.preexisting_calls.remove(&record.call_id);
-                        }
-                        let slot = built.runs.len();
-                        built.index_by_call.insert(record.call_id.clone(), slot);
-                        built.runs.push(record);
-                    }
-                }
-            }
-            let gen = if is_current {
-                Some(prior_head.gen)
-            } else {
-                current_gen(data_dir, id)
-            };
-            (built, false, gen)
-        }
-    };
-    // Recompute needed against the reloaded state (a concurrent build or
-    // settlement may have changed things while we queued).
-    let needed_now: Vec<String> = if was_absent || prior_gen.is_none() && built.runs.is_empty() {
-        let pool: HashSet<&str> = fresh
-            .parent_call_pool()
-            .iter()
-            .map(String::as_str)
-            .collect();
-        needed
-            .iter()
-            .filter(|call| pool.contains(call.as_str()))
-            .cloned()
-            .collect()
-    } else {
-        needed
-            .iter()
-            .filter(|call| match built.index_by_call.get(call.as_str()) {
-                None => true,
-                Some(&slot) => !record_is_terminal(&built.preexisting_calls, &built.runs[slot]),
-            })
-            .cloned()
-            .collect()
-    };
-    // Nothing wanted needs a fold: still advance the fence when this
-    // build recovered proven-stable runs from a stale snapshot, so
-    // repeated opens of the recovered call do not stay stale forever.
-    if needed_now.is_empty() && was_stale && !built.runs.is_empty() {
-        let source_moved = live_owner_stamp(data_dir, id) != stamp_before
-            || child_pack::current_gen(data_dir, id).unwrap_or(0) != pack_gen_before;
-        if !source_moved {
-            built.message_count = fresh.message_count() as u64;
-            let next_gen = prior_gen.map_or(0, |gen| gen + 1);
-            if let Err(error) = publish_snapshot(data_dir, id, &built, next_gen) {
-                tracing::warn!(session = %id, %error, "delegation-run snapshot publish failed");
+    // ---- Capture. Only the atomic layout+version pair is taken
+    // under the short session write lock (the layout scan itself);
+    // the skeleton reload (snapshot load bounded by
+    // MAX_RUN_LOG_BYTES) and the covered-digest metadata scans run
+    // off-lock against the pinned layout — epoch revalidation after
+    // every fold batch and exact recheck at publication keep a
+    // mid-capture move from ever being served or published.
+    let outcome = {
+        let (fresh, version) = {
+            let _session_guard = child_pack::session_write_lock(data_dir, id);
+            // A missing owner (session deleted under us) serves legacy,
+            // never a resurrected snapshot.
+            if super::transcript_path(data_dir, id).map_or(true, |path| !path.exists()) {
                 return Ok(None);
             }
-            return Ok(match load_runs(data_dir, id, &fresh)? {
-                LoadedRuns::Ready(view) => Some(view),
-                _ => None,
-            });
-        }
-        return Ok(None);
-    }
-    if needed_now.is_empty() {
-        if was_absent {
-            return Ok(None);
-        }
-        return Ok(match load_runs(data_dir, id, &fresh)? {
-            LoadedRuns::Ready(view) => Some(view),
-            _ => None,
-        });
-    }
-
-    let wanted_set: HashSet<&str> = needed_now.iter().map(String::as_str).collect();
-    let mut children_by_call: HashMap<String, Vec<usize>> = HashMap::new();
-    for index in 0..fresh.message_count() {
-        if let Some(parent) = fresh.parent_call_id(index) {
-            if wanted_set.contains(parent) {
-                children_by_call
+            let fresh = super::layout::session_layout(data_dir, id)?;
+            let version = source_version(data_dir, id);
+            if let Some(expected) = expected {
+                if version != *expected {
+                    return Ok(None);
+                }
+            }
+            (fresh, version)
+        };
+        let stamp_before = version.owner_stamp.clone();
+        let pack_gen_before = version.pack_gen;
+        let mut children_all: HashMap<String, Vec<usize>> = HashMap::new();
+        for index in 0..fresh.message_count() {
+            if let Some(parent) = fresh.parent_call_id(index) {
+                children_all
                     .entry(parent.to_string())
                     .or_default()
                     .push(index);
             }
         }
-    }
-
-    let file_len_before = fresh.file_len;
-    let message_count_before = fresh.message_count();
-
-    let mut settled: Vec<DelegationRunRecord> = Vec::new();
-    for call in &needed_now {
-        let indices = children_by_call.get(call).map(Vec::as_slice).unwrap_or(&[]);
-        match fold_settled_call(data_dir, id, &fresh, call, indices)? {
-            BackfillOutcome::Settled(record) => settled.push(*record),
-            BackfillOutcome::Skip => {}
+        let (built, was_absent, prior_gen) = match load_runs(data_dir, id, &fresh)? {
+            LoadedRuns::Ready(view) => {
+                let gen = view.head.gen;
+                let mut built = BuiltRuns {
+                    message_count: view.head.message_count,
+                    preexisting_calls: view.preexisting_calls.clone(),
+                    runs: Vec::new(),
+                    index_by_call: HashMap::new(),
+                    owner_stamp: stamp_before.clone(),
+                    pack_gen: pack_gen_before,
+                };
+                for record in view.by_call.into_values() {
+                    let slot = built.runs.len();
+                    built.index_by_call.insert(record.call_id.clone(), slot);
+                    built.runs.push(record);
+                }
+                (built, false, Some(gen))
+            }
+            LoadedRuns::Absent => (
+                BuiltRuns {
+                    runs: Vec::new(),
+                    index_by_call: HashMap::new(),
+                    preexisting_calls: fresh.parent_call_pool().iter().cloned().collect(),
+                    message_count: fresh.message_count() as u64,
+                    owner_stamp: stamp_before.clone(),
+                    pack_gen: pack_gen_before,
+                },
+                true,
+                None,
+            ),
+            LoadedRuns::Stale(view) => {
+                // Verified snapshot, moved fence. Reuse only runs proven
+                // same pack generation, covered-children digest unchanged
+                // in the fresh layout, their own call gained no child); all
+                // other prior runs fall back to a refold of the wanted calls.
+                // An older-schema stale view carries no records to reuse.
+                let is_current = view.head.v == RUN_SCHEMA;
+                let prior_head = view.head.clone();
+                let prior_preexisting = view.preexisting_calls.clone();
+                let gate = is_current && stable_prefix_reusable(data_dir, id, &prior_head);
+                let mut built = BuiltRuns {
+                    runs: Vec::new(),
+                    index_by_call: HashMap::new(),
+                    preexisting_calls: fresh.parent_call_pool().iter().cloned().collect(),
+                    message_count: fresh.message_count() as u64,
+                    owner_stamp: stamp_before.clone(),
+                    pack_gen: pack_gen_before,
+                };
+                if gate {
+                    // One pass over the fresh layout recomputes each prior
+                    // run's covered digest; per-run checks below are then
+                    // map lookups, not a re-hash per run.
+                    let mut covered_digests: HashMap<String, Option<String>> = HashMap::new();
+                    for (call, children) in &children_all {
+                        if view.by_call.contains_key(call) {
+                            covered_digests
+                                .insert(call.clone(), covered_digest_from_layout(&fresh, children));
+                        }
+                    }
+                    for record in view.by_call.into_values() {
+                        if prior_run_reusable(
+                            &record,
+                            &prior_head,
+                            &fresh,
+                            &children_all,
+                            &covered_digests,
+                        ) {
+                            if !prior_preexisting.contains(&record.call_id) {
+                                built.preexisting_calls.remove(&record.call_id);
+                            }
+                            let slot = built.runs.len();
+                            built.index_by_call.insert(record.call_id.clone(), slot);
+                            built.runs.push(record);
+                        }
+                    }
+                }
+                let gen = if is_current {
+                    Some(prior_head.gen)
+                } else {
+                    current_gen(data_dir, id)
+                };
+                (built, false, gen)
+            }
+        };
+        // Recompute needed against the reloaded state (a concurrent build or
+        // settlement may have changed things while we queued).
+        let needed_now: Vec<String> = if was_absent || prior_gen.is_none() && built.runs.is_empty()
+        {
+            let pool: HashSet<&str> = fresh
+                .parent_call_pool()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            needed
+                .iter()
+                .filter(|call| pool.contains(call.as_str()))
+                .cloned()
+                .collect()
+        } else {
+            needed
+                .iter()
+                .filter(|call| match built.index_by_call.get(call.as_str()) {
+                    None => true,
+                    Some(&slot) => !record_is_terminal(&built.preexisting_calls, &built.runs[slot]),
+                })
+                .cloned()
+                .collect()
+        };
+        // Nothing wanted needs a fold: still advance the fence when this
+        // build recovered proven-stable runs from a stale snapshot, so
+        // repeated opens of the recovered call do not stay stale forever.
+        if needed_now.is_empty() && was_stale && !built.runs.is_empty() {
+            CaptureOutcome::AdvanceFence {
+                fresh,
+                version,
+                built,
+                prior_gen,
+            }
+        } else if needed_now.is_empty() {
+            if was_absent {
+                return Ok(None);
+            }
+            return serve_loaded(data_dir, id, &fresh);
+        } else {
+            let wanted_set: HashSet<&str> = needed_now.iter().map(String::as_str).collect();
+            let mut children_by_call: HashMap<String, Vec<usize>> = HashMap::new();
+            for index in 0..fresh.message_count() {
+                if let Some(parent) = fresh.parent_call_id(index) {
+                    if wanted_set.contains(parent) {
+                        children_by_call
+                            .entry(parent.to_string())
+                            .or_default()
+                            .push(index);
+                    }
+                }
+            }
+            let mut folds = Vec::with_capacity(needed_now.len());
+            for call in &needed_now {
+                let child_indices = children_by_call.get(call).cloned().unwrap_or_default();
+                folds.push(PendingCall {
+                    call_id: call.clone(),
+                    child_indices,
+                });
+            }
+            CaptureOutcome::Fold {
+                fresh,
+                version,
+                built,
+                was_stale,
+                prior_gen,
+                folds,
+            }
         }
-    }
-    // Nothing newly settled: publish only when this build recovered
-    // proven-stable runs from a stale snapshot (the fence itself moved
-    // to the captured stamp) or when no prior snapshot exists; when a
-    // prior snapshot was dropped wholesale as unproven and nothing
-    // settled, publish nothing and serve legacy for this read.
-    let recovered = was_stale && !built.runs.is_empty();
-    if settled.is_empty() && !recovered {
-        return Ok(match load_runs(data_dir, id, &fresh)? {
-            LoadedRuns::Ready(view) => Some(view),
-            _ => None,
-        });
-    }
+    };
 
-    let source_moved = live_owner_stamp(data_dir, id) != stamp_before
-        || child_pack::current_gen(data_dir, id).unwrap_or(0) != pack_gen_before
-        || fresh.file_len != file_len_before
-        || fresh.message_count() != message_count_before;
-    if source_moved {
-        tracing::warn!(session = %id, "delegation-run build aborted: source moved during walk");
-        return Ok(None);
-    }
-
-    for record in settled {
-        built.preexisting_calls.remove(&record.call_id);
-        match built.index_by_call.get(&record.call_id) {
-            Some(&slot) => built.runs[slot] = record,
-            None => {
-                built
-                    .index_by_call
-                    .insert(record.call_id.clone(), built.runs.len());
-                built.runs.push(record);
+    // ---- Fold (no locks) + publish (session + build locks).
+    match outcome {
+        CaptureOutcome::AdvanceFence {
+            fresh,
+            version,
+            mut built,
+            prior_gen,
+        } => {
+            built.message_count = fresh.message_count() as u64;
+            match publish_captured(data_dir, id, &version, prior_gen, &built) {
+                Ok(true) => serve_loaded(data_dir, id, &fresh),
+                // Exact epoch but not published here: a competing
+                // builder won it — serve the winner's generation.
+                Ok(false) if source_version_matches(data_dir, id, &version) => {
+                    serve_loaded(data_dir, id, &fresh)
+                }
+                Ok(false) => Ok(None),
+                Err(error) => {
+                    tracing::warn!(session = %id, %error, "delegation-run snapshot publish failed");
+                    Ok(None)
+                }
+            }
+        }
+        CaptureOutcome::Fold {
+            fresh,
+            version,
+            mut built,
+            was_stale,
+            prior_gen,
+            folds,
+        } => {
+            // Streaming fold: one call (one batch of bodies) at a
+            // time, read and folded entirely off-lock with the
+            // exact captured SourceVersion revalidated after each
+            // read; unrelated sessions and this session's writers
+            // proceed throughout.
+            // A version move mid-stream aborts the whole build to
+            // legacy — captured batches are never combined with
+            // newer live facts, and nothing is published.
+            let mut settled: Vec<DelegationRunRecord> = Vec::new();
+            let mut settled_bytes: u64 = 0;
+            let mut source_moved = false;
+            'calls: for pending in &folds {
+                // Task body off-lock; epoch revalidated after the
+                // read. A move (or a read error caused by one)
+                // aborts the whole epoch — never a mixed fold.
+                let task = match capture_task_record(data_dir, id, &fresh, &pending.call_id) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        if !source_version_matches(data_dir, id, &version) {
+                            source_moved = true;
+                            break 'calls;
+                        }
+                        return Err(error);
+                    }
+                };
+                if !source_version_matches(data_dir, id, &version) {
+                    source_moved = true;
+                    break 'calls;
+                }
+                let mut folder = match CallFolder::begin(id, &pending.call_id, task) {
+                    FolderInit::Done(BackfillOutcome::Settled(record)) => {
+                        push_settled(&mut settled, &mut settled_bytes, *record);
+                        continue 'calls;
+                    }
+                    FolderInit::Done(BackfillOutcome::Skip) => continue 'calls,
+                    FolderInit::Active(folder) => folder,
+                };
+                #[cfg(test)]
+                fold_gate::hook(data_dir, id);
+                let mut batch_ok = true;
+                for chunk in fold_batches(&pending.child_indices, |index| frame_len(&fresh, index))
+                {
+                    // Batch bodies off-lock (no session/global lock
+                    // across body IO); the epoch is revalidated
+                    // immediately after the read, before folding.
+                    let records = match read_records_batched(data_dir, id, &fresh, chunk) {
+                        Ok(records) => records,
+                        Err(error) => {
+                            if !source_version_matches(data_dir, id, &version) {
+                                source_moved = true;
+                                break 'calls;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if !source_version_matches(data_dir, id, &version) {
+                        source_moved = true;
+                        break 'calls;
+                    }
+                    if !folder.fold_batch(&fresh, &pending.call_id, chunk, &records) {
+                        batch_ok = false;
+                        break;
+                    }
+                    if folder.stopped() {
+                        break;
+                    }
+                }
+                if batch_ok {
+                    push_settled(&mut settled, &mut settled_bytes, *folder.finish());
+                }
+            }
+            if source_moved {
+                tracing::warn!(session = %id, "delegation-run build aborted: source moved during walk");
+                return Ok(None);
+            }
+            // Nothing newly settled: publish only when this build recovered
+            // proven-stable runs from a stale snapshot (the fence itself moved
+            // to the captured stamp) or when no prior snapshot exists; when a
+            // prior snapshot was dropped wholesale as unproven and nothing
+            // settled, publish nothing and serve legacy for this read.
+            let recovered = was_stale && !built.runs.is_empty();
+            if settled.is_empty() && !recovered {
+                return serve_loaded(data_dir, id, &fresh);
+            }
+            for record in settled {
+                built.preexisting_calls.remove(&record.call_id);
+                match built.index_by_call.get(&record.call_id) {
+                    Some(&slot) => built.runs[slot] = record,
+                    None => {
+                        built
+                            .index_by_call
+                            .insert(record.call_id.clone(), built.runs.len());
+                        built.runs.push(record);
+                    }
+                }
+            }
+            built.message_count = fresh.message_count() as u64;
+            match publish_captured(data_dir, id, &version, prior_gen, &built) {
+                Ok(true) => serve_loaded(data_dir, id, &fresh),
+                Ok(false) => {
+                    // A competing same-session builder may have won
+                    // this exact epoch (its publish does not move the
+                    // SourceVersion): reload the winner's generation
+                    // instead of falling back to a massive legacy
+                    // fold. A moved source still serves legacy.
+                    if source_version_matches(data_dir, id, &version) {
+                        serve_loaded(data_dir, id, &fresh)
+                    } else {
+                        tracing::warn!(session = %id, "delegation-run build aborted: source moved during walk");
+                        Ok(None)
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(session = %id, %error, "delegation-run snapshot publish failed");
+                    Ok(None)
+                }
             }
         }
     }
-    built.message_count = message_count_before as u64;
-    let next_gen = prior_gen.map_or(0, |gen| gen + 1);
-    if let Err(error) = publish_snapshot(data_dir, id, &built, next_gen) {
-        tracing::warn!(session = %id, %error, "delegation-run snapshot publish failed");
-        return Ok(None);
-    }
-    Ok(match load_runs(data_dir, id, &fresh)? {
-        LoadedRuns::Ready(view) => Some(view),
-        _ => None,
-    })
 }
 
 /// Backcompat name for the read-side entry point.
@@ -2691,6 +3416,118 @@ mod crash_fix_tests {
             }
             _ => panic!("expected Ready for legacy-list record"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_settled_drops_records_beyond_the_slim_bound() {
+        // Each record serializes to ~1 MiB and stays ~1 MiB slimmed
+        // (first_agent_name survives slimming), so the accumulator
+        // must stop retaining near MAX_RUN_LOG_BYTES instead of
+        // growing one slim record per call forever.
+        let id = "sess-overflow";
+        let mut settled: Vec<DelegationRunRecord> = Vec::new();
+        let mut settled_bytes: u64 = 0;
+        for n in 0..100u64 {
+            let mut record = DelegationRunRecord::new(id, &format!("call-{n}"), "task-1", None);
+            record.first_agent_name = Some("x".repeat(1024 * 1024));
+            push_settled(&mut settled, &mut settled_bytes, record);
+        }
+        assert!(
+            settled_bytes <= MAX_RUN_LOG_BYTES,
+            "accumulator bytes stay bounded: {settled_bytes}"
+        );
+        assert!(
+            settled.len() < 100,
+            "overflow records are dropped, retained {} of 100",
+            settled.len()
+        );
+        assert!(
+            !settled.is_empty() && settled.len() > 1,
+            "records that fit are retained"
+        );
+        // Retained records are the earliest in fold order, unslimmed
+        // while they fit whole; dropped tail calls stay absent (the
+        // legacy fallback), never claimed served.
+        assert_eq!(settled[0].call_id, "call-0");
+        assert!(settled[0].eligible, "fitting records keep full fidelity");
+        assert_eq!(
+            settled[0].first_agent_name.as_ref().map(String::len),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            settled.last().unwrap().call_id,
+            format!("call-{}", settled.len() - 1),
+            "retention is a prefix of fold order"
+        );
+        // Writer semantics agree: serializing the retained set plus
+        // one dropped full record yields only retained records (the
+        // extra is omitted or slimmed by the same bound), and the
+        // published bytes never exceed the limit.
+        let mut built = built_with(settled[0].clone());
+        built.runs = settled.clone();
+        built.index_by_call = settled
+            .iter()
+            .enumerate()
+            .map(|(slot, record)| (record.call_id.clone(), slot))
+            .collect();
+        let bytes = bounded_snapshot_bytes(id, 0, &built, MAX_RUN_LOG_BYTES).unwrap();
+        assert!(bytes.len() as u64 <= MAX_RUN_LOG_BYTES);
+    }
+
+    #[test]
+    fn fold_batches_bound_count_and_frame_bytes() {
+        // Byte bound: an oversized frame forms its own batch and the
+        // next frame starts a fresh batch instead of joining it.
+        let indices = vec![0usize, 1, 2, 3];
+        let lens = [9 * 1024 * 1024u64, 1, 1, 9 * 1024 * 1024];
+        let batches = fold_batches(&indices, |i| lens[i]);
+        let shapes: Vec<Vec<usize>> = batches.iter().map(|b| b.to_vec()).collect();
+        assert_eq!(shapes, vec![vec![0], vec![1, 2], vec![3]]);
+        // Count bound: 130 zero-length frames split 128 + 2.
+        let many: Vec<usize> = (0..130).collect();
+        let batches = fold_batches(&many, |_| 0);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), FOLD_BATCH);
+        assert_eq!(batches[1].len(), 2);
+        // Empty input yields no batches.
+        assert!(fold_batches(&[], |_| 0).is_empty());
+    }
+
+    #[test]
+    fn load_runs_head_snapshot_race_never_errors_on_missing_snapshot() {
+        // A reader racing invalidation/republication must land on
+        // Absent/Ready/Stale — never a hard error merely because the
+        // snapshot named by the head it just read was reclaimed.
+        // An unchanged head with a missing snapshot (at rest) still
+        // fails closed; that direction is covered by the tamper tests.
+        let dir = tmpdir("load-race");
+        let id = "sess-load-race";
+        let owner = super::super::transcript_path(&dir, id).unwrap();
+        fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        fs::write(&owner, b"{\"type\":\"session\"}\n").unwrap();
+        let run = DelegationRunRecord::new(id, "call-1", "task-1", None);
+        publish_snapshot(&dir, id, &built_with(run.clone()), 0).unwrap();
+        let layout = super::super::layout::session_layout(&dir, id).unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let writer_dir = dir.clone();
+        let writer_id = id.to_string();
+        let writer = std::thread::spawn(move || {
+            let mut gen = 1u64;
+            while stop_rx.try_recv().is_err() {
+                invalidate(&writer_dir, &writer_id);
+                let _ = publish_snapshot(&writer_dir, &writer_id, &built_with(run.clone()), gen);
+                gen += 1;
+            }
+        });
+        for _ in 0..200 {
+            match load_runs(&dir, id, &layout) {
+                Ok(_) => {}
+                Err(error) => panic!("racing load must not error on reclaimed snapshot: {error:#}"),
+            }
+        }
+        let _ = stop_tx.send(());
+        let _ = writer.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

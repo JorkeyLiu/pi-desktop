@@ -2772,6 +2772,13 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   `delegationRunHistory`. Compare both benchmark fixture shapes (step 4).
   4) Benchmarks: run `scripts/e2e-heavy-session-main-compare.mjs` over the
   `producer` and `canonical` fixtures, judging the literal response marker.
+  5) Operation isolation (actual RPC dispatch): pause session A's
+  opted-in fold in flight, then through real `session.get` /
+  `session.appendMessage` dispatch complete session B's plain get, B's
+  `delegationRuns: true` get, B's append, and a same-session A append
+  before releasing A; repeat with an A edit (child splice or canonical
+  `Task` parent replacement) and with A deleted during the fold; and
+  re-read A opted-in once a ready snapshot exists.
 - **Expected**: The main view shows the settled `Task` card with the exact
   existing `childRunFacts` semantics (page-local caps) and no standalone
   non-final child rows; expansion still returns every original child row. The
@@ -2791,6 +2798,22 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   caught at the canonical/detail/resume access that opens the body, not by the
   run-record read. A malformed, absent, or duplicate-call
   `delegationRunHistory` on an echoed answer refuses the independent bootstrap.
+  While A's fold is paused, B's plain get, B's opted-in get, B's append,
+  and the same-session A append all complete — the paused fold holds
+  neither the global RPC `AppState` lock nor the root `.snapshots.lock`
+  guard (that guard is taken only in the short final
+  session → snapshot-guard → build-stripe publication window). A's
+  completed answer is coherent under one source epoch (whole-response
+  retry/rebuild reflecting the completed append, or the exact legacy
+  answer for that read), never a torn mix of a pre-append page with
+  post-append run records. Two same-session builders singleflight: the
+  follower waits holding no global/session lock and reloads the
+  winner's generation; a blocking finish still running at request
+  timeout may complete a current-epoch publication, never stale
+  facts. An edit or delete during the fold publishes no stale records
+  and resurrects no deleted files; the next read is rebuilt or legacy.
+  A repeat opted-in read over a ready snapshot enters no fold and
+  returns the same answer.
   In the benchmarks, `optimized` requires the literal `delegationRuns: true`
   marker; a requested-but-unmarked candidate is the reported old-host fallback
   and is never judged equivalent, while the marked candidate is judged against
@@ -2802,7 +2825,9 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   cold-boot recovery), Quality (bounded reads; benchmark timings are reported
   measurements, not thresholds)
 - **Milestone**: M5
-- **Coverage**: `crates/host-core/src/sessions/delegation_runs_tests.rs`
+- **Coverage**: `crates/host-core/src/sessions/delegation_runs_tests.rs`;
+  `crates/host-core/src/rpc/runtime_projection_tests.rs` (actual-RPC
+  paused-fold isolation and repeat-read-no-fold scenarios, step 5);
   (`cargo test -p host-core delegation_runs`); `apps/desktop/test/scoped-history-main-transcript.test.mjs`,
   `apps/desktop/test/history-scope-forward.test.mjs`, and
   `apps/desktop/test/subagent-child-run-facts.test.mjs`;

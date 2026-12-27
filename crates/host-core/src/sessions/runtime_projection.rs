@@ -41,6 +41,7 @@
 //! back (the RPC writers refuse `childPayloadSummary` rows).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::Result;
 use serde_json::Value;
@@ -153,11 +154,11 @@ struct LayoutZip {
 /// takes the full fallback. First occurrence per id is the dedupe
 /// guard: duplicated ids keep the earliest physical coordinate.
 fn probe_layout_coords(
-    db: &Database,
+    data_dir: &Path,
     id: &str,
     raw_runtime: &[MessageRecord],
 ) -> Option<LayoutZip> {
-    let layout = transcripts::layout::session_layout(db.data_dir(), id).ok()?;
+    let layout = transcripts::layout::session_layout(data_dir, id).ok()?;
     if layout.message_count() != raw_runtime.len() {
         return None;
     }
@@ -198,7 +199,7 @@ fn filter_validated(
 /// reprojected from the zip); otherwise the full mixed preimage
 /// decides proofs and coordinates exactly as the uncapped read does.
 fn runtime_coords_and_compactions(
-    db: &Database,
+    data_dir: &Path,
     id: &str,
     raw_runtime: &[MessageRecord],
     live_runtime: &[MessageRecord],
@@ -209,7 +210,7 @@ fn runtime_coords_and_compactions(
         .filter(|record| is_parent_record(record))
         .cloned()
         .collect();
-    let layout_coords = probe_layout_coords(db, id, raw_runtime);
+    let layout_coords = probe_layout_coords(data_dir, id, raw_runtime);
     let fast = layout_coords.is_some()
         && !super::checkpoint_proof::needs_full_read(&main_slice, filed, None);
     if fast {
@@ -244,9 +245,9 @@ fn runtime_coords_and_compactions(
         }
         return Ok((zip.coords, projected));
     }
-    let preimage = TranscriptPreimage::read(db, id)?;
+    let preimage = TranscriptPreimage::read_dir(data_dir, id)?;
     let coords = first_position_map(&preimage.records);
-    let full_live = preimage.live_records(db, id)?;
+    let full_live = preimage.live_records_dir(data_dir, id)?;
     let validated = super::checkpoint_proof::resolve_chain(&full_live, filed)?;
     let mut projected = filter_validated(filed, &validated);
     reproject_compactions(&preimage.records, &mut projected);
@@ -436,24 +437,46 @@ pub(crate) fn get_session_runtime_projection(
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
+    Ok(Some(get_session_runtime_projection_captured(
+        db.data_dir(),
+        id,
+        summary,
+        delegation_runs,
+        None,
+    )?))
+}
+
+/// The runtime projection over an already-captured summary and data
+/// directory, for finishes that run outside the state lock: the summary
+/// lookup is the only database work and it already happened under the
+/// lock, so this half touches the filesystem only. `expected` gates the
+/// delegation-runs fold on the caller's captured source epoch (see
+/// `runtime_runs_detail`); `None` is the existing wrapper behaviour.
+pub(crate) fn get_session_runtime_projection_captured(
+    data_dir: &Path,
+    id: &str,
+    summary: super::SessionSummary,
+    delegation_runs: bool,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
+) -> Result<RuntimeProjectionDetail> {
     if delegation_runs {
-        if let Some(detail) = runtime_runs_detail(db, id, summary.clone())? {
-            return Ok(Some(RuntimeProjectionDetail {
+        if let Some(detail) = runtime_runs_detail(data_dir, id, summary.clone(), expected)? {
+            return Ok(RuntimeProjectionDetail {
                 detail: detail.detail,
                 read_result_line_counts: HashMap::new(),
-            }));
+            });
         }
     }
     let read = transcripts::read_session_projection(
-        db.data_dir(),
+        data_dir,
         id,
         transcripts::SessionProjection::Runtime,
     )?;
     let raw_runtime = read.messages;
     let mut live = dedupe_records(raw_runtime.clone());
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut live)?;
+    transcripts::snapshots::overlay(data_dir, id, &mut live)?;
     let (coords, mut compactions) =
-        runtime_coords_and_compactions(db, id, &raw_runtime, &live, &read.compactions)?;
+        runtime_coords_and_compactions(data_dir, id, &raw_runtime, &live, &read.compactions)?;
     // Carriers are consumed off the live rows before conversion; keep
     // one copy of the parent slice's proofs untouched above (parent
     // rows never carry the carrier, and proofs ran on `live` already).
@@ -467,7 +490,7 @@ pub(crate) fn get_session_runtime_projection(
     let read_result_line_counts = apply_runtime_reduction(&mut messages, &carriers);
     fill_canonical_positions(&mut messages, &coords);
     let compaction = compactions.last().cloned();
-    Ok(Some(RuntimeProjectionDetail {
+    Ok(RuntimeProjectionDetail {
         detail: SessionDetail {
             summary,
             messages,
@@ -487,7 +510,7 @@ pub(crate) fn get_session_runtime_projection(
             delegation_run_history: None,
         },
         read_result_line_counts,
-    }))
+    })
 }
 
 /// Whether `value` is a canonical agent id (`isValidAgentId` in
@@ -570,12 +593,13 @@ struct RuntimeRunsDetail {
 /// resolved from packs, so a body-only pack corruption cannot fail
 /// (or be consulted by) this read.
 fn runtime_runs_detail(
-    db: &Database,
+    data_dir: &Path,
     id: &str,
     summary: super::SessionSummary,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<Option<Box<RuntimeRunsDetail>>> {
     use transcripts::delegation_runs::ensure_preexisting_runs;
-    let layout = transcripts::layout::session_layout(db.data_dir(), id)?;
+    let layout = transcripts::layout::session_layout(data_dir, id)?;
     // Backfill settled preexisting calls on this opt-in read; stale or an
     // aborted publish falls back to the exact legacy path. A present-but
     // invalid log fails closed inside `ensure_preexisting_runs`.
@@ -584,7 +608,13 @@ fn runtime_runs_detail(
         .iter()
         .map(|task| task.call_id.clone())
         .collect();
-    let view = match ensure_preexisting_runs(db.data_dir(), id, &layout, &wanted)? {
+    let ensured = match expected {
+        Some(expected) => transcripts::delegation_runs::ensure_runs_expected(
+            data_dir, id, &layout, &wanted, expected,
+        )?,
+        None => ensure_preexisting_runs(data_dir, id, &layout, &wanted)?,
+    };
+    let view = match ensured {
         Some(view) => view,
         None => return Ok(None),
     };
@@ -626,7 +656,7 @@ fn runtime_runs_detail(
     }
     selected.sort_unstable();
     let read = transcripts::read_transcript_indices_with_layout(
-        db.data_dir(),
+        data_dir,
         id,
         &layout,
         &selected,
@@ -644,7 +674,7 @@ fn runtime_runs_detail(
         slots
     };
     let mut parent_records = read.messages;
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut parent_records)?;
+    transcripts::snapshots::overlay(data_dir, id, &mut parent_records)?;
     let parent_records = dedupe_records(parent_records);
     let mut indexed: Vec<(usize, MessageRecord)> = parent_records
         .into_iter()
