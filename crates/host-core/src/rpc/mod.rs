@@ -1896,6 +1896,31 @@ fn parse_capability_target(
         .map_err(|error| capability_err(error.to_string()))
 }
 
+/// Admission bound for `session.getCompactionSource` finishes.
+///
+/// The handler acquires a permit *before* the coherent capture and moves it
+/// into the blocking closure, so at most this many heavyweight captures
+/// (each holding a full owned transcript copy plus its serialization) can
+/// exist at once. Excess requests wait in the async semaphore queue holding
+/// no transcript copy; if the serve-loop request budget times out or the
+/// future is dropped, the waiter is cancelled without ever capturing, and
+/// permits already inside the closure are returned when the (unavoidable,
+/// already-queued) blocking work finishes. This trades a small amount of
+/// tail latency under burst load for a hard bound on copies in memory:
+/// 4 permits x one capture each, regardless of how many timed-out or
+/// retried requests pile up, instead of unbounded `spawn_blocking` queues
+/// each retaining a full transcript.
+const COMPACTION_SOURCE_MAX_IN_FLIGHT: usize = 4;
+
+static COMPACTION_SOURCE_SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn compaction_source_semaphore() -> Arc<Semaphore> {
+    COMPACTION_SOURCE_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(COMPACTION_SOURCE_MAX_IN_FLIGHT)))
+        .clone()
+}
+
 async fn handle_request(
     state: Arc<Mutex<AppState>>,
     method: &str,
@@ -3188,12 +3213,45 @@ async fn handle_request(
             let session_id = params
                 .get("sessionId")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
-            let snapshot = sessions::compaction_source_snapshot(&st.db, session_id)
-                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
-            serde_json::to_value(snapshot).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?
+                .to_string();
+            // Bounded admission before capture: the permit is held
+            // outside the state lock, waiters carry no transcript copy, and
+            // a timed-out/dropped request cancels here without queueing a
+            // heavyweight finish. See COMPACTION_SOURCE_MAX_IN_FLIGHT.
+            let permit = compaction_source_semaphore()
+                .acquire_owned()
+                .await
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            // Coherent capture only under the state lock: existence and the
+            // durable reads whose rows, chain, and boundary must describe
+            // one state. The lock is released before any proof, projection,
+            // or serialization work, so a concurrent write or delete of this
+            // (or any other) session cannot wait on — or race — the pure
+            // finish below, and the response still anchors to exactly the
+            // line captured here.
+            let capture = {
+                let st = state.lock().await;
+                sessions::compaction_source_capture(&st.db, &session_id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            };
+            let Some(capture) = capture else {
+                return Err(rpc_err(1007, "session not found", "NOT_FOUND"));
+            };
+            // Pure finish (proof/digest resolution, checkpoint reprojection,
+            // UI projection) plus response serialization, off the async
+            // runtime and outside the state lock. A panic or cancellation
+            // in the blocking task surfaces as INTERNAL, never as a lock
+            // held across the await.
+            let value = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let snapshot = sessions::compaction_source_finish(capture)?;
+                serde_json::to_value(snapshot).map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            Ok(value)
         }
         "todos.get" => {
             let session_id = params

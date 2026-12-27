@@ -4719,10 +4719,76 @@ pub struct CompactionSourceSnapshot {
 /// Serve one read of the rows, the checkpoint chain, and the boundary between
 /// them, so a runtime can phrase a checkpoint against the line it actually
 /// captured instead of re-reading a line that may have moved since.
+///
+/// The read is split at the coherence boundary. [`compaction_source_capture`]
+/// performs only the in-lock work: the existence check and the coherent reads
+/// (main projection or the legacy full mixed line, snapshot overlay included)
+/// whose rows, chain, and boundary must describe one durable state. It hands
+/// back an owned [`CompactionSourceCapture`]; everything after that point —
+/// proof/digest resolution, checkpoint reprojection, the UI projection, and
+/// (at the RPC boundary) response serialization — is pure work over that
+/// owned input in [`compaction_source_finish`], so it can run outside the
+/// state lock on a blocking thread without any possibility of racing a
+/// concurrent write or delete, and without changing what the same response
+/// anchors to: the capture already froze the coherent line.
+// Kept as the blocking composition of capture+finish for callers without an
+// async runtime (and the test suite's differential baseline); the RPC path
+// drives the two halves directly so it can drop the state lock between them.
+#[allow(dead_code)]
 pub fn compaction_source_snapshot(
     db: &Database,
     session_id: &str,
 ) -> Result<Option<CompactionSourceSnapshot>> {
+    match compaction_source_capture(db, session_id)? {
+        Some(capture) => Ok(Some(compaction_source_finish(capture)?)),
+        None => Ok(None),
+    }
+}
+
+/// The owned, coherent input to the pure finish half of a compaction-source
+/// read. Carries no reference to the database or the state lock.
+///
+/// The variant records which resolution slice the capture decided on:
+/// `Main` resolves against the live parent rows; `Full` (taken only when
+/// [`checkpoint_proof::needs_full_read`] fires for a legacy/unknown proof or
+/// an anchor the main slice cannot vouch for) resolves against the full
+/// mixed line, on its own records, exactly as the pre-split read did.
+// `session_id` is read only by the test gate in `compaction_source_finish`;
+// in production builds it is carried for diagnostics and future tracing.
+#[allow(dead_code)]
+pub(crate) enum CompactionSourceCapture {
+    Main {
+        session_id: String,
+        raw_main: Vec<MessageRecord>,
+        main_records: Vec<MessageRecord>,
+        filed: Vec<CompactionRecord>,
+    },
+    Full {
+        session_id: String,
+        proof_records: Vec<MessageRecord>,
+        raw_full: Vec<MessageRecord>,
+        main_records: Vec<MessageRecord>,
+        filed: Vec<CompactionRecord>,
+    },
+}
+
+impl CompactionSourceCapture {
+    #[cfg(test)]
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Main { session_id, .. } | Self::Full { session_id, .. } => session_id,
+        }
+    }
+}
+
+/// Capture half of a compaction-source read: existence plus the coherent
+/// reads, and nothing else. Callers hold the state lock for this call only;
+/// the expensive proof, projection, and serialization work happens later in
+/// [`compaction_source_finish`] over the owned capture.
+pub(crate) fn compaction_source_capture(
+    db: &Database,
+    session_id: &str,
+) -> Result<Option<CompactionSourceCapture>> {
     if session_summary(db, session_id)?.is_none() {
         return Ok(None);
     }
@@ -4734,27 +4800,121 @@ pub fn compaction_source_snapshot(
     // dropped for want of child rows nor re-interpreted as main-only.
     let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, session_id)?;
     let needs_full = checkpoint_proof::needs_full_read(&main_records, &filed, None);
-    let (compactions, coords) = if needs_full {
+    if needs_full {
         let preimage = TranscriptPreimage::read(db, session_id)?;
-        let records = preimage.live_records(db, session_id)?;
-        let mut compactions = checkpoint_proof::resolve_chain(&records, &preimage.compactions)?;
-        reproject_compactions(&preimage.records, &mut compactions);
-        let coords = first_position_map(&preimage.records);
-        (compactions, coords)
+        let proof_records = preimage.live_records(db, session_id)?;
+        Ok(Some(CompactionSourceCapture::Full {
+            session_id: session_id.to_owned(),
+            proof_records,
+            raw_full: preimage.records,
+            main_records,
+            filed: preimage.compactions,
+        }))
     } else {
-        let mut compactions = checkpoint_proof::resolve_chain(&main_records, &filed)?;
-        reproject_compactions(&raw_main, &mut compactions);
-        let coords = first_position_map(&raw_main);
-        (compactions, coords)
+        Ok(Some(CompactionSourceCapture::Main {
+            session_id: session_id.to_owned(),
+            raw_main,
+            main_records,
+            filed,
+        }))
+    }
+}
+
+/// Test-only gate armed at the entry of [`compaction_source_finish`], keyed
+/// to one session id so parallel tests using other sessions never consume
+/// it. The barrier test arms it, runs a compaction-source read to the gate,
+/// proves lock-bound work on the same and other sessions completes while
+/// the finish is parked inside the gate (i.e. the state lock is not held),
+/// then releases it.
+///
+/// Every wait is bounded: the gate is a pair of capacity-1 channels
+/// (sends never block) whose receives use `recv_timeout`, so if the test
+/// future is dropped or panics before releasing, the parked finish
+/// proceeds after the timeout at worst instead of hanging a
+/// blocking-pool thread forever; the test's own waits are likewise
+/// timeouts with assertions, never indefinite.
+#[cfg(test)]
+pub(crate) struct CompactionFinishGate {
+    pub(crate) session_id: String,
+    pub(crate) entered_tx: std::sync::Arc<std::sync::mpsc::SyncSender<()>>,
+    pub(crate) release_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+pub(crate) static COMPACTION_FINISH_GATE: std::sync::Mutex<Option<CompactionFinishGate>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn arm_compaction_finish_gate(gate: CompactionFinishGate) {
+    *COMPACTION_FINISH_GATE.lock().unwrap() = Some(gate);
+}
+
+#[cfg(test)]
+const COMPACTION_FINISH_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Finish half of a compaction-source read: pure work over the owned
+/// capture — chain proof resolution (digests), checkpoint reprojection,
+/// source capture, and the UI projection of the parent rows. No database,
+/// no filesystem, no lock: safe to run on a blocking thread after the state
+/// lock has been released, with the response still anchored to exactly the
+/// coherent line the capture froze.
+pub(crate) fn compaction_source_finish(
+    capture: CompactionSourceCapture,
+) -> Result<CompactionSourceSnapshot> {
+    #[cfg(test)]
+    {
+        let gate = {
+            let mut slot = COMPACTION_FINISH_GATE.lock().unwrap();
+            match slot.as_ref() {
+                Some(gate) if gate.session_id == capture.session_id() => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(gate) = gate {
+            // Bounded waits: sends go to capacity-1 channels (never
+            // block); the release receive times out so a dropped/panicked
+            // test future can never park this thread forever.
+            let _ = gate.entered_tx.send(());
+            let _ = gate
+                .release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(COMPACTION_FINISH_GATE_TIMEOUT);
+        }
+    }
+    let (compactions, coords, main_records) = match capture {
+        CompactionSourceCapture::Main {
+            raw_main,
+            main_records,
+            filed,
+            ..
+        } => {
+            let mut compactions = checkpoint_proof::resolve_chain(&main_records, &filed)?;
+            reproject_compactions(&raw_main, &mut compactions);
+            let coords = first_position_map(&raw_main);
+            (compactions, coords, main_records)
+        }
+        CompactionSourceCapture::Full {
+            proof_records,
+            raw_full,
+            main_records,
+            filed,
+            ..
+        } => {
+            let mut compactions = checkpoint_proof::resolve_chain(&proof_records, &filed)?;
+            reproject_compactions(&raw_full, &mut compactions);
+            let coords = first_position_map(&raw_full);
+            (compactions, coords, main_records)
+        }
     };
     let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
     let mut snap_messages: Vec<UiMessage> = main_records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
-    Ok(Some(CompactionSourceSnapshot {
+    Ok(CompactionSourceSnapshot {
         messages: snap_messages,
         compactions,
         source,
-    }))
+    })
 }
 
 /// The checkpoint chain a read may project.
