@@ -115,10 +115,15 @@
  *                           below is unchanged.
  *   PI_SCOPED_DELEGATION_RUNS opt-in (`=1`): seed only a separate
  *                           synthetic ordinary session (see
- *                           `delegationRunsFixtureMessages` below: one
- *                           settled ordinary Task run with eligible
- *                           children and no nested/resume/running
- *                           segments, deliberately distinct from the
+ *                           `delegationRunsSeedRows` below: a minimal
+ *                           `session.import` shell, then the running
+ *                           Task, its eligible children, the same-id
+ *                           settlement refresh, and the parent tail
+ *                           through `session.appendMessage` — the
+ *                           production write path; an import-only
+ *                           session is legacy/absent for delegation
+ *                           runs and can never earn the response echo),
+ *                           deliberately distinct from the
  *                           unsupported default/large fixtures), skip
  *                           the seed full read, open it from the
  *                           sidebar in the real renderer, and verify
@@ -258,9 +263,10 @@ const FINAL_REPORT =
 /**
  * Separate synthetic variant for the opt-in delegation-runs mode
  * (`PI_SCOPED_DELEGATION_RUNS=1`). Deliberately ordinary: a single
- * settled Task run with eligible child rows, framed by ordinary
- * top-level rows, and nothing the existing default/large fixtures
- * exercise (no nested Task, no resume segments, no running run, no
+ * Task run seeded the way production writes it — running Task row,
+ * eligible child rows, same-id settlement refresh — framed by
+ * ordinary top-level rows, and nothing the existing default/large
+ * fixtures exercise (no nested Task, no resume segments, no
  * TaskWait) — so an echo that is only defined for ordinary eligible
  * settled runs is not conflated with those unsupported shapes. All
  * ids are namespaced `dr-…` so they cannot collide with the default
@@ -283,7 +289,7 @@ const DR_LAST_CHILD_ID = DR_CHILD_IDS.at(-1);
 const DR_CHILD_TOKEN = "DR_AUTHORITATIVE_CHILD_TOKEN";
 const DR_REPORT =
   "Delegation runs settled report: the ordinary run finished and this exact child text is the authoritative detail the panel must load.";
-/** Physical rows of the delegation-runs fixture: root user, settled Task, six children, tail user. */
+/** Deduped physical rows of the delegation-runs fixture: root user, one settled Task (running + settlement appends share its id), six children, tail user. */
 const DR_PHYSICAL_ROWS = 1 + 1 + DR_CHILD_IDS.length + 1;
 /**
  * The renderer's local Subagent page policy, read from the source this build
@@ -503,28 +509,51 @@ function fixtureMessages() {
 
 /**
  * The separate ordinary delegation-runs fixture (see the `DR_…`
- * constants above). Reuses the existing `taskRow`/`childRow` builders
- * exactly as `fixtureMessages()` does: one settled (`completed`) Task
- * run, six plain assistant children owned by that one call, the last
- * child carrying the authoritative report text with its token. No
- * resume, no nested Task, no running segment.
+ * constants above), in producer order. Reuses the existing
+ * `taskRow`/`childRow` builders exactly as `fixtureMessages()` does.
+ *
+ * Seeding splits into a minimal `session.import` shell (only the
+ * root user row) plus one sequential `session.appendMessage` per
+ * append row, mirroring the production producer
+ * (`scripts/e2e/heavy-session-main-compare.mjs`): a running Task row
+ * first, its six eligible children (the last carrying the
+ * authoritative report text with its token), then a same-id
+ * settlement refresh of the Task row, then the parent tail. The
+ * settlement append carries the same `DR_TASK` id as the running
+ * row, so keep-last dedupe leaves one logical Task row:
+ * `importRows.length + appendRows.length` counts the duplicate,
+ * while the deduped row count is `DR_PHYSICAL_ROWS`. An import-only
+ * session is legacy/absent for delegation runs — it creates no
+ * tracked run records and can never earn the response echo — which
+ * is why the run itself must arrive through the append path.
  */
-function delegationRunsFixtureMessages() {
-  const rows = [];
-  rows.push(message("dr-root-user", "user", `Ordinary delegation runs prompt ${DR_CHILD_TOKEN}.`));
-  rows.push(taskRow(DR_TASK, DR_CALL, DR_DELEGATION, "completed", undefined));
-  for (const [index, id] of DR_CHILD_IDS.entries()) {
-    rows.push(
-      childRow(
-        id,
-        id === DR_LAST_CHILD_ID ? `${DR_REPORT} ${DR_CHILD_TOKEN}` : `delegation runs child row ${index}`,
-        DR_CALL,
-      ),
-    );
-  }
-  rows.push(message("dr-tail-user", "user", "Ordinary tail after the settled run."));
-  assert.equal(rows.length, DR_PHYSICAL_ROWS, "the delegation-runs fixture layout is the stated physical row count");
-  return rows;
+function delegationRunsSeedRows() {
+  const rootUser = message("dr-root-user", "user", `Ordinary delegation runs prompt ${DR_CHILD_TOKEN}.`);
+  const children = DR_CHILD_IDS.map((id, index) =>
+    childRow(
+      id,
+      id === DR_LAST_CHILD_ID ? `${DR_REPORT} ${DR_CHILD_TOKEN}` : `delegation runs child row ${index}`,
+      DR_CALL,
+    ),
+  );
+  const appendRows = [
+    taskRow(DR_TASK, DR_CALL, DR_DELEGATION, "running", undefined),
+    ...children,
+    taskRow(DR_TASK, DR_CALL, DR_DELEGATION, "completed", undefined),
+    message("dr-tail-user", "user", "Ordinary tail after the settled run."),
+  ];
+  const physicalRowIds = [rootUser, ...appendRows].map((row) => row.id);
+  assert.equal(
+    new Set(physicalRowIds).size,
+    DR_PHYSICAL_ROWS,
+    "the delegation-runs fixture layout is the stated deduped physical row count",
+  );
+  assert.equal(
+    appendRows.filter((row) => row.id === DR_TASK).length,
+    2,
+    "the running Task and its same-id settlement refresh both travel the append path",
+  );
+  return { importRows: [rootUser], appendRows };
 }
 
 function summary(id, title, createdSecond) {
@@ -3044,12 +3073,25 @@ try {
     autoGenerateTitle: false,
   });
   const seedSessionId = DELEGATION_RUNS_MODE ? DR_SESSION : LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A;
+  const delegationRunsSeed = DELEGATION_RUNS_MODE ? delegationRunsSeedRows() : null;
   const importA = await host.call("session.import", DELEGATION_RUNS_MODE
-    ? { session: summary(DR_SESSION, DR_SESSION_TITLE, 0), messages: delegationRunsFixtureMessages() }
+    ? { session: summary(DR_SESSION, DR_SESSION_TITLE, 0), messages: delegationRunsSeed.importRows }
     : LARGE_PAYLOAD
       ? { session: summary(LARGE_SESSION, "Large payload fixture", 0), messages: largePayloadMessages() }
       : { session: summary(SESSION_A, SESSION_A_TITLE, 0), messages: fixtureMessages() }, 120_000);
   assert.equal(importA.imported, true, DELEGATION_RUNS_MODE ? "delegation-runs fixture imported" : LARGE_PAYLOAD ? "large-payload fixture imported" : "delegate-heavy fixture imported");
+  if (DELEGATION_RUNS_MODE) {
+    // `session.import` alone is legacy/absent for delegation runs: it
+    // creates no tracked run records, so the host can never echo
+    // `delegationRuns:true` for an import-only session. Seed the rest
+    // through the production append path, in producer order: running
+    // Task -> children -> same-id settlement refresh -> parent tail.
+    // Keep-last dedupe keeps one logical Task row, so the physical
+    // counts asserted below (`DR_PHYSICAL_ROWS`) are unchanged.
+    for (const row of delegationRunsSeed.appendRows) {
+      await host.call("session.appendMessage", { sessionId: DR_SESSION, message: row });
+    }
+  }
   if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) {
     const importB = await host.call("session.import", {
       session: summary(SESSION_B, SESSION_B_TITLE, 10),
@@ -3073,6 +3115,7 @@ try {
         topLevelRows: DR_PHYSICAL_ROWS - DR_CHILD_IDS.length,
         childRows: DR_CHILD_IDS.length,
         seedFullReadSkipped: true,
+        seedMethod: "import-shell+appendMessage",
       }
     : LARGE_PAYLOAD
     ? {
