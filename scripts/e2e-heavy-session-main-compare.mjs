@@ -340,11 +340,14 @@ async function runScenario({ binary, config, scenario }) {
         : { status: runtimeDelegation ? "not-applicable-fallback" : "not-measured", failures: [], entries: null },
     };
     // Scoped recovery: for each run, the authoritative scoped read
-    // must return exactly that call's full child rows — the rows the
+    // returns the whole resume chain's child rows in full-read order
+    // (either chain id returns every chain child) — the rows the
     // independent boot omitted are recoverable in full. Untimed, after
-    // the oracle; skipped when the candidate never opted in.
+    // the oracle. Runs even when the candidate fell back to the legacy
+    // path (older host): the scoped scope predates the opt-in, so a
+    // fallback host must still prove its scopes, never skip them.
     const scopedRecovery = {};
-    if (runtimeDelegationOptimized && fullDetail) {
+    if (fullDetail) {
       for (const task of rowsOf(fullDetail).filter((r) => r.toolName === "Task")) {
         const delegationId = task.toolResult?.details?.delegationId;
         if (typeof delegationId !== "string") continue;

@@ -20,6 +20,7 @@ import {
   delegatedBody,
   detectDelegationRunsMarker,
   buildScopedSelectParams,
+  delegationChainCallIds,
   delegationRunHistoryCheck,
   delegationRunStorageFromFiles,
   expectedIndependentRetainedIds,
@@ -418,13 +419,14 @@ test("independent boot equivalence: intentional omission equal; missing/mutated/
   assert.equal(independentBootEquivalence(null, full).status, "not-measured");
 });
 
-test("delegationRunHistory: counts/stats validated against full oracle (total or omitted basis); wrong or missing metadata fails", () => {
+test("delegationRunHistory: counts/stats validated against full oracle (total direct childCount only); wrong or missing metadata fails", () => {
   const full = bootFull();
   const withHistory = (history) => ({ session: { delegationRuns: true, delegationRunHistory: history, messages: [] } });
-  // Omitted-basis: 3 children total, final assistant retained -> 2 omitted.
-  assert.equal(delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 2, readFiles: ["f.txt"], readLineCount: 2, lastRowAt: Date.parse("2026-01-01T00:00:03.000Z") }]), full).status, "pass");
-  // Total-basis also accepted.
-  assert.equal(delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 3, readFiles: ["f.txt"], readLineCount: 2 }]), full).status, "pass");
+  // Total direct basis: 3 children of task-0 (final assistant retained -> 2 omitted, which must NOT pass).
+  const omittedBasis = delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 2, readFiles: ["f.txt"], readLineCount: 2, lastRowAt: Date.parse("2026-01-01T00:00:03.000Z") }]), full);
+  assert.equal(omittedBasis.status, "fail", "omitted-basis childCount must not pass");
+  assert.ok(omittedBasis.failures.includes("run-history-child-count:task-0"));
+  assert.equal(delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 3, readFiles: ["f.txt"], readLineCount: 2, lastRowAt: Date.parse("2026-01-01T00:00:03.000Z") }]), full).status, "pass");
   const wrongCount = delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 9, readFiles: ["f.txt"], readLineCount: 2 }]), full);
   assert.ok(wrongCount.failures.includes("run-history-child-count:task-0"));
   const wrongLines = delegationRunHistoryCheck(withHistory([{ callId: "task-0", childCount: 2, readFiles: ["f.txt"], readLineCount: 5 }]), full);
@@ -445,4 +447,31 @@ test("scoped recovery: exact child rows of the call vs full oracle; params carry
   assert.equal(shortResult.status, "different");
   assert.ok(shortResult.differences.includes("missing:child-0-2"));
   assert.equal(scopedRecoveryEquivalence(null, full, { delegationId: "del-0" }).status, "not-measured");
+});
+
+test("scoped recovery resume chain: producer 2 calls x 50, del-1 resumes del-0 — BOTH scoped queries expect all 100 in order, not 50", () => {
+  const { allRows } = buildProducerCompareRows({ childRows: 100, childBodyBytes: 64, runs: 2 });
+  // Dedupe running+settled Task rows keep-last, mirroring the full read.
+  const byId = new Map();
+  for (const row of allRows) byId.set(row.id, row); // existing key keeps first slot, last value wins
+  const full = { session: { messages: [...byId.values()] } };
+  const tasks = full.session.messages.filter((r) => r.toolName === "Task");
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks[1].toolArgs.resume, "del-0");
+  assert.deepEqual([...delegationChainCallIds(full, "del-0")].sort(), ["task-0", "task-1"]);
+  assert.deepEqual([...delegationChainCallIds(full, "del-1")].sort(), ["task-0", "task-1"]);
+  assert.deepEqual([...delegationChainCallIds(full, "task-0")].sort(), ["task-0", "task-1"], "bare call id enters the same chain");
+  const chainChildren = full.session.messages.filter((r) => r.parentToolCallId === "task-0" || r.parentToolCallId === "task-1");
+  assert.equal(chainChildren.length, 100);
+  for (const delegationId of ["del-0", "del-1"]) {
+    const scoped = { session: { messages: structuredClone(chainChildren) } };
+    assert.equal(scopedRecoveryEquivalence(scoped, full, { delegationId }).status, "equal", `${delegationId} returns all 100 chain children in order`);
+    const directOnly = { session: { messages: structuredClone(chainChildren.filter((r) => r.parentToolCallId === (delegationId === "del-0" ? "task-0" : "task-1"))) } };
+    assert.equal(directOnly.session.messages.length, 50);
+    const directResult = scopedRecoveryEquivalence(directOnly, full, { delegationId });
+    assert.equal(directResult.status, "different", `${delegationId} with only its 50 direct children must not pass`);
+    assert.ok(directResult.differences.includes("row-count"));
+  }
+  const reordered = { session: { messages: structuredClone(chainChildren).reverse() } };
+  assert.equal(scopedRecoveryEquivalence(reordered, full, { delegationId: "del-0" }).status, "different", "reversed chain order must fail");
 });

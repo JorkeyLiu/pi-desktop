@@ -889,9 +889,10 @@ export function independentBootEquivalence(independentDetail, fullDetail) {
  * — the missing-child count and per-run read stats for the children
  * the independent path omitted) against the authoritative full read.
  * Per entry: `callId` must name a `Task` call in the full read;
- * `childCount` must equal that call's total child rows or its omitted
- * (not retained) child rows — either basis is accepted and recorded
- * on failure codes only by callId; `readFiles` must set-equal the
+ * `childCount` must equal that call's TOTAL direct child rows
+ * (`parentToolCallId === callId`) — never the omitted subset and
+ * never the resume-chain total; the host folds it per call
+ * (`DelegationRunRecord::fold_child`). `readFiles` must set-equal the
  * call's distinct child `Read` paths; `readLineCount` must equal the
  * summed read-result line counts of those `Read` rows; `lastRowAt`
  * (when present and the full rows carry parseable timestamps) must
@@ -933,7 +934,7 @@ export function delegationRunHistoryCheck(detail, fullDetail) {
     if (seen.has(callId)) failures.push(`run-history-duplicate:${callId}`);
     seen.add(callId);
     const stats = statsByCall.get(callId);
-    if (entry.childCount !== stats.total && entry.childCount !== stats.omitted) {
+    if (entry.childCount !== stats.total) {
       failures.push(`run-history-child-count:${callId}`);
     }
     const entryFiles = Array.isArray(entry.readFiles) ? [...entry.readFiles].sort() : null;
@@ -954,13 +955,65 @@ export function delegationRunHistoryCheck(detail, fullDetail) {
 }
 
 /**
+ * Connected `Task`-call component of the resume chain containing
+ * `target` (a delegation id or a bare call id), mirroring the host
+ * scope selection (`transcripts/scope.rs` `chain_call_ids`): a
+ * `resume` edge joins the resuming call to the call whose
+ * `details.delegationId` it names (or to the bare call id it names),
+ * self-edges add nothing, and only real `Task` call ids are members.
+ * Exported so tests pin the chain the scoped oracle expects.
+ */
+export function delegationChainCallIds(fullDetail, target) {
+  const rows = rowsOf(fullDetail);
+  const tasks = rows.filter((r) => r.toolName === "Task" && (r.toolCallId ?? r.id));
+  const callIds = new Set(tasks.map((r) => r.toolCallId ?? r.id));
+  const callByDelegation = new Map();
+  for (const task of tasks) {
+    const delegationId = task.toolResult?.details?.delegationId;
+    if (typeof delegationId === "string" && delegationId) callByDelegation.set(delegationId, task.toolCallId ?? task.id);
+  }
+  const neighbors = new Map();
+  const link = (a, b) => {
+    if (!neighbors.has(a)) neighbors.set(a, []);
+    if (!neighbors.has(b)) neighbors.set(b, []);
+    neighbors.get(a).push(b);
+    neighbors.get(b).push(a);
+  };
+  for (const task of tasks) {
+    const callId = task.toolCallId ?? task.id;
+    const resume = typeof task.toolArgs?.resume === "string" ? task.toolArgs.resume.trim() : "";
+    if (!resume) continue;
+    const resolved = callByDelegation.get(resume) ?? resume;
+    if (resolved === callId) continue;
+    link(resolved, callId);
+  }
+  const seeds = tasks
+    .filter((r) => r.toolResult?.details?.delegationId === target || (r.toolCallId ?? r.id) === target)
+    .map((r) => r.toolCallId ?? r.id);
+  const visited = new Set();
+  const queue = [...seeds];
+  while (queue.length) {
+    const callId = queue.pop();
+    if (visited.has(callId)) continue;
+    visited.add(callId);
+    for (const next of neighbors.get(callId) ?? []) queue.push(next);
+  }
+  return new Set([...visited].filter((callId) => callIds.has(callId)));
+}
+
+/**
  * Scoped-recovery equivalence: the authoritative scoped read for one
  * delegation (`historyScope {kind:"delegation", id}` — what a resume
- * lazy-fetches) against the full read, restricted to that `Task`
- * call's child rows. The scoped answer must carry exactly those rows,
- * in full-read order, byte-identical — the rows the independent boot
- * omitted must be recoverable here in full. Any missing, extra,
- * reordered, or mutated row is a difference.
+ * lazy-fetches) against the full read. The host selects the whole
+ * resume chain's children (`transcripts/scope.rs`: the connected
+ * component around the target, direct children of every member call,
+ * in physical order), so a query for either id of a chain returns
+ * every chain child's rows — e.g. producer runs task-0/del-0 and
+ * task-1/del-1 (resume del-0) with 50 children each: BOTH scoped
+ * queries return all 100 rows in full-read order, not 50. The scoped
+ * answer must carry exactly those rows, byte-identical — the rows
+ * the independent boot omitted must be recoverable here in full. Any
+ * missing, extra, reordered, or mutated row is a difference.
  */
 export function scopedRecoveryEquivalence(scopedDetail, fullDetail, { delegationId } = {}) {
   if (!scopedDetail || !fullDetail) return { status: "not-measured", differences: [] };
@@ -968,8 +1021,8 @@ export function scopedRecoveryEquivalence(scopedDetail, fullDetail, { delegation
   const fullRows = rowsOf(fullDetail);
   const task = fullRows.find((r) => r.toolName === "Task" && r.toolResult?.details?.delegationId === delegationId);
   if (!task) return { status: "not-measured", differences: [`unknown-delegation:${String(delegationId)}`] };
-  const callId = task.toolCallId ?? task.id;
-  const expected = fullRows.filter((r) => r.parentToolCallId === callId);
+  const chainCallIds = delegationChainCallIds(fullDetail, delegationId);
+  const expected = fullRows.filter((r) => r.parentToolCallId && chainCallIds.has(r.parentToolCallId));
   const differences = [];
   if (scopedRows.length !== expected.length) differences.push("row-count");
   const expectedById = new Map(expected.map((r) => [r.id, r]));
