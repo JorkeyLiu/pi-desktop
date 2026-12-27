@@ -40,8 +40,9 @@ Result:         host harness PASS all 6 cases x 1 rep (correctness);
 Environment:    isolated synthetic temp data dirs per case (PI_DESKTOP_DATA_DIR + HOME overridden);
                 no Electron, no provider, no user profile
 UI path:        scripts/e2e-transcript-delete.mjs gained an opt-in heavy-child
-                phase (PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES); final run is
-                PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1 on the final host
+                phase (PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES); baseline UI run
+                PASS (see UI baseline below); final run re-runs the same flag
+                with PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1 on the final host
 ```
 
 ## What was measured — and what was not
@@ -117,6 +118,24 @@ Reading of the baseline:
 Small-scale shake-out (240 × 4,096 B, same binary) reproduced the
 identical classifications: unchanged cases wrote 1,223,151 B against
 1,225,167 B persisted; affected wrote 1,979 B and reclaimed.
+
+## UI baseline (rendered path, b73379116 binary)
+
+`scripts/e2e-transcript-delete.mjs` with
+`PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=33554432` (512 synthetic child
+rows × 65,536 B preceding the measured turn),
+`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`, and
+`PI_DESKTOP_HOST_BIN` pointing at the captured baseline binary:
+**PASS**. The heavy phase (`session G`) drove the real rendered trash
+menu -> "Delete this turn" -> confirmation dialog and recorded
+`wallMs: 883` for click-to-deleted-row-rendered against 32 MiB of
+unrelated child payload on the pre-fix host; the revision phase
+recorded `deleted-current-version-2/2`. Isolation was the runner's
+own synthetic temp profile/data/project tree with a loopback fixture
+provider; no user profile, real provider, or `verify:ui:*` launcher
+was involved. This is a 32 MiB data point only — it is not scaled up
+to the 370 MiB host fixture, and the final comparison re-runs the
+identical command on the final binary.
 
 ## Final comparison (pending host implementation)
 
