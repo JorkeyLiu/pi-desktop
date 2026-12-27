@@ -1253,7 +1253,8 @@ unexecuted suite passed.
 ### Node test process lifecycle (subprocess contract, no Electron)
 
 - **Preconditions**: POSIX host (macOS verified; Linux same process-group
-  path); `win32` is refused before launch by the owner. No live app, no
+  path) for the lease guarantees; on `win32` the owner is a direct
+  pass-through only (below). No live app, no
   Electron, no installs: the existing host Node/pnpm environment is reused
   and fixtures are generated in temp directories.
 - **Scenario**: supported Node test commands run through the bounded
@@ -1283,11 +1284,32 @@ unexecuted suite passed.
   and never signals a PGID after a successful inventory observed it
   empty. Runner stdout/stderr and exit result are preserved
   (no `--test-force-exit` masking); timeout/parent-loss = 124, signal
-  cancel/runner signal = `128+signum`, invalid config/platform = 2.
+  cancel/runner signal = `128+signum`, invalid config = 2 (every
+  platform). On `win32` there is no supervisor or process-group lease:
+  the owner directly spawns `process.execPath` with the forwarded test
+  args (`stdio: "inherit"`, `shell: false`, `detached: false`,
+  `NODE_TEST_CONTEXT` stripped), preserves the child's exit code (or
+  `128+signum` where a signal is reported), and forwards
+  SIGINT/SIGTERM/SIGHUP once to that direct child, a repeat forcing only
+  the owned direct child. Steady state on POSIX is targeted, not
+  whole-table: the 250 ms interval re-checks only the leader plus
+  already-known lease pids (`ps -o pid=,pgid=,lstart= -p <ids>`, chunked
+  at 64; BSD ps and procps both accept `-o`/`-p`, and `ps -g` is never
+  used), so the recurring cost is O(leader + known) instead of enumerating
+  every process four times a second. A targeted unknown or
+  pid/pgid/start mismatch stays `unknown` and fail-closed (no pruning,
+  never `empty`, never a signal); whole-table inventory with its bounded
+  retries is reserved for the initial refresh, runner close, and
+  termination/final sweeps, and each signal still re-verifies its single
+  pid immediately beforehand.
 - **Expected**: `pnpm test:resource-lifecycle` (which includes
   `scripts/tests/run-node-tests.test.mjs`) passes deterministic
-  real-process scenarios — success/failure forwarding, pre-launch config
-  / invalid-env / timer-overflow refusal, runner SIGKILL reap (137),
+  real-process scenarios — portable success/failure/arbitrary-exit (42)/
+  `NODE_TEST_CONTEXT`-stripping forwarding plus pre-launch config (these
+  portable tests run on win32 through the pass-through and on POSIX
+  through the supervisor; the POSIX lease scenarios below skip on win32
+  and the win32 branch is pinned by a portable source-invariant test),
+  invalid-env / timer-overflow refusal, runner SIGKILL reap (137),
   owner SIGKILL reap, SIGINT (130)/SIGTERM (143)/SIGHUP (129) cancel,
   wall timeout of a TERM-ignoring worker with descendants (124),
   owner SIGSTOP budget independence, direct parent-loss, and
@@ -1299,7 +1321,13 @@ unexecuted suite passed.
   SIGKILLed. `pnpm test:e2e:heavy-session-product:test` (now including
   the 48-test `heavy-session-product-operations` pure suite) passes
   through the adopted public entrypoint.
-- **Limitations**: supervisor SIGKILL (or all owners killed) cannot be
+- **Limitations**: on `win32` the pass-through has no orphan/leftover
+  reap, no enforced wall budget or kill-after grace (both still validated,
+  exit 2 when invalid), no parent-loss detection, and signal forwarding
+  reaches only the direct child; a targeted steady-state scan discovers
+  no new pids, so a between-ticks child is adopted only by the next
+  whole-table decision-point scan (initial, runner close,
+  termination/final). Supervisor SIGKILL (or all owners killed) cannot be
   survived by design; descendants that daemonize/`setsid` leave the lease
   intentionally; uninterruptible-sleep processes can delay but not
   unbound termination; residual TOCTOU between per-pid re-verification
@@ -1307,25 +1335,50 @@ unexecuted suite passed.
   narrowed by per-pid-only signalling and documented in
   `scripts/README.md`, not eliminated. `scripts/e2e/wait.mjs` deadlines
   are out of scope.
-- **Evidence record**: tested source = this change on
-  `jorkey/fix/test-process-lifecycle` @ `b73379116` + uncommitted diff;
-  base = `b73379116`; environment = macOS (Darwin arm64), Node v24.12.0,
-  existing host toolchain, no install, no live app. Results: lifecycle
-  suite 18/18 via the owner and 62/62 for `pnpm test:resource-lifecycle`
-  (including deterministic source-invariant tests for one-shot /
-  never-override-observed-empty close adoption, tri-state inventory, and
-  the owner's derived SIGKILL fallback bound of kill-after + 90 s —
-  exceeding the supervisor's ~kill-after + 54 s worst-case cleanup phases
-  — plus a behavioural TERM-ignoring cancel test);
-  heavy operations 48/48 via the owner; heavy product test entry 209/209
-  via `pnpm test:e2e:heavy-session-product:test`; post-run process scans
-  show no leaked owner/supervisor/runner/fixture processes. Pre-fix
-  baseline (scratch probe at `b73379116`): heavy 48 passed in 8.5 s
-  normally; runner SIGKILL orphaned the test child (heartbeats 2→17
-  after reparenting); `--test-timeout=1500` left runner+child alive past
-  12 s. The historical ~348% CPU orphans' cause remains **unproven** —
-  the probe proves the orphaning mechanism, not the historical event,
-  and cannot explain CPU spinning.
+- **Evidence record (§16.1)**: Tested source = final uncommitted
+  candidate on `jorkey/fix/test-process-lifecycle` @
+  `a37398a9a959c53a01a331486c2a3c7841b92924` plus the follow-up diff
+  (Windows terminal pass-through fix and targeted steady-state `ps`
+  optimization: `scripts/run-node-tests.mjs`,
+  `scripts/run-node-tests-supervisor.mjs`,
+  `scripts/tests/run-node-tests.test.mjs`, `scripts/README.md`, and
+  this record; no executable change follows this record).
+  Base = `a37398a9a959c53a01a331486c2a3c7841b92924` (the committed
+  lifecycle owner/supervisor before this follow-up; its parent
+  `b73379116` remains the pre-fix baseline-probe base below).
+  E2E suites (exact commands, run on the final tree above):
+  `node scripts/run-node-tests.mjs --test scripts/tests/run-node-tests.test.mjs`;
+  `pnpm test:resource-lifecycle`;
+  `node scripts/run-node-tests.mjs --test scripts/e2e/heavy-session-product-operations.test.mjs`;
+  `pnpm test:e2e:heavy-session-product:test`; plus
+  `node --check` on the three changed JS files. Result: PASS (exit 0)
+  — lifecycle suite 23/23 via the owner and 67/67 for
+  `pnpm test:resource-lifecycle` (including deterministic
+  source-invariant tests for one-shot / never-override-observed-empty
+  close adoption, tri-state inventory, the owner's derived SIGKILL
+  fallback bound of kill-after + 90 s — exceeding the supervisor's
+  ~kill-after + 54 s worst-case cleanup phases — the win32 direct
+  pass-through branch, and the targeted known-pid steady-state `ps`
+  scan with full scans and per-pid re-verification preserved at every
+  decision point; plus portable success/failure/arbitrary-exit (42) /
+  `NODE_TEST_CONTEXT`-stripping forwarding and a behavioural
+  TERM-ignoring cancel test); heavy operations 48/48 via the owner;
+  public heavy product test entry 209/209 via
+  `pnpm test:e2e:heavy-session-product:test`; `node --check` clean on
+  `scripts/run-node-tests.mjs`, `scripts/run-node-tests-supervisor.mjs`,
+  and `scripts/tests/run-node-tests.test.mjs`; post-run process scan
+  shows no leaked owner/supervisor/runner/fixture processes.
+  Environment: macOS Darwin arm64, Node v24.12.0, existing host
+  toolchain reused, no install, no live app/Electron. Not exercised
+  here: a real Windows host (the win32 branch is pinned by the
+  portable source-invariant test above, per Limitations) and a Linux
+  host (`ps -o`/`-p` form is shared BSD/procps syntax only).
+  Pre-fix baseline (scratch probe at `b73379116`): heavy 48 passed in
+  8.5 s normally; runner SIGKILL orphaned the test child (heartbeats
+  2→17 after reparenting); `--test-timeout=1500` left runner+child
+  alive past 12 s. The historical ~348% CPU orphans' cause remains
+  **unproven** — the probe proves the orphaning mechanism, not the
+  historical event, and cannot explain CPU spinning.
 - **Specs linked**: `scripts/README.md` § Node test process lifecycle;
   `docs/performance/session-operation-isolation-evidence.md` (historical
   record, cause unproven).

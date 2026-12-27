@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Bounded owner CLI for Node --test runs. Usage:
 //   node scripts/run-node-tests.mjs [--timeout-ms=N] [--kill-after-ms=N] [--] <node test args...>
-// Forwards all test arguments and preserves runner stdout/stderr and exit
-// result. The actual lifecycle owner is the independent supervisor spawned
-// below (see run-node-tests-supervisor.mjs); this process forwards signals
-// and parent-loss, and escalates only against the supervisor pid (never a
-// blind leased-PGID kill) if the supervisor ever stops responding.
+// result. On POSIX the actual lifecycle owner is the independent supervisor
+// spawned below (see run-node-tests-supervisor.mjs); this process forwards
+// signals and parent-loss, and escalates only against the supervisor pid
+// (never a blind leased-PGID kill) if the supervisor ever stops responding.
+// On win32 there is no supervisor: it is a direct pass-through spawn of the
+// runner (see runWindowsDirectPassThrough below) with no POSIX lifecycle
+// guarantees, and that branch is terminal (exactly one direct child).
 import { spawn } from "node:child_process";
 import { writeSync } from "node:fs";
 import { constants } from "node:os";
@@ -81,11 +83,61 @@ if (parsed.envInvalid || timeoutMs === null || killAfterMs === null
   diag("invalid arguments: expected a positive integer --timeout-ms, a non-negative integer --kill-after-ms (each and the timeout+supervisor-cleanup-bound(kill-after)+10s safety sum at most 2147483647ms), valid PI_NODE_TEST_TIMEOUT_MS/PI_NODE_TEST_KILL_AFTER_MS when present, and Node test arguments; refusing to launch");
   process.exit(2);
 }
+async function runWindowsDirectPassThrough(testArgs) {
+  // Direct pass-through (the pre-supervisor behavior): there is no safely
+  // owned Windows process-group lease here, so spawn the runner directly
+  // and preserve its inherited stdio and exit result. No POSIX guarantees
+  // apply on this path: no orphan/leftover reap of descendants, no
+  // supervisor wall-budget or kill-after enforcement (both options are
+  // still validated above and exit 2 when invalid, but are not enforced
+  // here), and no parent-loss detection. Signals are forwarded once to
+  // the direct child only; a repeated signal forces only that owned
+  // direct child (SIGKILL = TerminateProcess on Windows), never a tree,
+  // image name, or descendant.
+  const winEnv = { ...process.env };
+  delete winEnv.NODE_TEST_CONTEXT;
+  const winChild = spawn(process.execPath, testArgs, {
+    stdio: "inherit",
+    shell: false,
+    detached: false,
+    env: winEnv,
+  });
+  let winForwardedSignal = null;
+  let winChildExited = false;
+  const forwardWinSignal = (sig) => {
+    if (winChildExited) return;
+    if (winForwardedSignal === null) {
+      winForwardedSignal = sig;
+      try { winChild.kill(sig); } catch {}
+    } else {
+      try { winChild.kill("SIGKILL"); } catch {}
+    }
+  };
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => forwardWinSignal(sig));
+  }
+  winChild.on("error", (e) => {
+    winChildExited = true;
+    diag(`windows pass-through spawn error: ${e.message}`);
+    process.exit(127);
+  });
+  winChild.on("exit", (code, signal) => {
+    winChildExited = true;
+    if (code != null) process.exit(code);
+    if (signal) process.exit(128 + (SIG[signal] ?? 0));
+    process.exit(1);
+  });
+  // Terminal: the exit/error handlers above exit this process. Awaiting a
+  // promise that never resolves makes fall-through to the POSIX supervisor
+  // spawn below unreachable on win32, so exactly one direct child runs.
+  await new Promise(() => {});
+}
+
 if (process.platform === "win32") {
-  // Process-group leases have no safe Windows equivalent here; fail before
-  // launch rather than signalling by image/process table.
-  diag("unsupported platform: win32 has no safely owned process-group path; refusing to launch (use the platform-supported POSIX path on macOS/Linux)");
-  process.exit(2);
+  // Terminal branch: the awaited pass-through never returns (it exits via
+  // the direct child's exit/error handlers), so the POSIX supervisor spawn
+  // below is unreachable on win32 and exactly one direct child runs.
+  await runWindowsDirectPassThrough(testArgs);
 }
 
 const supervisorPath = join(dirname(fileURLToPath(import.meta.url)), "run-node-tests-supervisor.mjs");

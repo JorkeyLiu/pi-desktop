@@ -3,7 +3,10 @@
 // generated per-scenario in a temp dir; readiness is synchronized through
 // pidfiles/heartbeats and disappearance through polling deadlines (outer
 // wall safety only) -- never through fixed sleeps before an action.
-// POSIX only: the owner refuses win32 before launch by design.
+// Portable forwarding/config tests run on every platform (POSIX supervisor
+// path here; the win32 direct pass-through on Windows). POSIX-only
+// lifecycle scenarios (ps/signal process-group lease) skip on win32, and
+// the source-invariant tests below run everywhere.
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,7 +62,7 @@ async function waitSupervisorPid(ownerPid) {
 }
 function spawnCaptured(argv, envExtra = {}) {
   const env = { ...process.env, ...envExtra };
-  delete env.NODE_TEST_CONTEXT; // inner spawns are fresh top-level runs
+  if (!("NODE_TEST_CONTEXT" in envExtra)) delete env.NODE_TEST_CONTEXT; // explicit envExtra wins (context-stripping test)
   const child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], env });
   let out = "";
   child.stdout.on("data", (d) => { out += d; });
@@ -127,7 +130,7 @@ async function waitHeartbeat(dir, n = 2) {
   });
 }
 
-test("normal success forwards args (name pattern), stdout/stderr, exit 0", { timeout: 30_000, skip: !POSIX }, async () => {
+test("normal success forwards args (name pattern), stdout/stderr, exit 0", { timeout: 30_000 }, async () => {
   const dir = makeDir();
   try {
     const file = join(dir, "ok.test.mjs");
@@ -147,7 +150,7 @@ test("normal success forwards args (name pattern), stdout/stderr, exit 0", { tim
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("normal failure preserves exit code and failure output", { timeout: 30_000, skip: !POSIX }, async () => {
+test("normal failure preserves exit code and failure output", { timeout: 30_000 }, async () => {
   const dir = makeDir();
   try {
     const file = join(dir, "fail.test.mjs");
@@ -164,7 +167,33 @@ test("normal failure preserves exit code and failure output", { timeout: 30_000,
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("invalid timeout fails before launch (exit 2, fixture never runs)", { timeout: 30_000, skip: !POSIX }, async () => {
+test("arbitrary child exit code forwards unchanged (42)", { timeout: 30_000 }, async () => {
+  const dir = makeDir();
+  try {
+    const file = join(dir, "exit42.mjs");
+    writeFileSync(file, 'console.log("MARKER-EXIT42"); console.error("MARKER-STDERR"); process.exit(42);\n');
+    const run = spawnOwner(["--timeout-ms=10000", file]);
+    const { code } = await awaitExit(run.exitPromise);
+    assert.equal(code, 42);
+    assert.match(run.output(), /MARKER-EXIT42/);
+    assert.match(run.output(), /MARKER-STDERR/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("NODE_TEST_CONTEXT is stripped before runner launch", { timeout: 30_000 }, async () => {
+  const dir = makeDir();
+  try {
+    const file = join(dir, "ctx.mjs");
+    writeFileSync(file, 'console.log("CTX=" + (process.env.NODE_TEST_CONTEXT ?? "<unset>"));\n');
+    const run = spawnOwner(["--timeout-ms=10000", file], { NODE_TEST_CONTEXT: "outer-marker" });
+    const { code } = await awaitExit(run.exitPromise);
+    assert.equal(code, 0);
+    assert.match(run.output(), /CTX=<unset>/);
+    assert.doesNotMatch(run.output(), /outer-marker/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("invalid timeout fails before launch (exit 2, fixture never runs)", { timeout: 30_000 }, async () => {
   const dir = makeDir();
   try {
     const file = join(dir, "hanging.test.mjs");
@@ -176,7 +205,7 @@ test("invalid timeout fails before launch (exit 2, fixture never runs)", { timeo
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("invalid present env fails before launch (exit 2, fixture never runs)", { timeout: 30_000, skip: !POSIX }, async () => {
+test("invalid present env fails before launch (exit 2, fixture never runs)", { timeout: 30_000 }, async () => {
   const dir = makeDir();
   try {
     const file = join(dir, "hanging.test.mjs");
@@ -196,7 +225,7 @@ test("invalid present env fails before launch (exit 2, fixture never runs)", { t
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("timer overflow values fail before launch (exit 2, fixture never runs)", { timeout: 30_000, skip: !POSIX }, async () => {
+test("timer overflow values fail before launch (exit 2, fixture never runs)", { timeout: 30_000 }, async () => {
   const dir = makeDir();
   try {
     const file = join(dir, "hanging.test.mjs");
@@ -479,4 +508,92 @@ test("owner: supervisor SIGKILL fallback waits beyond the supervisor worst-case 
   assert.match(owner, /\}, timeoutMs \+ supervisorCleanupBoundMs\(killAfterMs\) \+ 10_000\);/, "safety timer uses the validated bound");
   assert.doesNotMatch(owner, /killAfterMs \+ 7_000/, "old fixed 7s escalation must not survive");
   assert.doesNotMatch(owner, /\}, 500\);/, "old fixed 500ms SIGKILL delay must not survive");
+});
+
+test("exactly one runner invocation per owner run (no direct + supervisor double-run)", { timeout: 30_000 }, async () => {
+  // Portable invocation-count regression: on POSIX the fixture runs once
+  // under the supervisor; on win32 it must run once as the direct child.
+  // A fall-through win32 branch would additionally spawn the supervisor
+  // and invoke the fixture a second time.
+  const dir = makeDir();
+  try {
+    const counter = join(dir, "invocations.log");
+    const file = join(dir, "count-invocation.mjs");
+    writeFileSync(file, [
+      'import { appendFileSync } from "node:fs";',
+      'appendFileSync(process.env.FIXTURE_COUNTER, "run\\n");',
+      'console.log("MARKER-ONCE");',
+    ].join("\n"));
+    const run = spawnOwner(["--timeout-ms=10000", file], { FIXTURE_COUNTER: counter });
+    const { code } = await awaitExit(run.exitPromise);
+    assert.equal(code, 0);
+    assert.match(run.output(), /MARKER-ONCE/);
+    const invocations = readFileSync(counter, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(invocations.length, 1, "runner fixture must be invoked exactly once per owner run on every platform");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("owner: win32 is a direct pass-through spawn (validated config, inherited stdio, forward-once signals)", () => {
+  // Portable source invariant: process.platform cannot be faked in the
+  // child owner process from here, so the win32 branch is pinned statically
+  // and exercised behaviorally by the portable tests above when this suite
+  // itself runs on Windows (success/failure/arbitrary-exit/invalid-config/
+  // context-stripping all go through the pass-through there).
+  const owner = readFileSync(OWNER, "utf8");
+  assert.doesNotMatch(owner, /unsupported platform/, "win32 refusal must not survive");
+  const fnStart = owner.indexOf("async function runWindowsDirectPassThrough(testArgs)");
+  assert.ok(fnStart > 0, "win32 pass-through function present");
+  assert.ok(owner.indexOf("process.exit(2)") < fnStart, "invalid-config exit 2 validation precedes the platform branch on every platform");
+  const dispatch = owner.indexOf("await runWindowsDirectPassThrough(testArgs);", fnStart);
+  assert.ok(dispatch > fnStart, "win32 dispatch awaits the terminal pass-through");
+  assert.match(owner.slice(owner.indexOf('process.platform === "win32"', fnStart), owner.indexOf("const supervisorPath", fnStart)), /process\.platform === "win32"\) \{[\s\S]*await runWindowsDirectPassThrough\(testArgs\);[\s\S]*\n\}/, "win32 check guards the terminal awaited pass-through before the supervisor spawn");
+  const win = owner.slice(fnStart, owner.indexOf("const supervisorPath", fnStart));
+  assert.match(win, /spawn\(process\.execPath, testArgs/);
+  assert.match(win, /stdio: "inherit"/);
+  assert.match(win, /shell: false/);
+  assert.match(win, /detached: false/);
+  assert.match(win, /delete winEnv\.NODE_TEST_CONTEXT/);
+  assert.match(win, /winForwardedSignal === null/, "first signal forwards once");
+  assert.match(win, /winChild\.kill\("SIGKILL"\)/, "repeated signal forces only the owned direct child");
+  assert.match(win, /if \(code != null\) process\.exit\(code\)/, "child exit code preserved");
+  assert.match(win, /128 \+ \(SIG\[signal\] \?\? 0\)/, "signalled child maps to 128+signum where reported");
+  // Terminality (regression): the pass-through must never fall through to
+  // the POSIX supervisor spawn, or win32 would run the runner twice (once
+  // direct, once under the supervisor). The awaited function ends in a
+  // never-resolving await and its handlers exit the process; the supervisor
+  // spawn exists exactly once and only after the win32 dispatch.
+  assert.match(win, /await new Promise\(\(\) => \{\}\);\s*\n\}/, "pass-through is terminal (never returns to fall through)");
+  assert.doesNotMatch(owner.slice(fnStart, dispatch), /supervisorPath/, "pass-through function never references the supervisor");
+  assert.equal([...owner.matchAll(/await runWindowsDirectPassThrough\(testArgs\);/g)].length, 1, "exactly one win32 pass-through invocation");
+  assert.equal([...owner.matchAll(/\[supervisorPath,/g)].length, 1, "exactly one supervisor spawn");
+  assert.ok(owner.indexOf("[supervisorPath,") > dispatch, "supervisor spawn is after the win32 dispatch, unreachable on win32");
+});
+
+test("supervisor: steady-state interval is targeted known-pid ps; decision points keep full scans and per-pid reverify", () => {
+  const src = readFileSync(SUPERVISOR, "utf8");
+  // Whole-table inventory still exists for decision points.
+  assert.match(src, /execFileSync\("ps", \["-axo", "pid=,pgid=,lstart="\]/, "full-table inventory retained");
+  const retryStart = src.indexOf("async function refreshLeaseRetry");
+  const retry = src.slice(retryStart, src.indexOf("// Re-verify one pid", retryStart));
+  assert.match(retry, /refreshLease\(\)/, "bounded retries still use full inventory");
+  assert.match(src, /refreshLease\(\);\s*\n\s*send\(\{ type: "ready"/, "initial refresh is a full scan");
+  assert.match(src, /runnerCloseAdoptPending = true;[\s\S]*?refreshLeaseRetry\(5, 100\)/, "runner-close adoption still uses full scan with retries");
+  // Targeted steady-state scan: leader + known pids via -p, chunked, no -g.
+  assert.match(src, /TARGETED_PS_CHUNK = 64/);
+  assert.match(src, /\["-o", "pid=,pgid=,lstart=", "-p", chunk\.join\(","\)\]/);
+  assert.match(src, /i \+= TARGETED_PS_CHUNK/);
+  assert.match(src, /\[\s*runnerPgid,\s*\.\.\.known\.keys\(\)/);
+  assert.doesNotMatch(src, /"-g"/, "ps -g group selection must not be used");
+  const targeted = src.slice(src.indexOf("function targetedRefreshLease()"), src.indexOf("function refreshLeaseFrom"));
+  assert.match(targeted, /state: "unknown"/, "unknown/mismatch stays unknown (fail-closed)");
+  assert.doesNotMatch(targeted, /return \{ state: "empty"/, "targeted scan never concludes empty");
+  assert.doesNotMatch(targeted, /leaseObservedEmpty = true/, "targeted scan never ends the lease");
+  assert.doesNotMatch(targeted, /process\.kill/, "steady-state path never signals");
+  // The 250ms interval is the only steady-state caller, and it is targeted.
+  const steady = src.slice(src.indexOf("const inventoryTimer"), src.indexOf("const ppidTimer"));
+  assert.match(steady, /targetedRefreshLease\(\)/);
+  assert.doesNotMatch(steady, /(?<!targeted)refreshLease\(\)/, "steady interval must not run full-table inventory");
+  assert.match(steady, /\}, 250\);/, "steady cadence unchanged at 250ms (cheaper scan, same tick)");
+  // Per-pid re-verification immediately before each signal is preserved.
+  assert.match(src, /function signalPidVerified\(row, sig\) \{\s*if \(!verifyPid\(row\.pid, row\.start\)\) return false;/);
 });

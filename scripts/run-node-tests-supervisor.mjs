@@ -77,17 +77,79 @@ function send(msg) { try { if (process.connected) process.send(msg); } catch {} 
 // Returns rows on success, or null when inventory is UNKNOWN (ps failed,
 // timed out, exited non-zero, or produced no output). null is never treated
 // as an empty group: unknown stays unknown until bounded retries succeed.
+function parsePsRows(out) {
+  const rows = [];
+  for (const line of out.split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (m) rows.push({ pid: Number(m[1]), pgid: Number(m[2]), start: m[3] });
+  }
+  return rows;
+}
 function inventory() {
   try {
     const out = execFileSync("ps", ["-axo", "pid=,pgid=,lstart="], { encoding: "utf8", timeout: 3_000 });
     if (!out.trim()) return null;
-    const rows = [];
-    for (const line of out.split("\n")) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
-      if (m) rows.push({ pid: Number(m[1]), pgid: Number(m[2]), start: m[3] });
-    }
-    return rows;
+    return parsePsRows(out);
   } catch { return null; }
+}
+
+// Steady-state targeted inventory: query only the leader plus already-known
+// lease pids (`ps -o pid=,pgid=,lstart= -p <ids>`, chunked) instead of
+// enumerating the whole process table on every 250ms tick. BSD ps (macOS)
+// and procps (Linux) both accept `-o <fmt>` with `-p <comma-list>`; neither
+// needs `-axo` for a targeted lookup, and `-g` (process-group selection)
+// is never used. Returns rows, or null when UNKNOWN. A chunk that fails
+// with no parseable stdout rows makes the whole scan unknown: BSD ps
+// exits non-zero and prints nothing when no requested pid matches, while
+// procps may exit non-zero yet still print rows for the live pids, so
+// error stdout rows are usable but an empty result is never read as an
+// empty group.
+const TARGETED_PS_CHUNK = 64;
+function targetedInventoryRows(pids) {
+  const rows = [];
+  for (let i = 0; i < pids.length; i += TARGETED_PS_CHUNK) {
+    const chunk = pids.slice(i, i + TARGETED_PS_CHUNK);
+    let out;
+    try {
+      out = execFileSync("ps", ["-o", "pid=,pgid=,lstart=", "-p", chunk.join(",")], { encoding: "utf8", timeout: 3_000 });
+    } catch (e) {
+      out = e?.stdout ? String(e.stdout) : "";
+    }
+    if (!out.trim()) return null;
+    rows.push(...parsePsRows(out));
+  }
+  return rows;
+}
+// Refresh lease liveness from a targeted scan only. Tri-state like the
+// full path, but this steady-state path can never conclude "empty":
+// absence of every known pid proves only that the known set is gone, not
+// that the group is empty (a between-polls child is discovered by the
+// full scans at runner close / termination / final sweep). Any
+// pid+pgid+start mismatch, or an unknown scan, is "unknown" and changes
+// nothing here (fail-closed; the steady-state path never signals). Known
+// pids proved absent by a complete, mismatch-free targeted scan are
+// pruned; the lease is never ended (leaseObservedEmpty untouched) and a
+// pruned leader pid is never re-adopted from a later targeted row.
+function targetedRefreshLease() {
+  const pids = [...new Set([runnerPgid, ...known.keys()].filter((p) => Number.isInteger(p) && p > 0))];
+  const rows = targetedInventoryRows(pids);
+  if (rows === null) return { state: "unknown", rows: [] };
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  for (const [pid, start] of known) {
+    const row = byPid.get(pid);
+    if (row && (row.pgid !== runnerPgid || row.start !== start)) return { state: "unknown", rows: [] };
+  }
+  const leaderRow = byPid.get(runnerPgid);
+  if (leaderRow && leaderRow.pgid !== runnerPgid) return { state: "unknown", rows: [] };
+  if (!leaseEstablished && leaderRow && !leaseObservedEmpty) {
+    known.set(leaderRow.pid, leaderRow.start);
+    leaseEstablished = true;
+    leaseContinuous = true;
+  }
+  for (const pid of [...known.keys()]) {
+    if (!byPid.has(pid)) known.delete(pid);
+  }
+  return { state: "present", rows: rows.filter((r) => r.pgid === runnerPgid && known.get(r.pid) === r.start) };
 }
 
 // Adopt/verify members from one inventory. Tri-state result:
@@ -296,9 +358,14 @@ runner.once("close", async (code, signal) => {
   else void finish();
 });
 
+// Steady state only: targeted known-pid scan (leader + known lease pids),
+// never a whole-table discovery scan and never a signal. Whole-table
+// inventory is reserved for decision points — the initial refresh below,
+// runner close, termination/final sweeps (refreshLeaseRetry) — plus the
+// per-pid re-verification immediately before each signal (verifyPid).
 const inventoryTimer = setInterval(() => {
   if (runnerResult) return;
-  const verified = refreshLease();
+  const verified = targetedRefreshLease();
   if (verified.state === "unknown" && ++inventoryFailures % 40 === 1) {
     diag("process inventory unavailable; lease continuity is preserved, not treated as empty");
   } else if (verified.state !== "unknown") inventoryFailures = 0;

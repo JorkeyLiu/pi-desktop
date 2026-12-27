@@ -54,11 +54,11 @@ does not wrap Vitest, cargo, live Electron E2E scripts, or the
 
 | Script | Alias | Purpose |
 |---|---|---|
-| `run-node-tests.mjs` | `node scripts/run-node-tests.mjs [--timeout-ms=N] [--kill-after-ms=N] [--] <node test args...>` | Owner CLI adopted by the supported Node test entries: the root `node --test` script entries (`test:e2e:jev` Node part, `test:e2e:heavy-session:failure-paths`, `:recorder-model`, `:test`, `test:e2e:heavy-session-product:test`, `test:e2e:oauth-retry`, `test:e2e:settings-inline-import`, `test:e2e:plugin-fetch-redirect`, `test:resource-lifecycle`) and the desktop `test` script (`node ../../scripts/run-node-tests.mjs --test test/*.test.mjs`). It forwards all Node test arguments, preserves runner stdout/stderr and the runner's actual exit result, forwards SIGINT/SIGTERM/SIGHUP as a cancellation, detects loss of its invoking parent (bounded ppid poll), and spawns the independent supervisor below. Owner options may also come from `PI_NODE_TEST_TIMEOUT_MS` / `PI_NODE_TEST_KILL_AFTER_MS`. Defaults: 1,800,000 ms (30 min) finite monotonic wall budget, 3,000 ms SIGTERM grace before SIGKILL. Exit mapping: runner code/signal unchanged (`128+signum` for signalled runners), wall/parent-loss/owner-loss = 124, signal cancel = `128+signum`, invalid config (including any timer above 2,147,483,647 ms, the timeout+supervisor-cleanup-bound(kill-after)+10 s safety sum above that bound, or a present-but-invalid `PI_NODE_TEST_TIMEOUT_MS`/`PI_NODE_TEST_KILL_AFTER_MS`) or unsupported platform = 2 before launch |
-| `run-node-tests-supervisor.mjs` | spawned by `run-node-tests.mjs` only | Independent supervisor process (IPC-linked to the owner). It spawns the runner in its own POSIX process group/session and holds a PGID lease: the leader pid from `spawn()` plus pid+start-time records for group members adopted by continuity: while a verified member is present, while the established lease has never been observed empty, or via one-shot runner-close adoption (consumed by the first successful post-close inventory and never overriding an observed-empty lease) — so a same-group child spawned between inventory polls that outlives the runner is still adopted and reaped. Inventory results are tri-state (unknown / empty / present): present-but-unadopted members are never treated as an empty group and never signalled. It signals only individually re-verified lease pids (pid+pgid+start rechecked immediately before each signal), never `-pgid`, never by process name or process-table heuristic, and never signals a PGID after an observed-empty inventory ended the lease, so a reused PGID is not killed. Inventory failure is distinguished from an empty group: bounded retries, then fail-closed cleanup of individually re-verified known pids only (nothing is signalled if re-verification is impossible). The owner likewise never blind-kills the leased pgid; its last resort requests supervisor-owned verified cleanup over IPC/SIGTERM and signals only the supervisor pid, and only after the supervisor has not exited for the full derived cleanup bound (kill-after + 90 s, exceeding the supervisor's ~kill-after + 54 s worst case of bounded ps retries, grace, final sweep and flush) since cleanup was first requested. It enforces the wall budget on its own monotonic timer (owner SIGKILL/SIGSTOP cannot extend or stall it), terminates the group on owner IPC disconnect, budget expiry, supervisor signals, stdout/stderr EPIPE, owner parent-loss, or runner exit with leftover group members (SIGTERM, then SIGKILL after the grace, then a further bounded wait), and exits only after that cleanup finishes (flush first). All of its timers/intervals are cleared on finish |
+| `run-node-tests.mjs` | `node scripts/run-node-tests.mjs [--timeout-ms=N] [--kill-after-ms=N] [--] <node test args...>` | Owner CLI adopted by the supported Node test entries: the root `node --test` script entries (`test:e2e:jev` Node part, `test:e2e:heavy-session:failure-paths`, `:recorder-model`, `:test`, `test:e2e:heavy-session-product:test`, `test:e2e:oauth-retry`, `test:e2e:settings-inline-import`, `test:e2e:plugin-fetch-redirect`, `test:resource-lifecycle`) and the desktop `test` script (`node ../../scripts/run-node-tests.mjs --test test/*.test.mjs`). It forwards all Node test arguments, preserves runner stdout/stderr and the runner's actual exit result, forwards SIGINT/SIGTERM/SIGHUP as a cancellation, detects loss of its invoking parent (bounded ppid poll), and spawns the independent supervisor below (POSIX only; on `win32` it instead directly spawns `process.execPath` with the forwarded test args — `stdio: "inherit"`, `shell: false`, `detached: false`, `NODE_TEST_CONTEXT` stripped — preserves the child's exit code, or `128+signum` where the child reports a signal, and forwards SIGINT/SIGTERM/SIGHUP once to that direct child, with a repeated signal forcing only the owned direct child). Owner options may also come from `PI_NODE_TEST_TIMEOUT_MS` / `PI_NODE_TEST_KILL_AFTER_MS`. Defaults: 1,800,000 ms (30 min) finite monotonic wall budget, 3,000 ms SIGTERM grace before SIGKILL. Exit mapping: runner code/signal unchanged (`128+signum` for signalled runners), wall/parent-loss/owner-loss = 124, signal cancel = `128+signum`, invalid config (including any timer above 2,147,483,647 ms, the timeout+supervisor-cleanup-bound(kill-after)+10 s safety sum above that bound, or a present-but-invalid `PI_NODE_TEST_TIMEOUT_MS`/`PI_NODE_TEST_KILL_AFTER_MS`) = 2 before launch, on every platform |
+| `run-node-tests-supervisor.mjs` | spawned by `run-node-tests.mjs` only | Independent supervisor process (IPC-linked to the owner). It spawns the runner in its own POSIX process group/session and holds a PGID lease: the leader pid from `spawn()` plus pid+start-time records for group members adopted by continuity: while a verified member is present, while the established lease has never been observed empty, or via one-shot runner-close adoption (consumed by the first successful post-close inventory and never overriding an observed-empty lease) — so a same-group child spawned between inventory polls that outlives the runner is still adopted and reaped. Inventory results are tri-state (unknown / empty / present): present-but-unadopted members are never treated as an empty group and never signalled. It signals only individually re-verified lease pids (pid+pgid+start rechecked immediately before each signal), never `-pgid`, never by process name or process-table heuristic, and never signals a PGID after an observed-empty inventory ended the lease, so a reused PGID is not killed. Inventory failure is distinguished from an empty group: bounded retries, then fail-closed cleanup of individually re-verified known pids only (nothing is signalled if re-verification is impossible). Steady state is cheaper than discovery: the 250 ms interval re-checks only the leader plus already-known lease pids with a targeted, chunked (64 pids) `ps -o pid=,pgid=,lstart= -p <ids>` — accepted by both BSD ps (macOS) and procps (Linux); `ps -g` is never used — instead of enumerating the whole process table four times a second. A targeted scan can never conclude the group is empty and never signals: an unknown result or any pid/pgid/start mismatch stays `unknown`, changes nothing, and is fail-closed. Whole-table inventory is reserved for decision points (the initial refresh, runner close, and the termination/final sweeps, with their existing bounded retries), and every signal still re-verifies its single pid immediately beforehand. The owner likewise never blind-kills the leased pgid; its last resort requests supervisor-owned verified cleanup over IPC/SIGTERM and signals only the supervisor pid, and only after the supervisor has not exited for the full derived cleanup bound (kill-after + 90 s, exceeding the supervisor's ~kill-after + 54 s worst case of bounded ps retries, grace, final sweep and flush) since cleanup was first requested. It enforces the wall budget on its own monotonic timer (owner SIGKILL/SIGSTOP cannot extend or stall it), terminates the group on owner IPC disconnect, budget expiry, supervisor signals, stdout/stderr EPIPE, owner parent-loss, or runner exit with leftover group members (SIGTERM, then SIGKILL after the grace, then a further bounded wait), and exits only after that cleanup finishes (flush first). All of its timers/intervals are cleared on finish |
 
-Guarantees (POSIX — macOS/Linux; the owner refuses `win32` before launch
-because there is no equivalent safely-owned process-group path there):
+Guarantees (POSIX — macOS/Linux; on `win32` the owner is a direct
+pass-through only, with the narrower contract below):
 
 - Runner SIGKILL, owner SIGKILL/SIGSTOP, direct parent-loss of the owner
   CLI, signal cancellation, and wall-budget expiry of a TERM-ignoring
@@ -68,6 +68,25 @@ because there is no equivalent safely-owned process-group path there):
   preserved; a hung worker is terminated by the supervisor, not hidden.
 
 Limitations, explicitly:
+- `win32` direct pass-through limitations (no POSIX guarantee applies):
+  there is no process-group lease, supervisor, or orphan/leftover reap —
+  descendants of the runner are not owned, tracked, or cleaned up if the
+  runner or owner dies; the wall budget (`--timeout-ms`) and kill-after
+  grace are validated (exit 2 when invalid, on every platform) but not
+  enforced on this path, and there is no parent-loss detection. Signal
+  forwarding reaches only the direct child (once; a repeat forces only
+  that child), and Windows signal delivery itself is limited (e.g. a
+  console Ctrl+C can reach the child directly as well). Exit codes are
+  preserved; a signalled child maps to `128+signum` only where Windows
+  reports one.
+- Targeted steady-state scans discover no new pids: a same-group child
+  spawned between the 250 ms targeted ticks is adopted only by the next
+  whole-table scan, which runs at the initial refresh, at runner close,
+  and throughout termination/final sweeps — i.e. at every point where a
+  signalling decision is made. This is the deliberate cost trade: the
+  steady tick is O(leader + known pids) instead of O(whole process
+  table), while owned-only cleanup and lease safety are unchanged because
+  no decision ever relied on the steady tick alone.
 
 - If the supervisor itself is SIGKILLed (or every owner is), cleanup cannot
   run; no process can promise reaping after its own SIGKILL. The owner's
@@ -119,7 +138,17 @@ TERM-ignoring worker (supervisor cleanup completes first; the owner exits
 deterministic source-invariant tests pinning one-shot /
 never-override-observed-empty close adoption with tri-state inventory and
 the owner's derived SIGKILL fallback bound (kill-after + 90 s, validated
-finite against the timer ceiling). A real observed-empty/reused-pgid
+finite against the timer ceiling), the win32 direct pass-through branch
+(validated config before the platform branch, inherited stdio,
+forward-once signals with repeat forcing only the direct child), and the
+targeted steady-state scan (250 ms known-pid `ps -p` only; full scans and
+per-pid re-verification preserved at every decision point; targeted
+unknown/mismatch fail-closed and never empty, never signalling). The
+portable forwarding tests (success with name-pattern filtering, failure,
+arbitrary exit code 42, invalid-config / invalid-env / timer-overflow
+exit 2, and `NODE_TEST_CONTEXT` stripping) run on every platform — through
+the supervisor on POSIX and through the pass-through on win32 — while the
+POSIX process-group lifecycle scenarios skip on win32. A real observed-empty/reused-pgid
 staging is not deterministically stageable (the runner leads its own
 session, so nothing outside can join its pgid after it empties, and the
 supervisor exits right after a close-time empty), and a full worst-case
