@@ -303,6 +303,111 @@ fn work_session_run_ids<'a>(detail: &'a SessionDetail, parent: &str) -> Vec<&'a 
         .collect()
 }
 
+fn pack_file(db: &crate::db::test_support::TestDb, session_id: &str) -> std::path::PathBuf {
+    let dir = transcripts::base_dir(db.data_dir());
+    std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            name.starts_with(&format!("{session_id}.children.gen")) && name.ends_with(".pack")
+        })
+        .expect("packed child file present")
+}
+
+fn preexisting_messages(status: &str) -> Vec<UiMessage> {
+    vec![
+        user_message("root-user", 0),
+        task_message(status, 1),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            Some("worked through it"),
+            Some(usage(120, 30)),
+            Some(AGENT),
+            CALL,
+            2,
+            false,
+        ),
+        child_tool("child-read", "Read", 3, CALL),
+        ui(
+            json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(4) }),
+        ),
+    ]
+}
+
+/// An imported/older v2 history written directly through the transcript:
+/// packed children, no delegation-run files at all.
+fn import_v2_session(messages: Vec<UiMessage>) -> (crate::db::test_support::TestDb, String) {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    assert!(!run_file(&db, &session.id, ".delegation-runs.head").exists());
+    (db, session.id)
+}
+
+/// Drop every stamped `childFactsHint` from the owner refs (the pre-hint
+/// v2 shape); the pack frames are untouched.
+fn strip_child_hints(db: &crate::db::test_support::TestDb, id: &str) {
+    let owner = run_file(db, id, ".jsonl");
+    let text = std::fs::read_to_string(&owner).unwrap();
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut value: Value = serde_json::from_str(line).unwrap();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("childFactsHint");
+        }
+        out.push_str(&value.to_string());
+        out.push('\n');
+    }
+    std::fs::write(&owner, out).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), id);
+}
+
+fn ensure_runs(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+    wanted: &[&str],
+) -> Option<transcripts::delegation_runs::RunsView> {
+    let layout = transcripts::layout::session_layout(db.data_dir(), id).unwrap();
+    let wanted: Vec<String> = wanted.iter().map(|call| (*call).to_string()).collect();
+    transcripts::delegation_runs::ensure_preexisting_runs(db.data_dir(), id, &layout, &wanted)
+        .unwrap()
+}
+
+/// Settle the imported running Task row through the snapshot sidecar only
+/// (the base row stays `running` in the owner file), exactly like a
+/// runtime settlement snapshot arriving for an imported session.
+fn settle_via_snapshot(db: &crate::db::test_support::TestDb, id: &str, ts: usize) {
+    let layout = transcripts::layout::session_layout(db.data_dir(), id).unwrap();
+    let task_index = layout
+        .task_calls()
+        .iter()
+        .find(|task| task.call_id == CALL)
+        .map(|task| task.message_index)
+        .expect("Task row present");
+    let base = transcripts::read_transcript_indices_with_layout(
+        db.data_dir(),
+        id,
+        &layout,
+        &[task_index],
+        &[],
+    )
+    .unwrap()
+    .messages;
+    let incoming = ui_to_record(&task_message("completed", ts)).0;
+    transcripts::snapshots::accept(db.data_dir(), id, &base[0], &incoming, &stamp(ts)).unwrap();
+}
+
 #[test]
 fn delegation_runs_display_echoes_and_matches_legacy_facts() {
     let (db, id) = fresh_session();
@@ -982,7 +1087,7 @@ fn delegation_runs_standalone_flags_keep_legacy_full_integrity() {
 }
 
 #[test]
-fn delegation_runs_missing_records_fall_back_to_exact_legacy() {
+fn delegation_runs_missing_records_backfill_on_opted_in_reads() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     // Written directly through the transcript (the pre-records way): no run
@@ -1009,7 +1114,11 @@ fn delegation_runs_missing_records_fall_back_to_exact_legacy() {
 
     let delegated = display_read(&db, &session.id, true, None);
     let legacy = display_read(&db, &session.id, false, None);
-    assert_eq!(delegated.delegation_runs, None, "no records, no echo");
+    assert_eq!(
+        delegated.delegation_runs,
+        Some(true),
+        "missing records backfill on the opted-in read"
+    );
     assert_eq!(ids(&delegated), ids(&legacy));
     assert_facts_eq(
         task_facts(&delegated, TASK_MSG),
@@ -1018,12 +1127,18 @@ fn delegation_runs_missing_records_fall_back_to_exact_legacy() {
 
     let runtime = runtime_runs_read(&db, &session.id);
     let runtime_legacy = runtime_legacy_read(&db, &session.id);
-    assert_eq!(runtime.delegation_runs, None);
-    assert_eq!(ids(&runtime), ids(&runtime_legacy));
+    assert_eq!(runtime.delegation_runs, Some(true));
+    // The record-served runtime read omits non-final child chatter by
+    // design; the legacy runtime read keeps every row.
+    assert_eq!(
+        ids(&runtime),
+        vec!["root-user", "task-msg", "child-final", "main-final"]
+    );
+    assert!(ids(&runtime_legacy).contains(&"child-read"));
 }
 
 #[test]
-fn delegation_runs_preexisting_imported_call_falls_back() {
+fn delegation_runs_preexisting_imported_call_backfills() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     let id = session.id.clone();
@@ -1055,8 +1170,9 @@ fn delegation_runs_preexisting_imported_call_falls_back() {
     let delegated = display_read(&db, &id, true, None);
     let legacy = display_read(&db, &id, false, None);
     assert_eq!(
-        delegated.delegation_runs, None,
-        "a preexisting call is never record-served"
+        delegated.delegation_runs,
+        Some(true),
+        "a settled preexisting call backfills and is record-served"
     );
     assert_eq!(ids(&delegated), ids(&legacy));
     assert_facts_eq(
@@ -1156,4 +1272,297 @@ fn delegation_runs_echo_only_on_actual_path_ineligible_shapes_stay_legacy() {
     .unwrap()
     .unwrap();
     assert_eq!(scoped.delegation_runs, None);
+}
+
+#[test]
+fn delegation_runs_preexisting_v2_backfills_on_opted_in_reads() {
+    let (mut db, id) = import_v2_session(preexisting_messages("completed"));
+    let owner_before = std::fs::read(run_file(&db, &id, ".jsonl")).unwrap();
+    let pack_before = std::fs::read(pack_file(&db, &id)).unwrap();
+
+    let delegated = display_read(&db, &id, true, None);
+    let legacy = display_read(&db, &id, false, None);
+    assert_eq!(delegated.delegation_runs, Some(true));
+    assert_eq!(ids(&delegated), ids(&legacy));
+    assert_facts_eq(
+        task_facts(&delegated, TASK_MSG),
+        task_facts(&legacy, TASK_MSG),
+    );
+    assert_eq!(
+        std::fs::read(run_file(&db, &id, ".jsonl")).unwrap(),
+        owner_before
+    );
+    assert_eq!(std::fs::read(pack_file(&db, &id)).unwrap(), pack_before);
+    assert!(run_file(&db, &id, ".delegation-runs.head").exists());
+
+    transcripts::read_stats::reset();
+    let again = display_read(&db, &id, true, None);
+    assert_eq!(again.delegation_runs, Some(true));
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(runtime.delegation_runs, Some(true));
+    assert_eq!(work_session_run_ids(&runtime, CALL), vec!["child-final"]);
+    let entry = history_entry(&runtime, CALL).expect("history entry for backfilled call");
+    assert_eq!(entry.child_count, 2);
+    assert_eq!(entry.read_files, vec!["src/lib.rs".to_string()]);
+    assert_eq!(entry.read_line_count, 2);
+
+    db.reopen();
+    transcripts::delegation_runs::reset_cache_for_tests();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    transcripts::read_stats::reset();
+    let reopened = display_read(&db, &id, true, None);
+    assert_eq!(reopened.delegation_runs, Some(true));
+    assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(runtime.delegation_runs, Some(true));
+    assert_eq!(work_session_run_ids(&runtime, CALL), vec!["child-final"]);
+}
+
+#[test]
+fn delegation_runs_preexisting_without_hints_and_snapshot_settlement_backfills() {
+    let (db, id) = import_v2_session(preexisting_messages("running"));
+    strip_child_hints(&db, &id);
+    assert_eq!(display_read(&db, &id, true, None).delegation_runs, None);
+    settle_via_snapshot(&db, &id, 5);
+
+    let delegated = display_read(&db, &id, true, None);
+    let legacy = display_read(&db, &id, false, None);
+    assert_eq!(delegated.delegation_runs, Some(true));
+    assert_eq!(ids(&delegated), ids(&legacy));
+    // Exact facts parity: the backfilled record attaches the same facts
+    // the legacy fold derives from the materialized children.
+    assert_facts_eq(
+        task_facts(&delegated, TASK_MSG),
+        task_facts(&legacy, TASK_MSG),
+    );
+}
+
+#[test]
+fn delegation_runs_still_active_preexisting_falls_back_until_settled() {
+    let (db, id) = import_v2_session(preexisting_messages("running"));
+    let delegated = display_read(&db, &id, true, None);
+    let legacy = display_read(&db, &id, false, None);
+    assert_eq!(delegated.delegation_runs, None);
+    assert_eq!(ids(&delegated), ids(&legacy));
+    assert_facts_eq(
+        task_facts(&delegated, TASK_MSG),
+        task_facts(&legacy, TASK_MSG),
+    );
+    assert_eq!(runtime_runs_read(&db, &id).delegation_runs, None);
+
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "child-late",
+            "late final",
+            Some("late thinking"),
+            Some(usage(200, 50)),
+            Some(AGENT),
+            CALL,
+            6,
+            false,
+        ),
+    );
+    settle_via_snapshot(&db, &id, 7);
+    let settled = display_read(&db, &id, true, None);
+    assert_eq!(settled.delegation_runs, Some(true));
+    assert_eq!(
+        task_facts(&settled, TASK_MSG)
+            .latest_usage
+            .as_ref()
+            .unwrap()
+            .input_tokens,
+        200
+    );
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(work_session_run_ids(&runtime, CALL), vec!["child-late"]);
+}
+
+#[test]
+fn delegation_runs_terminal_ineligible_preexisting_is_cheap_to_revisit() {
+    let mut messages = preexisting_messages("completed");
+    messages.insert(
+        2,
+        ui(json!({
+            "id": "child-attach", "role": "assistant", "content": "see attachment",
+            "createdAt": stamp(2), "parentToolCallId": CALL, "agentName": AGENT,
+            "attachments": [{ "kind": "image", "name": "x.png", "ref": "blob:1" }],
+        })),
+    );
+    let (db, id) = import_v2_session(messages);
+
+    let view = ensure_runs(&db, &id, &[CALL]).expect("backfill publishes a view");
+    let record = &view.by_call[CALL];
+    assert!(!record.eligible);
+    assert_eq!(record.reason.as_deref(), Some("unsupported-shape"));
+    assert_eq!(display_read(&db, &id, true, None).delegation_runs, None);
+
+    transcripts::read_stats::reset();
+    let again = ensure_runs(&db, &id, &[CALL]).expect("view still served");
+    assert!(!again.by_call[CALL].eligible);
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+}
+
+#[test]
+fn delegation_runs_stale_source_never_backfills() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
+    let head_before = std::fs::read(run_file(&db, &id, ".delegation-runs.head")).unwrap();
+
+    let owner = run_file(&db, &id, ".jsonl");
+    let mut text = std::fs::read_to_string(&owner).unwrap();
+    let at = text.find("\"done\"").expect("main-final content present");
+    text.replace_range(at..at + 6, "\"dome\"");
+    std::fs::write(&owner, &text).unwrap();
+
+    let delegated = display_read(&db, &id, true, None);
+    let legacy = display_read(&db, &id, false, None);
+    assert_eq!(delegated.delegation_runs, None, "stale never backfills");
+    assert_eq!(ids(&delegated), ids(&legacy));
+    assert_eq!(runtime_runs_read(&db, &id).delegation_runs, None);
+    assert_eq!(
+        std::fs::read(run_file(&db, &id, ".delegation-runs.head")).unwrap(),
+        head_before
+    );
+}
+
+#[test]
+fn delegation_runs_tampered_backfilled_records_fail_closed() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
+
+    flip_hex_digit_in_field(&run_file(&db, &id, ".delegation-runs.head"), "snapPay");
+    let error = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(50),
+            project_child_facts: true,
+            delegation_runs: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("delegation-runs"),
+        "tampered backfilled records fail closed, got: {error}"
+    );
+    assert_eq!(display_read(&db, &id, false, None).delegation_runs, None);
+    assert!(get_session(&db, &id).unwrap().unwrap().messages.len() > 1);
+}
+
+#[test]
+fn delegation_runs_concurrent_backfills_and_append_stay_consistent() {
+    let (db, id) = import_v2_session(preexisting_messages("completed"));
+    let data_dir = db.data_dir().to_path_buf();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let dir = data_dir.clone();
+            let sid = id.clone();
+            scope.spawn(move || {
+                let layout = transcripts::layout::session_layout(&dir, &sid).unwrap();
+                transcripts::delegation_runs::ensure_preexisting_runs(
+                    &dir,
+                    &sid,
+                    &layout,
+                    &[CALL.to_string()],
+                )
+                .unwrap();
+            });
+        }
+    });
+
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "child-late",
+            "late final",
+            None,
+            Some(usage(200, 50)),
+            Some(AGENT),
+            CALL,
+            8,
+            false,
+        ),
+    );
+    let delegated = display_read(&db, &id, true, None);
+    assert_eq!(delegated.delegation_runs, Some(true));
+    assert_eq!(
+        task_facts(&delegated, TASK_MSG)
+            .latest_usage
+            .as_ref()
+            .unwrap()
+            .input_tokens,
+        200
+    );
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(work_session_run_ids(&runtime, CALL), vec!["child-late"]);
+}
+
+#[test]
+fn delegation_runs_foreign_child_row_is_never_attributed() {
+    let (db, id) = import_v2_session(vec![
+        user_message("root-user", 0),
+        task_message("completed", 1),
+        child_assistant("child-final", "settled final", 2, CALL),
+        ui(
+            json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(3) }),
+        ),
+    ]);
+    let layout = transcripts::layout::session_layout(db.data_dir(), &id).unwrap();
+    let index = (0..layout.message_count())
+        .find(|&i| {
+            layout
+                .child_ref(i)
+                .is_some_and(|meta| meta.id == "child-final")
+        })
+        .expect("child-final is packed");
+    let meta = layout.child_ref(index).unwrap().clone();
+    let pack = pack_file(&db, &id);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let start = meta.off as usize;
+    let end = start + meta.len as usize;
+    let frame = String::from_utf8(bytes[start..end].to_vec()).unwrap();
+    let tampered = frame.replacen(CALL, "call-9", 1);
+    assert_eq!(tampered.len(), frame.len());
+    bytes[start..end].copy_from_slice(tampered.as_bytes());
+    std::fs::write(&pack, &bytes).unwrap();
+    let new_pay = transcripts::child_pack::sha256_hex(tampered.as_bytes());
+    let owner = run_file(&db, &id, ".jsonl");
+    let text = std::fs::read_to_string(&owner).unwrap();
+    let text = text.replacen(&meta.pay, &new_pay, 1);
+    std::fs::write(&owner, &text).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    transcripts::delegation_runs::reset_cache_for_tests();
+
+    let view = ensure_runs(&db, &id, &[CALL]).expect("a view is published");
+    let record = &view.by_call[CALL];
+    assert!(
+        !record.eligible,
+        "foreign row must not fold, got {record:?}"
+    );
+    assert!(
+        record.final_assistant.as_ref().map(|row| row.id.as_str()) != Some("child-final"),
+        "the foreign final is never attributed to CALL"
+    );
+    assert_eq!(display_read(&db, &id, true, None).delegation_runs, None);
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(runtime.delegation_runs, None);
+    assert!(
+        ids(&runtime).contains(&"child-final"),
+        "legacy keeps the row"
+    );
 }

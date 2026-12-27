@@ -60,7 +60,7 @@ pub(super) fn task_block(record: &MessageRecord) -> Option<&Value> {
         .find(|block| block["type"] == "tool_call")
 }
 
-pub(super) fn record_status(record: &MessageRecord) -> Option<&str> {
+pub(crate) fn record_status(record: &MessageRecord) -> Option<&str> {
     task_block(record)?
         .get("result")?
         .get("details")?

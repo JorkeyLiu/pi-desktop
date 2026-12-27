@@ -702,11 +702,7 @@ the chain, and a tail shorter than the head describes or whose committed
 prefix mismatches fails closed. Schema versions: a schema-1 record set is
 `Stale` (legacy fallback, never served); a schema newer than 2 is a hard
 error. Seeding is source-driven: with a live source and no head, the first
-seed records every existing call `PREEXISTING` (ineligible) — pre-existing
-v2 and imported histories stay on the legacy paths forever. Any backfill is
-a separate future operation: missing-only, under the session lock, one full
-canonical verified walk folded into a published generation
-(`publish_generation`) — never an implicit reseed. Session delete, owner
+seed records every existing call `PREEXISTING` (ineligible). On an opted-in read (`delegationRuns: true` display/runtime shapes only), absent or verified-ready views backfill their preexisting calls: `ensure_preexisting_runs` loads first (an invalid present log fails closed; `Stale` never backfills and publishes nothing), then, under the session write lock, the snapshot write guard, and the per-session writer lock, folds each needed settled call from the canonical layout + pack + snapshot overlay in bounded batches, reusing the same fold semantics as the live append hooks. Only complete calls needed on that read are processed. Canonical child frames are verified (frame id against the ref, recorded parent against the call, no nested/structural misattribution, and a stamped hint when present must equal the derived hint; hintless v2 refs fold from the derived hint alone). Settlement may arrive via the snapshot sidecar overlay. All terminal dispositions are published as one generation (`publish_generation`) after rechecking the live owner stamp, pack generation, and layout extent; prior runs are preserved, the owner transcript, pack, and snapshots are never mutated, and there is no per-child fsync backfill path. A settled call becomes eligible, or terminally ineligible (recorded once, cheap to revisit with no pack IO); still-active, duplicate, or otherwise ambiguous calls stay preexisting and keep the exact legacy fallback. A source movement during the walk aborts the publish and serves legacy for that read. Session delete, owner
 rewrite/migration, and fork replacement remove every run file (and cache
 entry) with the owner so no stale snapshot resurrects against a replaced
 owner; the `ownerStamp` fence is the second defence. Write cost, stated
@@ -2311,13 +2307,13 @@ truncating at a guessed position.
   `pi-desktop.delegation-runs.v2`) accrue without rewriting existing rows
   or files and without a database schema change; the v28 gate above is
   unchanged. Seeding is source-driven: with a live source and no head,
-  every existing call is recorded `PREEXISTING` (ineligible), so
-  pre-existing v2 and imported histories stay on the legacy paths forever
-  — never an empty re-seed over a live source. A schema-1 record set is
-  `Stale` (legacy fallback); a schema newer than 2 is a hard error. Any
-  backfill is a separate future missing-only operation under the session
-  lock (one full canonical verified walk folded into a published
-  generation). All head/snapshot/tail paths are symlink-fenced, and
+  every existing call is recorded `PREEXISTING` (ineligible) — never an
+  empty re-seed over a live source. A schema-1 record set is `Stale`
+  (legacy fallback); a schema newer than 2 is a hard error. On opted-in
+  reads, settled pre-existing v2/imported calls backfill under the
+  session/snapshot/writer locks (bounded canonical walk, one published
+  generation after a source recheck; `Stale` never publishes, invalid
+  fails closed) — see the format paragraph above. All head/snapshot/tail paths are symlink-fenced, and
   session delete, owner rewrite/migration, and fork replacement remove
   the run files (and cache entry) with the owner, with the `ownerStamp`
   fence as second defence. No older-build/downgrade behaviour on a

@@ -1568,6 +1568,381 @@ fn entry_from_view(view: RunsView) -> CacheEntry {
     entry
 }
 
+/// One canonical read in bounded batches: `indices` ascending, records
+/// returned in the same order, one batch resident at a time.
+fn read_records_batched(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    indices: &[usize],
+) -> Result<Vec<MessageRecord>> {
+    const BATCH: usize = 128;
+    let mut out = Vec::with_capacity(indices.len());
+    for chunk in indices.chunks(BATCH) {
+        let read = super::read_transcript_indices_with_layout(data_dir, id, layout, chunk, &[])?;
+        out.extend(read.messages);
+    }
+    Ok(out)
+}
+
+enum BackfillOutcome {
+    /// Terminal disposition reached (eligible, or terminally ineligible):
+    /// publish this record and clear the call from the preexisting set.
+    Settled(Box<DelegationRunRecord>),
+    /// Still active, or ambiguous: keep the call preexisting/undealt with;
+    /// the legacy read serves it exactly.
+    Skip,
+}
+
+/// Backfill one preexisting call from the canonical transcript + pack +
+/// snapshot overlay, reusing the same fold semantics as the live hooks.
+/// Only a settled Task row qualifies; anything else is `Skip`.
+#[allow(clippy::too_many_lines)]
+fn backfill_one_call(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    call_id: &str,
+    child_indices: &[usize],
+) -> Result<BackfillOutcome> {
+    let task_entries: Vec<_> = layout
+        .task_calls()
+        .iter()
+        .filter(|task| task.call_id == call_id)
+        .collect();
+    if task_entries.len() != 1 {
+        // Zero (not a Task call in layout) or duplicate Task rows for one
+        // call: ambiguous attribution stays legacy.
+        return Ok(BackfillOutcome::Skip);
+    }
+    let task_index = task_entries[0].message_index;
+    let mut task_records = read_records_batched(data_dir, id, layout, &[task_index])?;
+    super::snapshots::overlay(data_dir, id, &mut task_records)?;
+    let Some(task_record) = task_records.into_iter().next() else {
+        return Ok(BackfillOutcome::Skip);
+    };
+    let Some((identity_call, delegation_id)) = child_pack::exact_task_identity(&task_record) else {
+        return Ok(BackfillOutcome::Skip);
+    };
+    if identity_call != call_id {
+        return Ok(BackfillOutcome::Skip);
+    }
+    // Settled only: running / unknown status means the call may still
+    // gain children, so no disposition is recorded yet.
+    if !matches!(
+        super::snapshots::record_status(&task_record),
+        Some("completed" | "stopped" | "aborted" | "failed" | "timed_out")
+    ) {
+        return Ok(BackfillOutcome::Skip);
+    }
+    let mut run = DelegationRunRecord::new(id, call_id, &task_record.id, delegation_id);
+    run.task_agent_name = task_agent_name(&task_record);
+    let records = read_records_batched(data_dir, id, layout, child_indices)?;
+    if records.len() != child_indices.len() {
+        return Ok(BackfillOutcome::Skip);
+    }
+    for (index, record) in child_indices.iter().copied().zip(records.iter()) {
+        let meta = layout.child_ref(index);
+        if let Some(meta) = meta {
+            if meta.nested_parent.is_some() {
+                run.mark_ineligible("nested");
+                break;
+            }
+            if record.id != meta.id {
+                run.mark_ineligible("identity-mismatch");
+                break;
+            }
+        }
+        // Never attribute a foreign row to this call.
+        if child_pack::parent_tool_call_id(record) != Some(call_id) {
+            run.mark_ineligible("foreign-child");
+            break;
+        }
+        if child_pack::nested_parent_tool_call_id(record).is_some() {
+            run.mark_ineligible("nested");
+            break;
+        }
+        if is_structural_child(record) {
+            if record.tool_name.as_deref() == Some("Task") {
+                run.mark_ineligible("nested-task");
+                break;
+            }
+            // TaskWait structural rows are not folded (mirrors the hook).
+            continue;
+        }
+        let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) else {
+            run.mark_ineligible("unsupported-shape");
+            break;
+        };
+        if let Some(meta) = meta {
+            if let Some(stamped) = &meta.hint {
+                if stamped != &hint {
+                    run.mark_ineligible("hint-mismatch");
+                    break;
+                }
+            }
+        }
+        if hint.role == "assistant"
+            && serde_json::to_string(record).map_or(usize::MAX, |s| s.len())
+                > SNAPSHOT_MAX_FINAL_BYTES
+        {
+            run.mark_ineligible("oversized-final-assistant");
+            break;
+        }
+        run.fold_child(record, &hint, index);
+        if !run.eligible {
+            break;
+        }
+    }
+    Ok(BackfillOutcome::Settled(Box::new(run)))
+}
+
+/// Whether an existing record needs no backfill attempt: already eligible,
+/// or terminally ineligible (cheap skip — no slow repeats). A record whose
+/// only verdict is the `preexisting` placeholder is rebuilt.
+fn record_is_terminal(view: &RunsView, record: &DelegationRunRecord) -> bool {
+    if view.preexisting_calls.contains(&record.call_id) {
+        return false;
+    }
+    if record.eligible {
+        return true;
+    }
+    record.reason.as_deref() != Some("preexisting")
+}
+
+/// Opt-in-read backfill for preexisting (imported / old-v2) calls.
+///
+/// Called only from gated display/runtime reads. `Stale` never backfills
+/// and publishes nothing; an invalid present log errors via `load_runs`
+/// before anything here runs (fail closed). `Absent` starts from a seed
+/// entry; `Ready` starts from the verified view. Each wanted call with a
+/// settled Task row is folded from canonical rows (bounded batches), and
+/// all terminal dispositions are published as one generation under the
+/// session write lock, snapshot write guard, and per-session writer lock,
+/// after rechecking the live owner stamp / pack generation / layout.
+/// The owner transcript, pack, and snapshots are never mutated. Callers
+/// treat `Ok(None)` (stale, aborted, or publish failure) as legacy.
+pub(crate) fn ensure_preexisting_runs(
+    data_dir: &Path,
+    id: &str,
+    layout: &super::TranscriptLayout,
+    wanted_calls: &[String],
+) -> Result<Option<RunsView>> {
+    // Load first: a present-but-invalid log fails closed even when no
+    // call is wanted, exactly as a plain `load_runs` read would.
+    let loaded = load_runs(data_dir, id, layout)?;
+    if matches!(loaded, LoadedRuns::Stale) {
+        return Ok(None);
+    }
+    let wanted: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        wanted_calls
+            .iter()
+            .filter(|call| seen.insert((*call).clone()))
+            .cloned()
+            .collect()
+    };
+    let needed: Vec<String> = match &loaded {
+        LoadedRuns::Ready(view) => wanted
+            .iter()
+            .filter(|call| match view.by_call.get(call.as_str()) {
+                None => true,
+                Some(record) => !record_is_terminal(view, record),
+            })
+            .cloned()
+            .collect(),
+        _ => {
+            let pool: std::collections::HashSet<&str> = layout
+                .parent_call_pool()
+                .iter()
+                .map(String::as_str)
+                .collect();
+            wanted
+                .iter()
+                .filter(|call| pool.contains(call.as_str()))
+                .cloned()
+                .collect()
+        }
+    };
+    if needed.is_empty() {
+        return Ok(match loaded {
+            LoadedRuns::Ready(view) => Some(view),
+            _ => None,
+        });
+    }
+    drop(loaded);
+
+    // Serialize against canonical writers in the existing lock order:
+    // session write lock, then the shared snapshot guard, then the
+    // per-session delegation writer lock.
+    let _session_guard = child_pack::session_write_lock(data_dir, id);
+    let _snapshot_guard = super::snapshots::snapshot_write_guard(data_dir)?;
+    let key = cache_key(data_dir, id);
+    let writer_lock = writer_lock_for(&key);
+    let _writer_guard = writer_lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+
+    // Fresh layout + reload under the locks: decide from current state.
+    let fresh = super::layout::session_layout(data_dir, id)?;
+    let (mut entry, was_absent) = match load_runs(data_dir, id, &fresh)? {
+        LoadedRuns::Ready(view) => (entry_from_view(view), false),
+        LoadedRuns::Absent => (seed_entry(data_dir, id, &fresh), true),
+        LoadedRuns::Stale => return Ok(None),
+    };
+    // Recompute needed against the reloaded view (a concurrent backfill
+    // or append may have settled some calls while we queued).
+    let needed_now: Vec<String> = if was_absent {
+        let pool: std::collections::HashSet<&str> = fresh
+            .parent_call_pool()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        needed
+            .iter()
+            .filter(|call| pool.contains(call.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        let view = RunsView {
+            by_call: entry
+                .runs
+                .iter()
+                .map(|run| (run.call_id.clone(), run.clone()))
+                .collect(),
+            preexisting_calls: entry.preexisting_calls.clone(),
+            head: RunHead {
+                v: RUN_SCHEMA,
+                session_id: id.to_string(),
+                gen: entry.gen,
+                pay: String::new(),
+                snap_pay: entry.snap_pay.clone(),
+                snap_len: entry.snap_len,
+                tail_pay: entry.tail_pay.clone(),
+                tail_len: entry.tail_len,
+                tail_count: entry.tail_count,
+                seq: entry.seq,
+                message_count: entry.message_count,
+                pack_gen: entry.pack_gen,
+                owner_len: entry.owner_len,
+                owner_identity: entry.owner_identity.clone(),
+                owner_stamp: entry.owner_stamp.clone(),
+            },
+        };
+        needed
+            .iter()
+            .filter(|call| match view.by_call.get(call.as_str()) {
+                None => true,
+                Some(record) => !record_is_terminal(&view, record),
+            })
+            .cloned()
+            .collect()
+    };
+    if needed_now.is_empty() {
+        if was_absent {
+            return Ok(None);
+        }
+        return Ok(match load_runs(data_dir, id, &fresh)? {
+            LoadedRuns::Ready(view) => Some(view),
+            _ => None,
+        });
+    }
+
+    // One scan for the wanted calls' child rows (bounded by wanted).
+    let wanted_set: std::collections::HashSet<&str> =
+        needed_now.iter().map(String::as_str).collect();
+    let mut children_by_call: HashMap<String, Vec<usize>> = HashMap::new();
+    for index in 0..fresh.message_count() {
+        if let Some(parent) = fresh.parent_call_id(index) {
+            if wanted_set.contains(parent) {
+                children_by_call
+                    .entry(parent.to_string())
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
+
+    // Source snapshot taken before the walk; rechecked before publish.
+    let stamp_before = live_owner_stamp(data_dir, id);
+    let pack_gen_before = child_pack::current_gen(data_dir, id).unwrap_or(0);
+    let file_len_before = fresh.file_len;
+    let message_count_before = fresh.message_count();
+
+    let mut settled: Vec<DelegationRunRecord> = Vec::new();
+    for call in &needed_now {
+        let empty: &[usize] = &[];
+        let indices = children_by_call
+            .get(call)
+            .map(Vec::as_slice)
+            .unwrap_or(empty);
+        match backfill_one_call(data_dir, id, &fresh, call, indices)? {
+            BackfillOutcome::Settled(record) => settled.push(*record),
+            BackfillOutcome::Skip => {}
+        }
+    }
+    if settled.is_empty() {
+        // Nothing terminal: publish nothing, serve legacy. (For Absent
+        // this also avoids seeding a head for a still-active session.)
+        if was_absent {
+            return Ok(None);
+        }
+        return Ok(match load_runs(data_dir, id, &fresh)? {
+            LoadedRuns::Ready(view) => Some(view),
+            _ => None,
+        });
+    }
+
+    // Recheck the canonical source immediately before publication: any
+    // movement (owner stamp, pack generation, layout extent) aborts the
+    // publish and falls back to legacy for this read.
+    let source_moved = live_owner_stamp(data_dir, id) != stamp_before
+        || child_pack::current_gen(data_dir, id).unwrap_or(0) != pack_gen_before
+        || fresh.file_len != file_len_before
+        || fresh.message_count() != message_count_before;
+    if source_moved {
+        tracing::warn!(session = %id, "preexisting delegation-run backfill aborted: source moved during walk");
+        drop_cache_entry(data_dir, id);
+        return Ok(None);
+    }
+
+    for record in settled {
+        entry.preexisting_calls.remove(&record.call_id);
+        match entry.index_by_call.get(&record.call_id) {
+            Some(&slot) => entry.runs[slot] = record,
+            None => {
+                entry
+                    .index_by_call
+                    .insert(record.call_id.clone(), entry.runs.len());
+                entry.runs.push(record);
+            }
+        }
+    }
+    entry.message_count = message_count_before as u64;
+    let next_gen = if was_absent { 0 } else { entry.gen + 1 };
+    if let Err(error) = publish_generation(data_dir, id, &mut entry, next_gen) {
+        tracing::warn!(session = %id, %error, "preexisting delegation-run backfill publish failed");
+        drop_cache_entry(data_dir, id);
+        return Ok(None);
+    }
+    // Refresh the writer cache with the published entry.
+    {
+        let mut cache = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, entry);
+    }
+    // Reload the verified published view; a fence miss serves legacy.
+    Ok(match load_runs(data_dir, id, &fresh)? {
+        LoadedRuns::Ready(view) => Some(view),
+        _ => {
+            drop_cache_entry(data_dir, id);
+            None
+        }
+    })
+}
+
 /// Hook: a Task row was appended, or its settlement/progress refresh
 /// was accepted through the snapshot sidecar. `record` is the Task row.
 pub(crate) fn note_task_row(

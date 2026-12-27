@@ -142,10 +142,11 @@ message count, or pack generation no longer matches the live source
 replacement landed, the owner shrank) — makes the whole view fall back
 to the legacy read for that session. Staleness never serves stale
 facts, and it never re-seeds an empty record set over a live source:
-pre-existing v2 histories and imports that predate run recording (or
-whose fence is stale) resolve through the legacy paths, with their
-pre-existing calls recorded ineligible where a snapshot exists — safe
-explicit fallback, not a silent empty view. An *invalid* record set —
+pre-existing v2 histories and imports that predate run recording resolve
+through the legacy paths until an opted-in read backfills them (see
+below); calls recorded `PREEXISTING` are never served as facts — safe
+explicit fallback, not a silent empty view. A stale fence likewise
+falls back and never publishes. An *invalid* record set —
 any checksum, chain, bind, coverage, or symlink failure under a present
 head — fails the read closed instead. Checksums are verified before
 the fence is consulted, so tampering cannot masquerade as staleness.
@@ -160,11 +161,7 @@ is `Stale` (legacy fallback, never served); a schema newer than 2 is a
 hard error.
 
 Seeding is source-driven: with a live source and no head, the first
-seed records every existing call `PREEXISTING` (ineligible) — so
-pre-existing v2 and imported histories stay on the legacy paths
-forever. Any backfill is a separate future operation: missing-only,
-under the session lock, one full canonical verified walk folded into a
-published generation — never an implicit reseed.
+seed records every existing call `PREEXISTING` (ineligible). On an opted-in read (`delegationRuns: true` display/runtime shapes only), absent or verified-ready views backfill their preexisting calls: `ensure_preexisting_runs` loads first (an invalid present log fails closed; `Stale` never backfills and publishes nothing), then, under the session write lock, the snapshot write guard, and the per-session writer lock, folds each needed settled call from the canonical layout + pack + snapshot overlay in bounded batches, reusing the same fold semantics as the live append hooks. Only complete calls needed on that read are processed. Canonical child frames are verified (frame id against the ref, recorded parent against the call, no nested/structural misattribution, and a stamped hint when present must equal the derived hint; hintless v2 refs fold from the derived hint alone). Settlement may arrive via the snapshot sidecar overlay. All terminal dispositions are published as one generation (`publish_generation`) after rechecking the live owner stamp, pack generation, and layout extent; prior runs are preserved, the owner transcript, pack, and snapshots are never mutated, and there is no per-child fsync backfill path. A settled call becomes eligible, or terminally ineligible (recorded once, cheap to revisit with no pack IO); still-active, duplicate, or otherwise ambiguous calls stay preexisting and keep the exact legacy fallback. A source movement during the walk aborts the publish and serves legacy for that read.
 
 ### 4. Display shape: exact `ChildRunFacts`, page-local caps
 
@@ -261,13 +258,11 @@ cleanup.
   (carried or removed with the owner file) or a later restore could
   resurrect records for a replaced owner — the source fence, not the
   filenames, is what stands in the way of that.
-- **Pre-existing v2 and imported histories: explicit legacy fallback.**
-  With a live source and no head, seeding records every existing call
-  `PREEXISTING` (ineligible), so those histories stay on the legacy paths
-  forever; nothing is re-seeded empty over a live source, and schema-1
-  record sets are `Stale` (schema >2 is a hard error). Backfill, if ever
-  built, is a separate missing-only operation under the session lock:
-  one full canonical verified walk folded into a published generation.
+- **Pre-existing v2 and imported histories: opt-in backfill, else
+  explicit legacy fallback.** With a live source and no head, seeding
+  records every existing call `PREEXISTING` (ineligible); nothing is
+  re-seeded empty over a live source, and schema-1 record sets are
+  `Stale` (schema >2 is a hard error). On an opted-in read (`delegationRuns: true` display/runtime shapes only), absent or verified-ready views backfill their preexisting calls: `ensure_preexisting_runs` loads first (an invalid present log fails closed; `Stale` never backfills and publishes nothing), then, under the session write lock, the snapshot write guard, and the per-session writer lock, folds each needed settled call from the canonical layout + pack + snapshot overlay in bounded batches, reusing the same fold semantics as the live append hooks. Only complete calls needed on that read are processed. Canonical child frames are verified (frame id against the ref, recorded parent against the call, no nested/structural misattribution, and a stamped hint when present must equal the derived hint; hintless v2 refs fold from the derived hint alone). Settlement may arrive via the snapshot sidecar overlay. All terminal dispositions are published as one generation (`publish_generation`) after rechecking the live owner stamp, pack generation, and layout extent; prior runs are preserved, the owner transcript, pack, and snapshots are never mutated, and there is no per-child fsync backfill path. A settled call becomes eligible, or terminally ineligible (recorded once, cheap to revisit with no pack IO); still-active, duplicate, or otherwise ambiguous calls stay preexisting and keep the exact legacy fallback. A source movement during the walk aborts the publish and serves legacy for that read.
 - **Rollback of the opt-in itself is additive.** An older Host ignores
   the unknown field and answers legacy; the renderer detects the absent
   echo and keeps legacy behaviour, reporting no run-record bound for
@@ -340,4 +335,5 @@ private crash tests pass and `cargo check` passes in the implementation
 seam; broad test-suite and release validation run separately, and no
 benchmark figure is claimed here (write cost: 3 extra sync operations per
 child append plus periodic snapshot compaction every 512 revisions;
-unsupported and pre-existing coverage stays legacy by design).
+pre-existing coverage is backfilled on opted-in reads as above, and
+still-active or ambiguous calls stay legacy).

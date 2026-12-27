@@ -593,10 +593,12 @@ to later refresh and inference; the vendor picker does not collect them.
   tail fails closed. A schema-1 record set is `Stale` (legacy fallback,
   never served); a schema newer than 2 is a hard error. Seeding is
   source-driven: with a live source and no head, every existing call is
-  recorded `PREEXISTING` (ineligible), so pre-existing v2/imported
-  histories stay legacy forever — a stale source fence likewise falls
-  back to the legacy answer whole, never an empty re-seed; any backfill
-  is a separate future missing-only operation under the session lock.
+  recorded `PREEXISTING` (ineligible); on an opted-in read, settled
+  pre-existing v2/imported calls backfill into records (one locked
+  generation publish after a source recheck; `Stale` never publishes,
+  invalid fails closed, still-active/ambiguous calls keep the legacy
+  answer — see 04 §2.1). A stale source fence likewise falls back to
+  the legacy answer whole and never publishes or re-seeds.
   While any checksum, chain, bind, coverage, or symlink failure under a
   present head fails closed, session delete, owner rewrite/migration,
   and fork replacement remove the run files with the owner (the

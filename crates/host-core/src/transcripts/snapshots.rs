@@ -70,10 +70,11 @@ pub(crate) use rewrite::{forget, plan_rewrite, prune_after_rewrite, RewriteOverl
 use append::append_snapshot_line;
 use cache::with_cache;
 use fold::maybe_fold_after_append;
-use lock::snapshot_write_guard;
+pub(crate) use lock::snapshot_write_guard;
+pub(crate) use record::record_status;
 use record::{
-    checkpoint_generation, index_key, record_key, record_status, snapshot_equivalent,
-    snapshot_path, task_block, task_identity, SnapshotLine,
+    checkpoint_generation, index_key, record_key, snapshot_equivalent, snapshot_path, task_block,
+    task_identity, SnapshotLine,
 };
 
 // Test builds reach the child modules' helpers through this module, exactly

@@ -599,7 +599,6 @@ pub struct DelegationRunHistoryEntry {
 }
 
 /// Alias under the response-field name.
-pub type DelegationRunHistory = DelegationRunHistoryEntry;
 
 /// Where one context Task row's run begins in the physical transcript.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2789,13 +2788,6 @@ pub(crate) fn delegation_runs_for_display_page(
     layout: &transcripts::TranscriptLayout,
     read_indices: &[usize],
 ) -> Result<Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>> {
-    // Load first: a present-but-invalid head fails closed even when
-    // this page happens to carry no Task call.
-    let view = match transcripts::delegation_runs::load_runs(db.data_dir(), id, layout)? {
-        transcripts::delegation_runs::LoadedRuns::Ready(view) => view,
-        transcripts::delegation_runs::LoadedRuns::Absent
-        | transcripts::delegation_runs::LoadedRuns::Stale => return Ok(None),
-    };
     let in_page: std::collections::HashSet<usize> = read_indices.iter().copied().collect();
     let page_calls: std::collections::HashSet<&str> = layout
         .task_calls()
@@ -2803,6 +2795,20 @@ pub(crate) fn delegation_runs_for_display_page(
         .filter(|task| in_page.contains(&task.message_index))
         .map(|task| task.call_id.as_str())
         .collect();
+    // Load/backfill first: a present-but-invalid head fails closed even
+    // when this page happens to carry no Task call. Absent/ready views
+    // backfill only this page's preexisting calls (settled ones); stale
+    // or an aborted publish falls back to the legacy path.
+    let wanted: Vec<String> = page_calls.iter().map(|call| (*call).to_string()).collect();
+    let view = match transcripts::delegation_runs::ensure_preexisting_runs(
+        db.data_dir(),
+        id,
+        layout,
+        &wanted,
+    )? {
+        Some(view) => view,
+        None => return Ok(None),
+    };
     let records: HashMap<_, _> = view
         .by_call
         .into_iter()
@@ -2813,19 +2819,6 @@ pub(crate) fn delegation_runs_for_display_page(
         })
         .collect();
     Ok((!records.is_empty()).then_some(records))
-}
-
-/// The `delegationRunHistory` metadata for one verified record.
-pub(crate) fn delegation_run_history_entry(
-    record: &transcripts::delegation_runs::DelegationRunRecord,
-) -> DelegationRunHistoryEntry {
-    DelegationRunHistoryEntry {
-        call_id: record.call_id.clone(),
-        child_count: record.child_count,
-        read_files: record.read_files.clone(),
-        read_line_count: record.read_line_count,
-        last_row_at: record.last_row_at_ms,
-    }
 }
 
 /// The compaction divider in force at the page plus every divider inside it.
@@ -3045,7 +3038,10 @@ fn scoped_read_parts(
         (Some(records), Some(&lo), Some(&hi)) => (lo..=hi)
             .filter_map(|index| {
                 let meta = layout.child_ref(index)?;
-                if meta.hint.is_none() || meta.nested_parent.is_some() {
+                // Hint presence is not attach evidence: a backfilled
+                // hintless ref folds from its canonical frame and attaches
+                // exactly when the legacy fold would. Nested rows never do.
+                if meta.nested_parent.is_some() {
                     return None;
                 }
                 let parent = layout.parent_call_id(index)?;

@@ -33,7 +33,7 @@ fn shared_lock_path(data_dir: &Path) -> PathBuf {
 /// unprotected. Exactly one acquisition per top-level write: helpers that
 /// run under a held guard must not re-acquire (a second fd in the same
 /// process would deadlock against itself).
-pub(super) fn snapshot_write_guard(data_dir: &Path) -> Result<File> {
+pub(crate) fn snapshot_write_guard(data_dir: &Path) -> Result<File> {
     let path = shared_lock_path(data_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;

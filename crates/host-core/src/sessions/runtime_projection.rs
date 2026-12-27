@@ -500,16 +500,24 @@ fn runtime_runs_detail(
     id: &str,
     summary: super::SessionSummary,
 ) -> Result<Option<SessionDetail>> {
-    use transcripts::delegation_runs::{load_runs, LoadedRuns};
+    use transcripts::delegation_runs::ensure_preexisting_runs;
     let layout = transcripts::layout::session_layout(db.data_dir(), id)?;
-    let view = match load_runs(db.data_dir(), id, &layout)? {
-        LoadedRuns::Ready(view) => view,
-        LoadedRuns::Absent | LoadedRuns::Stale => return Ok(None),
+    // Backfill settled preexisting calls on this opt-in read; stale or an
+    // aborted publish falls back to the exact legacy path. A present-but
+    // invalid log fails closed inside `ensure_preexisting_runs`.
+    let wanted: Vec<String> = layout
+        .task_calls()
+        .iter()
+        .map(|task| task.call_id.clone())
+        .collect();
+    let view = match ensure_preexisting_runs(db.data_dir(), id, &layout, &wanted)? {
+        Some(view) => view,
+        None => return Ok(None),
     };
     let eligible: HashMap<String, &transcripts::delegation_runs::DelegationRunRecord> = view
         .by_call
         .iter()
-        .filter(|(_, record)| record.eligible)
+        .filter(|(call, record)| record.eligible && !view.preexisting_calls.contains(call.as_str()))
         .map(|(call, record)| (call.clone(), record))
         .collect();
     if eligible.is_empty() {
