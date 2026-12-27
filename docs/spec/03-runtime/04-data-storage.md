@@ -536,12 +536,17 @@ Full, windowed, scoped, and index reads resolve only the child frames
 they retained, verify each resolved frame's SHA-256 and id against its
 reference, and fail closed (error, never a partial transcript served as
 complete) on a missing/short pack, hash or id mismatch, unparseable
-frame, unknown reference version, or header `schema` > 2. The one
-exception is the bounded latest-`main` `projectChildFacts` display read
+complete) on a missing/short pack, hash or id mismatch, unparseable
+frame, unknown reference version, or header `schema` > 2. The exceptions
+are the bounded latest-`main` `projectChildFacts` display read
 below, which may omit a packed child row before pack deserialization
 from the hint its ref carries — but only after verifying that row's
 frame (SHA-256 + id + hint bind) against the same ref on that read; every retained
-row on that same read is resolved and verified as above.
+row on that same read is resolved and verified as above — and the
+`delegationRuns` opt-in read of "Opt-in delegation run records" below,
+which does not open child bodies at all and therefore defers body-only
+pack corruption to the canonical/detail/child access that does (invalid
+records themselves still fail that read closed).
 The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
 always errors. Delegation runs resolve from layout facts alone: one
@@ -636,6 +641,82 @@ id: that row alone is materialized by a targeted read and its omission
 dropped, preserving keep-last dedupe. `runtimeProjection` (the cold
 runtime read in §06) is unchanged and still resolves every frame it
 retains.
+
+**Opt-in delegation run records (ADR 0360).** For the two
+`delegationRuns: true` read shapes in 06-host-rpc-protocol §4
+(`session.get`), the Host may serve a supported history from additive,
+durable, self-verified per-`Task`-call execution records linked to the
+existing `callId`/`delegationId`/resume/nested identities — no new
+session, no new entity id, and no rewrite of existing transcripts,
+`child_ref` lines, or packs, which remain the canonical physical body
+authority. This is the sole, narrow supersession of the "no second
+persisted index" rule above and of ADR 0359 §7's deferred persisted
+summary: both stand for every read that does not opt in. On a supported
+history an honoured run-record read performs no pack I/O and no
+per-child planning. Missing or unsupported old data takes the exact
+legacy path (06-host-rpc-protocol §4: the echo marks whether a
+run-record path actually served the read); an invalid record fails the
+read closed with no empty fallback. Because the run-record read never
+opens child bodies, body-only pack corruption is deferred to the
+canonical/detail/child access that does open the body; full, detail,
+and resume reads keep full integrity. Records are append-safe across
+restart: a real append after restart — including the same-id `Task`
+settlement snapshot refresh (§2.1 snapshots sidecar) and a late child
+append — must update or invalidate the affected record so a superseded
+facts or final row are never served.
+
+Format (schema 2, domain `pi-desktop.delegation-runs.v2`, beside the owner transcript): `<id>.delegation-runs.head`
+(one JSON line, self-paying, carrying `sessionId` and the generation and
+published last by temp+rename+dir-sync) names the session+generation-scoped
+generation `<id>.delegation-runs.gen<N>.snap` (header line plus one digested
+line per run) and
+`<id>.delegation-runs.gen<N>.tail` (append-only digested revisions chained
+by `prev`). Every line carries `pay = sha256(domain||body)`; each record
+carries a `taskBind` to its `Task` row (`taskMessageId`/`callId`/
+`delegationId`); the head binds snap/tail hash+length, tail count+sequence,
+covered message count, pack generation, and the owner fence
+`ownerStamp = identity|len|mtime_ns|ctime_ns` — at equal length an exact
+stamp is required, otherwise the record set is `Stale`. Per revision
+(session write lock): sync the tail line, fold into the in-process cache,
+rename the head. Compaction (512 tail revisions or 512 KiB) writes
+generation N+1's snapshot and empty tail, syncs both, publishes its head,
+then deletes generation N. All head/snapshot/tail paths are symlink-fenced
+on read and write. Limits: retained final assistant row ≤256 KiB (larger ⇒
+run ineligible ⇒ legacy fallback, never truncated into the record);
+pre-existing calls are recorded ineligible in the snapshot header. Records
+also carry the per-call runtime-seed metadata the `delegationRunHistory`
+echo needs after shortening (06 §4): distinct directly-owned `childCount`
+including the retained final row, `readFiles`/`readLineCount` under the
+runtime `extractReadFiles` rule (read tools only, order-preserving dedup,
+`details.agent` authoritative), and `lastRowAt` as the numeric maximum
+epoch-ms `createdAt` across all children. Stale-vs-invalid: a source-fence
+mismatch (owner stamp, covered count, pack generation — e.g. an outside
+writer, rewrite, or fork replacement) falls back to the legacy read for the
+session, never serving stale facts and never re-seeding an empty record set
+over a live source; any checksum/chain/bind/coverage/symlink failure under
+a present head fails closed (checksums verified before the fence). Crash
+recovery is committed-prefix recovery: the tail chain is verified through
+the head's committed prefix; an unpublished suffix beyond that prefix is
+truncated under the session writer lock before the next append continues
+the chain, and a tail shorter than the head describes or whose committed
+prefix mismatches fails closed. Schema versions: a schema-1 record set is
+`Stale` (legacy fallback, never served); a schema newer than 2 is a hard
+error. Seeding is source-driven: with a live source and no head, the first
+seed records every existing call `PREEXISTING` (ineligible) — pre-existing
+v2 and imported histories stay on the legacy paths forever. Any backfill is
+a separate future operation: missing-only, under the session lock, one full
+canonical verified walk folded into a published generation
+(`publish_generation`) — never an implicit reseed. Session delete, owner
+rewrite/migration, and fork replacement remove every run file (and cache
+entry) with the owner so no stale snapshot resurrects against a replaced
+owner; the `ownerStamp` fence is the second defence. Write cost, stated
+honestly: 3 extra sync operations per child append plus periodic snapshot
+compaction every 512 tail revisions; no benchmark is claimed and acceptance
+measurement (broad tests, release validation, measured cold-boot/append
+costs) is separate. Backward compatibility: these additive sibling files
+change no schema gate; no older-build/downgrade behaviour on a profile
+containing run files is claimed, and backup/copy/relocation paths must
+carry or remove the run files with the owner file.
 
 First-use migration converts one v1 session with child rows at a time,
 under the per-session write lock, on a layout scan (identity probes may
@@ -1407,6 +1488,13 @@ never rewritten in place, and no read replaces the historical root `Task` line,
 which keeps the snapshot its dispatch wrote: a settled row is never reopened and
 the final report is stored as the run produced it (never summarized or
 truncated by the snapshot writer).
+
+Under the opt-in delegation run records (ADR 0360, §2.1 above), a same-id
+settlement refresh through this sidecar is one of the appends a run
+record must safely update or invalidate against: the record path must
+converge to the settled row this overlay produces, exactly once, and
+never serve the pre-settlement fact or final row after the refresh is
+durable.
 
 The transcript keeps its full launch row, so a row whose base status is already
 settled — settled in place by an older build — wins over a stale sidecar entry
@@ -2218,6 +2306,26 @@ truncating at a guessed position.
   transcripts together; the database-only migration backup does not cover
   transcript files), never a silent agent rollback; see
   [Session storage upgrade and recovery](/guide/session-storage-upgrade).
+- **Opt-in delegation run records add no migration (ADR 0360).** The
+  additive per-call records (schema 2, domain
+  `pi-desktop.delegation-runs.v2`) accrue without rewriting existing rows
+  or files and without a database schema change; the v28 gate above is
+  unchanged. Seeding is source-driven: with a live source and no head,
+  every existing call is recorded `PREEXISTING` (ineligible), so
+  pre-existing v2 and imported histories stay on the legacy paths forever
+  — never an empty re-seed over a live source. A schema-1 record set is
+  `Stale` (legacy fallback); a schema newer than 2 is a hard error. Any
+  backfill is a separate future missing-only operation under the session
+  lock (one full canonical verified walk folded into a published
+  generation). All head/snapshot/tail paths are symlink-fenced, and
+  session delete, owner rewrite/migration, and fork replacement remove
+  the run files (and cache entry) with the owner, with the `ownerStamp`
+  fence as second defence. No older-build/downgrade behaviour on a
+  profile containing run files is claimed; backup/copy/relocation paths
+  must carry or remove the run files with the owner file. Write cost is
+  3 extra sync operations per child append plus periodic snapshot
+  compaction every 512 tail revisions; no measured figure is claimed and
+  acceptance is tracked separately.
 - **Schema v14 is additive.** It adds nullable `sessions.deleted_at`, the
   partial deletion index, and `session_import_origins`. Existing sessions stay
   active and have no origin rows. The migration runs in the same guarded

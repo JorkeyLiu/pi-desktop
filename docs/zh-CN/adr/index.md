@@ -315,6 +315,7 @@ ADR 记录那些不应被静默改变的架构选择。中文入口与英文索�
 | 0311 | [在 Host 受理时重新核验 Live Work 工作空间身份](/adr/0311-live-work-workspace-admission-guard) | 已实现候选 |
 | 0312 | [会话级 Todo 清单](/adr/0312-session-scoped-todo-checklist) | 已接受实施 |
 | 0335 | [按读取表面划定会话历史](/adr/0335-scoped-session-history-reads) | 已接受待实现（本分支未提交的工作区已实现并验证：主机读取契约、Rust 主机、agent-runtime 与桌面渲染器；按界面划分读取与重启恢复的 E2E 场景以主机单元加真实渲染证据通过；取代 ADR 0120 的窗口选择条款与 E2E-207a 的选择契约） |
+| 0360 | [可选持久委派运行记录作为有界读取权威](/adr/0360-opt-in-delegation-run-records) | 已接受——schema 2 格式已在 `transcripts/delegation_runs.rs` 实现（验收另行实测，不主张基准结果）（head/snap/tail 自校验记录关联既有 `callId`/`delegationId`/resume/嵌套身份，经渲染器空闲门的有界 `main` 读取与无界 `runtimeProjection` 冷启动以 `delegationRuns: true` 选择、真正服务才回显；受支持历史零 pack IO、零逐子行规划，栅栏过期/既有历史回退旧路径，无效记录失败关闭；仅对该 opt-in 部分取代 ADR 0359 §7 与「不引入第二持久索引」条款） |
 | registry-header-variable-spelling | [Remote header variables accept the registry's `{name}` spelling](/adr/registry-header-variable-spelling) | Proposed |
 
 ## 什么时候看 ADR

@@ -528,6 +528,83 @@ to later refresh and inference; the vendor picker does not collect them.
   04-data-storage §2.1/§7). Lazy completion of a chain the
   runtime actually resumes uses the existing unbounded `delegation`
   `historyScope` read (§ above), never this flag.
+  `session.get` also accepts `delegationRuns: true` (ADR 0360), the
+  opt-in run-record authority. It is honoured on exactly two shapes:
+  (a) the bounded latest `main` display read — literal `true`,
+  `historyScope` `{ kind: "main" }`, positive `messageLimit`, no
+  `messageBefore`/`messageAround`/`announceOrder` — sent only behind
+  the renderer idle gate (the renderer sends it only while the session
+  is idle); and (b) the ordinary unbounded cold-start read — literal
+  `true` with `runtimeProjection: true` and no `historyScope`, no
+  `messageLimit`/`messageBefore`/`messageAround`, no effective
+  `contentLimit`. Every other shape ignores the flag and returns the
+  exact legacy answer; either existing flag alone
+  (`projectChildFacts`, `runtimeProjection`) keeps its behaviour above
+  exactly, including its integrity rules. The answer echoes
+  `delegationRuns: true` iff a run-record path actually served the
+  read; an absent echo means a legacy result, whatever was requested,
+  and an older Host's absent echo is detected the same way. No protocol
+  version bump. On shape (a) the display is the exact existing
+  `childRunFacts` semantics above, sourced from the per-call records
+  with page-local caps (facts for the calls on the returned page only,
+  never aggregated off-page), the same display-only fence, and
+  identical physical coordinates, cursors, and compaction records. On
+  shape (b) the answer preserves parent chronology and the original
+  structural `Task`/`TaskWait`-family rows, and each child's final
+  assistant recovery row including its original content/thinking/
+  usage, while ordinary child chatter is omitted entirely — not shipped
+  as shells, so counts on this shape reflect the omission. The cold
+  answer on this shape (only when the run-record path served it) also
+  echoes `delegationRunHistory?: Array<{ callId: string; childCount:
+  number; readFiles: string[]; readLineCount: number; lastRowAt?:
+  number }>`, one entry per independently shortened `Task` call:
+  `childCount` is the distinct directly-owned child count including the
+  retained final row; the agent name is the seed's when it matches, else
+  the record fallback; `readFiles`/`readLineCount` follow the runtime
+  `extractReadFiles` semantics exactly (read tools
+  `Read`/`Glob`/`Grep`/`BrowserPreview` only, targets deduplicated
+  preserving order, line count by that rule, `details.agent`
+  authoritative); `lastRowAt` is the numeric maximum epoch-ms across
+  all children (not last-appended; TS `createdAt` units), omitted when
+  none is valid. Display reads are unchanged by this field. For a
+  supported history neither shape does pack I/O or per-child planning;
+  missing or unsupported old data takes the exact legacy path.
+  Present-but-invalid records fail the read closed (no empty fallback);
+  body-only pack corruption is deferred to the canonical/detail/child
+  access that opens the body, while full, detail, and resume reads keep
+  full integrity. Resume completion stays lazy: the runtime performs
+  the existing scoped `delegation` fetch based on the
+  `delegationRuns: true` echo in the cold answer (no echo, legacy resume
+  path), and a failed fetch, `session: null`, or scope-echo mismatch
+  remains a hard error for that resume. Records are additive and
+  append-safe across restart, including same-id settlement-snapshot
+  refresh and late child appends, which must update or invalidate the
+  affected record (04-data-storage §2.1). The on-disk format is schema 2 (domain
+  `pi-desktop.delegation-runs.v2`; session+generation-scoped
+  head/snapshot/tail, the head self-paying and carrying `sessionId` and
+  the generation, per-line digests, a per-record Task bind, and the
+  `ownerStamp = identity|len|mtime_ns|ctime_ns` source fence — at equal
+  length an exact stamp is required, otherwise `Stale`; retained final
+  assistant rows are capped at 256 KiB with larger runs falling back to
+  legacy — format and limits in 04-data-storage §2.1). Crash recovery is
+  committed-prefix recovery: the tail is verified through the head's
+  committed prefix and an unpublished suffix is truncated under the
+  session writer lock before the next append; a shorter or mismatching
+  tail fails closed. A schema-1 record set is `Stale` (legacy fallback,
+  never served); a schema newer than 2 is a hard error. Seeding is
+  source-driven: with a live source and no head, every existing call is
+  recorded `PREEXISTING` (ineligible), so pre-existing v2/imported
+  histories stay legacy forever — a stale source fence likewise falls
+  back to the legacy answer whole, never an empty re-seed; any backfill
+  is a separate future missing-only operation under the session lock.
+  While any checksum, chain, bind, coverage, or symlink failure under a
+  present head fails closed, session delete, owner rewrite/migration,
+  and fork replacement remove the run files with the owner (the
+  `ownerStamp` fence is the second defence). Write cost is 3 extra sync
+  operations per child append plus periodic snapshot compaction every
+  512 tail revisions; no measured cold-boot/append figure is claimed,
+  acceptance is tracked separately, and no older-build/downgrade
+  behaviour on a profile containing run files is promised.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed
