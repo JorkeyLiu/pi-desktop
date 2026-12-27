@@ -14,7 +14,11 @@ renderer-shaped `session.get` parameters sent over host RPC.
 
 The new leg isolates opted-in `delegationRuns` reads in two admission
 stages: a per-session gate (one heavy finish per session) acquired
-before the shared global semaphore (4 heavy finishes).
+before the shared global semaphore (4 heavy finishes). Both series
+below used these same two binaries. Commits after `d3d1b894c` in this
+tree are docs and test-only changes (`#[cfg(test)]` fold gate and its
+test call sites); no production executable change is included in the
+new leg.
 
 ## Method
 
@@ -39,20 +43,29 @@ before the shared global semaphore (4 heavy finishes).
   A warm simultaneous batch with the same shapes follows, then
   sequential warm reads.
 - **Design:** ABBA ×2 per mode (`old, new, new, old, old, new, new,
-  old`), 1 replicate per invocation — n = 4 per binary per mode, 24
-  replicates total. The probe and its raw reports were scratch-only and
-  are not committed; only the aggregated numbers below are recorded.
+  old`), 1 replicate per invocation — n = 4 per binary per mode per
+  series. Series 1 is the original 24-replicate run; Series 2 repeats
+  the identical protocol (same fixture, modes, binaries, ~75 ms gap)
+  the identical protocol run after Series 1 (see Load for an
+  observation made between the series). The probe and its raw reports were scratch-only and are not
+  committed; only aggregated numbers are recorded.
 - **Peak RSS scope (read carefully):** `ps` RSS of the host process
   sampled every ~100 ms for the whole replicate (setup, cold batch,
   warm batch, warm sequential reads); the reported peak is captured
   before the post-warm plain-facts oracle in display mode. It is a
   whole-replicate peak, **not** a cold-phase or concurrency-only peak,
   and sampling can miss short transients.
-- **Load:** uncontrolled. 1-minute load average at replicate starts was
-  10.6–12.4 across all 24 runs; ABBA ordering limits order bias, but
-  absolute milliseconds are local to these runs.
+- **Load:** uncontrolled in both series (no controlled-CPU claim).
+  Series 1 starts recorded 1-minute load 10.6–12.4; Series 2 recorded
+  6.1–8.3. After Series 1, four orphan Node test-runner processes were
+  observed aggregating ~348% CPU at the moment of discovery (a
+  snapshot, not measured across Series 1); they had exited before
+  Series 2. Why they were present, and whether they affected any run,
+  is not established here — no causal attribution is made. ABBA
+  ordering limits order bias within a series, but absolute
+  milliseconds remain local to these runs.
 
-### Validity (all 24 replicates pass their checks)
+### Validity (Series 1 and Series 2: all 48 replicates pass)
 
 10/10 checks in clean-runtime, 11/11 in clean-display and mixed-runtime:
 cold == warm canonical digests for A; B_deleg cold digest == its pre-A
@@ -64,7 +77,7 @@ owner/pack hashes unchanged; no cold batch errors; every batch op was
 submitted during the primary's flight. Settings/list/health results
 were reduced to counts/bytes in the reports.
 
-## Results
+## Results — Series 1
 
 ### Primary cold and warm durations (ms, median [range], n = 4)
 
@@ -143,14 +156,59 @@ completions are the same few-millisecond release slip as above.
 
 Clean ranges overlap; no RSS conclusion is drawn there. Mixed-runtime
 is the exception: ranges do not overlap and the new median is
-9.5 MiB higher (+13.7%) — an acknowledged mixed-mode RSS cost, subject
+9.5 MiB higher (+13.7%) — an acknowledged Series 1 mixed-mode RSS cost, subject
 to the scope caveat above (whole replicate including warm phases,
 ~100 ms sampling, n = 4, uncontrolled load). No leg approaches making
 the ~370 MB child pack resident.
 
+## Series 2 — identical post-cleanup rerun
+
+Same protocol, fixture, modes, and binaries as Series 1; all 24
+replicates pass the same checks. Cold / warm-simultaneous primary
+medians [ranges] and whole-replicate peak RSS (MiB) in Series 2:
+
+| Mode | Binary | Cold primary (ms) | Warm (ms) | Peak RSS (MiB) |
+| --- | --- | --- | --- | --- |
+| clean-display | old | 380.1 [355.1–411.8] | 2.1 | 53.5 [51.4–56.6] |
+| clean-display | new | 375.7 [373.0–386.6] | 2.5 | 46.9 [42.7–58.9] |
+| clean-runtime | old | 853.2 [826.5–1,039.0] | 11.2 | 55.4 [50.9–74.5] |
+| clean-runtime | new | 858.6 [840.1–970.4] | 13.0 | 64.9 [40.4–68.1] |
+| mixed-runtime | old | 1,391.4 [1,183.3–1,434.5] | 22.9 | 72.9 [61.6–74.4] |
+| mixed-runtime | new | 1,728.1 [1,293.1–2,242.4] | 25.3 | 71.4 [42.3–81.3] |
+
+Distinct Series 2 findings, read against Series 1:
+
+- **Cross-session independence replicates.** New clean batches again
+  complete before the primary in every replicate (32/32 per clean
+  mode; median completion −778 ms for representative runtime ops,
+  −297 ms for display). Old clean completions are with the primary,
+  except release slip of a few ms (display 1/32 at −0.2 ms; runtime
+  9/32 at −2.2…−1.5 ms). Mixed new is again 40/40 before, with
+  `A_main` queued behind the primary (duration median 1,645.0 ms,
+  completion −2.4 ms) and `A_getSummary` off that path (1.1 ms).
+- **Clean-runtime primary slowdown does not replicate.** Series 2
+  medians differ by +5.4 ms (+0.6%) with widely overlapping ranges,
+  unlike the Series 1 median shift. Clean-display medians are also
+  similar (+/− a few ms). Neither series supports a primary-speedup
+  or a stable primary-cost claim on this evidence alone.
+- **Mixed-runtime A regression (median).** The new mixed primary
+  median is +336.7 ms (+24.2%) above old in Series 2, but ranges
+  overlap widely (new 1,293.1–2,242.4 ms, n = 4); reported as a
+  median regression in this series, not a proven separation.
+- **RSS is inconsistent across series.** Every Series 2 mode/binary
+  range overlaps, and the mixed ordering reverses Series 1 (Series 2
+  new median 71.4 vs old 72.9 MiB, against Series 1's +9.5 MiB new
+  median). With whole-replicate ~10 Hz sampling, no reliable RSS
+  cost or gain conclusion is drawn from the two series.
+- **Absolute times are roughly half of Series 1** (e.g. clean-runtime
+  cold medians ~855 ms vs ~1,850–1,959 ms) under lower recorded load
+  (6.1–8.3 vs 10.6–12.4). Load was uncontrolled in both series and
+  the orphan-process observation above carries no causal certainty,
+  so this difference is reported, not explained.
+
 ## Limitations
 
-- n = 4 per binary per mode on one synthetic fixture shape and
+- n = 4 per binary per mode per series on one synthetic fixture shape and
   synthetic B sessions; headless host RPC only. Nothing here measures
   Electron, renderer, or user-perceived session-open latency, and the
   display mode is RPC parameters, not a UI.
