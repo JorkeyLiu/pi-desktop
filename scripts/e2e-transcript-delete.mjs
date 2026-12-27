@@ -155,6 +155,19 @@ const ROOT = repositoryRoot();
 const KEEP = process.env.PI_TRANSCRIPT_DELETE_KEEP === "1";
 const REQUIRE_CONFIRMATION = process.env.PI_TRANSCRIPT_DELETE_REQUIRE_CONFIRMATION === "1";
 const REQUIRE_REVISION = process.env.PI_TRANSCRIPT_DELETE_REQUIRE_REVISION === "1";
+// Opt-in heavy-child cost phase (session G): when
+// PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES > 0, an extra synthetic
+// session carries that many bytes of unrelated delegated-child
+// payload BEFORE the measured turn, and the phase times the real
+// rendered trash-menu -> confirm -> delete path against it. Off by
+// default; the baseline/final comparison runs the same flag on both
+// host builds (see docs/performance/session-independence-delete-cost-evidence.md).
+const HEAVY_CHILD_BYTES = Math.floor(Number(process.env.PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES || 0));
+const HEAVY_CHILD_ROW_BYTES = Math.max(1024, Math.floor(Number(process.env.PI_TRANSCRIPT_DELETE_HEAVY_CHILD_ROW_BYTES || 65536)));
+if (!Number.isFinite(HEAVY_CHILD_BYTES) || HEAVY_CHILD_BYTES < 0) {
+  throw new Error("PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES must be a non-negative integer");
+}
+const HEAVY_CHILD_ROWS = HEAVY_CHILD_BYTES > 0 ? Math.ceil(HEAVY_CHILD_BYTES / HEAVY_CHILD_ROW_BYTES) : 0;
 const PATHS = createTaskflowWorkspace("pi-transcript-delete", KEEP);
 
 /** Confirmation-dialog wording accepted from the rendered dialog. */
@@ -320,6 +333,56 @@ const sessionFRows = [
   }),
   row("del-f-a2", "assistant", M.mvTargetAssistant, { createdAt: new Date(1_760_000_004_000).toISOString() }),
 ];
+
+// Session G (opt-in heavy-child cost phase): one bulk delegated run
+// (unrelated payload) followed by the measured mid turn and a later
+// turn. Deleting the mid turn through the rendered menu must not
+// depend on the bulk run's size once the host retains unchanged
+// child refs; the phase records wall time and asserts the bulk turn
+// survives canonically.
+const HEAVY_TASK_CALL = "del-g-task-call";
+function heavyChildSessionRows() {
+  const rows = [
+    row("del-g-u-bulk", "user", "HEAVY-BULK-USER: unrelated delegated work below.", {
+      createdAt: new Date(1_760_000_001_000).toISOString(),
+    }),
+    row("del-g-carrier", "assistant", "", { createdAt: new Date(1_760_000_001_500).toISOString() }),
+    toolRow(
+      "del-g-task-row",
+      "Task",
+      HEAVY_TASK_CALL,
+      { agent: "explorer", description: "Synthetic heavy unrelated run", task: "carry unrelated child payload" },
+      { details: { delegationId: "del-g-delegation", agent: "explorer", status: "completed", startedAt: 1_000, completedAt: 42_000 } },
+    ),
+  ];
+  for (let i = 0; i < HEAVY_CHILD_ROWS; i += 1) {
+    const prefix = `HEAVY-CHILD-${i}:`;
+    const filler = "x".repeat(Math.max(0, HEAVY_CHILD_ROW_BYTES - prefix.length));
+    rows.push(row(`del-g-child-${i}`, "assistant", `${prefix}${filler}`, {
+      parentToolCallId: HEAVY_TASK_CALL,
+      agentName: "explorer",
+      createdAt: new Date(1_760_000_002_000 + i * 1000).toISOString(),
+    }));
+  }
+  rows.push(
+    row("del-g-a-bulk", "assistant", "HEAVY-BULK-ANSWER: unrelated run complete.", {
+      createdAt: new Date(1_760_000_003_000).toISOString(),
+    }),
+    row("del-g-u-mid", "user", "HEAVY-MID-USER: measured delete target turn.", {
+      createdAt: new Date(1_760_000_004_000).toISOString(),
+    }),
+    row("del-g-a-mid", "assistant", "HEAVY-MID-ANSWER: reply inside the measured turn.", {
+      createdAt: new Date(1_760_000_005_000).toISOString(),
+    }),
+    row("del-g-u-last", "user", "HEAVY-LAST-USER: turn after the measured one.", {
+      createdAt: new Date(1_760_000_006_000).toISOString(),
+    }),
+    row("del-g-a-last", "assistant", "HEAVY-LAST-ANSWER: reply after the measured turn.", {
+      createdAt: new Date(1_760_000_007_000).toISOString(),
+    }),
+  );
+  return rows;
+}
 
 const DELETED_C_IDS = ["del-c-u3", "del-c-a3", "del-c-a-orphan"];
 const DELETED_C_MARKERS = [M.afterLaterUser, M.afterLaterAssistant, M.afterOrphan];
@@ -1452,6 +1515,7 @@ let sessionC = null;
 let sessionD = null;
 let sessionE = null;
 let sessionF = null;
+let sessionG = null;
 
 async function main() {
   tree = requireRunnableTree(ROOT);
@@ -1504,6 +1568,16 @@ async function main() {
     title: "Transcript delete multi-version last-turn fixture",
     rows: sessionFRows,
   });
+  if (HEAVY_CHILD_BYTES > 0) {
+    sessionG = await seedSession({
+      hostBinary: tree.hostBinary,
+      dataDir: PATHS.dataDir,
+      projectDir: PATHS.projectDir,
+      modelBaseUrl: fixture.baseUrl,
+      title: "Transcript delete heavy-child cost fixture",
+      rows: heavyChildSessionRows(),
+    });
+  }
   // Build session B's real revision family before launch; feasibility is
   // verified canonically and recorded. An infeasible seed skips only the
   // revision delete phase (unless revision was required).
@@ -1523,7 +1597,7 @@ async function main() {
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,
   );
-  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId };
+  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId, g: sessionG?.sessionId ?? null };
 
   // ---------------------------------------------------------- launch 1: delete
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -1669,6 +1743,27 @@ async function main() {
     assert.equal(await rowRendered(driver, "del-f-u2"), true, "session F: cancelling keeps the multi-version last turn rendered");
     runResult.phases.deleteF.cancelPreservedRow = true;
 
+    // Opt-in heavy-child cost phase (session G, same launch): the
+    // rendered trash menu -> "Delete this turn" -> confirmation path
+    // timed against a session whose unrelated child payload precedes
+    // the target turn. Wall time is recorded, never budgeted.
+    if (sessionG) {
+      await openSession(driver, sessionG.sessionId, "session G (heavy unrelated child payload)");
+      const heavyStart = Date.now();
+      const heavyEvidence = await performRenderedDelete(driver, "del-g-u-mid", {
+        label: "session G heavy-child turn delete",
+        menuItem: "turn",
+        confirmation: "required",
+      });
+      runResult.phases.heavyChildDelete = {
+        syntheticChildBytes: HEAVY_CHILD_BYTES,
+        syntheticChildRowBytes: HEAVY_CHILD_ROW_BYTES,
+        syntheticChildRows: HEAVY_CHILD_ROWS,
+        wallMs: Date.now() - heavyStart,
+        evidence: heavyEvidence,
+      };
+    }
+
     // Menu geometry/lifecycle on the long session D (same launch): real
     // openings at top/middle/bottom, narrow viewport, keyboard, Escape,
     // outside press, scroll, both entry points. Nothing is deleted here.
@@ -1761,6 +1856,20 @@ async function main() {
     "session F canonical (menu probe cancelled, nothing deleted)",
   );
   runResult.phases.canonical = { aIds: canonicalA.ids, bIds: canonicalB.ids, cIds: canonicalC.ids, eIds: canonicalE.ids, fIds: canonicalF.ids };
+  if (sessionG) {
+    const canonicalG = await canonicalTranscript(tree, sessionG.sessionId);
+    assertCanonical(
+      canonicalG,
+      {
+        keepIds: ["del-g-u-bulk", "del-g-task-row", "del-g-u-last"],
+        dropIds: ["del-g-u-mid", "del-g-a-mid"],
+        keepMarkers: ["HEAVY-BULK-USER", "HEAVY-LAST-USER"],
+        dropMarkers: ["HEAVY-MID-USER", "HEAVY-MID-ANSWER"],
+      },
+      "session G canonical (heavy-child turn delete)",
+    );
+    runResult.phases.canonical.gIds = canonicalG.ids;
+  }
 
   // ------------------------------------------------- launch 2: reload on same profile
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -1806,6 +1915,11 @@ async function main() {
     await openSession(driver, sessionF.sessionId, "session F after relaunch");
     await waitForMarker(driver, M.mvTargetUser, true, "session F after relaunch: multi-version last turn still renders");
     assert.equal(await rowRendered(driver, "del-f-u2"), true, "session F after relaunch: cancelled probe left the row in place");
+    if (sessionG) {
+      await openSession(driver, sessionG.sessionId, "session G after relaunch");
+      await waitForMarker(driver, "HEAVY-LAST-USER", true, "session G after relaunch: later turn renders");
+      assert.equal(await rowRendered(driver, "del-g-u-mid"), false, "session G after relaunch: heavy-cost deleted user row absent");
+    }
     runResult.phases.afterRelaunch = { hidden: driver.hiddenEvidence.startup };
   } finally {
     await driver.stop();
