@@ -160,6 +160,76 @@ dispatch. No checkpoint is silently invalidated or dropped by the split —
 see `docs/spec/03-runtime/04-data-storage.md` §2.1 and
 `docs/spec/03-runtime/06-host-rpc-protocol.md` (`session.getCompactionSource`).
 
+### Retained-pack splice and off-lock delete preparation
+
+A scoped (`turn`/`after`) or tail delete may keep unrelated retained
+`child_ref` rows in place instead of materializing and repacking the whole
+transcript, but only under fail-closed predicates; any doubt takes the
+existing full rewrite/reseat path, mutation-free:
+
+- the layout describes the whole owner file (identity+length, no torn
+  tail), physical ids are unique, and the discarded ids form one
+  contiguous physical range containing no `child_ref` row;
+- pack coverage is exact for every generation the file references;
+- every retained frame passes the same acceptance the full read applies —
+  SHA-256 over the frame bytes plus a strict shape decode (field types,
+  id match, derived index columns `role`/`tool_name`/`is_error`/`text`/
+  `created_at`/`streaming`). A hash-valid but shape-malformed frame
+  (wrong role/content shape) is rejected exactly as deserialization
+  would reject it; hash or id checks alone never widen acceptance;
+- stored index rows match that projection for every survivor (drifted
+  columns fall back to the reseat that repairs them);
+- no snapshot overlay changes a retained `Task` launch row, no retained
+  compaction anchors into the discarded range, source-bearing
+  compactions anchoring after the cut stay ineligible, and compaction
+  restamp identity is byte-for-byte. Historical rebuild chains —
+  producer-shaped source-bearing records plus source-less legacy no-ops —
+  are preserved verbatim when their anchors survive; eligibility is a
+  property of the chain, never a count threshold.
+
+Preparation may run off the global RPC lock for `session.deleteTailFrom`
+and `session.deleteMessagesScoped` (`turn`/`after` only; `revision`,
+legacy ids-only, and direct host-core callers keep the locked path):
+per-session admission is taken before the shared heavy bound, the work is
+deadline-bounded, and the global lock is never held across the expensive
+stream. The proof is bound to an exact source stamp captured before the
+stream (owner identity/length/mtime plus every pack generation and the
+snapshot sidecar) — not merely the delegation-runs owner stamp. Commit
+reacquires locks in the frozen AppState → session-write order, reruns the
+database guards fresh, and rechecks the stamp under the session write
+lock; a moved source retries or falls back, never publishes stale bytes.
+
+A nonempty Task snapshot sidecar makes the splice ineligible — snapshot
+semantics are never bypassed. For that case the expensive full
+materialize/repack runs off-lock under the store flush admission instead:
+capture owned guard facts, materialize with the snapshot overlay off-lock,
+publish through the stamp-guarded rewrite funnel, and reseat the index in
+a detached watcher so cancelling the caller cannot strand a published
+file with a stale index. Dropped revision families still take the locked
+archive path. This full path reads and repacks by design: it makes **no**
+zero-parse/zero-read claim. The zero retained-deserialization claim
+belongs only to the splice path above, pinned by test-only read counters
+(`pack_bytes_read`, `pack_frames_read`, `pack_record_deserializes`) and
+barrier tests proving unrelated sessions/settings proceed while a large
+preparation is paused, a concurrent append forces retry, and cancellation
+leaves no temp file and no mutation.
+
+Revision activation/deletion stays on the locked path with full branch
+materialization — no revision pack splice. Only its index reseat narrows:
+inside the commit transaction, a prefix that is record-identical between
+the live and combined transcripts, duplicate-free, and matching the
+stored projected columns at contiguous seqs is kept in place, and only
+the suffix is deleted and reinserted (FTS triggers clear the suffix
+rows). Drift, snapshot/live divergence, or duplicate ids fall back to
+the full reseat that repairs the index. This removes the unconditional
+whole-history DELETE/reinsert (and FTS re-tokenization) from revision
+switch/delete without changing transcript bytes, canonical positions,
+or rollback semantics. Off-lock scoped-full preparation errors are
+likewise never surfaced directly: captured DB facts (running-turn
+status, ownership) are not covered by the file stamp, so any preparation
+refusal falls back to the locked path, which re-decides with identical
+wording.
+
 ### Database version gate 27 → 28
 
 Because a pre-gate build skips unknown `child_ref` lines and would

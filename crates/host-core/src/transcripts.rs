@@ -1736,6 +1736,52 @@ pub fn write_transcript_with_compactions(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Result<()> {
+    write_transcript_with_compactions_guarded(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        None,
+    )
+    .map(|_| ())
+}
+
+/// Stamp-guarded [`write_transcript_with_compactions`] for publishes
+/// prepared off-lock.
+///
+/// Under the session write lock, the live source must still carry
+/// exactly `expected` (owner + every pack generation + snapshot
+/// sidecar). A moved source publishes nothing: the caller retries
+/// from a fresh preparation, never a stale overwrite. Snapshot
+/// planning above reads the pre-lock file, and on a moved source its
+/// result is discarded by this same check.
+pub(crate) fn write_transcript_with_compactions_if_stamp(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    expected: &TranscriptSourceStamp,
+) -> Result<bool> {
+    write_transcript_with_compactions_guarded(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        Some(expected),
+    )
+}
+
+fn write_transcript_with_compactions_guarded(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    expected_stamp: Option<&TranscriptSourceStamp>,
+) -> Result<bool> {
     // Fold every accepted Task snapshot into the rows about to become the
     // transcript, before anything is replaced. The sidecar is derived state and
     // may be pruned afterwards, so the rewritten file has to carry the settled
@@ -1748,6 +1794,11 @@ pub fn write_transcript_with_compactions(
         child_pack::refuse_shell(record)?;
     }
     let _guard = child_pack::session_write_lock(data_dir, session_id);
+    if let Some(expected) = expected_stamp {
+        if !transcript_source_stamp_matches(data_dir, session_id, expected) {
+            return Ok(false);
+        }
+    }
     let path = transcript_path(data_dir, session_id)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1840,7 +1891,7 @@ pub fn write_transcript_with_compactions(
             tracing::warn!(%error, "failed to prune delegation snapshot sidecar after rewrite");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Swap a fully written temp file over its target, atomically.
@@ -2082,26 +2133,54 @@ pub(crate) fn transcript_source_stamp_matches(
 }
 
 #[cfg(test)]
-thread_local! {
-    static SPLICE_PREP_RELEASE: std::cell::Cell<Option<std::sync::mpsc::Receiver<()>>> =
-        const { std::cell::Cell::new(None) };
+struct SplicePrepGate {
+    session_id: String,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-pub(crate) fn set_splice_prep_release(rx: std::sync::mpsc::Receiver<()>) {
-    SPLICE_PREP_RELEASE.with(|slot| slot.set(Some(rx)));
+static SPLICE_PREP_GATE: std::sync::OnceLock<std::sync::Mutex<Option<SplicePrepGate>>> =
+    std::sync::OnceLock::new();
+
+/// Test-only deterministic pause inside splice preparation, keyed to one
+/// session so parallel tests never consume another test's release. The
+/// preparation it pauses may run on a blocking-pool thread off-lock, so
+/// the gate is process-global rather than thread-local.
+#[cfg(test)]
+pub(crate) fn arm_splice_prep_gate(
+    session_id: &str,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    let gate = SPLICE_PREP_GATE.get_or_init(|| std::sync::Mutex::new(None));
+    *gate.lock().unwrap() = Some(SplicePrepGate {
+        session_id: session_id.to_string(),
+        entered,
+        release,
+    });
 }
 
 #[cfg(test)]
-fn splice_prep_test_hook() {
-    let rx = SPLICE_PREP_RELEASE.with(|slot| slot.take());
-    if let Some(rx) = rx {
-        let _ = rx.recv();
+pub(crate) fn splice_prep_test_hook(session_id: &str) {
+    let Some(gate) = SPLICE_PREP_GATE.get() else {
+        return;
+    };
+    let taken = {
+        let mut slot = gate.lock().unwrap();
+        match slot.as_ref() {
+            Some(g) if g.session_id == session_id => slot.take(),
+            _ => None,
+        }
+    };
+    if let Some(gate) = taken {
+        let _ = gate.entered.send(());
+        let _ = gate.release.recv();
     }
 }
 
 #[cfg(not(test))]
-fn splice_prep_test_hook() {}
+pub(crate) fn splice_prep_test_hook(_session_id: &str) {}
 
 /// Owned proof of one prepared splice: the exact source stamp the
 /// preparation validated, the physical id sequence it saw, the discarded
@@ -2112,6 +2191,11 @@ pub(crate) struct SpliceProof {
     pub(crate) stamp: TranscriptSourceStamp,
     pub(crate) discarded_ids: Vec<String>,
     pub(crate) physical_ids: Vec<String>,
+    /// Projected index columns of every retained packed frame, keyed by
+    /// id — proven during preparation from the same single frame read
+    /// that hash/shape-verified it, so commit can refuse on DB column
+    /// drift exactly as the full reseat path would repair it.
+    pub(crate) retained_columns: std::collections::HashMap<String, child_pack::IndexColumns>,
     staged_tmp: PathBuf,
 }
 
@@ -2177,7 +2261,7 @@ pub(crate) fn read_compactions_with_layout(
 ///   contiguous physical range containing no `child_ref` rows;
 /// * every retained inline row decodes as a record shape and every
 ///   retained packed frame hash+shape-verifies (see
-///   `child_pack::PackReader::verify_retained_frame`);
+///   `child_pack::PackReader::verify_retained_frame_with_columns`);
 /// * referenced pack intervals tile every generation on disk exactly
 ///   (no orphan/superseded bytes), so retaining the generations leaks
 ///   nothing and drops nothing live;
@@ -2207,9 +2291,18 @@ pub(crate) fn prepare_splice_discard(
         return Ok(None);
     }
     let layout = layout::session_layout(data_dir, session_id)?;
-    if layout.file_len != metadata.len() || layout.identity != layout::file_identity(&path, &metadata) {
+    if layout.file_len != metadata.len()
+        || layout.identity != layout::file_identity(&path, &metadata)
+    {
         return Ok(None);
     }
+    // The stamp is captured before streaming: the proof must describe
+    // exactly the file that was read and staged. A source that moves
+    // mid-preparation (its stamp no longer matches at the end) yields
+    // no proof — never a proof stamped with post-move state.
+    let Some(expected_stamp) = transcript_source_stamp(data_dir, session_id) else {
+        return Ok(None);
+    };
     // Message offset -> physical index, compaction offsets set.
     let mut message_index_at: HashMap<u64, usize> = HashMap::new();
     for (index, offset) in layout.message_offsets.iter().enumerate() {
@@ -2282,7 +2375,10 @@ pub(crate) fn prepare_splice_discard(
                         discarded_physical.push(index);
                     } else {
                         if packed {
-                            retained_metas.push(layout.child_ref(index).unwrap().clone());
+                            match layout.child_ref(index) {
+                                Some(meta) => retained_metas.push(meta.clone()),
+                                None => anyhow::bail!("layout/ref mismatch"),
+                            }
                         }
                         if task_indices.contains(&index) {
                             retained_task_indices.push(index);
@@ -2331,12 +2427,18 @@ pub(crate) fn prepare_splice_discard(
     }
     // Retained frames: hash + strict shape + id, zero record deserializes.
     let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
+    let mut retained_columns: HashMap<String, child_pack::IndexColumns> = HashMap::new();
     for meta in &retained_metas {
-        if pack_reader.verify_retained_frame(meta, &meta.id).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Ok(None);
+        match pack_reader.verify_retained_frame_with_columns(meta, &meta.id) {
+            Ok(columns) => {
+                retained_columns.insert(meta.id.clone(), columns);
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Ok(None);
+            }
         }
-        splice_prep_test_hook();
+        splice_prep_test_hook(session_id);
     }
     // Snapshot overlays over retained Task launch rows would be folded
     // into the row by a rewrite; a verbatim splice keeps the launch row,
@@ -2345,16 +2447,28 @@ pub(crate) fn prepare_splice_discard(
         .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
         .unwrap_or(false);
     if sidecar_nonempty && !retained_task_indices.is_empty() {
-        let read = read_transcript_indices_with_layout(
+        let read = match read_transcript_indices_with_layout(
             data_dir,
             session_id,
             &layout,
             &retained_task_indices,
             &[],
-        )?;
+        ) {
+            Ok(read) => read,
+            Err(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Ok(None);
+            }
+        };
         let mut records = read.messages;
-        let before: Vec<Value> = records.iter().map(|r| serde_json::to_value(r).unwrap_or(Value::Null)).collect();
-        snapshots::overlay(data_dir, session_id, &mut records)?;
+        let before: Vec<Value> = records
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+            .collect();
+        if snapshots::overlay(data_dir, session_id, &mut records).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
         let changed = records
             .iter()
             .zip(&before)
@@ -2406,7 +2520,10 @@ pub(crate) fn prepare_splice_discard(
             Some(record.through_message_id.as_str()),
             record.first_kept_message_id.as_deref(),
             record.logical_through_message_id.as_deref(),
-            record.source.as_ref().map(|s| s.through_message_id.as_str()),
+            record
+                .source
+                .as_ref()
+                .map(|s| s.through_message_id.as_str()),
         ]
         .iter()
         .flatten()
@@ -2425,14 +2542,18 @@ pub(crate) fn prepare_splice_discard(
         }
         // Restamp identity: the rewrite funnel reproduces exactly the
         // filed coordinates, so copying the lines verbatim is exact.
-        let expected_through = stamp_of(&record.through_message_id).map(|(c, p)| (Some(c), Some(p)));
+        let expected_through =
+            stamp_of(&record.through_message_id).map(|(c, p)| (Some(c), Some(p)));
         let filed_through = (record.through_coord, record.through_position);
         let expected_logical = record
             .logical_through_message_id
             .as_deref()
             .and_then(stamp_of)
             .map(|(c, p)| (Some(c), Some(p)));
-        let filed_logical = (record.logical_through_coord, record.logical_through_position);
+        let filed_logical = (
+            record.logical_through_coord,
+            record.logical_through_position,
+        );
         let want_through = expected_through.unwrap_or((None, None));
         let want_logical = expected_logical.unwrap_or((None, None));
         if filed_through != want_through || filed_logical != want_logical {
@@ -2440,10 +2561,11 @@ pub(crate) fn prepare_splice_discard(
             return Ok(None);
         }
     }
-    let Some(stamp) = transcript_source_stamp(data_dir, session_id) else {
+    if transcript_source_stamp(data_dir, session_id).as_ref() != Some(&expected_stamp) {
         let _ = fs::remove_file(&tmp);
         return Ok(None);
-    };
+    }
+    let stamp = expected_stamp;
     let discarded_in_order: Vec<String> = discarded_physical
         .iter()
         .map(|&i| physical_ids[i].clone())
@@ -2452,6 +2574,7 @@ pub(crate) fn prepare_splice_discard(
         stamp,
         discarded_ids: discarded_in_order,
         physical_ids,
+        retained_columns,
         staged_tmp: tmp,
     }))
 }

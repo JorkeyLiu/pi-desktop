@@ -799,7 +799,6 @@ fn fork_remaps_task_parent_nested_and_resume_links_and_scope_survives_reopen() {
     }
 }
 
-
 // ---- Scoped splice retention (Tier A) regressions ----
 
 fn pack_fingerprint(db: &Database, session_id: &str) -> Vec<(u64, u64, String)> {
@@ -942,7 +941,9 @@ fn tail_delete_with_historical_rebuild_chain_retains_packs() {
         .collect();
     let mut chain: Vec<CompactionRecord> = Vec::new();
     for i in 0..15 {
-        let source = checkpoint_proof::capture_source(&main, &chain).unwrap().unwrap();
+        let source = checkpoint_proof::capture_source(&main, &chain)
+            .unwrap()
+            .unwrap();
         let through = source.through_message_id.clone();
         let mut record = compaction_record(&format!("rebuild-{i}"), &through, 20 + i);
         record.source = Some(source);
@@ -955,9 +956,17 @@ fn tail_delete_with_historical_rebuild_chain_retains_packs() {
     }
     // The discarded tail lands after the historical chain.
     append_message(&db, &session_id, &user_message("u2", "second ask", 3), None).unwrap();
-    append_message(&db, &session_id, &assistant_message("a2", "second answer", 4), None).unwrap();
+    append_message(
+        &db,
+        &session_id,
+        &assistant_message("a2", "second answer", 4),
+        None,
+    )
+    .unwrap();
     assert_eq!(
-        transcripts::read_compactions(db.data_dir(), &session_id).unwrap().len(),
+        transcripts::read_compactions(db.data_dir(), &session_id)
+            .unwrap()
+            .len(),
         18
     );
     let before = pack_fingerprint(&db, &session_id);
@@ -972,7 +981,11 @@ fn tail_delete_with_historical_rebuild_chain_retains_packs() {
     );
     assert_eq!(pack_fingerprint(&db, &session_id), before);
     let retained = transcripts::read_compactions(db.data_dir(), &session_id).unwrap();
-    assert_eq!(retained.len(), 18, "historical chain was not preserved verbatim");
+    assert_eq!(
+        retained.len(),
+        18,
+        "historical chain was not preserved verbatim"
+    );
     let detail = get_session(&db, &session_id).unwrap().unwrap();
     assert_eq!(ids(&detail), vec!["u1", "task1", "child1"]);
 }
@@ -995,7 +1008,7 @@ fn scoped_delete_rejects_valid_hash_malformed_retained_frame_without_mutation() 
     let meta = reference.meta_index();
     let gen = pack_gens(&db, &session_id)[0];
     let pack = transcripts::child_pack::pack_path(db.data_dir(), &session_id, gen).unwrap();
-    let mut bytes = std::fs::read(&pack).unwrap();
+    let bytes = std::fs::read(&pack).unwrap();
     let bad = br#"{"type":"message","id":"child1","role":123,"blocks":[],"createdAt":"2026-10-11T00:00:02.000Z"}"#;
     let mut rebuilt = bytes[..meta.off as usize].to_vec();
     rebuilt.extend_from_slice(bad);
@@ -1008,8 +1021,15 @@ fn scoped_delete_rejects_valid_hash_malformed_retained_frame_without_mutation() 
 
     transcripts::read_stats::reset();
     let outcome = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None);
-    assert!(outcome.is_err(), "malformed retained frame was accepted: {outcome:?}");
-    assert_eq!(std::fs::read(&pack).unwrap(), pack_after, "pack mutated on refusal");
+    assert!(
+        outcome.is_err(),
+        "malformed retained frame was accepted: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&pack).unwrap(),
+        pack_after,
+        "pack mutated on refusal"
+    );
     assert_eq!(
         std::fs::read_to_string(&owner_path).unwrap(),
         owner_after,
@@ -1063,7 +1083,9 @@ fn scoped_and_tail_splice_parity_over_generated_shapes() {
     // scoped path as the model computed here.
     let mut state: u64 = 0x5eed_1234;
     let mut next = move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (state >> 33) as usize
     };
     for case in 0..12 {
@@ -1103,7 +1125,10 @@ fn scoped_and_tail_splice_parity_over_generated_shapes() {
         }
         let detail = get_session(&db, &session_id).unwrap().unwrap();
         let got: Vec<String> = detail.messages.iter().map(|m| m.id.clone()).collect();
-        assert_eq!(got, expected, "case {case} discard_packed={discard_packed} tail={use_tail}");
+        assert_eq!(
+            got, expected,
+            "case {case} discard_packed={discard_packed} tail={use_tail}"
+        );
         // No discarded payload survives anywhere in the pack files.
         let pack_text: String = pack_gens(&db, &session_id)
             .iter()

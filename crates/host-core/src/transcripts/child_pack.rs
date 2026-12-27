@@ -931,32 +931,43 @@ impl PackReader {
     }
 
     /// Verify one retained frame to the same acceptance bar as
-    /// [`Self::read_record`] without deserializing a `MessageRecord`:
-    /// the frame bytes must hash to `meta.pay`, decode as the exact record
-    /// shape (required typed fields gate; `blocks`/`meta` bodies are
-    /// traversed as `IgnoredAny`, never materialized), and carry exactly
-    /// this id. A valid-hash frame whose shape the full deserialize would
-    /// reject (wrong-typed role/id/stamps, missing required field,
-    /// malformed JSON) fails here exactly as `read_record` fails; callers
-    /// treat any failure as "not eligible" and fall back to the full
-    /// validating read, which then decides. If this passes, a plain
-    /// `MessageRecord` deserialize of the same bytes passes too: every
-    /// field carries the identical serde type or a stricter one.
-    pub(crate) fn verify_retained_frame(
+    /// [`Self::read_record`] without deserializing a `MessageRecord`,
+    /// and return its projected `messages` index columns. The frame
+    /// bytes are read and hashed once; the columns come from a shape parse
+    /// of that same buffer whose field types mirror `MessageRecord`
+    /// (`blocks`/`meta` materialize as `Value`, as they do there), so the
+    /// acceptance bar is identical — a frame this rejects fails the full
+    /// deserialize too, and vice versa. Callers treat any failure as "not
+    /// eligible" and fall back to the full validating read.
+    pub(crate) fn verify_retained_frame_with_columns(
         &mut self,
         meta: &ChildRefMeta,
         expected_id: &str,
-    ) -> Result<()> {
+    ) -> Result<IndexColumns> {
         let frame = self.read_frame_bytes(meta)?;
-        let shape: RetainedRecordShape =
-            serde_json::from_str(&frame).context("decode packed child frame shape")?;
+        let shape: FrameColumnsShape =
+            serde_json::from_str(&frame).context("decode packed child frame columns")?;
         if shape.id != expected_id {
             return Err(anyhow!(
                 "packed child frame id mismatch: ref {expected_id:?}, frame {:?}",
                 shape.id
             ));
         }
-        Ok(())
+        let streaming = shape.role == "assistant"
+            && shape
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("status"))
+                .and_then(Value::as_str)
+                == Some("streaming");
+        Ok(IndexColumns {
+            text: index_text(&shape.role, &shape.blocks),
+            role: shape.role,
+            tool_name: shape.tool_name,
+            is_error: shape.is_error,
+            created_at_ms: crate::db::ts_to_ms(&shape.created_at),
+            streaming: i64::from(streaming),
+        })
     }
 
     /// Resolve and verify one frame. Any failure is a hard error: a resolved
@@ -1066,6 +1077,60 @@ pub(crate) struct RetainedRecordShape {
     pub(crate) announce_order: Option<i64>,
     #[serde(default)]
     pub(crate) context_anchor: Option<i64>,
+}
+
+/// One record's projected `messages` index columns — the values
+/// `insert_index_row` writes — derivable without a full
+/// `MessageRecord` deserialize of a packed frame (the frame shape parse
+/// in [`PackReader::verify_retained_frame_with_columns`] carries exactly
+/// the fields this needs).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IndexColumns {
+    pub(crate) role: String,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) is_error: bool,
+    pub(crate) text: Option<String>,
+    pub(crate) created_at_ms: i64,
+    pub(crate) streaming: i64,
+}
+
+/// The shape parsed to project index columns from a frame body: every
+/// field carries the identical serde type as `MessageRecord`, so decode
+/// acceptance matches the full deserialize exactly.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameColumnsShape {
+    id: String,
+    role: String,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+    blocks: Value,
+    #[serde(default)]
+    meta: Option<Value>,
+    created_at: String,
+}
+
+/// The `messages.text` index column for one record: the concatenated
+/// `text` of its text blocks, `None` for tool rows and empty results.
+/// This is the single definition `sessions::record_index_text` applies
+/// to whole records and the splice path applies to retained frames.
+pub(crate) fn index_text(role: &str, blocks: &Value) -> Option<String> {
+    if role == "tool" {
+        return None;
+    }
+    let text = blocks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            (block.get("type").and_then(Value::as_str) == Some("text"))
+                .then(|| block.get("text").and_then(Value::as_str))
+                .flatten()
+        })
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Validate one tagged record line/frame body against

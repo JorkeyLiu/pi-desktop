@@ -1,6 +1,6 @@
 # Session independence / delete cost at scale: performance evidence
 
-Status: baseline (pre-fix) measurements for local message actions on a
+Status: baseline (pre-fix) measurements, with candidate results recorded below (see "Candidate results") for local message actions on a
 session carrying a large unrelated delegated-child payload, plus the
 exact harness the final comparison re-runs. Numbers below are
 measurements from the stated runs, not promises or budgets. No
@@ -161,6 +161,71 @@ of this document records the measured classifications, medians and
 ratios per case, plus the rendered UI wall time from the
 transcript-delete heavy phase, with its own source/base/environment
 block. No final number is asserted here in advance.
+
+## Candidate results (post-fix host, same harness)
+
+Tested source: working tree on `bccab3176` plus the host fix (committed
+separately; binary SHA-256 below is authoritative for what executed).
+Candidate host binary SHA-256:
+`8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258`
+(`cargo build --release -p host-core --locked` after the baseline binary
+above was captured). Same full preset, 1 rep per case, isolated temp
+data dirs, no Electron/provider for the host harness.
+
+| Case | Delete op (candidate) | Delete op (baseline) | Bytes written | Pack behavior |
+| --- | --- | --- | --- | --- |
+| unchanged-turn | 4,875.3 ms | 3,716.7 ms | 399,196,574 | `full-repack-fallback` |
+| unchanged-tail | 4,788.6 ms | 3,742.8 ms | 399,196,584 | `full-repack-fallback` |
+| unchanged-turn-compactions15 | 4,735.1 ms | 10,487.5 ms | 399,200,541 | `full-repack-fallback` |
+| unchanged-tail-compactions15 | 5,015.6 ms | 3,942.1 ms | 399,200,551 | `full-repack-fallback` |
+| unchanged-revision | 5,551.9 ms | 45,254.2 ms | 399,197,164 | `full-repack-fallback` |
+| affected-turn | 9,512.1 ms | 11,146.9 ms | 1,987 | `affected-reclaim` |
+
+Reading of the candidate host numbers:
+
+- The harness fixture carries an actual Task snapshot sidecar
+  (`<session>.snapshots.jsonl`, 1,301 B before the delete): by design the
+  retained-pack splice is ineligible for any nonempty sidecar (snapshot
+  semantics are never bypassed), so the unchanged cases take the off-lock
+  full materialize/repack path. Their classification and written bytes
+  are therefore identical to baseline; the wall-time deltas at 1 rep are
+  within run-to-run variance and are not claimed as improvements. What
+  changes for those cases is lock placement, proven by the host-core
+  barrier tests (preparation holds no AppState lock; unrelated work
+  completes during a paused preparation), not bytes written.
+- Revision delete improves 45,254.2 ms -> 5,551.9 ms at identical
+  written bytes (full pack republish remains, by design — no revision
+  pack splice): the revision commit now reseats only the suffix when
+  the unchanged prefix verifies against the stored index rows inside
+  the same transaction, instead of DELETE-all + reinsert-all with FTS
+  re-tokenization of the whole history. Any prefix mismatch (drift,
+  snapshot/live divergence, duplicate ids) keeps the full reseat.
+- Affected-turn physical reclaim is preserved (1,987 B written).
+
+### Candidate UI path (rendered, isolated Electron)
+
+`scripts/e2e-transcript-delete.mjs` with
+`PI_DESKTOP_HOST_BIN=<candidate binary>`,
+`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`:
+
+- `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=192937984` (2,944 synthetic
+  child rows × 65,536 B ≈ 184 MiB unrelated payload, the real-world
+  sidecar scale): **PASS** — heavy phase recorded `wallMs: 3038` for
+  click-to-deleted-row-rendered; revision phase
+  `deleted-current-version-2/2`. No-provider loopback fixture, isolated
+  temp profile/data/project tree.
+- `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=393216000` (6,000 rows,
+  375 MiB, the host-fixture scale): **FAIL (deterministic, 2/2 runs)** —
+  timeout in the script's fixed 30 s wait for the deleted row to leave
+  the rendered transcript (`performRenderedDelete`, session G turn
+  delete). All other phases (A/B revision/C/E/F) passed; the host-only
+  harness completes the same-scale delete op in ~4.9 s, so the exceeded
+  budget is in the rendered reload/row-gone wait at this scale, not the
+  host delete itself. This is recorded, not smoothed over: the final
+  comparison at 393,216,000 B needs either a larger script wait budget
+  (harness owner's call) or renderer work — it is not a host-pass claim.
+  The 32 MiB baseline UI point (883 ms) remains the only like-for-like
+  baseline UI number; no candidate 32 MiB rerun is asserted here.
 
 ## Reproduction
 

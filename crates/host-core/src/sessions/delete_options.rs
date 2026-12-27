@@ -146,7 +146,7 @@ impl LightRow {
 /// The same projection taken from a fully parsed record, extracting meta
 /// fields exactly as `record_to_ui` does (missing or non-object meta reads
 /// as every field absent; `sessionMessage` counts by key presence).
-fn projection_from_record(record: &MessageRecord) -> LightProjection {
+pub(super) fn projection_from_record(record: &MessageRecord) -> LightProjection {
     let meta_get = |key: &str| record.meta.as_ref().and_then(|meta| meta.get(key));
     LightProjection {
         id: record.id.clone(),

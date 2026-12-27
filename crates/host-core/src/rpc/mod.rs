@@ -3,6 +3,7 @@ mod remote_tools;
 mod scheduled_rpc;
 mod scheduled_tools;
 mod session_get;
+mod session_mutate;
 mod todos;
 mod window_corner_rpc;
 mod worktree_rpc;
@@ -3503,10 +3504,12 @@ async fn handle_request(
                 .get("anchorMessageId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "anchorMessageId required", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
-            let deleted = sessions::delete_tail_from(&st.db, session_id, anchor_message_id)
-                .map_err(session_collaboration_rpc_err)?;
-            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+            session_mutate::delete_tail_from(
+                state.clone(),
+                session_id.to_string(),
+                anchor_message_id.trim().to_string(),
+            )
+            .await
         }
         "session.deleteMessages" => {
             let session_id = params
@@ -3548,6 +3551,7 @@ async fn handle_request(
             let scope = params
                 .get("scope")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
                 .ok_or_else(|| rpc_err(1002, "scope required", "INVALID_PARAMS"))?;
             if !matches!(scope, "turn" | "after" | "revision") {
                 return Err(rpc_err(
@@ -3566,16 +3570,14 @@ async fn handle_request(
                     )
                 })?),
             };
-            let st = state.lock().await;
-            let deleted = sessions::delete_messages_scoped(
-                &st.db,
-                session_id,
-                message_id,
-                Some(scope),
+            session_mutate::delete_messages_scoped(
+                state.clone(),
+                session_id.to_string(),
+                message_id.trim().to_string(),
+                scope.to_string(),
                 expected_revision,
             )
-            .map_err(session_collaboration_rpc_err)?;
-            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+            .await
         }
         "session.deleteMessageOptions" => {
             let session_id = params

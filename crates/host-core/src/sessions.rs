@@ -1595,21 +1595,19 @@ fn canonical_compaction_offsets(
 }
 
 pub(crate) fn record_index_text(record: &MessageRecord) -> Option<String> {
-    if record.role == "tool" {
-        return None;
+    transcripts::child_pack::index_text(&record.role, &record.blocks)
+}
+
+/// Projected `messages` index columns of one fully parsed record.
+fn index_columns_of(record: &MessageRecord) -> transcripts::child_pack::IndexColumns {
+    transcripts::child_pack::IndexColumns {
+        role: record.role.clone(),
+        tool_name: record.tool_name.clone(),
+        is_error: record.is_error,
+        text: record_index_text(record),
+        created_at_ms: crate::db::ts_to_ms(&record.created_at),
+        streaming: i64::from(record_is_streaming(record)),
     }
-    let text = record
-        .blocks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            (block.get("type").and_then(Value::as_str) == Some("text"))
-                .then(|| block.get("text").and_then(Value::as_str))
-                .flatten()
-        })
-        .collect::<String>();
-    (!text.is_empty()).then_some(text)
 }
 
 fn collect_tool_call_ids(records: &[MessageRecord]) -> std::collections::HashMap<String, String> {
@@ -5706,6 +5704,21 @@ fn rewrite_transcript_body_retiring(
             return Ok(());
         }
     }
+    reseat_live_rows(db, session_id, &records, &texts, retired_roots)
+}
+
+/// Reseat every index row from the already-rewritten transcript records,
+/// carrying each survivor's owning turn across, retiring `retired_roots`
+/// families in the same transaction. The file has already been published
+/// by the caller; this is the index half of a rewrite.
+fn reseat_live_rows(
+    db: &Database,
+    session_id: &str,
+    records: &[MessageRecord],
+    texts: &[Option<String>],
+    retired_roots: &[String],
+) -> Result<()> {
+    let conn = db.conn();
     // A rewrite reseats every index row, so the turn each surviving message was
     // produced in has to be carried across it. Dropping it here cost the whole
     // session its turn/token attribution on any regenerate.
@@ -5750,7 +5763,6 @@ fn rewrite_transcript_body_retiring(
     tx.commit()?;
     Ok(())
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteMessagesResult {
@@ -5946,23 +5958,11 @@ struct SpliceScopedPlan {
     physical_ids: Vec<String>,
     retired_roots: Vec<String>,
     revision_root: Option<String>,
-}
-
-fn light_stable_root(row: &delete_options::LightProjection) -> Option<String> {
-    let hidden = row.parent_present || row.nested_present || row.steering == Some(true);
-    if hidden {
-        return None;
-    }
-    let stamped = row
-        .revision_root_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|root| !root.is_empty());
-    match stamped {
-        Some(root) => Some(root.to_string()),
-        None if row.role == "user" && !row.id.trim().is_empty() => Some(row.id.clone()),
-        None => None,
-    }
+    /// Projected index columns of the inline survivors, keyed by id
+    /// (packed survivors' columns ride on the splice proof). Commit
+    /// refuses on any DB column drift vs these projections, exactly as
+    /// the scoped fast path does, so the full reseat still repairs it.
+    index_columns: HashMap<String, transcripts::child_pack::IndexColumns>,
 }
 
 /// Whether the snapshot sidecar holds any bytes (the same existence test
@@ -6015,6 +6015,75 @@ fn light_discard_guard(
     Ok(())
 }
 
+/// Whether every survivor's stored `messages` columns already equal
+/// their transcript projections (inline columns from the plan stream,
+/// packed columns from the splice proof). The scoped fast path refuses
+/// on any drift so the full reseat repairs it; the splice must refuse
+/// identically, before anything is renamed.
+fn survivor_columns_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    packed: &HashMap<String, transcripts::child_pack::IndexColumns>,
+) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut stored = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => stored.push(row),
+            Err(_) => return false,
+        }
+    }
+    if stored.len() != physical_ids.len() {
+        return false;
+    }
+    for (position, row) in stored.iter().enumerate() {
+        let id = &physical_ids[position];
+        if row.0 != *id {
+            return false;
+        }
+        if discarded.contains(id.as_str()) {
+            continue;
+        }
+        let Some(columns) = packed.get(id).or_else(|| inline.get(id)) else {
+            return false;
+        };
+        if row.1 != columns.role
+            || row.2 != columns.tool_name
+            || row.3 != i64::from(columns.is_error)
+            || row.4 != columns.text
+            || row.5 != columns.created_at_ms
+            || row.6 != Some(columns.streaming)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Prove a scoped turn/after (or survivor-empty revision) discard from
 /// the light projection only: per-row id/role/parentage/steering/
 /// session/revision fields read from owner lines and verbatim ref meta,
@@ -6036,9 +6105,7 @@ fn try_splice_scoped_plan(
     use std::collections::{HashMap, HashSet};
     use std::io::{BufRead, BufReader};
 
-    if session_summary(db, session_id).ok()? .is_none() {
-        return None;
-    }
+    session_summary(db, session_id).ok()?.as_ref()?;
     if splice_sidecar_nonempty(db.data_dir(), session_id) {
         return None;
     }
@@ -6060,6 +6127,7 @@ fn try_splice_scoped_plan(
     let mut rows: Vec<delete_options::LightProjection> = Vec::new();
     let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut index_columns: HashMap<String, transcripts::child_pack::IndexColumns> = HashMap::new();
     let mut header_done = false;
     loop {
         line.clear();
@@ -6087,9 +6155,9 @@ fn try_splice_scoped_plan(
                 if transcripts::sniff_line_kind(trimmed) != Some("message") {
                     return None;
                 }
-                let light: delete_options::LightLine =
-                    serde_json::from_str(trimmed).ok()?;
-                delete_options::LightRow::from_light_line(&light).projection
+                let record: MessageRecord = serde_json::from_str(trimmed).ok()?;
+                index_columns.insert(record.id.clone(), index_columns_of(&record));
+                delete_options::projection_from_record(&record)
             };
             if !seen_ids.insert(projection.id.clone()) {
                 return None;
@@ -6187,7 +6255,9 @@ fn try_splice_scoped_plan(
                 "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
             )
             .ok()?;
-        let qr = stmt.query_map(params![session_id], |row| row.get::<_, String>(0)).ok()?;
+        let qr = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
         let mut roots = Vec::new();
         for row in qr {
             roots.push(row.ok()?);
@@ -6220,6 +6290,7 @@ fn try_splice_scoped_plan(
             physical_ids: physical_ids.clone(),
             retired_roots: Vec::new(),
             revision_root,
+            index_columns: index_columns.clone(),
         }))
     };
     match scope {
@@ -6294,11 +6365,7 @@ fn try_splice_scoped_plan(
 /// state lock and the plan was proven against the same sequence) the
 /// transaction rolls back and the file the splice just published is
 /// reseated through the ordinary retiring rewrite.
-fn commit_splice_scoped_db(
-    db: &Database,
-    session_id: &str,
-    plan: &SpliceScopedPlan,
-) -> Result<()> {
+fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedPlan) -> Result<()> {
     let conn = db.conn();
     let tx = conn.unchecked_transaction()?;
     let stored_ok = {
@@ -6381,6 +6448,937 @@ fn commit_splice_scoped_db(
     Ok(())
 }
 
+/// Outcome of committing a splice prepared off-lock: applied, retry
+/// from a fresh capture (a guard input or the exact source stamp
+/// moved), or fall back to the locked full path (a shape this splice
+/// does not prove, or a state only the full path decides).
+pub(crate) enum PreparedCommit<T> {
+    Applied(T),
+    Retry,
+    Fallback,
+}
+
+/// Stream the light projections + physical id sequence from owner lines
+/// and verbatim ref meta only — the same projection `delete_options`
+/// proves availability from. `data_dir`-only, so it can run without the
+/// AppState lock; any doubt is `None` (caller falls back, mutation-free).
+type LightRowsStream = (
+    Vec<delete_options::LightProjection>,
+    Vec<String>,
+    HashMap<String, transcripts::child_pack::IndexColumns>,
+);
+
+fn light_rows_stream(data_dir: &std::path::Path, session_id: &str) -> Option<LightRowsStream> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader};
+
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let path = transcripts::transcript_path(data_dir, session_id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() == 0 || metadata.len() != layout.file_len {
+        return None;
+    }
+    let mut by_offset: HashMap<u64, usize> = HashMap::new();
+    for (index, offset) in layout.message_offsets.iter().enumerate() {
+        by_offset.insert(*offset, index);
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset: u64 = 0;
+    let mut rows: Vec<delete_options::LightProjection> = Vec::new();
+    let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut index_columns: HashMap<String, transcripts::child_pack::IndexColumns> = HashMap::new();
+    let mut header_done = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let trimmed = line.trim_end();
+        if !header_done {
+            header_done = true;
+            if transcripts::sniff_line_kind(trimmed) != Some("session") {
+                return None;
+            }
+        } else if let Some(&index) = by_offset.get(&offset) {
+            let projection = if let Some(meta) = layout.child_ref(index) {
+                let reference = transcripts::child_pack::parse_ref_line(trimmed).ok()?;
+                if reference.meta_index() != *meta {
+                    return None;
+                }
+                delete_options::projection_from_child_ref(&reference)
+            } else {
+                if transcripts::sniff_line_kind(trimmed) != Some("message") {
+                    return None;
+                }
+                let record: MessageRecord = serde_json::from_str(trimmed).ok()?;
+                index_columns.insert(record.id.clone(), index_columns_of(&record));
+                delete_options::projection_from_record(&record)
+            };
+            if !seen_ids.insert(projection.id.clone()) {
+                return None;
+            }
+            physical_ids.push(projection.id.clone());
+            rows.push(projection);
+        }
+        offset += read as u64;
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
+        return None;
+    }
+    Some((rows, physical_ids, index_columns))
+}
+
+/// The turn bound over light rows, mirroring `turn_range_end` combined
+/// with DB turn ownership.
+fn light_turn_end(
+    rows: &[delete_options::LightProjection],
+    anchor_slot: usize,
+    ownership: &HashMap<String, String>,
+) -> usize {
+    let anchor_owner = ownership.get(&rows[anchor_slot].id);
+    let mut turn_end = anchor_slot + 1;
+    while turn_end < rows.len() {
+        let row = &rows[turn_end];
+        if row.role == "user" && !(row.parent_present || row.nested_present) {
+            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
+                (Some(a), Some(r)) => Some(a == r),
+                _ => None,
+            };
+            let boundary = match same_turn {
+                Some(same) => !same,
+                None => row.steering != Some(true),
+            };
+            if boundary {
+                break;
+            }
+        }
+        turn_end += 1;
+    }
+    turn_end
+}
+
+/// The scoped anchor rule over a light row, in the full path's order
+/// and wording.
+fn light_anchor_check(row: &delete_options::LightProjection) -> Result<()> {
+    if row.role != "user" {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        ));
+    }
+    if row.parent_present || row.nested_present {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        ));
+    }
+    if row.steering == Some(true) {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        ));
+    }
+    if row.session_message_present {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether any indexed revision root is no longer started by a kept
+/// row (other than one exempt revision root): the full path would
+/// archive those live branches before rewriting, which a splice never
+/// does, so the caller falls back.
+fn any_dropped_root(
+    indexed_roots: &[String],
+    kept: &[delete_options::LightProjection],
+    revision_root: Option<&str>,
+) -> bool {
+    indexed_roots.iter().any(|root| {
+        revision_root != Some(root.as_str())
+            && !kept.iter().any(|row| {
+                row.id == *root
+                    || (row.role == "user"
+                        && row.revision_root_id.as_deref() == Some(root.as_str()))
+            })
+    })
+}
+
+/// A tail splice prepared off-lock: the staged proof discarding exactly
+/// the tail from the anchor.
+pub(crate) struct PreparedTailSplice {
+    proof: transcripts::SpliceProof,
+}
+
+/// `prepare_tail_splice` mirrors the locked tail path's guards over
+/// `data_dir` state only (layout window, compaction chain, snapshot
+/// overlay, inflight checkpoint) and stages the retained-lines splice;
+/// it never takes the AppState or session write lock. `None` is any
+/// doubt (inflight checkpoint present, window unreadable, splice
+/// ineligible) — the locked path re-decides from live state. Proven
+/// refusals keep the locked path's exact wording.
+pub(crate) fn prepare_tail_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    anchor_message_id: &str,
+) -> Option<Result<PreparedTailSplice>> {
+    use std::collections::HashSet;
+    let anchor_message_id = anchor_message_id.trim();
+    if anchor_message_id.is_empty() {
+        return None;
+    }
+    // Fence: capture the exact source stamp before every guarded read.
+    // A refusal proven below is only surfaced while this stamp still
+    // stands; a source that moved during the reads yields `None` (the
+    // locked path re-decides from live state), never a stale proof or a
+    // stale proven error.
+    let fence = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let fence_stands = |data_dir: &std::path::Path| {
+        transcripts::transcript_source_stamp(data_dir, session_id).as_ref() == Some(&fence)
+    };
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let Some((anchor_index, cut_offset)) =
+        transcripts::find_message_offset(data_dir, session_id, &layout, anchor_message_id).ok()?
+    else {
+        let compactions =
+            transcripts::read_compactions_with_layout(data_dir, session_id, &layout).ok()?;
+        if compactions.iter().any(|r| r.id == anchor_message_id) {
+            if !fence_stands(data_dir) {
+                return None;
+            }
+            return Some(Err(anyhow!(
+                "CONFLICT: tail deletion cannot start at a compaction record"
+            )));
+        }
+        return None;
+    };
+    let read = transcripts::read_transcript_window_with_layout(
+        data_dir,
+        session_id,
+        &layout,
+        anchor_index,
+        None,
+    )
+    .ok()?;
+    let tail_records = read.messages;
+    // Deterministic test pause between the guarded window read and the
+    // remaining guard reads (early gate): a concurrent append here must
+    // invalidate the fence, not produce a stale splice proof.
+    transcripts::splice_prep_test_hook(session_id);
+    let tail_ids: HashSet<&str> = tail_records.iter().map(|r| r.id.as_str()).collect();
+    let compactions =
+        transcripts::read_compactions_with_layout(data_dir, session_id, &layout).ok()?;
+    let source_depends_on_tail = compactions.iter().any(|record| {
+        record.id == anchor_message_id
+            || record
+                .source
+                .as_ref()
+                .is_some_and(|source| tail_ids.contains(source.through_message_id.as_str()))
+            || record
+                .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+    });
+    // Every guard input above was read under the fence; once the source
+    // has moved, none of their verdicts — refusal or clearance — stand.
+    if !fence_stands(data_dir) {
+        return None;
+    }
+    if layout
+        .compaction_offsets
+        .iter()
+        .any(|offset| *offset >= cut_offset)
+        || source_depends_on_tail
+    {
+        return Some(Err(anyhow!(
+            "CONFLICT: tail deletion crosses a compaction record"
+        )));
+    }
+    let mut overlaid = tail_records.clone();
+    transcripts::snapshots::overlay(data_dir, session_id, &mut overlaid).ok()?;
+    if overlaid.iter().zip(&tail_records).any(|(after, before)| {
+        serde_json::to_value(after).ok() != serde_json::to_value(before).ok()
+    }) {
+        if !fence_stands(data_dir) {
+            return None;
+        }
+        return Some(Err(anyhow!(
+            "CONFLICT: tail deletion crosses an unsettled snapshot"
+        )));
+    }
+    if transcripts::read_inflight(data_dir, session_id)
+        .ok()?
+        .is_some()
+    {
+        return None;
+    }
+    if tail_records.iter().any(|record| {
+        record
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.get("sessionMessage").is_some())
+    }) {
+        if !fence_stands(data_dir) {
+            return None;
+        }
+        return Some(Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        )));
+    }
+    let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
+    let proof = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set).ok()??;
+    // The splice proof must describe the fenced source and discard
+    // exactly the physical suffix from the anchor — a subset discard
+    // (an append raced the fence) is doubt, not a tail cut.
+    if proof.stamp != fence
+        || anchor_index > proof.physical_ids.len()
+        || proof.discarded_ids != proof.physical_ids[anchor_index..]
+    {
+        return None;
+    }
+    Some(Ok(PreparedTailSplice { proof }))
+}
+
+/// Commit a prepared tail splice under a fresh exclusive lock: session
+/// existence and the revision-family gate are re-queried fresh, and the
+/// staged rename rechecks the exact source stamp inside the session
+/// write lock. A moved source is `Retry`; revision families (whose
+/// dropped branches the locked path archives first) are `Fallback`.
+pub(crate) fn commit_prepared_tail_splice(
+    db: &Database,
+    session_id: &str,
+    prepared: PreparedTailSplice,
+) -> Result<PreparedCommit<DeleteTailFromResult>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(
+        db.data_dir(),
+        session_id,
+        &prepared.proof.stamp,
+    ) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let has_revisions: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_revisions WHERE session_id = ?1)",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    if has_revisions {
+        return Ok(PreparedCommit::Fallback);
+    }
+    // The inflight checkpoint is not covered by the source stamp: it can
+    // appear after preparation. Recheck it at commit; the locked path
+    // owns the exact CONFLICT refusal. Atomicity of this recheck with
+    // the rename below rests on AppState serialization, verified by
+    // writer audit: every production inflight writer
+    // (`save_inflight_message` via its RPC handler, and the
+    // append/end-turn/truncate paths that write or remove the checkpoint
+    // or accept Task snapshots in `update_delegation_snapshot`) runs
+    // under the AppState lock, the sole production caller here holds it,
+    // and off-lock preparations write only staged temps. The stamp
+    // recheck inside `commit_splice_discard` additionally covers every
+    // transcript/sidecar writer not under that lock; concurrent writers
+    // on one data directory remain unsupported (single-writer host).
+    if transcripts::read_inflight(db.data_dir(), session_id)?.is_some() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
+        transcripts::SpliceOutcome::Applied => {}
+        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    }
+    let deleted_ids = prepared.proof.discarded_ids.clone();
+    let tx = db.conn().unchecked_transaction()?;
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        for id in &deleted_ids {
+            delete.execute(params![session_id, id])?;
+        }
+    }
+    let kept_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![kept_count, now_ms(), session_id])?;
+    tx.commit()?;
+    Ok(PreparedCommit::Applied(DeleteTailFromResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids,
+        kept_count,
+        last_seq: kept_count,
+    }))
+}
+
+/// Small owned DB capture for off-lock scoped planning: turn ownership
+/// and indexed revision roots. It only plans the range; commit
+/// re-derives everything from fresh reads and retries on any move.
+pub(crate) struct ScopedSpliceCapture {
+    ownership: HashMap<String, String>,
+    indexed_roots: Vec<String>,
+}
+
+pub(crate) fn capture_scoped_splice(
+    db: &Database,
+    session_id: &str,
+) -> Option<ScopedSpliceCapture> {
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare_cached("SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1")
+        .ok()?;
+    let qr = stmt
+        .query_map(params![session_id], |row| row.get::<_, String>(0))
+        .ok()?;
+    let mut indexed_roots = Vec::new();
+    for row in qr {
+        indexed_roots.push(row.ok()?);
+    }
+    Some(ScopedSpliceCapture {
+        ownership,
+        indexed_roots,
+    })
+}
+
+/// A scoped turn/after splice prepared off-lock from the light stream,
+/// a captured ownership map, and captured indexed roots. Revision
+/// scope is deliberately not prepared here: its survivor materialization
+/// stays on the locked path (which still splices the survivor-empty
+/// case via `try_splice_scoped_plan`).
+pub(crate) struct PreparedScopedSplice {
+    plan: SpliceScopedPlan,
+    proof: transcripts::SpliceProof,
+    projections: Vec<delete_options::LightProjection>,
+    anchor_slot: usize,
+    turn_end: usize,
+}
+
+pub(crate) fn prepare_scoped_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedSpliceCapture,
+) -> Option<Result<PreparedScopedSplice>> {
+    use std::collections::HashSet;
+    // Trimmed up front, matching the locked path; an empty id is
+    // doubt here — the locked path answers INVALID_PARAMS.
+    let message_id = message_id.trim();
+    let scope = scope.trim();
+    if scope != "turn" && scope != "after" {
+        return None;
+    }
+    if splice_sidecar_nonempty(data_dir, session_id) {
+        return None;
+    }
+    // Fence before the light stream, exactly as the tail path: anchor
+    // verdicts proven from a moved source never surface.
+    let fence = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let (rows, physical_ids, index_columns) = light_rows_stream(data_dir, session_id)?;
+    if transcripts::transcript_source_stamp(data_dir, session_id).as_ref() != Some(&fence) {
+        return None;
+    }
+    let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
+    if let Err(e) = light_anchor_check(&rows[anchor_slot]) {
+        return Some(Err(e));
+    }
+    let turn_end = light_turn_end(&rows, anchor_slot, &capture.ownership);
+    let discard: Vec<delete_options::LightProjection> = match scope {
+        "turn" => rows[anchor_slot..turn_end].to_vec(),
+        _ => rows[turn_end..].to_vec(),
+    };
+    if discard.is_empty() {
+        return None;
+    }
+    let kept: Vec<delete_options::LightProjection> = rows
+        .iter()
+        .filter(|row| !discard.iter().any(|d| d.id == row.id))
+        .cloned()
+        .collect();
+    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+        return None;
+    }
+    let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
+    let proof = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set).ok()??;
+    // The proof must describe the fenced, light-streamed source exactly.
+    if proof.stamp != fence || proof.physical_ids != physical_ids {
+        return None;
+    }
+    Some(Ok(PreparedScopedSplice {
+        plan: SpliceScopedPlan {
+            discarded_ids: proof.discarded_ids.clone(),
+            physical_ids,
+            retired_roots: Vec::new(),
+            revision_root: None,
+            index_columns,
+        },
+        proof,
+        projections: rows,
+        anchor_slot,
+        turn_end,
+    }))
+}
+
+/// Commit a prepared scoped splice under a fresh exclusive lock:
+/// session existence, turn ownership + bound, discard guards, dropped
+/// revision roots, and the stored DB sequence are all re-queried fresh;
+/// the staged rename then rechecks the exact source stamp inside the
+/// session write lock. A moved input is `Retry`, a shape this splice
+/// does not prove is `Fallback`, and a proven refusal is `Err` with the
+/// full path's wording.
+pub(crate) fn commit_prepared_scoped_splice(
+    db: &Database,
+    session_id: &str,
+    prepared: PreparedScopedSplice,
+) -> Result<PreparedCommit<DeleteMessagesResult>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(
+        db.data_dir(),
+        session_id,
+        &prepared.proof.stamp,
+    ) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    let fresh_turn_end = light_turn_end(&prepared.projections, prepared.anchor_slot, &ownership);
+    // For "after", turn_end is the discard start; either way a moved
+    // bound means the captured ownership no longer proves this range.
+    if fresh_turn_end != prepared.turn_end {
+        return Ok(PreparedCommit::Retry);
+    }
+    let discard: Vec<delete_options::LightProjection> = prepared
+        .projections
+        .iter()
+        .filter(|row| prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
+        .cloned()
+        .collect();
+    light_discard_guard(db, session_id, &ownership, &discard)?;
+    let capture = capture_scoped_splice(db, session_id);
+    let Some(capture) = capture else {
+        return Ok(PreparedCommit::Retry);
+    };
+    let kept: Vec<delete_options::LightProjection> = prepared
+        .projections
+        .iter()
+        .filter(|row| !prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
+        .cloned()
+        .collect();
+    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+        return Ok(PreparedCommit::Fallback);
+    }
+    // Stored sequence revalidation against the proven physical ids.
+    {
+        let conn = db.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let qr = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut position = 0usize;
+        for row in qr {
+            let (seq, id) = row?;
+            if position >= prepared.plan.physical_ids.len()
+                || seq != position as i64
+                || id != prepared.plan.physical_ids[position]
+            {
+                return Ok(PreparedCommit::Fallback);
+            }
+            position += 1;
+        }
+        if position != prepared.plan.physical_ids.len() {
+            return Ok(PreparedCommit::Fallback);
+        }
+    }
+    // Survivor column drift refuses the splice for the locked full
+    // reseat, which repairs the index — never a stale-commit retry,
+    // because the file stamp still matches.
+    let discard_set: std::collections::HashSet<String> =
+        prepared.plan.discarded_ids.iter().cloned().collect();
+    if !survivor_columns_match(
+        db,
+        session_id,
+        &prepared.plan.physical_ids,
+        &discard_set,
+        &prepared.plan.index_columns,
+        &prepared.proof.retained_columns,
+    ) {
+        return Ok(PreparedCommit::Fallback);
+    }
+    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
+        transcripts::SpliceOutcome::Applied => {}
+        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    }
+    let deleted_ids = prepared.proof.discarded_ids.clone();
+    let kept_count = (prepared.proof.physical_ids.len() - deleted_ids.len()) as i64;
+    commit_splice_scoped_db(db, session_id, &prepared.plan)?;
+    Ok(PreparedCommit::Applied(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids,
+        kept_count,
+        last_seq: kept_count,
+    }))
+}
+
+/// Small owned DB capture for off-lock scoped materialize planning:
+/// turn ownership, running turn ids, indexed revision roots, and the
+/// session creation stamp the rewrite funnel needs. Planning only —
+/// commit re-derives every guard from fresh reads.
+pub(crate) struct ScopedFullCapture {
+    ownership: HashMap<String, String>,
+    running_turns: std::collections::HashSet<String>,
+    indexed_roots: Vec<String>,
+    session_created: String,
+}
+
+pub(crate) fn capture_scoped_full(db: &Database, session_id: &str) -> Option<ScopedFullCapture> {
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    let conn = db.conn();
+    let mut running_turns = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")
+            .ok()?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
+        for row in rows {
+            running_turns.insert(row.ok()?);
+        }
+    }
+    let mut indexed_roots = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+            )
+            .ok()?;
+        let qr = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
+        for row in qr {
+            indexed_roots.push(row.ok()?);
+        }
+    }
+    Some(ScopedFullCapture {
+        ownership,
+        running_turns,
+        indexed_roots,
+        session_created: session_created_at(db, session_id).ok()?,
+    })
+}
+
+/// A scoped turn/after deletion fully materialized off-lock: the kept
+/// and discarded live rows, the rewrite records/texts and restamped
+/// compaction chain, the live physical id sequence the preparation saw,
+/// and the exact source stamp that sequence was read under. Publishing
+/// rechecks the stamp inside the session write lock; reseating
+/// revalidates the stored sequence before touching the index.
+pub(crate) struct PreparedScopedFull {
+    stamp: transcripts::TranscriptSourceStamp,
+    session_created: String,
+    kept: Vec<UiMessage>,
+    discarded: Vec<UiMessage>,
+    deleted_ids: Vec<String>,
+    records: Vec<MessageRecord>,
+    texts: Vec<Option<String>>,
+    compactions: Vec<CompactionRecord>,
+    physical_ids: Vec<String>,
+}
+
+impl PreparedScopedFull {
+    pub(crate) fn deleted_ids(&self) -> &[String] {
+        &self.deleted_ids
+    }
+}
+
+/// Materialize a scoped turn/after delete from `data_dir` state plus
+/// the captured guard facts — the same live read, anchor rule, discard
+/// guards, provenance validation, and compaction restamp the locked
+/// full path performs, with snapshot overlays applied by the live read
+/// exactly as there. Nothing is written. `None` is any doubt (splice-
+/// only revision scope, dropped revision families the locked path
+/// archives first, or a source that moved mid-preparation) — the
+/// locked path re-decides from live state. Proven refusals keep the
+/// full path's exact wording.
+pub(crate) fn prepare_scoped_full(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedFullCapture,
+) -> Option<Result<std::sync::Arc<PreparedScopedFull>>> {
+    let message_id = message_id.trim();
+    let scope = scope.trim();
+    if message_id.is_empty() || (scope != "turn" && scope != "after") {
+        return None;
+    }
+    let stamp0 = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let inner = (|| -> Result<Option<PreparedScopedFull>> {
+        let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
+        let live_records = preimage.live_records_dir(data_dir, session_id)?;
+        transcripts::splice_prep_test_hook(session_id);
+        let messages: Vec<UiMessage> = live_records.into_iter().map(record_to_ui).collect();
+        let physical_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        let index = messages
+            .iter()
+            .position(|message| message.id == message_id)
+            .ok_or_else(|| anyhow!("NOT_FOUND: messageId is not in this session"))?;
+        validate_scoped_delete_anchor(&messages[index])?;
+        let turn_end = turn_range_end(&messages, index, &capture.ownership);
+        let (start, end) = if scope == "turn" {
+            (index, turn_end)
+        } else {
+            (turn_end, messages.len())
+        };
+        let discarded: Vec<UiMessage> = messages[start..end].to_vec();
+        // `guard_scoped_discard` over the captured facts, same wording.
+        if discarded.iter().any(|m| m.session_message.is_some()) {
+            return Err(anyhow!(
+                "PERMISSION_DENIED: session messages cannot be deleted"
+            ));
+        }
+        if discarded.iter().any(|m| {
+            capture
+                .ownership
+                .get(&m.id)
+                .is_some_and(|turn_id| capture.running_turns.contains(turn_id))
+        }) {
+            return Err(anyhow!(
+                "CONFLICT: cannot delete messages owned by a running turn"
+            ));
+        }
+        let kept: Vec<UiMessage> = messages[..start]
+            .iter()
+            .chain(messages[end..].iter())
+            .cloned()
+            .collect();
+        // Dropped regenerate families are archived by the locked path
+        // before rewriting; this preparation never archives, so any
+        // dropped family falls back instead of being silently lost.
+        if capture
+            .indexed_roots
+            .iter()
+            .any(|root| live_branch_start(&kept, root).is_none())
+        {
+            return Ok(None);
+        }
+        crate::session_collaboration::validate_replacement(&kept, &preimage.records)?;
+        let (records, texts) = records_and_texts(&kept);
+        let compactions = restamp_for_rewrite(
+            &records,
+            &resolve_compactions(&records, &preimage.compactions)?,
+        );
+        Ok(Some(PreparedScopedFull {
+            stamp: stamp0.clone(),
+            session_created: capture.session_created.clone(),
+            kept,
+            discarded,
+            deleted_ids: messages[start..end].iter().map(|m| m.id.clone()).collect(),
+            records,
+            texts,
+            compactions,
+            physical_ids,
+        }))
+    })();
+    // A moved source invalidates the whole preparation, error or not:
+    // never surface a refusal proven against a file that no longer
+    // stands. The end stamp must equal the stamp the read began under.
+    let stamp_now = transcripts::transcript_source_stamp(data_dir, session_id);
+    if stamp_now.as_ref() != Some(&stamp0) {
+        return None;
+    }
+    match inner {
+        Err(error) => Some(Err(error)),
+        Ok(None) => None,
+        Ok(Some(prepared)) => Some(Ok(std::sync::Arc::new(prepared))),
+    }
+}
+
+/// Whether the stored DB sequence is exactly `physical_ids` at
+/// positions 0..n — the reseat precondition the locked path holds by
+/// construction under the state lock.
+fn stored_sequence_matches(db: &Database, session_id: &str, physical_ids: &[String]) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut position = 0usize;
+    for row in rows {
+        match row {
+            Ok((seq, id)) => {
+                if position >= physical_ids.len()
+                    || seq != position as i64
+                    || id != physical_ids[position]
+                {
+                    return false;
+                }
+                position += 1;
+            }
+            Err(_) => return false,
+        }
+    }
+    position == physical_ids.len()
+}
+
+/// Re-run every DB guard fresh against a prepared scoped-full deletion
+/// (session existence, exact source stamp, discard guards, dropped
+/// revision families, stored sequence). `Applied(())` means publish
+/// may proceed; `Retry` means the source moved; `Fallback` means a
+/// shape only the locked path decides. A proven refusal is `Err` with
+/// the full path's wording.
+pub(crate) fn validate_prepared_scoped_full(
+    db: &Database,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<PreparedCommit<()>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(db.data_dir(), session_id, &prepared.stamp) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    guard_scoped_discard(db, session_id, &ownership, &prepared.discarded)?;
+    let capture = capture_scoped_full(db, session_id);
+    let Some(capture) = capture else {
+        return Ok(PreparedCommit::Fallback);
+    };
+    if capture
+        .indexed_roots
+        .iter()
+        .any(|root| live_branch_start(&prepared.kept, root).is_none())
+    {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
+        return Ok(PreparedCommit::Fallback);
+    }
+    Ok(PreparedCommit::Applied(()))
+}
+
+/// Publish a prepared scoped-full deletion's transcript: the rewrite
+/// funnel rechecks the exact source stamp inside the session write
+/// lock and publishes nothing on a move (`Stale`). Runs without the
+/// AppState lock; the caller reseats the index afterwards.
+pub(crate) fn publish_prepared_scoped_full(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<transcripts::SpliceOutcome> {
+    let applied = transcripts::write_transcript_with_compactions_if_stamp(
+        data_dir,
+        session_id,
+        &prepared.session_created,
+        &prepared.records,
+        &prepared.compactions,
+        &prepared.stamp,
+    )?;
+    Ok(if applied {
+        transcripts::SpliceOutcome::Applied
+    } else {
+        transcripts::SpliceOutcome::Stale
+    })
+}
+
+/// Reseat the index after a scoped-full publish. The stored sequence
+/// is revalidated first: if a same-session append interleaved after
+/// the publish, the live file (authority) is reseated wholesale —
+/// including the append — instead of deleting its row. Otherwise the
+/// validated fast path applies, falling back to the ordinary reseat.
+pub(crate) fn reseat_prepared_scoped_full(
+    db: &Database,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<DeleteMessagesResult> {
+    if prepared.deleted_ids.is_empty() {
+        // Revalidated at reseat, not merely at the earlier validate: an
+        // append between validate and reseat moves both the stamp and
+        // the stored sequence, and the prepared kept count is stale.
+        // Reseat the live file wholesale instead of reporting it.
+        if transcripts::transcript_source_stamp_matches(db.data_dir(), session_id, &prepared.stamp)
+            && stored_sequence_matches(db, session_id, &prepared.physical_ids)
+        {
+            let kept_count = prepared.kept.len() as i64;
+            return Ok(DeleteMessagesResult {
+                ok: true,
+                session_id: session_id.to_string(),
+                deleted_ids: Vec::new(),
+                kept_count,
+                last_seq: kept_count,
+            });
+        }
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let messages = preimage.messages(db, session_id)?;
+        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let kept_count = messages.len() as i64;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids: Vec::new(),
+            kept_count,
+            last_seq: kept_count,
+        });
+    }
+    if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let messages = preimage.messages(db, session_id)?;
+        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let kept_count = messages.len() as i64;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids: prepared.deleted_ids.clone(),
+            kept_count,
+            last_seq: kept_count,
+        });
+    }
+    let conn = db.conn();
+    let outcome = scoped_delete_fast_path::apply(
+        conn,
+        session_id,
+        &prepared.records,
+        &prepared.texts,
+        &prepared.deleted_ids,
+        &[],
+        now_ms(),
+    )?;
+    if outcome != scoped_delete_fast_path::FastDeleteOutcome::Applied {
+        reseat_live_rows(db, session_id, &prepared.records, &prepared.texts, &[])?;
+    }
+    let kept_count = prepared.kept.len() as i64;
+    Ok(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids: prepared.deleted_ids.clone(),
+        kept_count,
+        last_seq: kept_count,
+    })
+}
+
 /// Delete a bounded range selected from the canonical transcript.
 ///
 /// `scope` is required by the scoped RPC (`turn`, `after`, `revision`);
@@ -6438,7 +7436,9 @@ pub fn delete_messages_scoped(
     // full preimage path below with nothing mutated. A survivor-empty
     // revision deletion is included; branch materialization is not.
     if let Some(scope_str) = scope {
-        if let Some(plan) = try_splice_scoped_plan(db, session_id, message_id, scope_str, expected_revision) {
+        if let Some(plan) =
+            try_splice_scoped_plan(db, session_id, message_id, scope_str, expected_revision)
+        {
             let plan = plan?;
             if plan.discarded_ids.is_empty() {
                 let kept_count = plan.physical_ids.len() as i64;
@@ -6455,13 +7455,25 @@ pub fn delete_messages_scoped(
             if let Ok(Some(proof)) =
                 transcripts::prepare_splice_discard(db.data_dir(), session_id, &discard_set)
             {
-                if matches!(
-                    transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
-                    Ok(transcripts::SpliceOutcome::Applied)
-                ) {
+                // Drifted survivor columns refuse the splice exactly as
+                // they refuse the fast path: nothing has been renamed
+                // yet, so the full reseat below repairs the index.
+                let columns_match = survivor_columns_match(
+                    db,
+                    session_id,
+                    &plan.physical_ids,
+                    &discard_set,
+                    &plan.index_columns,
+                    &proof.retained_columns,
+                );
+                if columns_match
+                    && matches!(
+                        transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
+                        Ok(transcripts::SpliceOutcome::Applied)
+                    )
+                {
                     let deleted_ids = proof.discarded_ids.clone();
-                    let kept_count =
-                        (proof.physical_ids.len() - deleted_ids.len()) as i64;
+                    let kept_count = (proof.physical_ids.len() - deleted_ids.len()) as i64;
                     commit_splice_scoped_db(db, session_id, &plan)?;
                     return Ok(DeleteMessagesResult {
                         ok: true,
@@ -6854,8 +7866,7 @@ pub fn delete_tail_from(
     else {
         // A checkpoint id is not a message offset. Name the refusal explicitly
         // so the caller does not mistake it for a bad request.
-        let compactions =
-            transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
+        let compactions = transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
         if compactions
             .iter()
             .any(|record| record.id == anchor_message_id)
@@ -6965,7 +7976,9 @@ pub fn delete_tail_from(
     let mut spliced = false;
     if !has_revisions {
         let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
-        if let Ok(Some(proof)) = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set) {
+        if let Ok(Some(proof)) =
+            transcripts::prepare_splice_discard(data_dir, session_id, &discard_set)
+        {
             if matches!(
                 transcripts::commit_splice_discard(data_dir, session_id, &proof),
                 Ok(transcripts::SpliceOutcome::Applied)
@@ -7911,6 +8924,87 @@ fn delete_revision_variant(
     })
 }
 
+/// The unchanged-prefix length a revision commit may keep in place, or
+/// `None` to reseat everything. The prefix must be identical between the
+/// live messages and the combined replacement (full-record equality, so
+/// snapshot-overlay or live-materialization drift breaks it), free of
+/// duplicate ids on both sides, and verified against the actual stored
+/// index rows: the first `prefix` rows in seq order must be exactly the
+/// projected columns of the combined records there. Any doubt returns
+/// `None` and the caller keeps the full reseat, which also repairs drift.
+pub(crate) fn revision_suffix_reseat_start(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    live: &[UiMessage],
+    combined: &[UiMessage],
+    records: &[MessageRecord],
+    texts: &[Option<String>],
+) -> Option<usize> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in combined {
+        if !seen.insert(message.id.as_str()) {
+            return None;
+        }
+    }
+    let mut seen_live: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in live {
+        if !seen_live.insert(message.id.as_str()) {
+            return None;
+        }
+    }
+    let mut prefix = 0usize;
+    for (before, after) in live.iter().zip(combined.iter()) {
+        if serde_json::to_value(before).ok()? != serde_json::to_value(after).ok()? {
+            break;
+        }
+        prefix += 1;
+    }
+    if prefix == 0 || prefix > records.len() {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
+             FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC LIMIT ?2",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![session_id, prefix as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ))
+        })
+        .ok()?;
+    let mut count = 0usize;
+    for row in rows {
+        let (seq, id, role, tool_name, is_error, text, created_at, streaming) = row.ok()?;
+        let record = &records[count];
+        if seq != count as i64
+            || id != record.id
+            || role != record.role
+            || tool_name.as_deref() != record.tool_name.as_deref()
+            || is_error != i64::from(record.is_error)
+            || text != texts[count]
+            || created_at != crate::db::ts_to_ms(&record.created_at)
+            || streaming != Some(i64::from(record_is_streaming(record)))
+        {
+            return None;
+        }
+        count += 1;
+    }
+    if count != prefix {
+        return None;
+    }
+    Some(prefix)
+}
+
 /// Shared transcript + index commit for revision activation and deletion.
 /// `family_rows` replaces the whole family index (used when deleting and
 /// renumbering); otherwise `revision_index` flips the active flag in place.
@@ -7962,6 +9056,15 @@ fn commit_revision_transcript(
             .or_insert_with(|| turn_id.clone());
     }
     let tx = conn.unchecked_transaction()?;
+    // Narrow reseat: when the unchanged prefix verifies against the
+    // stored rows (checked here, inside the same transaction), only the
+    // suffix is deleted/reinserted (its DELETE trigger clears the
+    // obsolete FTS rows); prefix rows keep their index and FTS entries
+    // untouched. Any mismatch keeps the full reseat below, which
+    // repairs drift as before. The transcript file is already rewritten
+    // above, exactly as the full reseat expects.
+    let suffix_start =
+        revision_suffix_reseat_start(&tx, session_id, live, combined, &records, &texts);
     if let Some(rows) = family_rows {
         tx.prepare_cached(
             "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
@@ -7991,17 +9094,35 @@ fn commit_revision_transcript(
         )?
         .execute(params![session_id, root_user_id, index])?;
     }
-    tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
-        .execute(params![session_id])?;
-    for (seq, record) in records.iter().enumerate() {
-        insert_index_row(
-            &tx,
-            session_id,
-            seq as i64,
-            owning_turns.get(&record.id).map(String::as_str),
-            record,
-            texts[seq].as_deref(),
-        )?;
+    match suffix_start {
+        Some(start) => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
+                .execute(params![session_id, start as i64])?;
+            for (seq, record) in records.iter().enumerate().skip(start) {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+                .execute(params![session_id])?;
+            for (seq, record) in records.iter().enumerate() {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
@@ -8160,17 +9281,41 @@ pub fn activate_message_revision(
          WHERE session_id = ?1 AND root_user_id = ?2",
     )?
     .execute(params![session_id, root_user_id, revision_index])?;
-    tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
-        .execute(params![session_id])?;
-    for (seq, record) in records.iter().enumerate() {
-        insert_index_row(
-            &tx,
-            session_id,
-            seq as i64,
-            owning_turns.get(&record.id).map(String::as_str),
-            record,
-            texts[seq].as_deref(),
-        )?;
+    // Same narrow suffix reseat as commit_revision_transcript: verified
+    // inside this transaction against the stored rows, suffix-only
+    // DELETE/INSERT on a proven unchanged prefix, full reseat otherwise.
+    // Canonical positions below are computed from `records` either way.
+    let suffix_start =
+        revision_suffix_reseat_start(&tx, session_id, &live, &combined, &records, &texts);
+    match suffix_start {
+        Some(start) => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
+                .execute(params![session_id, start as i64])?;
+            for (seq, record) in records.iter().enumerate().skip(start) {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+                .execute(params![session_id])?;
+            for (seq, record) in records.iter().enumerate() {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;

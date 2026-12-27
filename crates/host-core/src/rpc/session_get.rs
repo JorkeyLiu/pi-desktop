@@ -61,7 +61,7 @@ const SESSION_GET_MAX_IN_FLIGHT: usize = 4;
 
 static SESSION_GET_SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
 
-fn session_get_semaphore() -> Arc<Semaphore> {
+pub(super) fn session_get_semaphore() -> Arc<Semaphore> {
     SESSION_GET_SEMAPHORE
         .get_or_init(|| Arc::new(Semaphore::new(SESSION_GET_MAX_IN_FLIGHT)))
         .clone()
@@ -80,7 +80,7 @@ static SESSION_GATES: std::sync::OnceLock<
     std::sync::Mutex<HashMap<String, std::sync::Weak<Semaphore>>>,
 > = std::sync::OnceLock::new();
 
-fn session_gate(id: &str) -> Arc<Semaphore> {
+pub(super) fn session_gate(id: &str) -> Arc<Semaphore> {
     let gates = SESSION_GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let mut map = gates.lock().unwrap_or_else(|poison| poison.into_inner());
     map.retain(|_, weak| weak.upgrade().is_some());
@@ -99,7 +99,7 @@ struct DelegatedRead {
     read_line_counts: HashMap<String, u64>,
 }
 
-fn budget_timeout_err() -> JsonRpcError {
+pub(super) fn budget_timeout_err() -> JsonRpcError {
     JsonRpcError {
         code: -32030,
         message: format!("host rpc budget of {RPC_REQUEST_BUDGET_MS}ms exceeded"),
@@ -112,7 +112,7 @@ fn budget_timeout_err() -> JsonRpcError {
 /// stage, and under the brief reacquire before serving) so a direct
 /// caller that queued past its budget neither spawns a finish nor
 /// serves a result.
-fn check_budget(started: &std::time::Instant) -> Result<(), JsonRpcError> {
+pub(super) fn check_budget(started: &std::time::Instant) -> Result<(), JsonRpcError> {
     if started.elapsed() > Duration::from_millis(RPC_REQUEST_BUDGET_MS) {
         Err(budget_timeout_err())
     } else {
