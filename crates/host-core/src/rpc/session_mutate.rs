@@ -674,6 +674,30 @@ mod tests {
             let st = state.lock().await;
             seed_sidecar_session(&st.db)
         };
+        // This test targets the scoped-full preparation specifically.
+        // A producer-shaped sidecar now splices instead, so drift the
+        // filed snapshot's meta (a non-producer overlay the splice
+        // declines) to keep the delete on the scoped-full path whose
+        // gate and session permit synchronize the cancellation below.
+        {
+            let st = state.lock().await;
+            let sidecar = crate::transcripts::transcript_path(st.db.data_dir(), &session_id)
+                .unwrap()
+                .with_extension("snapshots.jsonl");
+            // Append (never rewrite in place: the snapshot cache is
+            // inode-keyed and tail-scans, so an edited line would be
+            // invisible) a later snapshot for the same call whose meta
+            // drifts from the launch row.
+            let text = std::fs::read_to_string(&sidecar).unwrap();
+            let mut line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+            line["message"]["meta"] = serde_json::json!({"drift": true});
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&sidecar)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(file, "{line}").unwrap();
+        }
         let (path, before) = {
             let st = state.lock().await;
             let path = crate::transcripts::transcript_path(st.db.data_dir(), &session_id).unwrap();
