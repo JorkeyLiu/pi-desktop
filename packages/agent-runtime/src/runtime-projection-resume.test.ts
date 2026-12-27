@@ -217,6 +217,8 @@ function createRuntime(
       readLineCount: number;
       lastRowAt?: number;
     }>;
+    compaction?: any;
+    compactions?: any[];
   } = {},
 ) {
   const durable = compactionSourceResponder({ messages: history, compactions: [] });
@@ -261,6 +263,8 @@ function createRuntime(
     ...(options.delegationRunHistory
       ? { delegationRunHistory: options.delegationRunHistory }
       : {}),
+    ...(options.compaction ? { compaction: options.compaction } : {}),
+    ...(options.compactions?.length ? { compactions: options.compactions } : {}),
     onEvent: vi.fn(),
   });
   (runtime as any).mintMainRunControl();
@@ -754,45 +758,166 @@ describe("independent boot with delegationRunHistory summaries", () => {
     await runtime.dispose();
   });
 
-  it("replays fetched rows whose agentName no longer matches the chain name (B4)", async () => {
-    const renamed = {
-      ...childAssistant("a-1", "reading src/app.ts", 3),
-      agentName: "Explorer (renamed)",
-    };
-    const renamedRead = {
-      ...fullReadRow(),
-      agentName: "Explorer (renamed)",
-    };
-    const scoped = {
+  it("refuses a wrongly attributed scope history before merging or clearing pending, then retries with the correct history", async () => {
+    const renamedScoped = {
       session: {
         messages: [
-          renamed,
-          renamedRead,
+          { ...childAssistant("a-1", "reading src/app.ts", 3), agentName: "Explorer (renamed)" },
+          { ...fullReadRow(), agentName: "Explorer (renamed)" },
           { ...childAssistant("a-final", "final report body", 5), agentName: "Explorer (renamed)" },
         ],
         historyScope: { kind: "delegation", id: "del-1" },
         historyContext: [taskRow()],
       },
     };
-    const { runtime } = createRuntime(independentBootHistory(), { scoped }, {
+    const script: HostScript = { scoped: renamedScoped };
+    const { runtime, calls } = createRuntime(independentBootHistory(), script, {
       independentDelegationRunsBoot: true,
       delegationRunHistory: runHistoryFor(),
     });
+    const internals = runtime as any;
+    const before = [...internals.transcriptHistory];
     subagentRuns.calls.length = 0;
+    const refused = await taskTool(runtime).execute("task-2", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    expect(String((refused.details as any).error)).toContain("cannot be resumed yet");
+    expect(subagentRuns.calls).toHaveLength(0);
+    expect(internals.transcriptHistory).toEqual(before);
+    expect(internals.pendingIndependentDelegationHistory.has("del-1")).toBe(true);
+    expect(scopedCalls(calls)).toHaveLength(1);
+
+    script.scoped = fullScopedAnswer();
     subagentRuns.deferred = true;
     try {
-      const started = await taskTool(runtime).execute("task-2", {
+      const started = await taskTool(runtime).execute("task-3", {
         agent: "explorer",
-        task: "Now cover the lexer.",
+        task: "Retry the lexer.",
         resume: "del-1",
       });
       expect((started.details as any).error).toBeUndefined();
     } finally {
       subagentRuns.deferred = false;
     }
+    expect(scopedCalls(calls)).toHaveLength(2);
+    expect(internals.pendingIndependentDelegationHistory.has("del-1")).toBe(false);
     const seeded = JSON.stringify(subagentRuns.calls[0].initialMessages);
     expect(seeded).toContain("reading src/app.ts");
-    expect(seeded).toContain("one\\ntwo");
+    await runtime.dispose();
+  });
+
+  it("refuses an empty-history bootstrap when independent omissions are claimed", () => {
+    expect(() =>
+      createRuntime(independentBootHistory(), {}, {
+        independentDelegationRunsBoot: true,
+        delegationRunHistory: [],
+      }),
+    ).toThrow(/delegationRunHistory|independent/);
+  });
+
+  it("refuses a summary naming an unknown callId", () => {
+    expect(() =>
+      createRuntime(independentBootHistory(), {}, {
+        independentDelegationRunsBoot: true,
+        delegationRunHistory: [
+          { callId: "task-ghost", childCount: 1, readFiles: [], readLineCount: 0 },
+        ],
+      }),
+    ).toThrow(/unknown|delegationRunHistory|independent/);
+  });
+
+  it("accepts an unknown summary callId when a compaction record is present (accounted for by compaction)", async () => {
+    const { runtime } = createRuntime(independentBootHistory(), {}, {
+      independentDelegationRunsBoot: true,
+      delegationRunHistory: [
+        ...runHistoryFor(),
+        { callId: "task-ghost", childCount: 1, readFiles: [], readLineCount: 0 },
+      ],
+      compactions: [{
+        id: "comp-1",
+        summary: "earlier work summarized",
+        throughMessageId: "task-row-1",
+        tokensBefore: 4096,
+        retainedTail: [],
+        details: { strategy: "summary", generation: 1 },
+        providerId: "local",
+        modelId: "local-model",
+        createdAt: at(8),
+      }],
+    });
+    await runtime.dispose();
+  });
+
+  it("mixed legacy and independent calls in one chain do not double count or tear down unrelated chains on a refused fetch", async () => {
+    const mixedHistory: UiMessage[] = [
+      parentUser(),
+      parentAssistant(),
+      taskRow(),
+      { ...fullReadRow(), childPayloadSummary: { hasContent: true, hasThinking: false, readResultLineCount: 2 }, toolResult: undefined },
+      childAssistant("a-final", "final report body", 5),
+      {
+        id: "task-row-2",
+        role: "tool",
+        content: "",
+        createdAt: at(6),
+        toolCallId: "task-2",
+        toolName: "Task",
+        toolArgs: { agent: "explorer", task: "Continue the parser.", resume: "del-1" },
+        toolResult: { details: { delegationId: "del-2", agent: "explorer", status: "completed" } },
+        toolStatus: "success",
+      },
+      { ...childAssistant("b-final", "second final report", 7), parentToolCallId: "task-2" },
+      {
+        id: "task-row-other",
+        role: "tool",
+        content: "",
+        createdAt: at(8),
+        toolCallId: "task-other",
+        toolName: "Task",
+        toolArgs: { agent: "explorer", task: "Unrelated chain." },
+        toolResult: { details: { delegationId: "del-other", agent: "explorer", status: "completed" } },
+        toolStatus: "success",
+      },
+      { ...childAssistant("other-final", "unrelated final", 9), parentToolCallId: "task-other" },
+    ];
+    const wrongScoped = {
+      session: {
+        messages: [
+          { ...childAssistant("a-1", "reading src/app.ts", 3), agentName: "Explorer (renamed)" },
+          { ...fullReadRow(), agentName: "Explorer (renamed)" },
+          { ...childAssistant("a-final", "final report body", 5), agentName: "Explorer (renamed)" },
+          { ...childAssistant("b-1", "reading src/lexer.ts", 6), parentToolCallId: "task-2", agentName: "Explorer (renamed)" },
+          { ...childAssistant("b-final", "second final report", 7), parentToolCallId: "task-2", agentName: "Explorer (renamed)" },
+        ],
+        historyScope: { kind: "delegation", id: "del-1" },
+        historyContext: [taskRow()],
+      },
+    };
+    const script: HostScript = { scoped: wrongScoped };
+    const { runtime } = createRuntime(mixedHistory, script, {
+      independentDelegationRunsBoot: true,
+      delegationRunHistory: [
+        { callId: "task-2", childCount: 2, readFiles: ["src/lexer.ts"], readLineCount: 5, lastRowAt: Date.parse(at(10)) },
+      ],
+    });
+    const internals = runtime as any;
+    const chainBefore = internals.delegationChains.lookup("del-1");
+    expect(chainBefore.readFiles).toEqual(["src/app.ts", "src/lexer.ts"]);
+    expect(chainBefore.readLineCount).toBe(7);
+    const otherBefore = internals.delegationChains.lookup("del-other");
+    subagentRuns.calls.length = 0;
+    const refused = await taskTool(runtime).execute("task-3", {
+      agent: "explorer",
+      task: "Retry the parser.",
+      resume: "del-2",
+    });
+    expect(String((refused.details as any).error)).toContain("cannot be resumed yet");
+    expect(subagentRuns.calls).toHaveLength(0);
+    expect(internals.pendingIndependentDelegationHistory.has("del-1")).toBe(true);
+    expect(internals.delegationChains.lookup("del-1")).toEqual(chainBefore);
+    expect(internals.delegationChains.lookup("del-other")).toEqual(otherBefore);
     await runtime.dispose();
   });
 

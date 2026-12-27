@@ -2485,6 +2485,23 @@ export class DesktopAgentRuntime {
       const summariesByCall = new Map(
         opts.delegationRunHistory.map((summary) => [summary.callId, summary]),
       );
+      const knownCallIds = new Set<string>();
+      for (const chain of this.delegationChains.list()) {
+        for (const callId of chain.toolCallIds) knownCallIds.add(callId);
+      }
+      const claimsOmissions = this.delegationChains.list().length > 0;
+      if (opts.delegationRunHistory.length === 0 && claimsOmissions && this.compactionChain.length === 0) {
+        throw new Error(
+          "independent delegation-run boot refused: the host echoed delegationRuns with an empty delegationRunHistory summary set while independent omissions are claimed",
+        );
+      }
+      for (const callId of summariesByCall.keys()) {
+        if (!knownCallIds.has(callId) && this.compactionChain.length === 0) {
+          throw new Error(
+            `independent delegation-run boot refused: delegationRunHistory names unknown call "${callId}"`,
+          );
+        }
+      }
       for (const chain of this.delegationChains.list()) {
         const owned = chain.toolCallIds
           .map((callId) => summariesByCall.get(callId))
@@ -5054,7 +5071,7 @@ export class DesktopAgentRuntime {
       chain.delegateSessionId,
     );
     if (expected) {
-      validateFetchedDelegationCompleteness(hydrated, expected);
+      validateFetchedDelegationCompleteness(hydrated, expected, chain.agentName);
     }
     mergeFetchedDelegationRows(this.transcriptHistory, hydrated, chain);
     if (chainRowsNeedFullHistory(this.transcriptHistory, chain)) {

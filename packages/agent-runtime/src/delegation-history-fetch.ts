@@ -227,16 +227,16 @@ export type ExpectedDelegationRun = {
 
 /**
  * Refuse a fetched answer that cannot prove the recorded history of an
- * independently shortened call is complete. An empty or partial answer
- * with a valid scope echo is still partial: the expected distinct count
- * is the floor, and a retained boot id missing (or attributed to another
- * call) means the answer does not describe the rows the boot proved
- * exist. A genuine zero-record call (`childCount: 0`, no retained ids)
- * passes on any answer that attributes nothing contradictory to it.
+ * independently shortened call is complete and correctly attributed:
+ * distinct-count floor, retained boot ids still attributed to the call,
+ * and — when `expectedAgentName` is given — every fetched row for the
+ * call carrying the chain's recorded agent identity. A count-matching
+ * answer with wrong identity is refused, never relabelled.
  */
 export function validateFetchedDelegationCompleteness(
   fetched: readonly UiMessage[],
   expected: readonly ExpectedDelegationRun[],
+  expectedAgentName?: string,
 ): void {
   const idsByCall = new Map<string, Set<string>>();
   for (const row of fetched) {
@@ -250,6 +250,16 @@ export function validateFetchedDelegationCompleteness(
     ids.add(row.id);
   }
   for (const run of expected) {
+    if (expectedAgentName !== undefined) {
+      for (const row of fetched) {
+        if (row.parentToolCallId !== run.callId) continue;
+        if (row.agentName !== expectedAgentName) {
+          throw new Error(
+            `the host returned misattributed delegation history for call "${run.callId}": row "${row.id}" carries agent "${row.agentName ?? ""}" instead of "${expectedAgentName}"`,
+          );
+        }
+      }
+    }
     const ids = idsByCall.get(run.callId) ?? new Set<string>();
     for (const retainedId of run.retainedIds) {
       if (!ids.has(retainedId)) {
@@ -273,38 +283,25 @@ export function validateFetchedDelegationCompleteness(
  * in-memory row is still a projected shell and the fetched row is full:
  * the seed is the stale copy, so upgrading it loses nothing. A full row
  * already in memory is newer live state (the fetch snapshot was read
- * before whatever appended or settled it) and is kept verbatim — checked
- * by object identity in tests, not by content comparison.
- * Full rows the compact seed omitted are inserted in fetched order: after the nearest
- * preceding fetched neighbour already in memory, else before the nearest
+ * before whatever appended or settled it) and is kept verbatim. Full
+ * rows the compact seed omitted are inserted in fetched order after the
+ * nearest preceding fetched neighbour in memory, else before the nearest
  * following fetched neighbour in memory, else after the omitted row's
- * OWN call `Task` row in memory — never the chain's latest `Task` row,
- * which on a multi-call chain would move an earlier call's rows behind a
- * later call and corrupt chronology. Returns whether anything changed.
+ * OWN call `Task` row — never the chain's latest `Task` row, which would
+ * corrupt multi-call chronology. Returns whether anything changed.
  *
- * Fetched rows are attributed by the fetch on `parentToolCallId` alone,
- * while replay selection (`selectChainRows`) also gates on the chain's
- * recorded agent name. A validated fetched row whose recorded agent
- * name no longer matches the chain's (the definition was renamed after
- * the run settled) is aligned to the chain identity as it lands, so the
- * merged row is exactly the row replay will select; a full live row in
+ * Fetched rows land verbatim: their recorded `agentName` is never
+ * rewritten to the chain's. Independent-boot completeness validation
+ * refuses a wrongly attributed answer before merge; a full live row in
  * memory is never rewritten.
  */
 export function mergeFetchedDelegationRows(
   transcript: UiMessage[],
   fetched: readonly UiMessage[],
-  chain: Pick<DelegationChain, "toolCallIds"> & { agentName?: string },
+  chain: Pick<DelegationChain, "toolCallIds">,
 ): boolean {
   if (fetched.length === 0) return false;
   let changed = false;
-  const calls = new Set(chain.toolCallIds);
-  const forChain = (row: UiMessage): UiMessage =>
-    chain.agentName !== undefined &&
-    row.agentName !== chain.agentName &&
-    typeof row.parentToolCallId === "string" &&
-    calls.has(row.parentToolCallId)
-      ? { ...row, agentName: chain.agentName }
-      : row;
   const indexById = new Map<string, number>();
   transcript.forEach((row, index) => {
     if (!indexById.has(row.id)) indexById.set(row.id, index);
@@ -320,7 +317,7 @@ export function mergeFetchedDelegationRows(
     if (index !== undefined) {
       const current = transcript[index]!;
       if (current !== row && isProjectedChildRow(current)) {
-        transcript[index] = forChain(row);
+        transcript[index] = row;
         changed = true;
       }
     }
@@ -373,7 +370,7 @@ export function mergeFetchedDelegationRows(
       const anchor = taskAnchorFor(row.parentToolCallId);
       insertAt = anchor >= 0 ? anchor + 1 : transcript.length;
     }
-    transcript.splice(insertAt, 0, forChain(row));
+    transcript.splice(insertAt, 0, row);
     // Every later row shifted; rebuild the index once per insertion batch
     // would hide ordering bugs, so refresh the moved tail plainly.
     indexById.clear();

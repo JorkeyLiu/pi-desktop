@@ -447,20 +447,22 @@ describe("mergeFetchedDelegationRows chronology (independent multi-call seeds)",
     ]);
   });
 
-  it("keeps a fetched row whose agentName differs from the chain name mergeable and replayable", () => {
-    // B4: the scoped fetch attributes by parentToolCallId only; replay
-    // selection must not then drop the merged rows over an agentName
-    // mismatch (recorded display name changed after settling).
+  it("never relabels a fetched row's agentName during merge", () => {
     const transcript: UiMessage[] = [taskRow(), childAssistant("a-1")];
-    const fetched = [
-      childOf("task-1", "a-renamed", 2, "Explorer (renamed)"),
-      childAssistant("a-1"),
-    ];
-    mergeFetchedDelegationRows(transcript, fetched, chain());
-    expect(transcript.map((row) => row.id)).toContain("a-renamed");
-    expect(
-      selectChainRows(transcript, chain()).map((row) => row.id),
-    ).toContain("a-renamed");
+    const renamed = childOf("task-1", "a-renamed", 2, "Explorer (renamed)");
+    mergeFetchedDelegationRows(transcript, [renamed, childAssistant("a-1")], chain());
+    const landed = transcript.find((row) => row.id === "a-renamed");
+    expect(landed?.agentName).toBe("Explorer (renamed)");
+    expect(landed).toBe(renamed);
+    expect(selectChainRows(transcript, chain()).map((row) => row.id)).not.toContain("a-renamed");
+  });
+
+  it("never relabels a shell replacement's agentName during merge", () => {
+    const transcript: UiMessage[] = [taskRow(), projectedReadRow()];
+    const fetched = childToolRow("read-row", { agentName: "Explorer (renamed)" });
+    mergeFetchedDelegationRows(transcript, [fetched], chain());
+    expect(transcript[1]).toBe(fetched);
+    expect(transcript[1]?.agentName).toBe("Explorer (renamed)");
   });
 });
 
@@ -530,5 +532,41 @@ describe("validateFetchedDelegationCompleteness", () => {
       validateFetchedDelegationCompleteness(fetched, expected),
     ).not.toThrow();
   });
-});
+
+  it("refuses a count-matching fetch whose rows carry a wrong agent identity, even with retained ids attributed", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2, "renamed-agent"),
+      childOf("task-1", "a-2", 3, "renamed-agent"),
+      childOf("task-1", "a-final", 4, "renamed-agent"),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/agent|misattributed/);
+  });
+
+  it("refuses when the retained id is attributed with the wrong agent identity", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4, "renamed-agent"),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/agent|misattributed/);
+  });
+
+  it("refuses a fetched row attributed to another call of this chain", () => {
+    const fetched = [
+      childOf("task-2", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/incomplete|expected|missing/);
+  });
+
+  it("accepts a correctly attributed fetch when the agent name is given", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).not.toThrow();
+  });
+  });
 });

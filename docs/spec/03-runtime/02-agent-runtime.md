@@ -2660,12 +2660,17 @@ bootstrap outright — the caller never accepts a partial independent
 seed; no summary is ever required of a legacy or older-host answer.
 Pending clears only when the validated fetch meets each shortened
 call's floor: at least the expected distinct child ids attributed to
-that call, with every boot-retained row id still so attributed. Later
-valid rows beyond the floor are permitted, a genuine zero-record call
-passes with none, and mixed legacy calls carry no floor. Fetched rows
-merge at their own call's anchor, and a validated row whose recorded
-agent name no longer matches the chain's is aligned to the chain
-identity as it lands so replay selection cannot drop it.
+that call, with every boot-retained row id still so attributed, and
+every fetched row for the call carrying the chain's recorded agent
+identity. A count-matching answer attributed to the wrong agent or
+call is refused before merging and never relabelled; the resume
+retries on the next attempt. Later valid rows beyond the floor are
+permitted, a genuine zero-record call passes with none, and mixed
+legacy calls carry no floor and are not double-counted. Fetched rows
+merge verbatim at their own call's anchor. An empty summary set
+while omissions are claimed, or a summary naming an unknown call,
+refuses the independent bootstrap; a compaction record accounts for
+summary calls whose rows compaction has already retired.
 
 Bodies the compact seed lacks are hydrated lazily, only when a consumer
 needs them: `Task(resume)` seeding (the primary path, including
