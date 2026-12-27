@@ -2646,6 +2646,27 @@ partial fetch keeps the chain pending, refuses that resume, and retries
 on the next one. Live rows are never overwritten by the merge and never
 leak into the parent context, canonical surfaces, or compaction.
 
+The echo alone is not a complete independent answer. On the independent
+runtime response the host also sends `delegationRunHistory`: one entry
+per independently shortened call (`DelegationRunHistorySummary`:
+`callId`, the DISTINCT direct-child count replay would serve,
+`readFiles`, `readLineCount`, and `lastRowAt` in epoch ms) — eligible
+only for fully attributable calls. The runtime seeds each chain's read
+statistics and recovery timestamps from these summaries exactly as the
+legacy shell seed did, across every call of a multi-call chain and
+before any fetch. An opted-in echo whose summaries are absent or
+malformed (`delegationRunHistoryForDetail`) refuses the independent
+bootstrap outright — the caller never accepts a partial independent
+seed; no summary is ever required of a legacy or older-host answer.
+Pending clears only when the validated fetch meets each shortened
+call's floor: at least the expected distinct child ids attributed to
+that call, with every boot-retained row id still so attributed. Later
+valid rows beyond the floor are permitted, a genuine zero-record call
+passes with none, and mixed legacy calls carry no floor. Fetched rows
+merge at their own call's anchor, and a validated row whose recorded
+agent name no longer matches the chain's is aligned to the chain
+identity as it lands so replay selection cannot drop it.
+
 Bodies the compact seed lacks are hydrated lazily, only when a consumer
 needs them: `Task(resume)` seeding (the primary path, including
 user-continue resume), a `ReadParentConversation` that must serve a shelled

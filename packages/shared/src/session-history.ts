@@ -1,4 +1,7 @@
-import type { SessionHistoryScope } from "./types/sessions.js";
+import type {
+  DelegationRunHistorySummary,
+  SessionHistoryScope,
+} from "./types/sessions.js";
 
 /**
  * The one history-scope contract shared by the renderer API surface, Electron
@@ -198,4 +201,67 @@ export function hasIndependentDelegationRuns(detail: {
   delegationRuns?: unknown;
 }): boolean {
   return detail.delegationRuns === true;
+}
+
+function isDelegationRunHistorySummary(
+  value: unknown,
+): value is DelegationRunHistorySummary {
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.callId !== "string" || entry.callId === "") return false;
+  if (
+    typeof entry.childCount !== "number" ||
+    !Number.isInteger(entry.childCount) ||
+    entry.childCount < 0
+  ) {
+    return false;
+  }
+  if (
+    !Array.isArray(entry.readFiles) ||
+    entry.readFiles.some((file) => typeof file !== "string")
+  ) {
+    return false;
+  }
+  if (
+    typeof entry.readLineCount !== "number" ||
+    !Number.isInteger(entry.readLineCount) ||
+    entry.readLineCount < 0
+  ) {
+    return false;
+  }
+  if (
+    entry.lastRowAt !== undefined &&
+    (typeof entry.lastRowAt !== "number" ||
+      !Number.isFinite(entry.lastRowAt) ||
+      entry.lastRowAt < 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The validated `delegationRunHistory` summaries of an independent
+ * runtime answer, or `undefined` when the answer carries none that a
+ * consumer may trust. Only a detail with the literal `delegationRuns:
+ * true` echo may carry them, and then only a complete, well-formed array
+ * (one entry per shortened call, no duplicate call ids) validates; an
+ * absent, non-array, or malformed list resolves to `undefined` — the
+ * caller must refuse the independent bootstrap instead of accepting a
+ * partial one. An empty array is valid only as the explicit "no call was
+ * shortened" answer paired with the echo.
+ */
+export function delegationRunHistoryForDetail(
+  detail: { delegationRuns?: unknown; delegationRunHistory?: unknown },
+): DelegationRunHistorySummary[] | undefined {
+  if (detail.delegationRuns !== true) return undefined;
+  const summaries = detail.delegationRunHistory;
+  if (!Array.isArray(summaries)) return undefined;
+  const callIds = new Set<string>();
+  for (const summary of summaries) {
+    if (!isDelegationRunHistorySummary(summary)) return undefined;
+    if (callIds.has(summary.callId)) return undefined;
+    callIds.add(summary.callId);
+  }
+  return summaries;
 }

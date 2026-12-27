@@ -541,6 +541,31 @@ export class RecoveredDelegationCatalog {
     return this.entries.get(delegationId);
   }
 
+  /**
+   * Floor one entry's activity/completion timestamps at the host-reported
+   * last child row of an independently shortened call. The boot seed
+   * omitted that row, so the transcript alone under-reports when the
+   * run actually stopped doing work; the summary is the same fact the
+   * legacy shell seed carried in row timestamps. A live-run entry is
+   * never rewritten, and a floor never lowers a timestamp.
+   */
+  noteRunHistoryFloor(
+    delegationId: string,
+    lastRowAt: number | undefined,
+  ): void {
+    const floorAt = lastRowAt;
+    if (floorAt === undefined) return;
+    const existing = this.entries.get(delegationId);
+    if (!existing || existing.statusSource === "live-run") return;
+    this.entries.set(delegationId, {
+      ...existing,
+      lastActivityAt: Math.max(existing.lastActivityAt ?? 0, floorAt),
+      ...(existing.completedAt !== undefined
+        ? { completedAt: Math.max(existing.completedAt, floorAt) }
+        : {}),
+    });
+  }
+
   list(): RecoveredDelegation[] {
     return [...this.entries.values()];
   }

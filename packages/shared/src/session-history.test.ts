@@ -3,6 +3,7 @@ import { test } from "vitest";
 import type { SessionDetail, UiMessage } from "./types.js";
 import {
   delegationHistoryScope,
+  delegationRunHistoryForDetail,
   delegationRunsForRead,
   hasIndependentDelegationRuns,
   MAIN_HISTORY_SCOPE,
@@ -305,5 +306,69 @@ test("a projected child summary validates with or without readResultLineCount", 
       childPayloadSummary: { hasContent: true } as never,
     }),
     false,
+  );
+});
+
+test("delegationRunHistory is accepted only with the literal independent echo", () => {
+  const valid = [
+    { callId: "task-1", childCount: 3, readFiles: ["src/app.ts"], readLineCount: 2, lastRowAt: 1700000000000 },
+    { callId: "task-2", childCount: 0, readFiles: [], readLineCount: 0 },
+  ];
+  const detail = {
+    delegationRuns: true,
+    delegationRunHistory: valid,
+  } as unknown as SessionDetail;
+  assert.deepEqual(delegationRunHistoryForDetail(detail), valid);
+
+  // No independent echo: summaries are not a bootstrap contract at all.
+  assert.equal(
+    delegationRunHistoryForDetail({ delegationRunHistory: valid } as SessionDetail),
+    undefined,
+  );
+  assert.equal(
+    delegationRunHistoryForDetail({
+      delegationRuns: "true",
+      delegationRunHistory: valid,
+    } as unknown as SessionDetail),
+    undefined,
+  );
+  // Echo true but metadata absent or malformed: never an accepted bootstrap.
+  assert.equal(
+    delegationRunHistoryForDetail({ delegationRuns: true } as SessionDetail),
+    undefined,
+  );
+  const malformed: unknown[] = [
+    "nope",
+    [null],
+    [{ callId: "", childCount: 1, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: -1, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1.5, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: "x", readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: [1], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: -2 }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: 0, lastRowAt: "now" }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: 0, lastRowAt: -5 }],
+    [
+      { callId: "t", childCount: 1, readFiles: [], readLineCount: 0 },
+      { callId: "t", childCount: 2, readFiles: [], readLineCount: 0 },
+    ],
+  ];
+  for (const delegationRunHistory of malformed) {
+    assert.equal(
+      delegationRunHistoryForDetail({
+        delegationRuns: true,
+        delegationRunHistory,
+      } as unknown as SessionDetail),
+      undefined,
+      JSON.stringify(delegationRunHistory),
+    );
+  }
+  // An empty array is a valid answer: no call was shortened.
+  assert.deepEqual(
+    delegationRunHistoryForDetail({
+      delegationRuns: true,
+      delegationRunHistory: [],
+    } as unknown as SessionDetail),
+    [],
   );
 });

@@ -99,6 +99,7 @@ import type {
   ContextCompactionReason,
   ContextCompactionStrategy,
   ContextCompactionRecord,
+  DelegationRunHistorySummary,
   ContextCompactionSettings,
   ContextRebuildMode,
   ContextUsageEstimate,
@@ -247,6 +248,7 @@ import {
   chainRowsNeedFullHistory,
   fetchFullDelegationRows,
   mergeFetchedDelegationRows,
+  validateFetchedDelegationCompleteness,
   } from "./delegation-history-fetch.js";
 import { hydrateAttachmentHistory } from "./attachment-history.js";
 import {
@@ -1099,6 +1101,16 @@ export type AgentRuntimeOptions = {
    * the legacy rules (shell-marked rows, or a full older-host seed).
    */
   historyFromIndependentDelegationRuns?: boolean;
+  /**
+   * Per-call summaries the host sent for the calls this independent seed
+   * shortened (`SessionDetail.delegationRunHistory`). Required whenever
+   * `historyFromIndependentDelegationRuns` is true: the constructor
+   * refuses an independent bootstrap without them, seeds each chain's
+   * read statistics exactly as the legacy shell seed did, and validates
+   * the lazy scoped fetch against each summary's distinct child count
+   * before a shortened call's pending hydration may clear.
+   */
+  delegationRunHistory?: DelegationRunHistorySummary[];
   /** Latest host-owned checkpoint used only to rebuild model context. */
   compaction?: ContextCompactionRecord;
   /**
@@ -1803,6 +1815,18 @@ export class DesktopAgentRuntime {
    * them). Empty on every legacy boot.
    */
   private readonly pendingIndependentDelegationHistory = new Set<string>();
+  /**
+   * Expected completeness floors for pending independent-boot chains,
+   * from the host's `delegationRunHistory` summaries: per delegate
+   * session, the shortened calls with their distinct child counts and
+   * the boot-retained row ids attributing them. A pending chain clears
+   * only when the validated fetch meets every floor; absent here means
+   * the chain never shortened anything (or the boot was legacy).
+   */
+  private readonly expectedIndependentDelegationHistory = new Map<
+    string,
+    Array<{ callId: string; childCount: number; retainedIds: string[] }>
+  >();
   /** In-flight user continues by messageId: parallel duplicates join the
    * same spawn instead of forking the chain a second time (ADR 0353). */
   private readonly pendingContinues = new Map<
@@ -2433,15 +2457,85 @@ export class DesktopAgentRuntime {
     this.delegationChains.hydrate(
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
+    const runHistoryFloors: Array<{
+      delegationId: string;
+      lastRowAt: number | undefined;
+    }> = [];
     if (opts.historyFromIndependentDelegationRuns === true) {
+      // An independent bootstrap without the host's per-call summaries is
+      // a partial contract: the caller never accepts it. The throw fails
+      // the launch exactly like a failed cold history load, instead of
+      // seeding stats/completeness floors guessed from retained rows.
+      if (opts.delegationRunHistory === undefined) {
+        throw new Error(
+          "independent delegation-run boot refused: the host echoed delegationRuns without delegationRunHistory summaries",
+        );
+      }
       // Every chain this seed proves owes its full recorded history: the
       // independent boot omitted the rows without shells, so membership —
       // not shell detection — is what makes the first resume fetch.
       for (const chain of this.delegationChains.list()) {
         this.pendingIndependentDelegationHistory.add(chain.delegateSessionId);
       }
+      // Seed each shortened call's preserved facts exactly as the legacy
+      // shell seed did: read targets/line counts join the chain totals
+      // rebuilt from retained rows (deduped per file, lines summed), the
+      // expected distinct counts become the fetch floors, and the last
+      // row time floors the recovered entry's activity timestamps.
+      const summariesByCall = new Map(
+        opts.delegationRunHistory.map((summary) => [summary.callId, summary]),
+      );
+      for (const chain of this.delegationChains.list()) {
+        const owned = chain.toolCallIds
+          .map((callId) => summariesByCall.get(callId))
+          .filter((summary) => summary !== undefined);
+        if (owned.length === 0) continue;
+        const files = [...chain.readFiles];
+        let addedLines = 0;
+        for (const summary of owned) {
+          for (const file of summary.readFiles) {
+            if (!files.includes(file)) files.push(file);
+          }
+          addedLines += summary.readLineCount;
+        }
+        this.delegationChains.replaceReadStats(
+          chain.delegateSessionId,
+          files,
+          chain.readLineCount + addedLines,
+        );
+        this.expectedIndependentDelegationHistory.set(
+          chain.delegateSessionId,
+          owned.map((summary) => ({
+            callId: summary.callId,
+            childCount: summary.childCount,
+            retainedIds: this.transcriptHistory
+              .filter((row) => row.parentToolCallId === summary.callId)
+              .map((row) => row.id),
+          })),
+        );
+      }
+      for (const chain of this.delegationChains.list()) {
+        for (const callId of chain.toolCallIds) {
+          const summary = summariesByCall.get(callId);
+          const delegationId = chain.delegationIds[
+            chain.toolCallIds.indexOf(callId)
+          ];
+          if (summary && delegationId) {
+            runHistoryFloors.push({
+              delegationId,
+              lastRowAt: summary.lastRowAt,
+            });
+          }
+        }
+      }
     }
     this.recoveredDelegations.hydrate(this.transcriptHistory);
+    for (const floor of runHistoryFloors) {
+      this.recoveredDelegations.noteRunHistoryFloor(
+        floor.delegationId,
+        floor.lastRowAt,
+      );
+    }
     this.rebuildToolCatalog();
     // Parts: [0] is the selected primary Agent persona; [1:] are the operational
     // rules no persona may remove (tool guidance, delegation, scratch, skills).
@@ -4952,6 +5046,16 @@ export class DesktopAgentRuntime {
           attachmentsDir: this.attachmentsDir,
         })
       : fetched.rows;
+    // An independent-boot chain proves completeness against the host's
+    // boot summaries before anything merges: a validly scoped but empty
+    // or partial answer must not clear pending or seed the resume.
+    // Legacy shell chains carry no floors and skip this check entirely.
+    const expected = this.expectedIndependentDelegationHistory.get(
+      chain.delegateSessionId,
+    );
+    if (expected) {
+      validateFetchedDelegationCompleteness(hydrated, expected);
+    }
     mergeFetchedDelegationRows(this.transcriptHistory, hydrated, chain);
     if (chainRowsNeedFullHistory(this.transcriptHistory, chain)) {
       throw new Error(

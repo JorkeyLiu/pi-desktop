@@ -15,9 +15,12 @@ import {
   chainRowsNeedFullHistory,
   fetchFullDelegationRows,
   mergeFetchedDelegationRows,
+  validateFetchedDelegationCompleteness,
+  type ExpectedDelegationRun,
 } from "./delegation-history-fetch.js";
 import {
   extractReadFiles,
+  selectChainRows,
   type DelegationChain,
 } from "./delegation-history.js";
 
@@ -389,4 +392,143 @@ describe("mergeFetchedDelegationRows", () => {
       "a-1",
     ]);
   });
+
+/** A second chain call (`task-2`) in the same chain, for multi-call cases. */
+function taskRow2(id = "task-row-2"): UiMessage {
+  return {
+    ...taskRow(id),
+    toolCallId: "task-2",
+    toolResult: { details: { delegationId: "del-2", agent: "explorer", status: "completed" } },
+  };
+}
+
+function childOf(callId: string, id: string, second: number, agentName = "explorer"): UiMessage {
+  return {
+    id,
+    role: "assistant",
+    content: `body ${id}`,
+    createdAt: at(second),
+    status: "complete",
+    parentToolCallId: callId,
+    agentName,
+  };
+}
+
+const twoCallChain: DelegationChain = chain({
+  toolCallIds: ["task-1", "task-2"],
+  delegationIds: ["del-1", "del-2"],
+  latestDelegationId: "del-2",
+});
+
+describe("mergeFetchedDelegationRows chronology (independent multi-call seeds)", () => {
+  it("anchors each call's omitted rows after that call's own Task row, not the latest Task", () => {
+    // Retained rows: both Task rows + each call's final assistant. No other
+    // child rows in memory, so fetched rows have no fetched neighbour.
+    const transcript: UiMessage[] = [
+      taskRow(),
+      childOf("task-1", "a1-final", 3),
+      taskRow2(),
+      childOf("task-2", "a2-final", 6),
+    ];
+    const fetched = [
+      childOf("task-1", "a1-mid", 2),
+      childOf("task-1", "a1-final", 3),
+      childOf("task-2", "a2-mid", 5),
+      childOf("task-2", "a2-final", 6),
+    ];
+    mergeFetchedDelegationRows(transcript, fetched, twoCallChain);
+    expect(transcript.map((row) => row.id)).toEqual([
+      "task-row-1",
+      "a1-mid",
+      "a1-final",
+      "task-row-2",
+      "a2-mid",
+      "a2-final",
+    ]);
+  });
+
+  it("keeps a fetched row whose agentName differs from the chain name mergeable and replayable", () => {
+    // B4: the scoped fetch attributes by parentToolCallId only; replay
+    // selection must not then drop the merged rows over an agentName
+    // mismatch (recorded display name changed after settling).
+    const transcript: UiMessage[] = [taskRow(), childAssistant("a-1")];
+    const fetched = [
+      childOf("task-1", "a-renamed", 2, "Explorer (renamed)"),
+      childAssistant("a-1"),
+    ];
+    mergeFetchedDelegationRows(transcript, fetched, chain());
+    expect(transcript.map((row) => row.id)).toContain("a-renamed");
+    expect(
+      selectChainRows(transcript, chain()).map((row) => row.id),
+    ).toContain("a-renamed");
+  });
+});
+
+describe("validateFetchedDelegationCompleteness", () => {
+  const expected: ExpectedDelegationRun[] = [
+    { callId: "task-1", childCount: 3, retainedIds: ["a-final"] },
+    { callId: "task-2", childCount: 0, retainedIds: [] },
+  ];
+
+  it("accepts a complete fetch, including a genuine zero-record call", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+
+  it("refuses an empty fetch for a call that recorded children (B2)", () => {
+    expect(() =>
+      validateFetchedDelegationCompleteness([], expected),
+    ).toThrow(/incomplete|expected/);
+  });
+
+  it("refuses a partial fetch below the expected distinct count (B2)", () => {
+    const fetched = [childOf("task-1", "a-1", 2), childOf("task-1", "a-final", 4)];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).toThrow(/incomplete|expected/);
+  });
+
+  it("refuses when a known retained boot id is missing from the fetch (attribution)", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-other", 4),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).toThrow(/retained|missing/);
+  });
+
+  it("permits later valid new rows beyond the expected count", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+      childOf("task-1", "a-new-live", 9),
+      childOf("task-2", "b-new", 10),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+
+  it("counts distinct ids per call, ignoring duplicates and foreign calls", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+      childOf("task-9", "foreign", 3),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+});
 });

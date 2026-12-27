@@ -31,6 +31,7 @@ import type { PluginSkillDef } from "./plugin-skills-prompt.js";
 import type { SessionMessageOrigin, TrustedExtensionSpec } from "@pi-desktop/shared";
 import {
   delegationRunsForRead,
+  delegationRunHistoryForDetail,
   hasIndependentDelegationRuns,
   runtimeProjectionForRead,
 } from "@pi-desktop/shared";
@@ -323,6 +324,9 @@ async function runtimeFor(
   let compaction: ContextCompactionRecord | undefined;
   let compactions: ContextCompactionRecord[] | undefined;
   let independentDelegationRunsBoot = false;
+  let independentDelegationRunHistory: ReturnType<
+    typeof delegationRunHistoryForDetail
+  >;
   {
     // Cold start only: this one unbounded, unscoped read asks the host for
     // the runtime projection (child tool bodies excluded, shells marked)
@@ -353,17 +357,33 @@ async function runtimeFor(
         /** Full checkpoint chain, oldest first: undo availability depends on it. */
         compactions?: ContextCompactionRecord[];
         delegationRuns?: unknown;
+        delegationRunHistory?: unknown;
       } | null;
     }>("session.get", {
       id: sessionId,
       ...(bootRuntimeProjection ? { runtimeProjection: true } : {}),
       ...(bootDelegationRuns ? { delegationRuns: true } : {}),
     });
+    const bootSession = detail?.session ?? null;
     independentDelegationRunsBoot =
       bootDelegationRuns &&
-      detail?.session !== null &&
-      detail?.session !== undefined &&
-      hasIndependentDelegationRuns(detail.session);
+      bootSession !== null &&
+      hasIndependentDelegationRuns(bootSession);
+    if (independentDelegationRunsBoot && bootSession !== null) {
+      // The echo alone is not a complete independent answer: without the
+      // validated per-call summaries the runtime cannot seed the stats
+      // the legacy shells carried nor prove a later fetch complete, so
+      // refuse the bootstrap here (failed launch, like any failed cold
+      // load) instead of handing the runtime a partial contract.
+      independentDelegationRunHistory = delegationRunHistoryForDetail(
+        bootSession,
+      );
+      if (independentDelegationRunHistory === undefined) {
+        throw new Error(
+          "independent delegation-run boot refused: the host echoed delegationRuns without valid delegationRunHistory summaries",
+        );
+      }
+    }
     let restoredMessages = detail?.session?.messages ?? [];
     // The current prompt is sent separately below. Exclude its persisted row
     // before attachment hydration so it cannot consume the history byte budget.
@@ -402,6 +422,9 @@ async function runtimeFor(
     infiniteProviderRetry: params.infiniteProviderRetry === true,
     jevApiKey: params.jevApiKey,
     history,
+    ...(independentDelegationRunsBoot && independentDelegationRunHistory
+      ? { delegationRunHistory: independentDelegationRunHistory }
+      : {}),
     ...(independentDelegationRunsBoot
       ? { historyFromIndependentDelegationRuns: true as const }
       : {}),
