@@ -14,7 +14,6 @@ import {
   toolPreparationScope,
   isProjectedChildMessage,
   isChildRunFactsMessage,
-  delegationRunsForRead,
   projectChildFactsForRead,
   projectChildPayloadsForRead,
 } from "@pi-desktop/shared";
@@ -140,6 +139,8 @@ export type SessionRuntime = {
       projectChildPayloads?: true;
       projectChildFacts?: true;
       delegationRuns?: true;
+      /** Never forwarded here: the sidecar cold boot uses its own host proxy. */
+      runtimeProjection?: boolean;
     },
   ) => ReturnType<typeof api.getSession>;
   loadFullSessionMessages: (id: string, cache?: boolean) => Promise<UiMessage[] | null>;
@@ -479,6 +480,8 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       projectChildPayloads?: true;
       projectChildFacts?: true;
       delegationRuns?: true;
+      /** Never forwarded here: the sidecar cold boot uses its own host proxy. */
+      runtimeProjection?: boolean;
     },
   ) {
     // The reduced-child opt-in is clamped here, at the one runtime boundary:
@@ -501,6 +504,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       projectChildPayloads: _rawProjectChildPayloads,
       projectChildFacts: _rawProjectChildFacts,
       delegationRuns: _rawDelegationRuns,
+      // Stripped so it can never leak into effectiveOptions via the spread:
+      // the sidecar cold boot reaches the host through its own proxy.
+      runtimeProjection: _rawRuntimeProjection,
       ...baseOptions
     } = options ?? {};
     const idleLocal = localEngine && stateAtRequest.runningSessions[id] !== true;
@@ -514,16 +520,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     // no display state; the facts-projected window marker below still keys
     // on the response's `mainDisplayProjection` and facts rows alone.
     const delegationRuns: true | undefined =
-      idleLocal && projectChildFacts === true &&
-      delegationRunsForRead({
-        delegationRuns: options?.delegationRuns,
-        projectChildFacts: true,
-        historyScope: options?.historyScope,
-        messageLimit: options?.messageLimit,
-        messageBefore: options?.messageBefore,
-        messageAround: (options as { messageAround?: unknown } | undefined)?.messageAround,
-        announceOrder: options?.announceOrder,
-      }) === true
+      idleLocal && projectChildFacts === true && options?.delegationRuns === true
         ? true
         : undefined;
     const effectiveOptions = {

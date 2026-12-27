@@ -858,13 +858,13 @@ test("the API boundary keeps delegationRuns only on an eligible carrier read", (
     true,
     "the facts carrier keeps delegationRuns",
   );
-  assert.equal(
-    normalizeSessionHistoryReadOptions({ delegationRuns: true, runtimeProjection: true }).delegationRuns,
-    true,
-    "the runtime cold-boot carrier keeps delegationRuns",
-  );
+  // A `runtimeProjection` companion is not a carrier on the renderer path
+  // (the sidecar cold boot uses its own host proxy): even the exact
+  // cold-boot shape drops `delegationRuns`, and `runtimeProjection` itself
+  // never survives normalization — not via the input, not via the spread.
   const dropped = [
     { delegationRuns: true },
+    { delegationRuns: true, runtimeProjection: true },
     { ...factsCarrier, delegationRuns: "true" },
     { ...factsCarrier, historyScope: { kind: "delegation", id: "task-1" } },
     { ...factsCarrier, messageBefore: 40 },
@@ -874,10 +874,11 @@ test("the API boundary keeps delegationRuns only on an eligible carrier read", (
     { delegationRuns: true, runtimeProjection: true, contentLimit: 100 },
   ];
   for (const options of dropped) {
-    assert.equal(
-      normalizeSessionHistoryReadOptions(options).delegationRuns,
-      undefined,
-      JSON.stringify(options),
-    );
+    const normalized = normalizeSessionHistoryReadOptions(options);
+    assert.equal(normalized.delegationRuns, undefined, JSON.stringify(options));
+    assert.equal(normalized.runtimeProjection, undefined, `runtimeProjection stripped: ${JSON.stringify(options)}`);
   }
+  const withRuntime = normalizeSessionHistoryReadOptions({ ...factsCarrier, runtimeProjection: true });
+  assert.equal(withRuntime.delegationRuns, true, "the facts carrier still carries delegationRuns beside a stray runtimeProjection");
+  assert.equal(withRuntime.runtimeProjection, undefined, "runtimeProjection never leaks through the spread");
 });

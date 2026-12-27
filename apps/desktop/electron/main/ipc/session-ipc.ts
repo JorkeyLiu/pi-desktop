@@ -36,7 +36,7 @@ import { readSessionCollaboration } from "../services/session-collaboration";
 import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
-import { delegationRunsForwarding, historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding, runtimeProjectionForwarding } from "./history-scope-forward";
+import { delegationRunsForwarding, historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
 
 type RuntimeSession = {
   id?: string;
@@ -453,9 +453,9 @@ export function registerSessionIpc({
             projectChildPayloads?: unknown;
             /** Child-run-facts display projection; only a bounded latest main read forwards it. */
             projectChildFacts?: unknown;
-            /** Independent delegation records; only rides an eligible facts or runtime read. */
+            /** Independent delegation records; only rides an eligible facts read. */
             delegationRuns?: unknown;
-            /** Runtime cold-start projection; only the unbounded unscoped read forwards it. */
+            /** Ignored here: the sidecar cold boot reaches the host via its own proxy, never IPC. */
             runtimeProjection?: unknown;
           },
     ) => {
@@ -544,25 +544,16 @@ export function registerSessionIpc({
           ...(request.announceOrder === true && historyScope.historyScope
             ? { announceOrder: true }
             : {}),
-          ...runtimeProjectionForwarding({
-            runtimeProjection: request.runtimeProjection,
-            historyScope: historyScope.historyScope,
-            messageLimit: request.messageLimit,
-            messageBefore: request.messageBefore,
-            messageAround: request.messageAround,
-            announceOrder: request.announceOrder,
-            contentLimit: request.contentLimit,
-          }, "host"),
+          // `runtimeProjection` is never forwarded on this path: the
+          // sidecar cold-start read goes through its own host proxy.
           ...delegationRunsForwarding({
             delegationRuns: request.delegationRuns,
             projectChildFacts: request.projectChildFacts,
-            runtimeProjection: request.runtimeProjection,
             historyScope: historyScope.historyScope,
             messageLimit: request.messageLimit,
             messageBefore: request.messageBefore,
             messageAround: request.messageAround,
             announceOrder: request.announceOrder,
-            contentLimit: request.contentLimit,
           }, "host"),
         }),
         sessionCapabilityContext(),

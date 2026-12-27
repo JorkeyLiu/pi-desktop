@@ -184,7 +184,6 @@ import {
   validateNetworkProxy,
   validateSpeechSettings,
   JEV_API_KEY_SECRET_REF,
-  delegationRunsForRead,
   hasIndependentDelegationRuns,
 } from "@pi-desktop/shared";
 
@@ -462,6 +461,9 @@ export function normalizeSessionHistoryReadOptions(
     projectChildPayloads: _rawProjectChildPayloads,
     projectChildFacts: _rawProjectChildFacts,
     delegationRuns: _rawDelegationRuns,
+    // Stripped so it can never leak via the spread below: the sidecar cold
+    // boot reaches the host through its own proxy, never renderer IPC.
+    runtimeProjection: _rawRuntimeProjection,
     ...rest
   } = options;
   return {
@@ -474,13 +476,14 @@ export function normalizeSessionHistoryReadOptions(
     ...(projectChildFactsForRead({ ...options, historyScope: scope })
       ? { projectChildFacts: true as const }
       : {}),
-    // `delegationRuns` only ever rides a carrier that is actually being
-    // sent: alongside an eligible `projectChildFacts`, or alongside the
-    // runtime cold-start projection on its unbounded unscoped shape (the
-    // shared `delegationRunsForRead` rule). Every other read drops it
-    // here, before IPC, so delegation detail reads and older/newer pages
-    // never carry it.
-    ...(delegationRunsForRead({ ...options, historyScope: scope })
+    // `delegationRuns` only ever rides the carrier actually being sent on
+    // this path: an eligible `projectChildFacts` bounded latest main read.
+    // A `runtimeProjection` companion is not a carrier here (the sidecar
+    // cold boot uses its own host proxy), every other read drops the flag
+    // before IPC, so delegation detail reads and older/newer pages never
+    // carry it.
+    ...(options.delegationRuns === true &&
+    projectChildFactsForRead({ ...options, historyScope: scope })
       ? { delegationRuns: true as const }
       : {}),
   };

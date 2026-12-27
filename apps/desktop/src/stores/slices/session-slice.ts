@@ -157,30 +157,21 @@ function coldReadProjectChildPayloads(
 }
 
 /**
- * The `projectChildFacts` twin of `coldReadProjectChildPayloads`: the same
- * bounded latest idle local main eligibility. Both opt-ins ride the same
- * cold reads; the host honours facts when it supports them and answers the
- * legacy span otherwise, so old hosts keep the reduced-payload behaviour.
+ * The paired child-projection opt-ins for a cold read, derived from the one
+ * `coldReadProjectChildPayloads` eligibility decision: `projectChildFacts`
+ * and the `delegationRuns` that only ever rides it (the runtime clamp
+ * re-checks at request time that the facts opt-in is actually being sent on
+ * a bounded latest main read before forwarding `delegationRuns`). The host
+ * honours facts when it supports them and answers the legacy span
+ * otherwise, so old hosts keep the reduced-payload behaviour.
  */
-function coldReadProjectChildFacts(
+function coldReadProjectedOptIns(
   state: Pick<AppState, "sessions" | "runningSessions">,
   id: string,
-): true | undefined {
-  return coldReadProjectChildPayloads(state, id);
-}
-
-/**
- * The `delegationRuns` twin: it never rides alone. The caller sends it only
- * alongside a `projectChildFacts` cold read (same idle local eligibility),
- * and the runtime clamp re-checks at request time that the facts opt-in is
- * actually being sent on a bounded latest main read before forwarding it.
- * An older host ignores the field and answers the legacy span unchanged.
- */
-function coldReadDelegationRuns(
-  state: Pick<AppState, "sessions" | "runningSessions">,
-  id: string,
-): true | undefined {
-  return coldReadProjectChildFacts(state, id);
+): { projectChildFacts?: true; delegationRuns?: true } {
+  return coldReadProjectChildPayloads(state, id) === true
+    ? { projectChildFacts: true, delegationRuns: true }
+    : {};
 }
 
 export function createSessionSlice({
@@ -580,8 +571,7 @@ export function createSessionSlice({
         // the field and answers the legacy transcript unchanged.
         historyScope: MAIN_HISTORY_SCOPE,
         ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
-        ...(coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
-        ...(coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
+        ...coldReadProjectedOptIns(get(), id),
       });
     },
 
@@ -753,8 +743,7 @@ export function createSessionSlice({
           contentLimit: 64 * 1024,
           historyScope: MAIN_HISTORY_SCOPE,
           ...(knownIdleForColdRead && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
-          ...(knownIdleForColdRead && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
-          ...(knownIdleForColdRead && coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
+          ...(knownIdleForColdRead ? coldReadProjectedOptIns(get(), id) : {}),
         });
         let detail: Awaited<typeof detailPromise> | undefined;
         const retainedMessages =
@@ -869,8 +858,7 @@ export function createSessionSlice({
             contentLimit: 64 * 1024,
             historyScope: MAIN_HISTORY_SCOPE,
             ...(knownIdleForReread && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
-            ...(knownIdleForReread && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
-            ...(knownIdleForReread && coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
+            ...(knownIdleForReread ? coldReadProjectedOptIns(get(), id) : {}),
           });
           if (!runtime.navigationIntentIsCurrent(intent)) return;
           if (reread.session && sessionReadLooksEmpty(reread.session)) {
