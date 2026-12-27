@@ -5966,10 +5966,11 @@ struct SpliceScopedPlan {
 }
 
 /// Whether the snapshot sidecar holds any bytes (the same existence test
-/// the light delete-options projection uses). A non-empty sidecar makes
-/// the light plan fall back: overlays can change live row fields the
-/// turn bound and guards read, and only the full overlaid read proves
-/// the resulting range.
+/// the light delete-options projection uses). Only the survivor-empty
+/// revision splice still falls back on a non-empty sidecar; turn/after
+/// splices let the splice proof decide overlay safety (see
+/// `prepare_splice_discard`), whose producer-shape fold keeps every
+/// field the light plan and guards read unchanged.
 fn splice_sidecar_nonempty(data_dir: &std::path::Path, session_id: &str) -> bool {
     let path = match transcripts::transcript_path(data_dir, session_id) {
         Ok(path) => path.with_extension("snapshots.jsonl"),
@@ -6106,7 +6107,13 @@ fn try_splice_scoped_plan(
     use std::io::{BufRead, BufReader};
 
     session_summary(db, session_id).ok()?.as_ref()?;
-    if splice_sidecar_nonempty(db.data_dir(), session_id) {
+    // Turn/after splices with a nonempty snapshot sidecar are decided by
+    // the splice proof itself: it folds only producer-shaped overlays over
+    // retained inline Task rows, retains discarded launches' entries, and
+    // returns no proof (full rewrite) on any other overlay shape. The
+    // survivor-empty revision splice keeps the blanket exclusion — its
+    // materialization stays on the locked full path when a sidecar exists.
+    if scope == "revision" && splice_sidecar_nonempty(db.data_dir(), session_id) {
         return None;
     }
     let data_dir = db.data_dir();
@@ -6297,6 +6304,18 @@ fn try_splice_scoped_plan(
         "turn" => {
             let discard = &rows[anchor_slot..turn_end];
             if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                // The light guard reads raw (un-overlaid) rows. With a
+                // nonempty snapshot sidecar a non-producer overlay may
+                // replace a discarded row's metadata — including the
+                // `sessionMessage` presence this refusal rests on — so
+                // the raw refusal is uncertain: defer to the full
+                // overlaid authorization below, which re-runs the same
+                // guard over effective rows and refuses identically
+                // when the overlay keeps the refusal ground. No check
+                // is weakened; only its owner changes.
+                if splice_sidecar_nonempty(db.data_dir(), session_id) {
+                    return None;
+                }
                 return Some(Err(e));
             }
             build_plan(discard, None)
@@ -6304,6 +6323,9 @@ fn try_splice_scoped_plan(
         "after" => {
             let discard = &rows[turn_end..];
             if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                if splice_sidecar_nonempty(db.data_dir(), session_id) {
+                    return None;
+                }
                 return Some(Err(e));
             }
             build_plan(discard, None)
@@ -6879,9 +6901,12 @@ pub(crate) fn prepare_scoped_splice(
     if scope != "turn" && scope != "after" {
         return None;
     }
-    if splice_sidecar_nonempty(data_dir, session_id) {
-        return None;
-    }
+    // No blanket sidecar exclusion here: the splice proof folds only
+    // producer-shaped overlays over retained inline Task rows (and
+    // returns no proof otherwise), and the proof's stamp — which covers
+    // the sidecar — is rechecked at commit. A sidecar that moves between
+    // this light stream and the proof yields `None`/Retry, never a stale
+    // splice.
     // Fence before the light stream, exactly as the tail path: anchor
     // verdicts proven from a moved source never surface.
     let fence = transcripts::transcript_source_stamp(data_dir, session_id)?;

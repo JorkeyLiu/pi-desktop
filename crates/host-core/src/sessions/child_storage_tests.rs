@@ -1151,3 +1151,610 @@ fn scoped_and_tail_splice_parity_over_generated_shapes() {
         );
     }
 }
+
+// ---- Scoped splice with a genuine Task snapshot sidecar ----
+
+fn delegation_task_message(
+    id: &str,
+    call_id: &str,
+    delegation_id: &str,
+    index: usize,
+    status: &str,
+    turns: i64,
+    parent: Option<&str>,
+) -> UiMessage {
+    let mut value = json!({
+        "id": id, "role": "tool", "content": "", "createdAt": ts(index),
+        "toolName": "Task", "toolCallId": call_id,
+        "toolResult": {"details": {
+            "delegationId": delegation_id, "status": status, "turns": turns,
+        }},
+    });
+    if let Some(parent) = parent {
+        value["parentToolCallId"] = json!(parent);
+    }
+    ui(value)
+}
+
+/// Accept a settlement snapshot through the producer seam (`accept` over
+/// the stored launch row), exactly as the append path files it.
+fn accept_settlement(db: &Database, session_id: &str, task_id: &str, settled: &UiMessage) {
+    let live = TranscriptPreimage::read(db, session_id)
+        .unwrap()
+        .live_records(db, session_id)
+        .unwrap();
+    let existing = live
+        .iter()
+        .find(|record| record.id == task_id)
+        .unwrap_or_else(|| panic!("task {task_id} missing"))
+        .clone();
+    transcripts::snapshots::accept(
+        db.data_dir(),
+        session_id,
+        &existing,
+        &ui_to_record(settled).0,
+        "2026-10-11T00:00:30.000Z",
+    )
+    .unwrap();
+}
+
+fn snapshot_sidecar_path(db: &Database, session_id: &str) -> std::path::PathBuf {
+    transcripts::transcript_path(db.data_dir(), session_id)
+        .unwrap()
+        .with_extension("snapshots.jsonl")
+}
+
+fn sidecar_text(db: &Database, session_id: &str) -> String {
+    std::fs::read_to_string(snapshot_sidecar_path(db, session_id)).unwrap_or_default()
+}
+
+fn task_details(detail: &SessionDetail, id: &str) -> Value {
+    by_id(detail, id)
+        .tool_result
+        .as_ref()
+        .expect("task row carries a result")["details"]
+        .clone()
+}
+
+/// The raw owner `message` line for `id`, parsed without any overlay, so a
+/// folded settlement is observed in the file itself — not via the sidecar.
+fn raw_owner_message(db: &Database, session_id: &str, id: &str) -> Value {
+    let path = transcripts::transcript_path(db.data_dir(), session_id).unwrap();
+    std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value["type"] == "message" && value["id"] == id)
+        .unwrap_or_else(|| panic!("no raw message line for {id}"))
+}
+
+#[test]
+fn scoped_turn_delete_folds_inline_task_snapshot_and_retains_pack() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    replace_messages(
+        &db,
+        &session_id,
+        &[
+            user_message("u1", "root ask", 0),
+            delegation_task_message("task1", "call-1", "del-1", 1, "running", 0, None),
+            child_message("child1", "retained child body", 2, "call-1"),
+            user_message("u2", "second ask", 3),
+            assistant_message("a2", "second answer", 4),
+            user_message("u3", "third ask", 5),
+            assistant_message("a3", "third answer", 6),
+        ],
+    )
+    .unwrap();
+    accept_settlement(
+        &db,
+        &session_id,
+        "task1",
+        &delegation_task_message("task1", "call-1", "del-1", 1, "completed", 7, None),
+    );
+    assert!(
+        sidecar_text(&db, &session_id).contains("del-1"),
+        "fixture sidecar must be genuinely nonempty before the delete"
+    );
+    let presented = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&presented, "task1")["status"], "completed");
+    let before = pack_fingerprint(&db, &session_id);
+    assert_eq!(before.len(), 1, "fixture packs into one generation");
+
+    // The off-lock prepared splice (the path the RPC layer drives).
+    let capture = capture_scoped_splice(&db, &session_id).unwrap();
+    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture)
+        .unwrap()
+        .unwrap_or_else(|_| panic!("nonempty sidecar made the prepared splice ineligible"));
+    transcripts::read_stats::reset();
+    let result = match commit_prepared_scoped_splice(&db, &session_id, prepared).unwrap() {
+        PreparedCommit::Applied(result) => result,
+        PreparedCommit::Retry => panic!("prepared splice retried instead of applying"),
+        PreparedCommit::Fallback => panic!("prepared splice fell back despite a safe fold"),
+    };
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "retained packed children were deserialized for a folded splice"
+    );
+    assert_eq!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "retained pack generation was repacked despite the fold"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1", "u3", "a3"]);
+    assert_eq!(task_details(&detail, "task1")["turns"], 7);
+    // The settlement is in the owner file itself, and the sidecar entry it
+    // decided is pruned — parity with the full rewrite.
+    let raw = raw_owner_message(&db, &session_id, "task1");
+    assert_eq!(raw["blocks"][0]["result"]["details"]["status"], "completed");
+    assert_eq!(raw["blocks"][0]["result"]["details"]["turns"], 7);
+    assert!(
+        !sidecar_text(&db, &session_id).contains("del-1"),
+        "folded sidecar entry was not pruned"
+    );
+    // DB/FTS coherence: survivors searchable, discarded text gone.
+    assert!(search_messages(&db, "root ask", 10)
+        .unwrap()
+        .iter()
+        .any(|hit| hit.message_id == "u1"));
+    assert!(search_messages(&db, "second answer", 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn scoped_turn_delete_retains_sidecar_entry_for_discarded_task_launch() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    replace_messages(
+        &db,
+        &session_id,
+        &[
+            user_message("u1", "root ask", 0),
+            assistant_message("a1", "root answer", 1),
+            user_message("u2", "second ask", 2),
+            delegation_task_message("task2", "call-2", "del-2", 3, "running", 0, None),
+            assistant_message("a2", "second answer", 4),
+            user_message("u3", "third ask", 5),
+            assistant_message("a3", "third answer", 6),
+        ],
+    )
+    .unwrap();
+    accept_settlement(
+        &db,
+        &session_id,
+        "task2",
+        &delegation_task_message("task2", "call-2", "del-2", 3, "completed", 3, None),
+    );
+    assert!(sidecar_text(&db, &session_id).contains("del-2"));
+
+    // The locked light-plan splice path.
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(
+        result.deleted_ids,
+        vec!["u2".to_string(), "task2".to_string(), "a2".to_string()]
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "a1", "u3", "a3"]);
+    // The discarded launch's settlement survives for a revision copy that
+    // resurrects the same Task call.
+    assert!(
+        sidecar_text(&db, &session_id).contains("del-2"),
+        "discarded launch's sidecar entry was pruned"
+    );
+    assert!(search_messages(&db, "second answer", 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn scoped_turn_delete_falls_back_when_snapshot_drifts_outside_producer_shape() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    replace_messages(
+        &db,
+        &session_id,
+        &[
+            user_message("u1", "root ask", 0),
+            delegation_task_message("task1", "call-1", "del-1", 1, "running", 0, None),
+            child_message("child1", "retained child body", 2, "call-1"),
+            user_message("u2", "second ask", 3),
+            assistant_message("a2", "second answer", 4),
+            user_message("u3", "third ask", 5),
+            assistant_message("a3", "third answer", 6),
+        ],
+    )
+    .unwrap();
+    // Hand-file a snapshot whose settled blocks ride a drifted `createdAt`:
+    // producer-shaped except for one non-block field, so no splice may fold
+    // it and the full rewrite (which decides the entry) must run instead.
+    let live = TranscriptPreimage::read(&db, &session_id)
+        .unwrap()
+        .live_records(&db, &session_id)
+        .unwrap();
+    let mut drifted = live.iter().find(|r| r.id == "task1").unwrap().clone();
+    drifted.blocks[0]["result"]["details"]["status"] = json!("completed");
+    drifted.blocks[0]["result"]["details"]["turns"] = json!(9);
+    drifted.created_at = "2026-10-11T00:09:09.000Z".to_string();
+    let line = json!({
+        "type": "snapshot", "schema": 1, "sessionId": session_id,
+        "savedAt": "2026-10-11T00:00:30.000Z", "callId": "call-1",
+        "delegationId": "del-1", "message": serde_json::to_value(&drifted).unwrap(),
+    })
+    .to_string();
+    std::fs::write(snapshot_sidecar_path(&db, &session_id), format!("{line}\n")).unwrap();
+    let before = pack_fingerprint(&db, &session_id);
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_ne!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "drifted overlay was folded by a splice instead of falling back to repack"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "task1", "child1", "u3", "a3"]);
+    assert_eq!(task_details(&detail, "task1")["turns"], 9);
+    assert_eq!(by_id(&detail, "task1").created_at, drifted.created_at);
+    assert!(
+        !sidecar_text(&db, &session_id).contains("del-1"),
+        "full rewrite did not prune the decided entry"
+    );
+}
+
+#[test]
+fn scoped_turn_delete_falls_back_when_retained_task_row_is_packed() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    replace_messages(
+        &db,
+        &session_id,
+        &[
+            user_message("u1", "root ask", 0),
+            task_message("task0", "call-0", "del-0", 1, None, None),
+            delegation_task_message("task1", "call-1", "del-1", 2, "running", 0, Some("call-0")),
+            child_message("child1", "retained child body", 3, "call-1"),
+            user_message("u2", "second ask", 4),
+            assistant_message("a2", "second answer", 5),
+            user_message("u3", "third ask", 6),
+            assistant_message("a3", "third answer", 7),
+        ],
+    )
+    .unwrap();
+    accept_settlement(
+        &db,
+        &session_id,
+        "task1",
+        &delegation_task_message(
+            "task1",
+            "call-1",
+            "del-1",
+            2,
+            "completed",
+            7,
+            Some("call-0"),
+        ),
+    );
+    assert!(sidecar_text(&db, &session_id).contains("del-1"));
+    let before = pack_fingerprint(&db, &session_id);
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_ne!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "changed packed Task row was spliced instead of falling back to repack"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        ids(&detail),
+        vec!["u1", "task0", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(task_details(&detail, "task1")["status"], "completed");
+    assert!(
+        !sidecar_text(&db, &session_id).contains("del-1"),
+        "full rewrite did not prune the decided entry"
+    );
+}
+
+// ---- Explicit-empty text projection (index_text ownership) ----
+
+fn db_text(db: &Database, session_id: &str, id: &str) -> Option<String> {
+    db.conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![session_id, id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .expect("message row exists")
+}
+
+/// `index_text` is the single `messages.text` projection: an explicit
+/// empty text block is `Some("")` (what the UI writers store), while a
+/// record with no text block at all stays `None`. Conflating the two
+/// made every splice over an imported empty assistant row fail strict
+/// survivor verification and fall back to a full repack.
+#[test]
+fn index_text_distinguishes_explicit_empty_from_absence() {
+    use transcripts::child_pack::index_text;
+    assert_eq!(
+        index_text("assistant", &json!([{"type": "text", "text": ""}])),
+        Some(String::new()),
+        "explicit empty text block"
+    );
+    assert_eq!(
+        index_text(
+            "assistant",
+            &json!([{"type": "text", "text": ""}, {"type": "text", "text": "x"}])
+        ),
+        Some("x".to_string())
+    );
+    assert_eq!(
+        index_text("assistant", &json!([{"type": "text"}])),
+        Some(String::new()),
+        "a present text block with no payload is still an explicit empty"
+    );
+    assert_eq!(
+        index_text("assistant", &json!([{"type": "thinking", "text": "x"}])),
+        None,
+        "no text block at all is absence, not empty"
+    );
+    assert_eq!(index_text("assistant", &json!([])), None);
+    assert_eq!(index_text("assistant", &Value::Null), None);
+    assert_eq!(
+        index_text("tool", &json!([{"type": "tool_call", "text": "hi"}])),
+        None,
+        "tool rows never carry index text"
+    );
+    assert_eq!(
+        index_text("user", &json!([{"type": "text", "text": "ask"}])),
+        Some("ask".to_string())
+    );
+}
+
+/// The tiny-G shape: an imported empty assistant carrier before a
+/// packed Task run. Its stored text is `Some("")`; the splice
+/// projection must agree so the retained pack survives the delete.
+fn empty_carrier_fixture() -> Vec<UiMessage> {
+    vec![
+        user_message("u1", "root ask", 0),
+        assistant_message("carrier", "", 1),
+        task_message("task1", "call-1", "del-1", 2, None, None),
+        child_message("child1", "retained child body", 3, "call-1"),
+        user_message("u2", "second ask", 4),
+        assistant_message("a2", "second answer", 5),
+        user_message("u3", "third ask", 6),
+        assistant_message("a3", "third answer", 7),
+    ]
+}
+
+fn seeded_empty_carrier_session(db: &Database) -> String {
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    replace_messages(db, &session.id, &empty_carrier_fixture()).unwrap();
+    session.id
+}
+
+#[test]
+fn scoped_turn_delete_retains_pack_with_explicit_empty_carrier() {
+    let db = test_db();
+    let session_id = seeded_empty_carrier_session(&db);
+    // The UI writer stores explicit empty; the projection must match.
+    assert_eq!(db_text(&db, &session_id, "carrier"), Some(String::new()));
+    let before = pack_fingerprint(&db, &session_id);
+    assert_eq!(before.len(), 1, "fixture packs into one generation");
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_eq!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "explicit-empty carrier made the splice fall back to a repack"
+    );
+    assert_eq!(db_text(&db, &session_id, "carrier"), Some(String::new()));
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        ids(&detail),
+        vec!["u1", "carrier", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(by_id(&detail, "carrier").content, "");
+    assert!(search_messages(&db, "second answer", 10)
+        .unwrap()
+        .is_empty());
+    assert!(search_messages(&db, "retained child body", 10)
+        .unwrap()
+        .iter()
+        .any(|hit| hit.message_id == "child1"));
+}
+
+/// A legacy `NULL` over an explicit-empty row (written by the old
+/// rebuild projection) is drift, not a match: the first delete falls
+/// back and reseats the column to `Some("")`; the next delete splices.
+#[test]
+fn legacy_null_over_explicit_empty_repairs_then_splices() {
+    let db = test_db();
+    let session_id = seeded_empty_carrier_session(&db);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = NULL WHERE session_id = ?1 AND id = 'carrier'",
+            rusqlite::params![session_id],
+        )
+        .unwrap();
+    assert_eq!(db_text(&db, &session_id, "carrier"), None);
+    let before = pack_fingerprint(&db, &session_id);
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_ne!(
+        pack_fingerprint(&db, &session_id),
+        before,
+        "legacy NULL was treated as equal to explicit empty instead of falling back"
+    );
+    assert_eq!(
+        db_text(&db, &session_id, "carrier"),
+        Some(String::new()),
+        "full reseat did not repair the legacy NULL to explicit empty"
+    );
+
+    let repaired = pack_fingerprint(&db, &session_id);
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3".to_string(), "a3".to_string()]);
+    assert_eq!(
+        pack_fingerprint(&db, &session_id),
+        repaired,
+        "repaired explicit-empty row still prevents splice retention"
+    );
+}
+
+/// Rebuild (record projection) and import/append (UI text) converge:
+/// explicit empty rebuilds to `Some("")`; a record whose text block is
+/// absent rebuilds to `None`.
+#[test]
+fn rebuild_index_text_converges_with_ui_writers() {
+    let db = test_db();
+    let session_id = seeded_empty_carrier_session(&db);
+    let records = transcripts::read_transcript(db.data_dir(), &session_id).unwrap();
+    rebuild_session_message_index(&db, &session_id, &records).unwrap();
+    assert_eq!(
+        db_text(&db, &session_id, "carrier"),
+        Some(String::new()),
+        "rebuild stored NULL for an explicit empty text block"
+    );
+
+    let mut absent = records.clone();
+    for record in &mut absent {
+        if record.id == "carrier" {
+            record.blocks = json!([{"type": "thinking", "text": "thinking aloud"}]);
+        }
+    }
+    rebuild_session_message_index(&db, &session_id, &absent).unwrap();
+    assert_eq!(
+        db_text(&db, &session_id, "carrier"),
+        None,
+        "rebuild stored empty text for a record with no text block"
+    );
+}
+
+// ---- Light guard deferral under a snapshot overlay ----
+
+fn session_message_task_fixture() -> Vec<UiMessage> {
+    let mut task2 = delegation_task_message("task2", "call-2", "del-2", 3, "running", 0, None);
+    task2.session_message = Some(json!({"from": "agent-1"}));
+    vec![
+        user_message("u1", "root ask", 0),
+        assistant_message("a1", "root answer", 1),
+        user_message("u2", "second ask", 2),
+        task2,
+        assistant_message("a2", "second answer", 4),
+        user_message("u3", "third ask", 5),
+        assistant_message("a3", "third answer", 6),
+    ]
+}
+
+/// Hand-file a settled snapshot for `task_id`; `keep_session_message`
+/// decides whether the snapshot record's meta retains the raw row's
+/// `sessionMessage` (the non-producer axis this guard audit is about).
+fn file_settled_snapshot(
+    db: &Database,
+    session_id: &str,
+    task_id: &str,
+    call_id: &str,
+    delegation_id: &str,
+    keep_session_message: bool,
+) {
+    let live = TranscriptPreimage::read(db, session_id)
+        .unwrap()
+        .live_records(db, session_id)
+        .unwrap();
+    let mut snapshot = live.iter().find(|r| r.id == task_id).unwrap().clone();
+    snapshot.blocks[0]["result"]["details"]["status"] = json!("completed");
+    if !keep_session_message {
+        snapshot.meta = None;
+    }
+    let line = json!({
+        "type": "snapshot", "schema": 1, "sessionId": session_id,
+        "savedAt": "2026-10-11T00:00:30.000Z", "callId": call_id,
+        "delegationId": delegation_id, "message": serde_json::to_value(&snapshot).unwrap(),
+    })
+    .to_string();
+    std::fs::write(snapshot_sidecar_path(db, session_id), format!("{line}\n")).unwrap();
+}
+
+/// Seed through the import writer: `replace_messages` rightly refuses
+/// to forge a `sessionMessage`, but a legacy/imported transcript can
+/// carry one on a Task row — the shape the light guard audits.
+fn seeded_session_message_session(db: &Database, session_id: &str) -> String {
+    let summary = SessionSummary {
+        id: session_id.into(),
+        title: "guard fixture".into(),
+        message_count: 0,
+        project_path: None,
+        model_id: None,
+        provider_id: None,
+        model_selection_source: None,
+        agent_id: "agent".into(),
+        mode: "agent".into(),
+        thinking_level: "off".into(),
+        permission_mode: "inherit".into(),
+        scheduled_run: false,
+        worktree: None,
+        created_at: "2026-10-11T00:00:00.000Z".into(),
+        updated_at: "2026-10-11T00:00:00.000Z".into(),
+    };
+    assert!(import_session(db, &summary, &session_message_task_fixture()).unwrap());
+    session_id.to_string()
+}
+
+#[test]
+fn scoped_turn_delete_defers_raw_session_guard_when_overlay_clears_it() {
+    let db = test_db();
+    let session_id = seeded_session_message_session(&db, "import-guard-fixture");
+    // Raw row carries sessionMessage; the accepted overlay replaces
+    // the record without it. The light (raw) guard must not refuse:
+    // the full overlaid authorization decides, and it allows.
+    file_settled_snapshot(&db, &session_id, "task2", "call-2", "del-2", false);
+    assert!(sidecar_text(&db, &session_id).contains("del-2"));
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(
+        result.deleted_ids,
+        vec!["u2".to_string(), "task2".to_string(), "a2".to_string()],
+        "raw sessionMessage refusal short-circuited the overlaid authorization"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&detail), vec!["u1", "a1", "u3", "a3"]);
+}
+
+#[test]
+fn scoped_turn_delete_keeps_session_refusal_when_no_overlay_clears_it() {
+    let db = test_db();
+    let session_id = seeded_session_message_session(&db, "import-guard-fixture-2");
+    // Empty sidecar: the raw refusal is proven and stays immediate.
+    let err = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PERMISSION_DENIED: session messages"),
+        "empty-sidecar refusal changed: {err:#}"
+    );
+    // Overlay that preserves sessionMessage: deferral to the full
+    // authorization must refuse identically — no weakening.
+    file_settled_snapshot(&db, &session_id, "task2", "call-2", "del-2", true);
+    let err = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("PERMISSION_DENIED: session messages"),
+        "overlaid refusal was weakened: {err:#}"
+    );
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        ids(&detail),
+        vec!["u1", "a1", "u2", "task2", "a2", "u3", "a3"],
+        "a refused delete mutated the transcript"
+    );
+}

@@ -2196,6 +2196,12 @@ pub(crate) struct SpliceProof {
     /// that hash/shape-verified it, so commit can refuse on DB column
     /// drift exactly as the full reseat path would repair it.
     pub(crate) retained_columns: std::collections::HashMap<String, child_pack::IndexColumns>,
+    /// Sidecar keys to keep when the commit prunes entries the folded
+    /// retained Task rows made obsolete (`snapshots::plan_rewrite`'s retain
+    /// set over the retained Task rows). `None` when no retained Task row
+    /// decided any entry — the sidecar is then left exactly as found, so
+    /// entries naming only discarded launches survive untouched.
+    pub(crate) snapshot_retain: Option<std::collections::HashSet<String>>,
     staged_tmp: PathBuf,
 }
 
@@ -2247,6 +2253,67 @@ pub(crate) fn read_compactions_with_layout(
     Ok(out)
 }
 
+/// Whether folding accepted snapshot `effective` over launch row `original`
+/// stays inside the producer shape `snapshots::accept` writes: every field
+/// except the first changed tool-call block's `result`/`text` is identical,
+/// so light projections, index columns, and announcement/anchor stamps are
+/// unmoved. Anything else is an overlay shape this splice does not prove
+/// and the caller falls back to the full rewrite.
+fn snapshot_fold_safe(original: &MessageRecord, effective: &MessageRecord) -> bool {
+    if original.id != effective.id
+        || original.role != effective.role
+        || original.tool_name != effective.tool_name
+        || original.is_error != effective.is_error
+        || original.meta != effective.meta
+        || original.created_at != effective.created_at
+        || original.announce_order != effective.announce_order
+        || original.context_anchor != effective.context_anchor
+        || child_pack::refuse_shell(effective).is_err()
+        || child_pack::is_child_record(original) != child_pack::is_child_record(effective)
+    {
+        return false;
+    }
+    let (Some(original_blocks), Some(effective_blocks)) =
+        (original.blocks.as_array(), effective.blocks.as_array())
+    else {
+        return original.blocks == effective.blocks;
+    };
+    if original_blocks.len() != effective_blocks.len() {
+        return false;
+    }
+    let mut folded_block_seen = false;
+    for (before, after) in original_blocks.iter().zip(effective_blocks) {
+        if before == after {
+            continue;
+        }
+        if folded_block_seen {
+            return false;
+        }
+        let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+            return false;
+        };
+        // The producer may gain `result`/`text` on a block that had none
+        // (`accept` writes `block["text"] = next["text"]`, inserting null
+        // when the launch block carried no text); any other gained or
+        // missing key is outside the producer shape.
+        if before.keys().any(|key| !after.contains_key(key))
+            || after
+                .keys()
+                .any(|key| !before.contains_key(key) && key != "result" && key != "text")
+        {
+            return false;
+        }
+        if before
+            .iter()
+            .any(|(key, value)| key != "result" && key != "text" && after.get(key) != Some(value))
+        {
+            return false;
+        }
+        folded_block_seen = true;
+    }
+    true
+}
+
 /// Prepare a retained-lines splice discarding exactly `discarded_ids`,
 /// without deserializing any retained packed child.
 ///
@@ -2270,7 +2337,12 @@ pub(crate) fn read_compactions_with_layout(
 ///   move), and restamping the retained chain reproduces every filed
 ///   coordinate byte-for-byte, so the verbatim compaction lines equal
 ///   what the rewrite funnel would write;
-/// * no accepted snapshot overlay changes a retained Task launch row.
+/// * an accepted snapshot overlay over a Task row is either producer-shaped
+///   (see `snapshot_fold_safe`): a retained inline launch row is folded in
+///   place exactly as the rewrite funnel writes it, a discarded launch
+///   keeps its sidecar entry, and any other shape — a changed packed
+///   retained row, a non-producer overlay, or a rewrite plan that would
+///   fold a different row than the overlay — falls back.
 ///
 /// The staged owner temp is written and synced here; the caller commits
 /// it with [`commit_splice_discard`] only after re-running its own
@@ -2315,12 +2387,94 @@ pub(crate) fn prepare_splice_discard(
     let mut retained_metas: Vec<child_pack::ChildRefMeta> = Vec::new();
     let mut discarded_physical: Vec<usize> = Vec::new();
     let mut compactions: Vec<CompactionRecord> = Vec::new();
-    let mut retained_task_indices: Vec<usize> = Vec::new();
     let task_indices: HashSet<usize> = layout
         .task_calls()
         .iter()
         .map(|task| task.message_index)
         .collect();
+
+    // Accepted Task snapshots over this source, decided before staging
+    // so a retained inline launch row can be folded into the staged owner
+    // exactly as the rewrite funnel writes it. Only producer-shaped
+    // overlays fold (`snapshot_fold_safe`); a changed packed retained row,
+    // a non-producer overlay on any Task row (retained fields feed the
+    // caller's light plan and guards), or a `plan_rewrite` verdict that
+    // would fold a different row than the overlay makes the splice
+    // ineligible and the caller runs the full rewrite. The source stamp
+    // rechecked at the end of preparation (and again at commit) covers
+    // the sidecar moving under this read. `snapshot_retain` carries the
+    // rewrite plan's keep-set over the retained Task rows only, so a
+    // discarded launch's entry — which a resurrected revision copy may
+    // still need — is retained by construction.
+    let mut folded_task_lines: HashMap<usize, MessageRecord> = HashMap::new();
+    let mut snapshot_retain: Option<HashSet<String>> = None;
+    let sidecar_nonempty = snapshots::snapshot_path(data_dir, session_id)
+        .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
+        .unwrap_or(false);
+    if sidecar_nonempty && !task_indices.is_empty() {
+        let mut indices: Vec<usize> = task_indices.iter().copied().collect();
+        indices.sort_unstable();
+        let read =
+            match read_transcript_indices_with_layout(data_dir, session_id, &layout, &indices, &[])
+            {
+                Ok(read) => read,
+                Err(_) => return Ok(None),
+            };
+        if read.messages.len() != indices.len() {
+            return Ok(None);
+        }
+        let mut effective = read.messages.clone();
+        if snapshots::overlay(data_dir, session_id, &mut effective).is_err() {
+            return Ok(None);
+        }
+        let retained_records: Vec<MessageRecord> = read
+            .messages
+            .iter()
+            .filter(|record| !discarded_ids.contains(&record.id))
+            .cloned()
+            .collect();
+        let plan = match snapshots::plan_rewrite(data_dir, session_id, &retained_records) {
+            Ok(plan) => plan,
+            Err(_) => return Ok(None),
+        };
+        let mut retained_pos = 0usize;
+        for (position, &index) in indices.iter().enumerate() {
+            let original = &read.messages[position];
+            let folded = &effective[position];
+            let changed = serde_json::to_value(folded).ok() != serde_json::to_value(original).ok();
+            if discarded_ids.contains(&original.id) {
+                if changed && !snapshot_fold_safe(original, folded) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let plan_replacement = plan
+                .as_ref()
+                .and_then(|plan| plan.replacements.get(&retained_pos));
+            retained_pos += 1;
+            let plan_matches_overlay = match plan_replacement {
+                Some(replacement) => {
+                    serde_json::to_value(replacement).ok() == serde_json::to_value(folded).ok()
+                }
+                None => false,
+            };
+            if changed {
+                if layout.child_ref(index).is_some()
+                    || !plan_matches_overlay
+                    || !snapshot_fold_safe(original, folded)
+                {
+                    return Ok(None);
+                }
+                folded_task_lines.insert(index, folded.clone());
+            } else if plan_replacement.is_some() && !plan_matches_overlay {
+                // The rewrite plan would fold a snapshot the live overlay
+                // does not apply (a stale entry over a settled row): not a
+                // shape this splice reproduces.
+                return Ok(None);
+            }
+        }
+        snapshot_retain = plan.map(|plan| plan.retain);
+    }
 
     let file = File::open(&path)?;
     let mut reader = BufReader::new(file);
@@ -2380,14 +2534,16 @@ pub(crate) fn prepare_splice_discard(
                                 None => anyhow::bail!("layout/ref mismatch"),
                             }
                         }
-                        if task_indices.contains(&index) {
-                            retained_task_indices.push(index);
-                        }
                     }
                     discarded
                 };
                 if !discarded {
-                    writer.write_all(line.as_bytes())?;
+                    if let Some(replacement) = folded_task_lines.get(&index) {
+                        writer.write_all(tagged("message", replacement)?.as_bytes())?;
+                        writer.write_all(b"\n")?;
+                    } else {
+                        writer.write_all(line.as_bytes())?;
+                    }
                 }
             } else if compaction_at.contains(&offset) {
                 let record: CompactionRecord = serde_json::from_str(trimmed)
@@ -2439,44 +2595,6 @@ pub(crate) fn prepare_splice_discard(
             }
         }
         splice_prep_test_hook(session_id);
-    }
-    // Snapshot overlays over retained Task launch rows would be folded
-    // into the row by a rewrite; a verbatim splice keeps the launch row,
-    // so any overlay that changes one makes this ineligible.
-    let sidecar_nonempty = snapshots::snapshot_path(data_dir, session_id)
-        .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
-        .unwrap_or(false);
-    if sidecar_nonempty && !retained_task_indices.is_empty() {
-        let read = match read_transcript_indices_with_layout(
-            data_dir,
-            session_id,
-            &layout,
-            &retained_task_indices,
-            &[],
-        ) {
-            Ok(read) => read,
-            Err(_) => {
-                let _ = fs::remove_file(&tmp);
-                return Ok(None);
-            }
-        };
-        let mut records = read.messages;
-        let before: Vec<Value> = records
-            .iter()
-            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
-            .collect();
-        if snapshots::overlay(data_dir, session_id, &mut records).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Ok(None);
-        }
-        let changed = records
-            .iter()
-            .zip(&before)
-            .any(|(after, before)| serde_json::to_value(after).ok() != Some(before.clone()));
-        if changed {
-            let _ = fs::remove_file(&tmp);
-            return Ok(None);
-        }
     }
     // Compaction predicates against the discarded range.
     let first_discarded = discarded_physical[0];
@@ -2575,6 +2693,7 @@ pub(crate) fn prepare_splice_discard(
         discarded_ids: discarded_in_order,
         physical_ids,
         retained_columns,
+        snapshot_retain,
         staged_tmp: tmp,
     }))
 }
@@ -2598,6 +2717,18 @@ pub(crate) fn commit_splice_discard(
         child_pack::fsync_dir(parent);
     }
     layout::invalidate(data_dir, session_id);
+    // The staged owner now holds every folded retained overlay, so the
+    // entries those rows decided are obsolete — pruned only after the
+    // swap, exactly as the rewrite funnel does. Failure here is a
+    // warning: the file above is already authoritative, and a stale
+    // entry can no longer change a settled row (a still-running folded
+    // row re-overlays to the same snapshot). Entries the retain set
+    // keeps (discarded launches, undecidable keys) stay untouched.
+    if let Some(retain) = &proof.snapshot_retain {
+        if let Err(error) = snapshots::prune_after_rewrite(data_dir, session_id, retain) {
+            tracing::warn!(%error, "failed to prune delegation snapshot sidecar after splice");
+        }
+    }
     Ok(SpliceOutcome::Applied)
 }
 

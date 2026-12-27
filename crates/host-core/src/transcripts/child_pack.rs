@@ -1113,24 +1113,29 @@ struct FrameColumnsShape {
 }
 
 /// The `messages.text` index column for one record: the concatenated
-/// `text` of its text blocks, `None` for tool rows and empty results.
+/// `text` of its text blocks, `None` for tool rows and for records with
+/// no text block at all. An explicit empty text block is `Some("")` —
+/// the value `ui_to_record` stores for an empty message — never folded
+/// into the absence `None`: the two are distinct stored columns and
+/// the splice's strict survivor check must not conflate them (a legacy
+/// `NULL` over an explicit-empty row is drift the full reseat repairs).
 /// This is the single definition `sessions::record_index_text` applies
 /// to whole records and the splice path applies to retained frames.
 pub(crate) fn index_text(role: &str, blocks: &Value) -> Option<String> {
     if role == "tool" {
         return None;
     }
-    let text = blocks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            (block.get("type").and_then(Value::as_str) == Some("text"))
-                .then(|| block.get("text").and_then(Value::as_str))
-                .flatten()
-        })
-        .collect::<String>();
-    (!text.is_empty()).then_some(text)
+    let mut seen_text_block = false;
+    let mut text = String::new();
+    for block in blocks.as_array().into_iter().flatten() {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            seen_text_block = true;
+            if let Some(part) = block.get("text").and_then(Value::as_str) {
+                text.push_str(part);
+            }
+        }
+    }
+    seen_text_block.then_some(text)
 }
 
 /// Validate one tagged record line/frame body against
