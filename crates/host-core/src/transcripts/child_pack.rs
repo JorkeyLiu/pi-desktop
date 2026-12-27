@@ -43,16 +43,55 @@ pub(crate) const RUNTIME_CHILD_PAYLOAD_KEY: &str = "runtimeChildPayload";
 pub(crate) const READ_TOOL_NAMES: [&str; 4] = ["Read", "Glob", "Grep", "BrowserPreview"];
 
 /// The body-free identity of one packed child row, as the layout indexes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ChildRefMeta {
     pub(crate) gen: u64,
     pub(crate) off: u64,
     pub(crate) len: u64,
     pub(crate) pay: String,
+    /// Owner-line message id. The frame's id is checked against this on
+    /// every verified read, so a tampered owner id fails closed even
+    /// when the row's body is only verified, never deserialized.
+    #[serde(default)]
+    pub(crate) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tool_name: Option<String>,
+    /// `meta.nestedParentToolCallId` carried by the owner ref, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nested_parent: Option<String>,
+    /// Compact child-run-facts hint for the bounded MAIN display read,
+    /// when this ref was built from an eligible single-block-category
+    /// record. Absent on refs written before the hint existed: those
+    /// rows materialize normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hint: Option<PackedChildHint>,
+}
+
+/// Compact per-row evidence for the bounded MAIN `projectChildFacts`
+/// display read, stamped on new refs by [`build_ref`] and derived once
+/// from the full record at pack time by
+/// `sessions::child_facts::derive_packed_child_hint`. It carries only
+/// the primitives the shared fact rules are pure functions of, plus the
+/// uncapped content/thinking lengths the display cap verdicts are
+/// re-derived from. It is evidence, not authority: a read that omits a
+/// row from its hint still verifies the frame (SHA-256 + frame id
+/// against the ref) fail-closed first, and any mismatch serves the row
+/// full through the normal verified read — or errors when the frame
+/// itself is corrupt. Older readers ignore the field entirely.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PackedChildHint {
+    pub(crate) role: String,
+    pub(crate) first_agent_name: Option<String>,
+    pub(crate) has_content: bool,
+    pub(crate) has_thinking: bool,
+    pub(crate) content_len_chars: u64,
+    pub(crate) thinking_len_chars: u64,
+    pub(crate) error_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) valid_usage: Option<crate::sessions::MessageUsage>,
 }
 
 /// One `child_ref` owner line: identity + ancestry/Task metadata + the
@@ -95,6 +134,11 @@ pub(crate) struct ChildRef {
     /// The record's original meta, verbatim (threading/status facts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) meta: Option<Value>,
+    /// Compact child-run-facts hint (see [`PackedChildHint`]). Optional
+    /// and additive: refs without it deserialize to `None` and their
+    /// rows materialize normally on every read path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) child_facts_hint: Option<PackedChildHint>,
 }
 
 impl ChildRef {
@@ -104,8 +148,11 @@ impl ChildRef {
             off: self.off,
             len: self.len,
             pay: self.pay.clone(),
+            id: self.id.clone(),
             call_id: self.call_id.clone(),
             tool_name: self.tool_name.clone(),
+            nested_parent: self.nested_parent_tool_call_id.clone(),
+            hint: self.child_facts_hint.clone(),
         }
     }
 }
@@ -340,6 +387,7 @@ pub(crate) fn build_ref(
         has_thinking: facts.has_thinking,
         read_result_line_count: facts.read_result_line_count,
         meta: record.meta.clone(),
+        child_facts_hint: crate::sessions::child_facts::derive_packed_child_hint(record),
     }
 }
 
@@ -696,6 +744,24 @@ impl PackReader {
         }
     }
 
+    /// Resolve and verify one frame's identity without deserializing its
+    /// body: the frame bytes must hash to `meta.pay` (SHA-256) and carry
+    /// exactly this id (fast top-level probe — the `tagged` frame layout
+    /// puts `id` ahead of the body). Returns the frame id found. Any
+    /// failure is a hard error (missing/short/symlinked pack, hash or id
+    /// mismatch): a projected omission errors exactly like a resolved
+    /// read of a corrupt frame, never silently serves from the hint.
+    pub(crate) fn verify_frame_id(&mut self, meta: &ChildRefMeta) -> Result<String> {
+        let frame = self.read_frame_bytes(meta)?;
+        frame_id_probe(&frame).ok_or_else(|| {
+            anyhow!(
+                "packed child frame carries no readable top-level id at gen {} off {}",
+                meta.gen,
+                meta.off
+            )
+        })
+    }
+
     /// Resolve and verify one frame. Any failure is a hard error: a resolved
     /// row is never served truncated or substituted.
     pub(crate) fn read_record(
@@ -703,6 +769,8 @@ impl PackReader {
         meta: &ChildRefMeta,
         expected_id: &str,
     ) -> Result<MessageRecord> {
+        #[cfg(test)]
+        super::read_stats::count_pack_record_deserialize();
         let record = self.read_frame_bytes(meta)?;
         let parsed: MessageRecord =
             serde_json::from_str(&record).context("decode packed child frame")?;
@@ -716,6 +784,8 @@ impl PackReader {
     }
 
     pub(crate) fn read_frame_bytes(&mut self, meta: &ChildRefMeta) -> Result<String> {
+        #[cfg(test)]
+        super::read_stats::count_pack_frame_read();
         if self.open_gen != Some(meta.gen) {
             let path = pack_path(&self.data_dir, &self.session_id, meta.gen)?;
             refuse_symlink_pack(&path)?;
@@ -769,6 +839,69 @@ impl PackReader {
         }
         String::from_utf8(buf).context("packed child frame is not UTF-8")
     }
+}
+
+/// Fast top-level `id` probe over one verified frame's bytes: scan the
+/// outer object for its `"id"` string field at depth one, skipping
+/// nested values and string contents, so a tampered id anywhere in the
+/// body or a missing id fails the probe instead of being trusted. The
+/// frame is a `tagged("message", record)` line, so `id` sits at depth
+/// one ahead of the (potentially large) `blocks` body.
+fn frame_id_probe(frame: &str) -> Option<String> {
+    fn scan_string(bytes: &[u8], mut index: usize) -> Option<usize> {
+        // bytes[index] == b'"'
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                b'"' => return Some(index + 1),
+                _ => index += 1,
+            }
+        }
+        None
+    }
+    let bytes = frame.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    // Strip the leading {"type":"message", wrapper the tagger adds, by
+    // simply scanning at depth one for the "id" key.
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                let start = index;
+                let end = scan_string(bytes, index)?;
+                if depth == 1 && bytes[start..end].eq(&br#""id""#[..]) {
+                    let mut cursor = end;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor >= bytes.len() || bytes[cursor] != b':' {
+                        return None;
+                    }
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor >= bytes.len() || bytes[cursor] != b'"' {
+                        return None;
+                    }
+                    let value_end = scan_string(bytes, cursor)?;
+                    return serde_json::from_slice::<String>(&bytes[cursor..value_end]).ok();
+                }
+                index = end;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 pub(crate) fn parse_ref_line(line: &str) -> Result<ChildRef> {

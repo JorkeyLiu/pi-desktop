@@ -3085,6 +3085,7 @@ async fn handle_request(
                 message_limit,
                 content_limit,
                 announce_order,
+                project_child_facts,
             };
             let mut read_line_counts: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
@@ -3113,14 +3114,9 @@ async fn handle_request(
                     sessions::redact_child_payloads(&mut detail.messages);
                 }
             }
-            if project_child_facts {
-                if let Some(detail) = session.as_mut() {
-                    if sessions::child_facts::apply_child_run_facts_projection(&mut detail.messages)
-                    {
-                        detail.main_display_projection = Some("childRunFacts".to_string());
-                    }
-                }
-            }
+            // Child-facts projection is applied inside the scoped read
+            // (packed omissions planned before pack IO, legacy fallback
+            // otherwise); nothing to apply here.
             let mut session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)

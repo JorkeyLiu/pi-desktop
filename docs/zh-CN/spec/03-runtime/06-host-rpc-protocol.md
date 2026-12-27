@@ -255,6 +255,7 @@ type ToolBudgetHealth = {
   派发所在位置，渲染器再切到该链的 `delegation` 作用域展示子行本身。
   `hasMoreBefore`/`hasMoreAfter` 按该作用域选中的行计算，`messageBefore` 是该选择上的物理排他游标，
   `messageStart`/`messageEnd` 仍是物理位置。增量字段，不升协议版本。
+  `session.get` 还接受 `projectChildFacts: true` 显示选择（英文版 §4 同名段）：仅当字面 `true`、`historyScope` 为 `{ kind: "main" }`、`messageLimit` 为正且无 `messageBefore`/`messageAround`/`announceOrder` 时生效，其他形状无效并原样返回旧回答。生效时，把父级唯一解析到保留的结构性委派起始 `Task` 行的合格子行省略，并把每调用的 `childRunFacts: { firstAgentName?, hasRunFacts, hasAnswer, latestUsage? }` 折叠到该 `Task` 行上；至少省略一行才标记 `mainDisplayProjection: "childRunFacts"`；不可消歧、已缩减或不支持形状的行保持全行且不标记，事实只从页内行派生，物理坐标、游标与压缩记录不变。实现上，合格路径在 pack 反序列化之前规划 pack 子行省略：新的 `child_ref` 行携带紧凑的可选提示（同版本增量字段，旧记录无提示时照常物化；打包时只对可证明的单块类别形状派生，不存在进程内或持久化派生缓存，重启后提示仍在引用行上），不可证明的行（无提示、不支持形状、多块行、带 `tool_call` 的非 `tool` 行、超大 agent/usage 值、嵌套/重复/别名父级、重复 id）逐行给全行走旧折叠，线缆形状与旧折叠一致。每个被省略的帧在同一次读取中仍按其引用校验（SHA-256 + id，失败关闭——先前读取后的损坏、引用篡改或 owner id 不符都报错而不是折叠事实），提示永不替代校验，读取背后没有第二条物化通道。`runtimeProjection` 不受此路径影响。
 
   `delegation` 回答还可以携带 `historyRuns`：对回显 `historyContext` 中的每一次链上
   `Task` / `Task(resume)` 调用给出该运行自己的物理开端，形状为

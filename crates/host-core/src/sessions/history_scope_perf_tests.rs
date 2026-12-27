@@ -197,6 +197,7 @@ fn scoped_options(message_limit: i64) -> SessionReadOptions {
         message_limit: Some(message_limit),
         content_limit: Some(CONTENT_LIMIT),
         announce_order: false,
+        project_child_facts: false,
     }
 }
 

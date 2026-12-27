@@ -474,10 +474,30 @@ to later refresh and inference; the vendor picker does not collect them.
   cursors and compaction records are identical to the non-opted-in page.
   `childRunFacts` is a display-only fence: the RPC writers reject any row
   carrying it (including a forged marker on an ordinary row), and
-  `ui_to_record` never persists it. Stage one bounds the wire and renderer
-  working set only; the Host may still parse the full span while deriving
-  facts. An older Host ignores the unknown field and answers the legacy
-  full span, which the renderer detects by the absent discriminant.
+  `ui_to_record` never persists it. Internally the Host plans
+  packed-child omissions before pack deserialization on this eligible
+  path (one shared `child_facts` policy for the legacy
+  materialize-first fold and the pre-pack path, folded together in page
+  order; see [04-data-storage](04-data-storage.md) §2.1, "Pre-pack
+  planning for the bounded latest-`main` facts read"). New `child_ref`
+  lines carry a compact optional hint (additive, same ref version;
+  older records without it materialize normally), derived at pack time
+  for provably single-block-category shapes only. This changes no wire
+  field, cursor, count, or eligibility rule above: the answer is
+  byte-identical to the legacy fold and `mainDisplayProjection:
+  "childRunFacts"` still appears only when a row was actually omitted.
+  Every row the plan cannot prove (no hint, ineligible or unsupported
+  shape, multi-block row, non-`tool` row carrying a `tool_call` block,
+  oversized agent/usage values, nested/duplicated/aliased parent,
+  duplicated id) is served full and folded by the legacy path. Every
+  omitted frame is verified on that same read (SHA-256 + id against its
+  ref, fail-closed — corruption after a prior read, a tampered ref, or
+  an owner-id mismatch errors instead of folding), so the hint never
+  substitutes for verification and no second materializing pass stands
+  behind the read. `runtimeProjection` below is unaffected and still
+  resolves every frame it retains. An older Host ignores the unknown
+  field and answers the legacy full span, which the renderer detects by
+  the absent discriminant.
   `session.get` also accepts `runtimeProjection: true` (ADR
   session-storage-delegated-histories), the sidecar cold-start opt-in. It is
   honoured only on the ordinary unbounded, unscoped read — literal boolean

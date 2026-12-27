@@ -1301,6 +1301,132 @@ pub fn read_transcript_indices_with_layout(
     Ok(out)
 }
 
+/// The result of an indexed read that omits verified packed children:
+/// the served messages/compactions plus the physical indexes whose
+/// packed frames were verified (SHA-256 + id) and omitted instead of
+/// deserialized.
+pub struct ProjectedTranscriptRead {
+    pub messages: Vec<MessageRecord>,
+    pub compactions: Vec<CompactionRecord>,
+    pub omitted: Vec<usize>,
+}
+
+/// Indexed read twin that verifies-and-omits the packed rows named in
+/// `omit` (physical indexes) instead of deserializing them. Every
+/// omitted frame is still verified fail-closed on this read — pack
+/// present and not a symlink, SHA-256 against the ref, frame id against
+/// the ref id — through `PackReader::verify_frame_id`; a mismatch is a
+/// hard error exactly like a resolved read of a corrupt frame. Rows not
+/// in `omit` resolve and deserialize exactly as
+/// [`read_transcript_indices_with_layout`]. The caller owns the hint
+/// evidence that named the omissions and folds their facts itself.
+pub fn read_transcript_indices_projected(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+    message_indices: &[usize],
+    compaction_offsets: &[u64],
+    omit: &std::collections::HashSet<usize>,
+) -> Result<ProjectedTranscriptRead> {
+    let mut out = ProjectedTranscriptRead {
+        messages: Vec::new(),
+        compactions: Vec::new(),
+        omitted: Vec::new(),
+    };
+    if omit.is_empty() {
+        let read = read_transcript_indices_with_layout(
+            data_dir,
+            session_id,
+            layout,
+            message_indices,
+            compaction_offsets,
+        )?;
+        return Ok(ProjectedTranscriptRead {
+            messages: read.messages,
+            compactions: read.compactions,
+            omitted: out.omitted,
+        });
+    }
+    let mut wanted: Vec<(u64, bool, Option<usize>)> =
+        Vec::with_capacity(message_indices.len() + compaction_offsets.len());
+    for index in message_indices {
+        let Some(offset) = layout.message_offsets.get(*index) else {
+            return Err(layout::invalid_boundary());
+        };
+        wanted.push((*offset, true, Some(*index)));
+    }
+    for offset in compaction_offsets {
+        if *offset >= layout.file_len {
+            return Err(layout::invalid_boundary());
+        }
+        wanted.push((*offset, false, None));
+    }
+    wanted.sort_unstable_by_key(|(offset, _, _)| *offset);
+    let path = transcript_path(data_dir, session_id)?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut reader = LayoutLineReader::new(file);
+    let mut pack = child_pack::PackReader::new(data_dir, session_id);
+    let mut line = String::new();
+    for (offset, is_message, message_index) in wanted {
+        let ref_meta = message_index.and_then(|index| layout.child_ref(index));
+        let kind = if ref_meta.is_some() {
+            "child_ref"
+        } else if is_message {
+            "message"
+        } else {
+            "compaction"
+        };
+        reader
+            .read_at(offset, kind, &mut line)
+            .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
+        let trimmed = line.trim();
+        if is_message {
+            #[cfg(test)]
+            read_stats::count_message_line();
+            if let Some(meta) = ref_meta {
+                let reference = child_pack::parse_ref_line(trimmed)?;
+                if reference.meta_index() != *meta {
+                    return Err(layout::invalid_boundary());
+                }
+                let index = message_index.expect("message index present");
+                if omit.contains(&index) {
+                    let frame_id = pack.verify_frame_id(meta)?;
+                    if frame_id != reference.id {
+                        return Err(anyhow::anyhow!(
+                            "packed child frame id mismatch: ref {:?}, frame {:?}",
+                            reference.id,
+                            frame_id
+                        ));
+                    }
+                    out.omitted.push(index);
+                } else {
+                    out.messages.push(pack.read_record(meta, &reference.id)?);
+                }
+            } else {
+                out.messages.push(
+                    serde_json::from_str::<MessageRecord>(trimmed)
+                        .context("decode indexed transcript message")?,
+                );
+            }
+        } else {
+            match serde_json::from_str::<CompactionRecord>(trimmed) {
+                Ok(record) => out.compactions.push(record),
+                Err(error) => {
+                    tracing::warn!(%error, "skipping invalid compaction line");
+                }
+            }
+        }
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    Ok(out)
+}
+
 /// Counts whole-file transcript parses performed by this thread.
 ///
 /// Test-only instrumentation: the bounded-update fixtures report how many
@@ -1320,6 +1446,8 @@ pub(crate) mod read_stats {
         static LINES_PARSED: Cell<usize> = const { Cell::new(0) };
         static SEEK_CALLS: Cell<usize> = const { Cell::new(0) };
         static STREAM_HAS_CHILD_SCANS: Cell<usize> = const { Cell::new(0) };
+        static PACK_FRAMES_READ: Cell<usize> = const { Cell::new(0) };
+        static PACK_RECORD_DESERIALIZES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn count_full_parse() {
@@ -1333,9 +1461,12 @@ pub(crate) mod read_stats {
     pub(crate) fn count_seek() {
         SEEK_CALLS.set(SEEK_CALLS.get() + 1);
     }
-
     pub(crate) fn count_stream_has_child_scan() {
         STREAM_HAS_CHILD_SCANS.set(STREAM_HAS_CHILD_SCANS.get() + 1);
+    }
+
+    pub(crate) fn count_pack_frame_read() {
+        PACK_FRAMES_READ.set(PACK_FRAMES_READ.get() + 1);
     }
 
     pub(crate) fn full_parses() -> usize {
@@ -1364,11 +1495,28 @@ pub(crate) mod read_stats {
         STREAM_HAS_CHILD_SCANS.get()
     }
 
+    pub(crate) fn pack_frames_read() -> usize {
+        PACK_FRAMES_READ.get()
+    }
+
+    pub(crate) fn count_pack_record_deserialize() {
+        PACK_RECORD_DESERIALIZES.set(PACK_RECORD_DESERIALIZES.get() + 1);
+    }
+
+    /// Full pack-frame deserializations (`PackReader::read_record`) on
+    /// this thread. A projected facts read must drive this to zero for
+    /// eligible rows while still verifying their frames.
+    pub(crate) fn pack_record_deserializes() -> usize {
+        PACK_RECORD_DESERIALIZES.get()
+    }
+
     pub(crate) fn reset() {
         FULL_PARSES.set(0);
         LINES_PARSED.set(0);
         SEEK_CALLS.set(0);
         STREAM_HAS_CHILD_SCANS.set(0);
+        PACK_FRAMES_READ.set(0);
+        PACK_RECORD_DESERIALIZES.set(0);
     }
 }
 

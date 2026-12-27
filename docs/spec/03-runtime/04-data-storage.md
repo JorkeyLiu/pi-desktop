@@ -532,11 +532,16 @@ Reads select before they resolve. The derived layout treats a reference
 line like a message line for offsets, parent pool, announce/anchor facts,
 and Task-call index, and records the frame locator per child row; a
 pre-v2 layout cache is discarded. Identity-only probes read the reference
-`id` with zero pack I/O. Full, windowed, scoped, and index reads resolve
-only the child frames they selected, verify each frame's SHA-256 and id
-against its reference, and fail closed (error, never a partial transcript
-served as complete) on a missing/short pack, hash or id mismatch,
-unparseable frame, unknown reference version, or header `schema` > 2.
+Full, windowed, scoped, and index reads resolve only the child frames
+they retained, verify each resolved frame's SHA-256 and id against its
+reference, and fail closed (error, never a partial transcript served as
+complete) on a missing/short pack, hash or id mismatch, unparseable
+frame, unknown reference version, or header `schema` > 2. The one
+exception is the bounded latest-`main` `projectChildFacts` display read
+below, which may omit a packed child row before pack deserialization
+from the hint its ref carries — but only after verifying that row's
+frame (SHA-256 + id) against the same ref on that read; every retained
+row on that same read is resolved and verified as above.
 The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
 always errors. Delegation runs resolve from layout facts alone: one
@@ -546,6 +551,70 @@ stable session id. Delegated rows are not an independent session — no
 session row, no separate file, no session-list entry — and a
 user-continued settled leaf remains a continuation of the same chain in
 the same owner file.
+**Pre-pack planning for the bounded latest-`main` facts read.** The
+`projectChildFacts` display projection (06-host-rpc-protocol §4,
+`session.get`) plans omissions *before* pack deserialization on its
+eligible path only (literal `true`, `historyScope` `{ kind: "main" }`,
+positive `messageLimit`, no `messageBefore`/`messageAround`/
+`announceOrder`, not canonical). One shared `child_facts` policy derives
+both from records materialized for the page (legacy path) and from
+packed rows the plan omits, folding them together in page order so
+winner selection (`firstAgentName`, `latestUsage`) and the
+`childRunFacts` shape are identical on both paths.
+
+New `child_ref` lines carry a compact, optional facts hint
+(`childFactsHint`, additive at the same ref version 1 — older readers
+ignore it, older records without it deserialize to no hint and
+materialize normally). `build_ref` derives it once, at pack time, from
+the full record through the same `record_to_ui` conversion the legacy
+fold uses, and stamps it only for rows whose shape the hint can prove
+exactly: the ordinary omissible child shapes (assistant text/thinking,
+ordinary named `tool`, `user` steering) at single-block categories (at
+most one thinking block, and at most one text block ahead of the
+content-defining block; a non-`tool` row carrying a `tool_call` block
+never hints), excluding delegation-start/`structured delegation` rows
+and rows with oversized retained values (agent name > 128 chars, or
+usage accounting > 16 keys, a key > 64 chars, or a serialized value
+> 256 bytes). The hint carries only the primitives the fact rules are
+pure functions of — role, first agent name, uncapped has-content /
+has-thinking verdicts, uncapped content/thinking lengths (chars),
+error presence, and the valid-usage value when the row is a valid child
+assistant — plus the ref's own identity fields (id, parent call,
+nested-parent lineage). There is no process-global or persisted cache:
+the hint is durable evidence on the ref line, survives restart, and
+rows written before it existed simply carry none.
+
+The planner reads all of this from the layout (which indexes each
+ref's frame locator, id, parentage, nested flag and hint at scan time;
+the on-disk layout cache format 7 carries the same fields and older
+caches miss). A packed candidate is planned only when the layout
+proves page-local parentage to exactly one page-local, non-nested
+exact-`Task` parent (aliases such as `functions.Task`/`subagent` are
+layout-invisible, so their packed children are never planned and stay
+on the legacy served-row fold), the row carries no nested-parent
+lineage, the row carries a hint, and its id occurs once among the
+page's packed rows (a duplicated id keeps keep-last dedupe semantics:
+no copy is omitted). Presence verdicts are then re-capped for the
+read's `contentLimit` from the stored lengths, exactly as the
+materialized path caps them.
+
+**Integrity is per-read, not per-prime.** The projected read verifies
+every omitted frame against its own ref before folding — pack present
+and not a symlink, frame SHA-256 equal to `pay`, and the frame's
+top-level id equal to the ref id (a bounded depth-one probe, no body
+deserialization) — and errors fail-closed exactly like a resolved read
+of a corrupt frame: a body tamper after any prior read, a changed
+`pay`/`off`/`len`, a foreign frame, or an owner-id mismatch all error
+and never fold foreign facts. There is no fallback that re-materializes
+a failed omission; the read errors. Rows the plan does not omit
+(hintless older refs, ineligible/unsupported shapes, multi-block rows,
+nested rows, aliased/duplicated parents, duplicated ids) resolve and
+deserialize exactly as before. The one repair case is a duplicated id
+split across an omitted packed row and a served inline row of the same
+id: that row alone is materialized by a targeted read and its omission
+dropped, preserving keep-last dedupe. `runtimeProjection` (the cold
+runtime read in §06) is unchanged and still resolves every frame it
+retains.
 
 First-use migration converts one v1 session with child rows at a time,
 under the per-session write lock, on a layout scan (identity probes may

@@ -2965,3 +2965,631 @@ fn child_run_facts_projection_bounds_the_page_at_every_child_scale() {
         );
     }
 }
+
+/// Pre-pack savings regression: a bounded MAIN page whose Task span
+/// carries many eligible packed children must not DESERIALIZE their pack
+/// frames — the stored hints fold without materializing the bodies.
+/// Frames are still read and verified (SHA == pack frames read), and
+/// corrupt frames fail closed (see the corruption test below).
+#[test]
+fn child_facts_main_read_skips_pack_frames_for_eligible_children() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut messages = vec![
+        user_message("root", "root prompt", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+    ];
+    for index in 0..40 {
+        messages.push(ui(json!({
+            "id": format!("child-{index}"), "role": "assistant",
+            "content": "answer", "createdAt": timestamp(2),
+            "parentToolCallId": "call-1", "agentName": "worker",
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                      "operationId": format!("op-{index}")},
+        })));
+    }
+    messages.push(user_message("tail", "tail", &timestamp(3)));
+    let records: Vec<MessageRecord> = messages
+        .iter()
+        .map(|message| ui_to_record(message).0)
+        .collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+
+    transcripts::read_stats::reset();
+    let detail = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "no eligible child body may be deserialized from the pack"
+    );
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        40,
+        "every omitted frame is still read and SHA-verified"
+    );
+    assert_eq!(
+        detail.main_display_projection.as_deref(),
+        Some("childRunFacts")
+    );
+    assert_eq!(detail.messages.len(), 3, "root, Task, tail remain");
+    let facts = detail.messages[1].child_run_facts.as_ref().unwrap();
+    assert_eq!(facts.first_agent_name.as_deref(), Some("worker"));
+    assert!(facts.has_run_facts && facts.has_answer);
+    assert_eq!(
+        facts
+            .latest_usage
+            .as_ref()
+            .and_then(|usage| usage.accounting.get("operationId")),
+        Some(&json!("op-39"))
+    );
+
+    // Differential: legacy materialize-then-project yields identical wire.
+    let mut legacy = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(child_facts::apply_child_run_facts_projection(
+        &mut legacy.messages
+    ));
+    assert_eq!(
+        serde_json::to_value(&detail.messages).unwrap(),
+        serde_json::to_value(&legacy.messages).unwrap(),
+        "optimized and legacy projections must be byte-identical"
+    );
+}
+
+fn child_facts_fixture(db: &crate::db::test_support::TestDb, count: usize) -> (String, String) {
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    let mut messages = vec![
+        user_message("root", "root prompt", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "delegation-1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+    ];
+    for index in 0..count {
+        let mut value = json!({
+            "id": format!("child-{index}"), "role": "assistant",
+            "content": format!("answer {index}"), "createdAt": timestamp(2),
+            "parentToolCallId": "call-1", "agentName": "worker",
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                      "operationId": format!("op-{index}")},
+        });
+        if index % 2 == 1 {
+            value["thinking"] = json!(format!("thought {index}"));
+        }
+        messages.push(ui(value));
+    }
+    messages.push(user_message("tail", "tail", &timestamp(3)));
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    (session.id, session.created_at)
+}
+
+fn optimized_read(db: &crate::db::test_support::TestDb, id: &str) -> SessionDetail {
+    get_session_scoped(
+        db,
+        id,
+        SessionReadOptions {
+            message_limit: Some(100000),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn legacy_projected(db: &crate::db::test_support::TestDb, id: &str) -> SessionDetail {
+    let mut detail = get_session_scoped(
+        db,
+        id,
+        SessionReadOptions {
+            message_limit: Some(100000),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    child_facts::apply_child_run_facts_projection(&mut detail.messages);
+    detail
+}
+
+fn assert_differential(optimized: &SessionDetail, legacy: &SessionDetail) {
+    assert_eq!(
+        serde_json::to_value(&optimized.messages).unwrap(),
+        serde_json::to_value(&legacy.messages).unwrap()
+    );
+}
+
+#[test]
+fn child_facts_optimized_scaling_skips_all_pack_frames() {
+    for count in [100usize, 1000, 10000] {
+        let db = test_db();
+        let (id, _created) = child_facts_fixture(&db, count);
+        // First read exactly: new refs carry hints from the writer, so
+        // zero bodies deserialize while every frame is still verified.
+        transcripts::read_stats::reset();
+        let optimized = optimized_read(&db, &id);
+        assert_eq!(
+            transcripts::read_stats::pack_record_deserializes(),
+            0,
+            "count={count}: first optimized read must deserialize no pack frames"
+        );
+        assert_eq!(
+            transcripts::read_stats::pack_frames_read(),
+            count,
+            "count={count}: every omitted frame is read and SHA-verified"
+        );
+        assert_eq!(optimized.messages.len(), 3, "count={count}");
+        assert_eq!(
+            optimized.main_display_projection.as_deref(),
+            Some("childRunFacts")
+        );
+        let legacy = legacy_projected(&db, &id);
+        assert_differential(&optimized, &legacy);
+        // Repeat read: identical, still zero deserializations.
+        transcripts::read_stats::reset();
+        let again = optimized_read(&db, &id);
+        assert_eq!(
+            transcripts::read_stats::pack_record_deserializes(),
+            0,
+            "count={count} repeat"
+        );
+        assert_differential(&again, &legacy);
+    }
+}
+
+#[test]
+fn child_facts_appended_child_carries_hint_from_writer() {
+    let db = test_db();
+    let (id, created) = child_facts_fixture(&db, 20);
+    let legacy = legacy_projected(&db, &id);
+    // Append one packed child via the live writer path; build_ref stamps
+    // its hint, so the next optimized read omits it without a deserialize.
+    let extra = ui(
+        json!({"id": "child-extra", "role": "assistant", "content": "extra", "createdAt": timestamp(4), "parentToolCallId": "call-1", "agentName": "worker", "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5, "operationId": "op-extra"}}),
+    );
+    transcripts::append_message(db.data_dir(), &id, &created, &ui_to_record(&extra).0).unwrap();
+    let tail2 = user_message("tail2", "tail2", &timestamp(5));
+    transcripts::append_message(db.data_dir(), &id, &created, &ui_to_record(&tail2).0).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    transcripts::read_stats::reset();
+    let after_append = optimized_read(&db, &id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "appended child carries a writer-stamped hint"
+    );
+    assert_differential(&after_append, &legacy_projected(&db, &id));
+    let _ = legacy;
+}
+
+#[test]
+fn child_facts_rewrite_repack_primes_and_corrupt_frame_fails_closed() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let records = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_message("child-0", "a", &timestamp(2), "call-1"),
+        child_message("child-1", "b", &timestamp(2), "call-1"),
+        user_message("tail", "t", &timestamp(3)),
+    ]
+    .iter()
+    .map(|m| ui_to_record(m).0)
+    .collect::<Vec<_>>();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    // Rewrite/repack: changed child content, same ids. New refs stamp
+    // fresh hints for the new frames.
+    let rewritten = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_message("child-0", "changed0", &timestamp(2), "call-1"),
+        child_message("child-1", "changed1", &timestamp(2), "call-1"),
+        user_message("tail", "t", &timestamp(3)),
+    ]
+    .iter()
+    .map(|m| ui_to_record(m).0)
+    .collect::<Vec<_>>();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &rewritten,
+        &[],
+    )
+    .unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    transcripts::read_stats::reset();
+    let optimized = optimized_read(&db, &session.id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "rewrite stamps hints for the new frames"
+    );
+    assert_differential(&optimized, &legacy_projected(&db, &session.id));
+    // Corrupt a hinted frame after a successful projected read. The next
+    // projected read verifies the frame on every read and MUST fail
+    // closed — the hint is never trusted over the current bytes.
+    let gens = crate::transcripts::child_pack::list_gens(db.data_dir(), &session.id);
+    let pack =
+        crate::transcripts::child_pack::pack_path(db.data_dir(), &session.id, gens[0]).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[10] ^= 0xff;
+    std::fs::write(&pack, bytes).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    let result = get_session_scoped(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    );
+    assert!(
+        result.is_err(),
+        "corrupt hinted frame must fail closed on the projected read"
+    );
+    assert!(
+        transcripts::read_transcript_with_compactions(db.data_dir(), &session.id).is_err(),
+        "full read fails closed on corrupt frame"
+    );
+}
+
+#[test]
+fn child_facts_old_refs_without_hint_materialize_and_new_refs_survive_restart() {
+    let db = test_db();
+    let (id, created) = child_facts_fixture(&db, 3);
+    // Simulate an older corpus: strip the hint from the first child_ref
+    // line (serde default on read). That row must materialize normally
+    // and fold identically; the hinted rows still skip deserialization.
+    let path = transcript_path(db.data_dir(), &id).unwrap();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| line.to_string())
+        .collect();
+    let mut stripped = false;
+    for line in lines.iter_mut() {
+        if line.contains("\"child_facts_hint\"") || line.contains("childFactsHint") {
+            if let Ok(mut value) = serde_json::from_str::<Value>(line) {
+                if value.get("type").and_then(Value::as_str) == Some("child_ref") {
+                    value.as_object_mut().unwrap().remove("childFactsHint");
+                    *line = serde_json::to_string(&value).unwrap();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(stripped, "fixture refs must carry hints to strip");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    transcripts::read_stats::reset();
+    let mixed = optimized_read(&db, &id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        1,
+        "only the hintless older row materializes"
+    );
+    assert_differential(&mixed, &legacy_projected(&db, &id));
+
+    // Restart: hints live on the ref lines, not in process memory. Drop
+    // every in-process layout and read again — the hinted refs left in
+    // the file still omit without deserializing. (Fixture above strips
+    // one; rebuild a fully hinted corpus for the restart assertion.)
+    let db2 = test_db();
+    let (id2, created2) = child_facts_fixture(&db2, 3);
+    let _ = created2;
+    transcripts::layout::invalidate(db2.data_dir(), &id2);
+    transcripts::read_stats::reset();
+    let after_restart = optimized_read(&db2, &id2);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "new refs loaded after restart still omit from stored hints"
+    );
+    assert_differential(&after_restart, &legacy_projected(&db2, &id2));
+    let _ = created;
+}
+
+#[test]
+fn child_facts_owner_line_corruption_fails_closed() {
+    let db = test_db();
+    let (id, _created) = child_facts_fixture(&db, 3);
+    // Corrupt the first child_ref owner line's id field in place
+    // (same-length replacement keeps offsets valid). The projected read
+    // verifies the frame id against the ref id on every read, so this
+    // must error — never silently omit from foreign facts.
+    let path = transcript_path(db.data_dir(), &id).unwrap();
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let at = text.find("child-0").unwrap();
+    text.replace_range(at..at + 7, "child-X");
+    std::fs::write(&path, text).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &id);
+    let result = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    );
+    assert!(
+        result.is_err(),
+        "owner id corruption must fail closed, got ok"
+    );
+}
+
+#[test]
+fn child_facts_duplicate_id_does_not_double_fold_or_lose_facts() {
+    // A duplicated message id inside one page: keep-last dedupe keeps one
+    // slot. The earlier copy must not fold its usage, the kept copy must
+    // fold exactly once, and the page's other facts stay exact.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let dup = |op: &str, agent: &str| {
+        ui(json!({
+            "id": "child-dup", "role": "assistant", "content": "answer",
+            "createdAt": timestamp(2), "parentToolCallId": "call-1",
+            "agentName": agent,
+            "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18,
+                      "operationId": op},
+        }))
+    };
+    let messages = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        dup("op-first", "first-agent"),
+        child_message("child-mid", "mid", &timestamp(2), "call-1"),
+        dup("op-last", "last-agent"),
+        user_message("tail", "t", &timestamp(3)),
+    ];
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    transcripts::read_stats::reset();
+    let optimized = optimized_read(&db, &session.id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        2,
+        "both copies of the duplicated id materialize (keep-last dedupe)"
+    );
+    assert_differential(&optimized, &legacy_projected(&db, &session.id));
+    let facts = optimized
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call-1"))
+        .and_then(|m| m.child_run_facts.as_ref())
+        .expect("Task row carries folded facts");
+    assert_eq!(
+        facts
+            .latest_usage
+            .as_ref()
+            .and_then(|usage| usage.accounting.get("operationId")),
+        Some(&json!("op-last")),
+        "the kept (last) copy folds exactly once and wins latestUsage"
+    );
+    assert_eq!(
+        facts.first_agent_name.as_deref(),
+        Some("last-agent"),
+        "keep-last dedupe: only the kept copy folds, so its agent wins"
+    );
+}
+
+#[test]
+fn child_facts_nested_children_never_omit() {
+    // Nested lineage: a child carrying meta.nestedParentToolCallId keeps
+    // its full row (and its parent Task is never a facts target), while a
+    // plain sibling still folds. Differential against the legacy fold.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut nested = ui(json!({
+        "id": "child-nested", "role": "assistant", "content": "nested answer",
+        "createdAt": timestamp(2), "parentToolCallId": "call-1",
+        "agentName": "nested-worker",
+    }));
+    nested.nested_parent_tool_call_id = Some("outer-call".to_string());
+    let messages = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        nested,
+        child_message("child-plain", "plain", &timestamp(2), "call-1"),
+        user_message("tail", "t", &timestamp(3)),
+    ];
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    transcripts::read_stats::reset();
+    let optimized = optimized_read(&db, &session.id);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        1,
+        "only the nested row materializes"
+    );
+    assert_differential(&optimized, &legacy_projected(&db, &session.id));
+    assert!(
+        optimized.messages.iter().any(|m| m.id == "child-nested"),
+        "nested row stays served full"
+    );
+}
+
+#[test]
+fn child_facts_content_limit_and_toolcall_block_differential() {
+    // Cap matrix (bounded): for each limit, optimized == legacy.
+    // A non-tool assistant row carrying a tool_call block is ineligible
+    // for a hint under the conservative rule and served full either way.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let mut child_record = ui_to_record(&child_message(
+        "child-tc",
+        "visible answer text here",
+        &timestamp(2),
+        "call-1",
+    ))
+    .0;
+    child_record.blocks = json!([
+        {"type": "tool_call", "callId": "inner-1", "text": "budget eater"},
+        {"type": "text", "text": "visible answer text here"},
+    ]);
+    let messages = [
+        user_message("root", "r", &timestamp(0)),
+        task_message(
+            "task-msg",
+            "call-1",
+            "d1",
+            "completed",
+            &timestamp(1),
+            None,
+            None,
+        ),
+        child_message("child-plain", "plain answer", &timestamp(2), "call-1"),
+        user_message("tail", "t", &timestamp(3)),
+    ];
+    let mut records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    records.insert(2, child_record);
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    for limit in [None, Some(1usize), Some(3), Some(64), Some(65536)] {
+        let optimized = get_session_scoped(
+            &db,
+            &session.id,
+            SessionReadOptions {
+                message_limit: Some(100),
+                content_limit: limit,
+                project_child_facts: true,
+                ..SessionReadOptions::default()
+            },
+            HistoryScope::Main,
+        )
+        .unwrap()
+        .unwrap();
+        let mut legacy = get_session_scoped(
+            &db,
+            &session.id,
+            SessionReadOptions {
+                message_limit: Some(100),
+                content_limit: limit,
+                ..SessionReadOptions::default()
+            },
+            HistoryScope::Main,
+        )
+        .unwrap()
+        .unwrap();
+        child_facts::apply_child_run_facts_projection(&mut legacy.messages);
+        assert_eq!(
+            serde_json::to_value(&optimized.messages).unwrap(),
+            serde_json::to_value(&legacy.messages).unwrap(),
+            "limit={limit:?}"
+        );
+    }
+}

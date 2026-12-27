@@ -185,7 +185,7 @@ pub struct SessionSummary {
     pub worktree: Option<crate::session_worktrees::lifecycle::WorktreeSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageUsage {
     pub input_tokens: i64,
@@ -611,6 +611,10 @@ pub struct SessionReadOptions {
     /// `messageStart`/`messageEnd` echo) are then global canonical ranks.
     /// Uncapped reads stay physical.
     pub announce_order: bool,
+    /// Opt-in bounded MAIN latest-page child-run-facts projection. The
+    /// scoped read then plans packed omissions before pack IO and applies
+    /// the shared `child_facts` policy itself; unset is the legacy read.
+    pub project_child_facts: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2723,6 +2727,9 @@ struct ScopedReadParts {
     navigation_call: Option<String>,
     canonical: transcripts::scope::HistoryScope,
     order: Option<String>,
+    child_facts_planned: bool,
+    child_facts_served_positions: Vec<usize>,
+    child_facts_omissions: Vec<child_facts::PackedChildOmission>,
 }
 
 /// The compaction divider in force at the page plus every divider inside it.
@@ -2926,30 +2933,172 @@ fn scoped_read_parts(
     // presentation order is applied after the keep-last dedupe.
     let mut read_indices = return_physical;
     read_indices.sort_unstable();
-    let mut read = transcripts::read_transcript_indices_with_layout(
+    let facts_eligible = options.project_child_facts
+        && matches!(scope, HistoryScope::Main)
+        && page.is_some()
+        && !canonical;
+    // One projected read owns the whole path: the planner names the
+    // packed rows whose hints the layout proves, the reader verifies
+    // each named frame (SHA-256 + id, fail-closed) and omits it without
+    // deserializing, and everything else resolves exactly as before.
+    // A hint row whose frame fails verification errors — there is no
+    // second, materializing pass behind this read.
+    let plan = if facts_eligible {
+        child_facts::plan_packed_child_facts(layout, &read_indices, options.content_limit)
+    } else {
+        None
+    };
+    let omit: std::collections::HashSet<usize> = plan
+        .as_ref()
+        .map(|plan| {
+            plan.omissions
+                .iter()
+                .map(|o| read_indices[o.position])
+                .collect()
+        })
+        .unwrap_or_default();
+    let projected = transcripts::read_transcript_indices_projected(
         db.data_dir(),
         id,
         layout,
         &read_indices,
         &compaction_offsets,
+        &omit,
     )?;
+    let mut read = transcripts::TranscriptRead {
+        messages: projected.messages,
+        compactions: projected.compactions,
+    };
     transcripts::snapshots::overlay(db.data_dir(), id, &mut read.messages)?;
-    let compactions = match &page {
-        Some(_) => bounded_window_compactions(
-            db,
+    // Duplicate-id repair: an omitted packed id that also occurs as a
+    // served row would break keep-last dedupe (the served copy would
+    // suppress or be suppressed by a row that was never served), so
+    // materialize just those packed rows with a targeted read and drop
+    // their omissions. Normal pages (unique ids) never enter this branch.
+    let collision_positions: Vec<usize> = {
+        let served_ids: std::collections::HashSet<&str> = read
+            .messages
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        projected
+            .omitted
+            .iter()
+            .copied()
+            .filter(|index| {
+                layout.child_ref(*index).is_some_and(|meta| {
+                    !meta.id.is_empty() && served_ids.contains(meta.id.as_str())
+                })
+            })
+            .map(|index| {
+                read_indices
+                    .iter()
+                    .position(|candidate| *candidate == index)
+                    .expect("omitted index came from the return set")
+            })
+            .collect()
+    };
+    if !collision_positions.is_empty() {
+        let repair_indices: Vec<usize> = collision_positions
+            .iter()
+            .map(|&position| read_indices[position])
+            .collect();
+        let mut repaired = transcripts::read_transcript_indices_with_layout(
+            db.data_dir(),
             id,
             layout,
-            page_span(&read.messages),
-            &read.compactions,
-        )?,
+            &repair_indices,
+            &[],
+        )?;
+        transcripts::snapshots::overlay(db.data_dir(), id, &mut repaired.messages)?;
+        let omitted_set: std::collections::HashSet<usize> =
+            projected.omitted.iter().copied().collect();
+        let mut by_position: std::collections::HashMap<usize, MessageRecord> =
+            std::collections::HashMap::new();
+        let mut served_iter = read.messages.into_iter();
+        for (position, &index) in read_indices.iter().enumerate() {
+            if !omitted_set.contains(&index) {
+                by_position.insert(position, served_iter.next().expect("served row"));
+            }
+        }
+        for (&position, record) in collision_positions.iter().zip(repaired.messages) {
+            by_position.insert(position, record);
+        }
+        let mut merged: Vec<MessageRecord> = Vec::with_capacity(by_position.len());
+        for position in 0..read_indices.len() {
+            if let Some(record) = by_position.remove(&position) {
+                merged.push(record);
+            }
+        }
+        read.messages = merged;
+    }
+    let omitted_indices: std::collections::HashSet<usize> = projected
+        .omitted
+        .iter()
+        .copied()
+        .filter(|index| {
+            !collision_positions
+                .iter()
+                .any(|&position| read_indices[position] == *index)
+        })
+        .collect();
+    let omitted_positions: std::collections::HashSet<usize> = read_indices
+        .iter()
+        .enumerate()
+        .filter(|(_, index)| omitted_indices.contains(index))
+        .map(|(position, _)| position)
+        .collect();
+    let committed_omissions: Vec<child_facts::PackedChildOmission> = plan
+        .map(|plan| {
+            plan.omissions
+                .into_iter()
+                .filter(|o| omitted_positions.contains(&o.position))
+                .collect()
+        })
+        .unwrap_or_default();
+    let child_facts_planned = !committed_omissions.is_empty();
+    // Positions (in the sorted return set) of the rows the reader served,
+    // in read order. Dedupe below keeps the first slot per id, so a
+    // duplicated id's later copies never claim their own position.
+    let served_positions_all: Vec<usize> = (0..read_indices.len())
+        .filter(|position| !omitted_positions.contains(position))
+        .collect();
+    let compactions = match &page {
+        Some(_) => {
+            let span: Option<(String, String)> = if child_facts_planned {
+                let span_id = |position: usize| -> Option<String> {
+                    let index = read_indices[position];
+                    if let Some(meta) = layout.child_ref(index) {
+                        if !meta.id.is_empty() {
+                            return Some(meta.id.clone());
+                        }
+                    }
+                    let slot = served_positions_all.iter().position(|&p| p == position)?;
+                    read.messages.get(slot).map(|record| record.id.clone())
+                };
+                let last_pos = read_indices.len().saturating_sub(1);
+                match (span_id(0), span_id(last_pos)) {
+                    (Some(first), Some(last)) => Some((first, last)),
+                    _ => None,
+                }
+            } else {
+                page_span(&read.messages).map(|(first, last)| (first.to_string(), last.to_string()))
+            };
+            bounded_window_compactions(
+                db,
+                id,
+                layout,
+                span.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                &read.compactions,
+            )?
+        }
         // Without a page the scope carries the whole chain, which is the same
         // projection an unbounded read takes.
         None => projected_window_compactions(db, id, &read.compactions)?,
     };
-    // Coords are first-occurrence-in-served-set (see bounded builder note):
-    // may differ from the global stamp for duplicated ids outside the page.
     let mut coords: HashMap<String, (CanonicalPosition, i64)> = HashMap::new();
-    for (record, &physical) in read.messages.iter().zip(read_indices.iter()) {
+    for (record, &position) in read.messages.iter().zip(served_positions_all.iter()) {
+        let physical = read_indices[position];
         coords.entry(record.id.clone()).or_insert_with(|| {
             (
                 layout.canonical_position(physical),
@@ -2957,10 +3106,26 @@ fn scoped_read_parts(
             )
         });
     }
+    let mut committed_survivor_positions: Vec<usize> = Vec::new();
     let records = if canonical {
         dedupe_and_order_canonical(ranks, read.messages, &read_indices)
     } else {
-        dedupe_records(read.messages)
+        // Keep-last dedupe at the first slot, tracking each survivor's
+        // return-set position so planned omissions still fold in page
+        // order against the rows that remain.
+        let mut ordered: Vec<MessageRecord> = Vec::with_capacity(read.messages.len());
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for (record, &position) in read.messages.into_iter().zip(served_positions_all.iter()) {
+            match by_id.get(&record.id) {
+                Some(&slot) => ordered[slot] = record,
+                None => {
+                    by_id.insert(record.id.clone(), ordered.len());
+                    committed_survivor_positions.push(position);
+                    ordered.push(record);
+                }
+            }
+        }
+        ordered
     };
 
     let mut context_indices = selection.context.clone();
@@ -3027,6 +3192,9 @@ fn scoped_read_parts(
         navigation_call,
         canonical: selection.canonical.clone().unwrap_or_else(|| scope.clone()),
         order: canonical.then(|| "announce".to_owned()),
+        child_facts_planned,
+        child_facts_served_positions: committed_survivor_positions,
+        child_facts_omissions: committed_omissions,
     }))
 }
 
@@ -3061,6 +3229,21 @@ pub fn get_session_scoped(
     };
     let mut messages = records_to_messages(parts.records, &options);
     fill_canonical_positions(&mut messages, &parts.coords);
+    let mut main_display_projection: Option<String> = None;
+    if options.project_child_facts {
+        let applied = if parts.child_facts_planned {
+            child_facts::apply_child_run_facts_projection_with_packed_omissions(
+                &mut messages,
+                &parts.child_facts_served_positions,
+                &parts.child_facts_omissions,
+            )
+        } else {
+            child_facts::apply_child_run_facts_projection(&mut messages)
+        };
+        if applied {
+            main_display_projection = Some("childRunFacts".to_string());
+        }
+    }
     let mut history_context = records_to_messages(parts.context, &options);
     fill_canonical_positions(&mut history_context, &parts.coords);
     let navigation_parent = match parts.navigation_call {
@@ -3113,7 +3296,7 @@ pub fn get_session_scoped(
         history_context,
         history_runs: parts.runs,
         order: parts.order,
-        main_display_projection: None,
+        main_display_projection,
     }))
 }
 
@@ -11159,6 +11342,7 @@ mod tests {
                     message_limit: Some(2),
                     content_limit: None,
                     announce_order: false,
+                    project_child_facts: false,
                 },
             )
             .unwrap()
@@ -11193,6 +11377,7 @@ mod tests {
                 message_limit: Some(2),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
             },
         )
         .unwrap()
@@ -11250,6 +11435,7 @@ mod tests {
                 message_limit: Some(2),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
             },
         )
         .unwrap()
@@ -11274,6 +11460,7 @@ mod tests {
                     message_limit: Some(2),
                     content_limit: None,
                     announce_order: false,
+                    project_child_facts: false,
                 },
             )
             .unwrap()
@@ -11324,6 +11511,7 @@ mod tests {
                 message_limit: Some(4),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
             },
         )
         .unwrap()
@@ -11387,6 +11575,7 @@ mod tests {
                 message_limit: Some(1),
                 content_limit: Some(128),
                 announce_order: false,
+                project_child_facts: false,
             },
         )
         .unwrap()

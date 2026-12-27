@@ -40,7 +40,9 @@ authority for existence and physical order. In transcript schema v2:
   parent call ids, call/delegation/resume ids, announce order, context
   anchor, creation time), the shell facts computed once at write time
   (`hasContent`/`hasThinking`, read-tool `toolArgs` and
-  `readResultLineCount`, original `meta`), plus the frame locator
+  `readResultLineCount`, original `meta`, and the optional bounded-MAIN
+  display facts hint `childFactsHint` on eligible single-block shapes,
+  derived from the record at pack time), plus the frame locator
   `gen`/`pay`/`off`/`len` (pack generation, SHA-256, offset, length). It
   carries no content blocks.
 - Full child bodies live in append-only, owner-scoped payload pack
