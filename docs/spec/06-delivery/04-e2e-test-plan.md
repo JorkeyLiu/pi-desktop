@@ -1250,6 +1250,87 @@ the affected suites. Otherwise the recorded result stands. Report each command,
 result, tested source, and any relevant environment limitation; never claim an
 unexecuted suite passed.
 
+### Node test process lifecycle (subprocess contract, no Electron)
+
+- **Preconditions**: POSIX host (macOS verified; Linux same process-group
+  path); `win32` is refused before launch by the owner. No live app, no
+  Electron, no installs: the existing host Node/pnpm environment is reused
+  and fixtures are generated in temp directories.
+- **Scenario**: supported Node test commands run through the bounded
+  owner `node scripts/run-node-tests.mjs [--timeout-ms=N]
+  [--kill-after-ms=N] [--] <args>` (`scripts/run-node-tests.mjs` +
+  independent supervisor `scripts/run-node-tests-supervisor.mjs`, IPC
+  linked). The supervisor spawns the runner in its own process group
+  under a pid+start-time PGID lease adopted by continuity (verified
+  member present, lease never observed empty, or one-shot runner-close
+  adoption consumed by the first successful post-close inventory and never
+  overriding an observed-empty lease; inventory is tri-state
+  unknown/empty/present so present-but-unadopted is never treated as
+  empty),
+  enforces a finite monotonic wall budget (default 30 min;
+  `--timeout-ms` / `PI_NODE_TEST_TIMEOUT_MS`, SIGTERM grace
+  `--kill-after-ms` / `PI_NODE_TEST_KILL_AFTER_MS`, default 3 s; timers
+  above 2^31-1 ms and present-but-invalid env values are refused with
+  exit 2 before launch) on its own timer, and terminates only
+  individually re-verified pids of that leased group (graceful SIGTERM,
+  then SIGKILL; never a blind `-pgid` signal from supervisor or owner)
+  on budget expiry, signal cancel (SIGINT/SIGTERM/SIGHUP), owner IPC
+  loss (owner SIGKILL), owner SIGSTOP (budget still fires), direct
+  parent-loss of the owner CLI, or runner exit with leftover group
+  members. Inventory failure is distinguished from an empty group
+  (bounded retries, then fail-closed re-verified-known-pid cleanup
+  only). It never signals by process name or process-table heuristic
+  and never signals a PGID after a successful inventory observed it
+  empty. Runner stdout/stderr and exit result are preserved
+  (no `--test-force-exit` masking); timeout/parent-loss = 124, signal
+  cancel/runner signal = `128+signum`, invalid config/platform = 2.
+- **Expected**: `pnpm test:resource-lifecycle` (which includes
+  `scripts/tests/run-node-tests.test.mjs`) passes deterministic
+  real-process scenarios — success/failure forwarding, pre-launch config
+  / invalid-env / timer-overflow refusal, runner SIGKILL reap (137),
+  owner SIGKILL reap, SIGINT (130)/SIGTERM (143)/SIGHUP (129) cancel,
+  wall timeout of a TERM-ignoring worker with descendants (124),
+  owner SIGSTOP budget independence, direct parent-loss, and
+  runner-exits-with-long-lived-same-group-child reap — with exact
+  owner/supervisor/runner/test-child/grandchild pids asserted gone (a
+  supervisor exited under a SIGSTOPed owner is a zombie until reaped,
+  checked explicitly). The suite's baseline characterization proves the
+  same fixture orphans under bare `node --test` when its runner is
+  SIGKILLed. `pnpm test:e2e:heavy-session-product:test` (now including
+  the 48-test `heavy-session-product-operations` pure suite) passes
+  through the adopted public entrypoint.
+- **Limitations**: supervisor SIGKILL (or all owners killed) cannot be
+  survived by design; descendants that daemonize/`setsid` leave the lease
+  intentionally; uninterruptible-sleep processes can delay but not
+  unbound termination; residual TOCTOU between per-pid re-verification
+  and kill (and pgid reuse wholly inside one poll/close window) is
+  narrowed by per-pid-only signalling and documented in
+  `scripts/README.md`, not eliminated. `scripts/e2e/wait.mjs` deadlines
+  are out of scope.
+- **Evidence record**: tested source = this change on
+  `jorkey/fix/test-process-lifecycle` @ `b73379116` + uncommitted diff;
+  base = `b73379116`; environment = macOS (Darwin arm64), Node v24.12.0,
+  existing host toolchain, no install, no live app. Results: lifecycle
+  suite 18/18 via the owner and 62/62 for `pnpm test:resource-lifecycle`
+  (including deterministic source-invariant tests for one-shot /
+  never-override-observed-empty close adoption, tri-state inventory, and
+  the owner's derived SIGKILL fallback bound of kill-after + 90 s —
+  exceeding the supervisor's ~kill-after + 54 s worst-case cleanup phases
+  — plus a behavioural TERM-ignoring cancel test);
+  heavy operations 48/48 via the owner; heavy product test entry 209/209
+  via `pnpm test:e2e:heavy-session-product:test`; post-run process scans
+  show no leaked owner/supervisor/runner/fixture processes. Pre-fix
+  baseline (scratch probe at `b73379116`): heavy 48 passed in 8.5 s
+  normally; runner SIGKILL orphaned the test child (heartbeats 2→17
+  after reparenting); `--test-timeout=1500` left runner+child alive past
+  12 s. The historical ~348% CPU orphans' cause remains **unproven** —
+  the probe proves the orphaning mechanism, not the historical event,
+  and cannot explain CPU spinning.
+- **Specs linked**: `scripts/README.md` § Node test process lifecycle;
+  `docs/performance/session-operation-isolation-evidence.md` (historical
+  record, cause unproven).
+- **Status**: Automated (subprocess contract; no Electron/`verify:ui`).
+
 ## E2E Failure Policy
 
 A failed required E2E blocks declaring the change delivered until the failure

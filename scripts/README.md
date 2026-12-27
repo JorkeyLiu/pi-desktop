@@ -41,6 +41,111 @@ disagrees, so a green `check:release-docs` is a precondition, not a substitute.
 |---|---|---|
 | `dev-electron.mjs` | `pnpm dev`, through `predev` | Launch Electron against the dev server. On macOS it builds and reuses the fingerprinted branded host bundle under `.cache/electron-dev/` |
 
+## Node test process lifecycle
+
+Node's built-in runner does not own its test children robustly: if the
+runner is SIGKILLed its test child is reparented and keeps running, and
+`--test-timeout` can report a timeout while the runner and child stay alive
+(baseline evidence below). Supported Node test commands therefore run
+through a bounded shared owner instead of bare `node --test`. This is a
+small lifecycle owner, not a general test framework, and it deliberately
+does not wrap Vitest, cargo, live Electron E2E scripts, or the
+`pi-patch-hash` CI check.
+
+| Script | Alias | Purpose |
+|---|---|---|
+| `run-node-tests.mjs` | `node scripts/run-node-tests.mjs [--timeout-ms=N] [--kill-after-ms=N] [--] <node test args...>` | Owner CLI adopted by the supported Node test entries: the root `node --test` script entries (`test:e2e:jev` Node part, `test:e2e:heavy-session:failure-paths`, `:recorder-model`, `:test`, `test:e2e:heavy-session-product:test`, `test:e2e:oauth-retry`, `test:e2e:settings-inline-import`, `test:e2e:plugin-fetch-redirect`, `test:resource-lifecycle`) and the desktop `test` script (`node ../../scripts/run-node-tests.mjs --test test/*.test.mjs`). It forwards all Node test arguments, preserves runner stdout/stderr and the runner's actual exit result, forwards SIGINT/SIGTERM/SIGHUP as a cancellation, detects loss of its invoking parent (bounded ppid poll), and spawns the independent supervisor below. Owner options may also come from `PI_NODE_TEST_TIMEOUT_MS` / `PI_NODE_TEST_KILL_AFTER_MS`. Defaults: 1,800,000 ms (30 min) finite monotonic wall budget, 3,000 ms SIGTERM grace before SIGKILL. Exit mapping: runner code/signal unchanged (`128+signum` for signalled runners), wall/parent-loss/owner-loss = 124, signal cancel = `128+signum`, invalid config (including any timer above 2,147,483,647 ms, the timeout+supervisor-cleanup-bound(kill-after)+10 s safety sum above that bound, or a present-but-invalid `PI_NODE_TEST_TIMEOUT_MS`/`PI_NODE_TEST_KILL_AFTER_MS`) or unsupported platform = 2 before launch |
+| `run-node-tests-supervisor.mjs` | spawned by `run-node-tests.mjs` only | Independent supervisor process (IPC-linked to the owner). It spawns the runner in its own POSIX process group/session and holds a PGID lease: the leader pid from `spawn()` plus pid+start-time records for group members adopted by continuity: while a verified member is present, while the established lease has never been observed empty, or via one-shot runner-close adoption (consumed by the first successful post-close inventory and never overriding an observed-empty lease) — so a same-group child spawned between inventory polls that outlives the runner is still adopted and reaped. Inventory results are tri-state (unknown / empty / present): present-but-unadopted members are never treated as an empty group and never signalled. It signals only individually re-verified lease pids (pid+pgid+start rechecked immediately before each signal), never `-pgid`, never by process name or process-table heuristic, and never signals a PGID after an observed-empty inventory ended the lease, so a reused PGID is not killed. Inventory failure is distinguished from an empty group: bounded retries, then fail-closed cleanup of individually re-verified known pids only (nothing is signalled if re-verification is impossible). The owner likewise never blind-kills the leased pgid; its last resort requests supervisor-owned verified cleanup over IPC/SIGTERM and signals only the supervisor pid, and only after the supervisor has not exited for the full derived cleanup bound (kill-after + 90 s, exceeding the supervisor's ~kill-after + 54 s worst case of bounded ps retries, grace, final sweep and flush) since cleanup was first requested. It enforces the wall budget on its own monotonic timer (owner SIGKILL/SIGSTOP cannot extend or stall it), terminates the group on owner IPC disconnect, budget expiry, supervisor signals, stdout/stderr EPIPE, owner parent-loss, or runner exit with leftover group members (SIGTERM, then SIGKILL after the grace, then a further bounded wait), and exits only after that cleanup finishes (flush first). All of its timers/intervals are cleared on finish |
+
+Guarantees (POSIX — macOS/Linux; the owner refuses `win32` before launch
+because there is no equivalent safely-owned process-group path there):
+
+- Runner SIGKILL, owner SIGKILL/SIGSTOP, direct parent-loss of the owner
+  CLI, signal cancellation, and wall-budget expiry of a TERM-ignoring
+  worker (including descendants that stay in the group) all end with the
+  leased group terminated and the supervisor exited.
+- No `--test-force-exit` masking: output and the runner's real result are
+  preserved; a hung worker is terminated by the supervisor, not hidden.
+
+Limitations, explicitly:
+
+- If the supervisor itself is SIGKILLed (or every owner is), cleanup cannot
+  run; no process can promise reaping after its own SIGKILL. The owner's
+  last resort (IPC/SIGTERM request, then SIGKILL of the supervisor pid
+  only after kill-after + 90 s of observed non-exit, beyond the
+  supervisor's documented worst-case cleanup maximum) has the same
+  residual if the supervisor must actually be SIGKILLed.
+- Residual TOCTOU, narrowed but not zero: between an inventory snapshot,
+  the per-pid re-verification, and `kill(pid)` a pid can in principle die
+  and be reused; and a pgid emptied and reused entirely inside one
+  poll/close window is indistinguishable from lease continuity. The
+  windows are the small re-verify-to-kill gap and one poll/close interval
+  (pid wraparound makes reuse inside them practically unreachable), and
+  no `-pgid` signal is ever sent, so the blast radius is at most the
+  single re-verified pid. After a successful inventory observes the group
+  empty, continuity ends permanently (one-shot close adoption is consumed
+  and gated off) and nothing under that pgid is ever adopted or signalled;
+  present-but-unadopted members (e.g. a reused pgid) keep the lease in the
+  non-empty tri-state, are polled only to the bound, and are left alone.
+- If full process inventory (`ps`) stays unavailable through the bounded
+  retries, cleanup is fail-closed: only known lease pids that still
+  re-verify individually are signalled, and if none can be re-verified
+  nothing is signalled (the run reports its timeout/cancel result with a
+  diagnostic instead of guessing by pid, pgid, or name).
+- A descendant that intentionally daemonizes or calls `setsid` leaves the
+  leased group and is outside the lease by design; tracking it would need
+  broader-than-owned heuristics, which this owner refuses to use.
+- Processes in uninterruptible kernel sleep (D state) can delay the
+  bounded termination wait; termination is still bounded and reports the
+  timeout/cancel result.
+- `scripts/e2e/wait.mjs` predicate deadlines are a separate concern and
+  are not changed by this lifecycle fix.
+
+Regression coverage is `scripts/tests/run-node-tests.test.mjs` (in
+`pnpm test:resource-lifecycle`): deterministic real-process fixtures
+synchronized by pidfile/heartbeat readiness (polling deadlines are outer
+safety only, never pre-action sleeps) covering normal success/failure with
+argument/exit/output forwarding, invalid-config / invalid-present-env /
+timer-overflow (>2^31-1 ms) pre-launch failure (exit 2, fixture never
+runs), runner SIGKILL (supervisor reaps, exit 137), owner SIGKILL (IPC-loss
+reap), SIGINT (130) / SIGTERM (143) / SIGHUP (129) cancel, wall timeout of
+a TERM-ignoring worker with descendants (124), owner SIGSTOP (supervisor
+budget still fires), direct parent-loss where the outer CLI survives its
+invoking parent, and runner-exits-with-long-lived-same-group-child
+(pidfile-synchronized grandchild readiness; continuity adoption at runner
+close reaps it and the runner's exit 0 is preserved), signal cancel of a
+TERM-ignoring worker (supervisor cleanup completes first; the owner exits
+143 through the supervisor-exit path, not after the worst-case bound), and
+deterministic source-invariant tests pinning one-shot /
+never-override-observed-empty close adoption with tri-state inventory and
+the owner's derived SIGKILL fallback bound (kill-after + 90 s, validated
+finite against the timer ceiling). A real observed-empty/reused-pgid
+staging is not deterministically stageable (the runner leads its own
+session, so nothing outside can join its pgid after it empties, and the
+supervisor exits right after a close-time empty), and a full worst-case
+ps-timeout cleanup would need a sabotaged `ps` and a ~90 s run; both
+residuals are documented above rather than forced into flaky fixtures.
+Each scenario records exact pids (owner, supervisor, runner, test child,
+grandchild) and asserts all are gone — an exited supervisor under a
+SIGSTOPed owner remains a zombie until the owner is reaped, which the
+SIGSTOP scenario checks explicitly. The suite also contains the automated
+RED characterization: the same hanging fixture under bare
+`node --test` keeps its test child and grandchild alive after the runner
+is SIGKILLed (cleaned up afterwards by exact-pid SIGKILL in `finally`).
+
+Baseline evidence (pre-fix probe, scratch `baseline/SUMMARY.md` at
+`b73379116`, Node v24.12.0, macOS, exact-pgid Python supervisor): the real
+48-test heavy-operations suite completed normally in 8.5s; SIGKILLing the
+runner orphaned the test child (reparented to pid 1, heartbeats 2→17);
+`--test-timeout=1500` reported the timeout but the runner stayed alive
+past a 12s wait with the child heartbeating until externally signalled.
+The historical orphan processes recorded at ~348% CPU after Series 1
+(`docs/performance/session-operation-isolation-evidence.md`) remain
+**unproven** in cause: the probe proves the orphaning mechanism, not
+that it happened historically, and the idle-heartbeat fixture cannot
+explain CPU spinning. This fix removes the demonstrated defect class; it
+does not claim a historical root cause.
+
 ## End-to-end
 
 Run relevant task-candidate E2E from the task's working checkout, reusing
@@ -66,7 +171,7 @@ The scenarios are specified in
 | `heavy-session-single-file-overlay.test.mjs` | `node --test scripts/heavy-session-single-file-overlay.test.mjs` | Focused pure + real-CLI `--check` verification (no Electron/build) for `--overlay-head-file <path>`: exactly-one production-source selection, mutual exclusion with `--overlay-head`, traversal/docs/test/secret rejection, HEAD origin/hash recording, and fail-closed bundle verification when the selected file is unconsumed. Not a performance run |
 | `heavy-session-producer-model.test.mjs` | `node --test scripts/heavy-session-producer-model.test.mjs` | Pure producer-model verification: default mode (`--main-message-deltas 0`, the formal short benchmark) payload streams match the frozen SHA-256 oracle per seed/mix, rebased at the mint-once delegation-identity repair (the superseded pre-repair hashes encoded a per-snapshot re-minted delegationId no real running delegate produces; they are invalid and must never be restored to pass — see the oracle comment in the test). Fixture row content is unchanged by that repair; only additive chain identity metadata (`latestDelegation`/`latestStartedAt`/`latestResumedFrom`) was exported for the producer's historical segments. Opt-in target-pool mode (`--target-dispatches N`) keeps every snapshot/child-end touch inside the first N scopes with an exact ledger and refuses task-start mixes; Turns formatting is differentially checked at 999..1,000,000 against an independent grouping oracle; opt-in rotation mode (`--main-message-deltas N`) emits real `message_end`/`turn_end`/user-followup/`turn_start`/`message_start` boundaries with consecutive seqs, unique message/turn ids, bounded per-segment bodies, and `beginFinish()` drain completion, with every segment's full content hash recomputed from wire deltas. Not a performance run |
 | `heavy-session-recorder-model.test.mjs` | `pnpm test:e2e:heavy-session:recorder-model` | Pure (no-Electron) verification of `scripts/e2e/heavy-session-recorder-model.mjs`, the finalize-time attribution/aggregation owner for the heavy-session renderer's in-memory records: per-event rows (seq/kind/category/row+entity identity, emitted/handler-in/out/store/DOM clocks, `direct`/`superseded`/`missing`/`not-eligible` + `supersededBySeq`), per-kind/category stage summaries (delta-text / task-snapshot / task-start / terminal), and the legacy `cardVisible` aggregate (alias `cardVisibleAggregate` — a mixed-kind pool, not a per-card latency). Superseded effective latencies are upper bounds only; missing coverage stays fail-closed and paint remains NOT MEASURED. Not a performance run |
-| `heavy-session-producer-model.test.mjs`, `heavy-session-recorder-model.test.mjs`, `heavy-session-terminal-ui.test.mjs`, `e2e/heavy-session-product.test.mjs`, `e2e/heavy-session-product-model-cap.test.mjs`, `e2e/heavy-session-product-sustained.test.mjs`, `e2e/taskflow-harness-seed-plan.test.mjs` | `pnpm test:e2e:heavy-session:test` (producer + recorder + terminal-ui, pure) and `pnpm test:e2e:heavy-session-product:test` (product + model-cap + sustained + seed-plan, pure) | The regular pure-Node regression entries; neither starts Rust or Electron. The finer `test:e2e:heavy-session:failure-paths`, `:check`, and `:recorder-model` commands above keep their narrower purposes. `e2e/taskflow-harness-seed-rpc.test.mjs` is separate and explicit-only: `pnpm test:e2e:seed-rpc` (`node scripts/e2e/taskflow-harness-seed-rpc.test.mjs --go`, equivalent to the historic `PI_SEED_RPC_TEST=1 node --test ...`) runs the real Rust host against 7 fixture rows in isolated temp profiles (local fake, no real app/API); it needs an existing host binary (`PI_DESKTOP_HOST_BIN` or `target/debug/pi-desktop-host-core`) and is never part of the pure entries |
+| `heavy-session-producer-model.test.mjs`, `heavy-session-recorder-model.test.mjs`, `heavy-session-terminal-ui.test.mjs`, `e2e/heavy-session-product.test.mjs`, `e2e/heavy-session-product-operations.test.mjs` (48 tests), `e2e/heavy-session-product-model-cap.test.mjs`, `e2e/heavy-session-product-sustained.test.mjs`, `e2e/taskflow-harness-seed-plan.test.mjs` | `pnpm test:e2e:heavy-session:test` (producer + recorder + terminal-ui, pure) and `pnpm test:e2e:heavy-session-product:test` (product + operations + model-cap + sustained + seed-plan, pure) | The regular pure-Node regression entries; neither starts Rust or Electron. The finer `test:e2e:heavy-session:failure-paths`, `:check`, and `:recorder-model` commands above keep their narrower purposes. `e2e/taskflow-harness-seed-rpc.test.mjs` is separate and explicit-only: `pnpm test:e2e:seed-rpc` (`node scripts/e2e/taskflow-harness-seed-rpc.test.mjs --go`, equivalent to the historic `PI_SEED_RPC_TEST=1 node --test ...`) runs the real Rust host against 7 fixture rows in isolated temp profiles (local fake, no real app/API); it needs an existing host binary (`PI_DESKTOP_HOST_BIN` or `target/debug/pi-desktop-host-core`) and is never part of the pure entries |
 | `e2e-renderer-responsiveness.mjs` | `pnpm test:e2e:renderer-responsiveness` | Native Electron click, typing, session switching, disclosure, and scroll while an isolated child process streams large transcript deltas |
 | `e2e-config-sync-multidevice.mjs` | `pnpm test:e2e:config-sync` | Four isolated host-core processes against a SigV4-validating local S3 fixture; covers credential opt-out, approvals, concurrent edits/conflict resolution, mapped skill resources, deletion, sync/backup restore, restart, password rewrap, encrypted storage and cleanup |
 | `e2e-supervision.mjs` | `pnpm test:e2e:supervision` | Process supervision and restart behavior |
