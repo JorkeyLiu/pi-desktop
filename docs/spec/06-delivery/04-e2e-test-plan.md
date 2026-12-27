@@ -2750,6 +2750,72 @@ root: `node scripts/e2e-scoped-history-real-host.mjs` (default journey plus the
 the reload step driven through the harness's own fresh-window open; the
 perf profile's `agent.getStatus` elapsed records the restore roundtrip.
 
+#### E2E-207j: Independent delegation run records serve latest-main and cold-boot reads
+
+- **Preconditions**: A build implementing the opt-in `session.get` contract
+  (`delegationRuns: true`, ADR 0360) in Host, renderer, and runtime; an isolated
+  profile/data directory. The canonical child references and packs remain the
+  body authority; run records are additive and replace no history.
+- **Steps**:
+  1) Latest local main display and expansion: with
+  `PI_SCOPED_DELEGATION_RUNS=1 node scripts/e2e-scoped-history-real-host.mjs`,
+  open an ordinary settled `Task` session from the sidebar. The single first-open
+  bounded latest-`main` read (`projectChildFacts: true`, idle local session only)
+  carries `delegationRuns: true`, with no flag-absent re-read. Expand the `Task`
+  card: the delegation panel and a direct delegation-scoped host read — neither
+  carrying the opt-in — return the original child rows authoritatively.
+  2) Runtime boot and authoritative scoped hydration: cold-boot with
+  `runtimeProjection: true` + `delegationRuns: true`. On resume of a shortened
+  chain, hydrate only through the echo-gated scoped delegation fetch.
+  3) Refusals and fallback: repeat against an older host, an ineligible read
+  shape, a stale source fence, and present-but-invalid records / malformed
+  `delegationRunHistory`. Compare both benchmark fixture shapes (step 4).
+  4) Benchmarks: run `scripts/e2e-heavy-session-main-compare.mjs` over the
+  `producer` and `canonical` fixtures, judging the literal response marker.
+- **Expected**: The main view shows the settled `Task` card with the exact
+  existing `childRunFacts` semantics (page-local caps) and no standalone
+  non-final child rows; expansion still returns every original child row. The
+  cold-boot answer echoes `delegationRuns: true` only when a run-record path
+  actually served it, preserves parent chronology and structural
+  `Task`/`TaskWait`-family rows, keeps each child's final assistant row with its
+  original content/thinking/usage, and omits ordinary child chatter entirely
+  rather than as shells. `delegationRunHistory` carries one entry per shortened
+  call (`childCount`, `readFiles`, `readLineCount`, `lastRowAt` under the
+  governed semantics in `03-runtime/06-host-rpc-protocol.md`); a failed scoped
+  fetch, `session: null`, or scope-echo mismatch is a hard error, never a
+  degraded seed. An absent or non-literal echo (older host, ineligible shape,
+  missing/unsupported records, or a stale fence — whole-session legacy fallback,
+  never stale facts and never an empty re-seed) yields the exact legacy answer,
+  and neither existing flag alone changes behaviour. Present-but-invalid records
+  fail the read closed with no empty fallback; body-only pack corruption is
+  caught at the canonical/detail/resume access that opens the body, not by the
+  run-record read. A malformed, absent, or duplicate-call
+  `delegationRunHistory` on an echoed answer refuses the independent bootstrap.
+  In the benchmarks, `optimized` requires the literal `delegationRuns: true`
+  marker; a requested-but-unmarked candidate is the reported old-host fallback
+  and is never judged equivalent, while the marked candidate is judged against
+  the full oracle under its intentional-omission contract, with scoped recovery
+  returning the omitted rows in full for both `producer` and `canonical`.
+- **Specs linked**: `03-runtime/06-host-rpc-protocol.md` (`session.get`),
+  `03-runtime/04-data-storage.md` §2.1, ADR 0360, ADR 0359, ADR 0335
+- **Acceptance**: C (session open and delegation display), F (persistence and
+  cold-boot recovery), Quality (bounded reads; benchmark timings are reported
+  measurements, not thresholds)
+- **Milestone**: M5
+- **Coverage**: `crates/host-core/src/sessions/delegation_runs_tests.rs`
+  (`cargo test -p host-core delegation_runs`); `apps/desktop/test/scoped-history-main-transcript.test.mjs`,
+  `apps/desktop/test/history-scope-forward.test.mjs`, and
+  `apps/desktop/test/subagent-child-run-facts.test.mjs`;
+  `packages/shared/src/session-history.test.ts` (literal echo, malformed history
+  refusal); `packages/agent-runtime/src/runtime-projection-resume.test.ts` and
+  `packages/agent-runtime/src/delegation-history-fetch.test.ts` (boot seed and
+  scoped hydration); the real-host journey above; and the compare harness above
+  with `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`.
+- **Status**: Documented; acceptance only — no run result is claimed here.
+  Crash-recovery prefix handling, delete/rewrite/fork cleanup, older-build
+  behaviour on a profile containing run files, and measured costs are not
+  claimed (ADR 0360, “Implementation status and remaining facts”).
+
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 
 - **Preconditions**: Delegate chains long enough to page several times at the

@@ -800,6 +800,64 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
   desktop 4496 通过／4 跳过、shared 1382、i18n 32、`pnpm lint` 与 desktop 类型检查通过。
   （英文源的 E2E-207a 记录的是委派尾部落在主窗口内的旧契约，已由本条取代，仅作历史证据保留。）
 
+#### E2E-207j：独立委派运行记录服务最新主视图与冷启动读取
+
+- **先决条件**：构建已实现可选的 `session.get` 契约（`delegationRuns: true`，ADR 0360），
+  覆盖 Host、渲染器与运行时；使用隔离的配置／数据目录。规范子引用与包仍是正文权威；
+  运行记录是增量记录，不替换任何历史。
+- **步骤**：
+  1) 最新本地主视图显示与展开：以
+  `PI_SCOPED_DELEGATION_RUNS=1 node scripts/e2e-scoped-history-real-host.mjs`
+  从侧边栏打开一个普通的已结算 `Task` 会话。首次打开的单一有界最新 `main` 读取
+  （`projectChildFacts: true`，仅限空闲本地会话）携带 `delegationRuns: true`，
+  不存在缺少该标记的重复读取。展开 `Task` 卡片：委派面板与一次直接的作用域
+  委派读取（两者都不携带该可选标记）仍权威地返回原始子行。
+  2) 运行时启动与权威作用域注水：以 `runtimeProjection: true` +
+  `delegationRuns: true` 冷启动。对被缩短链的恢复，只经回显门控的作用域委派
+  获取注水。
+  3) 拒绝与回退：分别对旧 Host、不合格的读取形状、过期的源栅栏，以及存在但
+  无效的记录／畸形的 `delegationRunHistory` 重复上述检查。并比较两种基准夹具
+  形状（第 4 步）。
+  4) 基准：对 `producer` 与 `canonical` 两种夹具运行
+  `scripts/e2e-heavy-session-main-compare.mjs`，按字面响应标记判定。
+- **预期**：主视图显示带确切既有 `childRunFacts` 语义（页内上限）的已结算
+  `Task` 卡片，没有独立的非终局子行；展开时仍返回每一原始子行。冷启动回答
+  仅在运行记录路径实际服务该读取时才回显 `delegationRuns: true`，保留父级时间
+  顺序与结构性 `Task`／`TaskWait` 系列行，保留每个子代理含原始
+  content／thinking／usage 的终局助手行，并完全省略普通子行闲聊，而不是以
+  空壳形式发出。`delegationRunHistory` 为每个被缩短的调用携带一条记录
+  （`childCount`、`readFiles`、`readLineCount`、`lastRowAt` 按
+  `03-runtime/06-host-rpc-protocol.md` 的既定语义）；作用域获取失败、
+  `session: null` 或作用域回显不匹配都是硬错误，绝不降级为残缺种子。
+  回显缺失或非字面值（旧 Host、不合格形状、记录缺失／不受支持，或源栅栏过期
+  —— 整会话回退到遗留读取，绝不服务过期事实，也绝不以空记录集重新播种）产生
+  与既有路径完全一致的回答，单独使用任一既有标记不改变行为。存在但无效的
+  记录使读取失败关闭，不提供空回退；仅正文的包损坏由真正打开正文的规范／
+  详情／恢复访问发现，而不是由运行记录读取发现。已回显回答上畸形、缺失或
+  调用 id 重复的 `delegationRunHistory` 会拒绝独立启动。在基准中，
+  `optimized` 要求字面标记 `delegationRuns: true`；已请求但无标记的候选是
+  报告的旧 Host 回退，绝不判定为等价；有标记的候选则按其故意省略契约对照
+  完整预言机（oracle）判定，作用域恢复对 `producer` 与 `canonical` 都必须
+  完整返回被省略的行。
+- **链接规格**：`03-runtime/06-host-rpc-protocol.md`（`session.get`）、
+  `03-runtime/04-data-storage.md` §2.1、ADR 0360、ADR 0359、ADR 0335
+- **接受**：C（会话打开与委派显示）、F（持久性与冷启动恢复）、Quality
+  （有界读取；基准耗时是报告的测量值，不是阈值）
+- **里程碑**：M5
+- **覆盖**：`crates/host-core/src/sessions/delegation_runs_tests.rs`
+  （`cargo test -p host-core delegation_runs`）；
+  `apps/desktop/test/scoped-history-main-transcript.test.mjs`、
+  `apps/desktop/test/history-scope-forward.test.mjs` 与
+  `apps/desktop/test/subagent-child-run-facts.test.mjs`；
+  `packages/shared/src/session-history.test.ts`（字面回显、畸形历史拒绝）；
+  `packages/agent-runtime/src/runtime-projection-resume.test.ts` 与
+  `packages/agent-runtime/src/delegation-history-fetch.test.ts`（启动种子与
+  作用域注水）；上述真机旅程；以及上述对比工具与
+  `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`。
+- **状态**：已记录；仅为验收标准——此处不声称任何运行结果。崩溃恢复前缀处理、
+  删除／重写／fork 清理、含运行文件的配置在旧构建上的行为，以及测得的成本
+  均不作声称（ADR 0360「Implementation status and remaining facts」）。
+
 #### E2E-207g：委派标签翻一段连续窗口，没有行数上限
 
 - **先决条件**：在本地 500 行分页策略下足够多次翻页的委派链 —— 渲染夹具的 3500 行链（七页，到链首需
