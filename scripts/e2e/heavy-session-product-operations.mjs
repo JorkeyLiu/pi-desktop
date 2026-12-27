@@ -147,9 +147,9 @@ function byteLength(value) {
 //     the UiMessage top-level `toolCallId` projection of the reminted
 //     block value): reminted consistently across the transcript
 //     -> first-appearance index. `parentToolCallId`/
-//     `nestedParentToolCallId` are record meta the clone leaves
-//     verbatim, so they stay literal (proven against the retained
-//     smoke store: 378/378 identical).
+//     `nestedParentToolCallId` remap only when they name a local
+//     producer in the same transcript; external parents stay
+//     literal. See heavy-session-fork-compare.mjs for the rule.
 //   - `modelSystem.beforeMessageId/afterMessageId`: remapped via the row
 //     map, or removed when unmapped (host behavior)  -> `<msg:i>` / dropped-key record
 //   - meta `revisionRootId`/`revisionCount`/`activeRevision`: stripped by

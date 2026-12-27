@@ -8,10 +8,12 @@
 // rewrites, legacy compaction remints, proven compactions dropped).
 // This helper only adds the scoped suite's named data-loss checks on
 // top of that seam's full positional equality: row count, unique fork
-// ids, literal parent refs, and the exact omitted-child body /
-// attachment row at their remapped positions.
+// ids, the exact one-to-one parent-ref mapping (local parents remapped
+// onto the fork producer id, external parents literal), and the exact
+// omitted-child body / attachment row at their remapped positions.
 import assert from "node:assert/strict";
 
+import { buildToolCallCorrespondence } from "./heavy-session-fork-compare.mjs";
 import { canonicalForkTranscript } from "./heavy-session-product-operations.mjs";
 
 export function assertForkCarriesSource({
@@ -50,26 +52,53 @@ export function assertForkCarriesSource({
     );
   }
   // Explicit pairings the canonical equality already implies, named so
-  // a failure reads as the data loss it is, not an opaque diff: parent
-  // refs stay literal, identities are reminted but unique, and the
-  // omitted child's exact body and the attachment row survive at their
+  // a failure reads as the data loss it is, not an opaque diff:
+  // identities are reminted but unique, a local parent ref is remapped
+  // onto exactly its producer's fork id (never the stale source id,
+  // never another producer's id, never an alias shared by two source
+  // parents), an external parent ref stays literal, and the omitted
+  // child's exact body and the attachment row survive at their
   // remapped positions.
   assert.equal(
     new Set(forkRows.map((row) => row.id)).size,
     forkRows.length,
     "fork row ids are unique",
   );
+  const correspondence = buildToolCallCorrespondence(sourceRows, forkRows);
+  assert.equal(
+    correspondence.oneToOne,
+    true,
+    "fork tool-call ids are a one-to-one remint of the source producers (no aliasing, split, or added producer)",
+  );
+  for (const [sourceId, forkId] of correspondence.sourceToFork) {
+    assert.notEqual(
+      forkId,
+      sourceId,
+      `fork remints local producer ${sourceId} (no stale source id reused)`,
+    );
+  }
+  const parentRefs = [];
   for (let i = 0; i < sourceRows.length; i += 1) {
-    assert.equal(
-      forkRows[i].parentToolCallId,
-      sourceRows[i].parentToolCallId,
-      `fork row ${i} (${sourceRows[i].id}): parentToolCallId stays literal`,
-    );
-    assert.equal(
-      forkRows[i].nestedParentToolCallId,
-      sourceRows[i].nestedParentToolCallId,
-      `fork row ${i} (${sourceRows[i].id}): nestedParentToolCallId stays literal`,
-    );
+    for (const key of ["parentToolCallId", "nestedParentToolCallId"]) {
+      const expected = correspondence.sourceToFork.get(sourceRows[i][key]) ?? sourceRows[i][key];
+      assert.equal(
+        forkRows[i][key],
+        expected,
+        correspondence.sourceToFork.has(sourceRows[i][key])
+          ? `fork row ${i} (${sourceRows[i].id}): ${key} remaps local ${sourceRows[i][key]} -> ${expected}`
+          : `fork row ${i} (${sourceRows[i].id}): ${key} stays literal (external ${sourceRows[i][key]})`,
+      );
+      if (sourceRows[i][key] !== undefined) {
+        parentRefs.push({
+          rowIndex: i,
+          sourceRowId: sourceRows[i].id,
+          key,
+          sourceParent: sourceRows[i][key],
+          forkParent: forkRows[i][key],
+          kind: correspondence.sourceToFork.has(sourceRows[i][key]) ? "local-remapped" : "external-literal",
+        });
+      }
+    }
   }
   const tokenIndex = sourceRows.findIndex((row) => row.id === tokenRowId);
   assert(tokenIndex >= 0, "source fixture carries the roundtrip row");
@@ -94,6 +123,11 @@ export function assertForkCarriesSource({
     rows: sourceRows.length,
     messageIdsReminted: canonical.notes.messageIdsReminted,
     toolCallIdsReminted: canonical.notes.toolCallIdsReminted,
+    parentToolCallIdsRemapped: canonical.notes.parentToolCallIdsRemapped,
+    toolCallCorrespondence: [...correspondence.sourceToFork.entries()].map(
+      ([sourceId, forkId]) => ({ sourceId, forkId }),
+    ),
+    parentRefs,
     tokenRow: {
       sourceIndex: tokenIndex,
       sourceId: sourceRows[tokenIndex].id,

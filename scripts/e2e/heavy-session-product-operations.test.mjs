@@ -38,9 +38,22 @@ function seedMessages() {
 
 // Faithful host fork clone (clone_records_for_fork semantics): remint
 // row ids + tool-call ids, remap modelSystem links, strip revision
-// meta, force review non-reversible, rewrite pasted-file session dir.
+// meta, force review non-reversible, rewrite pasted-file session dir,
+// remap LOCAL parent refs onto the fork producer id, leave EXTERNAL
+// parent refs literal (locality = naming a producer in this set).
 function forkCloneMessages(messages, flags = {}) {
   const idMap = new Map(messages.map((m, i) => [m.id, `child-row-${i}`]));
+  const producers = new Set();
+  const prescan = (value) => {
+    if (Array.isArray(value)) return value.forEach(prescan);
+    if (value && typeof value === "object") {
+      for (const [k, v] of Object.entries(value)) {
+        if ((k === "callId" || k === "toolCallId") && typeof v === "string") producers.add(v);
+        else prescan(v);
+      }
+    }
+  };
+  messages.forEach(prescan);
   const toolMap = new Map();
   const remintTool = (id) => {
     if (flags.forkInconsistentTool && toolMap.has(id)) return `${toolMap.get(id)}-again`;
@@ -53,7 +66,14 @@ function forkCloneMessages(messages, flags = {}) {
     if (value && typeof value === "object") {
       const out = {};
       for (const [k, v] of Object.entries(value)) {
-        out[k] = (k === "callId" || k === "toolCallId") && typeof v === "string" ? remintTool(v) : walk(v);
+        out[k] =
+          (k === "callId" || k === "toolCallId") && typeof v === "string"
+            ? remintTool(v)
+            : (k === "parentToolCallId" || k === "nestedParentToolCallId") &&
+                typeof v === "string" &&
+                producers.has(v)
+              ? remintTool(v)
+              : walk(v);
       }
       return out;
     }
@@ -455,38 +475,63 @@ test("red: fork child with fewer rows fails the fork invariant", async () => {
 
 // Regression (real smoke failure, row 1): the UiMessage projection's
 // top-level `toolCallId` is derived from the reminted block callId, so
-// it is part of the documented remint whitelist — while
-// `parentToolCallId` (record meta) is left verbatim by
-// clone_records_for_fork and must stay literal.
-test("canonical fork: top-level toolCallId remint normalizes, parentToolCallId stays literal", () => {
+// it is part of the documented remint whitelist. `parentToolCallId`
+// naming a LOCAL producer is remapped by clone_records_for_fork onto
+// the fork producer id; an EXTERNAL parent (no producer in the set)
+// stays literal. Both halves are proven here, plus the rejections.
+test("canonical fork: top-level toolCallId remint normalizes, local parentToolCallId remaps", () => {
   const sourceMessages = [
     { id: "u0", role: "user", content: "go" },
     { id: "task-0", role: "tool", content: "result", toolCallId: "call-9", toolName: "Task", parentToolCallId: "call-9" },
   ];
   const childMessages = [
     { id: "child-row-0", role: "user", content: "go" },
-    { id: "child-row-1", role: "tool", content: "result", toolCallId: "child-call-9", toolName: "Task", parentToolCallId: "call-9" },
+    { id: "child-row-1", role: "tool", content: "result", toolCallId: "child-call-9", toolName: "Task", parentToolCallId: "child-call-9" },
   ];
   const res = canonicalForkTranscript({
     sourceMessages, childMessages, sourceCompactions: [], childCompactions: [],
     sourceSessionId: "src", childSessionId: "child",
   });
   assert.equal(res.equal, true, JSON.stringify(res.canonicalSource.messages[1]));
-  assert.equal(res.canonicalChild.messages[1].parentToolCallId, "call-9");
+  assert.equal(res.notes.parentToolCallIdsRemapped, 1);
 });
 
-test("canonical fork: a child whose parentToolCallId was rewritten to the reminted id fails", () => {
+test("canonical fork: a child whose local parentToolCallId was left stale fails", () => {
   const sourceMessages = [
     { id: "task-0", role: "tool", content: "result", toolCallId: "call-9", parentToolCallId: "call-9" },
   ];
   const childMessages = [
-    { id: "child-row-0", role: "tool", content: "result", toolCallId: "child-call-9", parentToolCallId: "child-call-9" },
+    { id: "child-row-0", role: "tool", content: "result", toolCallId: "child-call-9", parentToolCallId: "call-9" },
   ];
   const res = canonicalForkTranscript({
     sourceMessages, childMessages, sourceCompactions: [], childCompactions: [],
     sourceSessionId: "src", childSessionId: "child",
   });
   assert.equal(res.equal, false);
+});
+
+test("canonical fork: external parent stays literal; rewriting it to a fork id fails", () => {
+  const sourceMessages = [
+    { id: "task-0", role: "tool", content: "result", toolCallId: "call-9" },
+    { id: "orphan", role: "assistant", content: "x", parentToolCallId: "call-ext", nestedParentToolCallId: "call-ext-2" },
+  ];
+  const faithful = [
+    { id: "child-row-0", role: "tool", content: "result", toolCallId: "child-call-9" },
+    { id: "child-row-1", role: "assistant", content: "x", parentToolCallId: "call-ext", nestedParentToolCallId: "call-ext-2" },
+  ];
+  const ok = canonicalForkTranscript({
+    sourceMessages, childMessages: faithful, sourceCompactions: [], childCompactions: [],
+    sourceSessionId: "src", childSessionId: "child",
+  });
+  assert.equal(ok.equal, true, JSON.stringify(ok.canonicalSource.messages[1]));
+  assert.equal(ok.notes.parentToolCallIdsRemapped, 0);
+  const rewired = structuredClone(faithful);
+  rewired[1].parentToolCallId = "child-call-9";
+  const bad = canonicalForkTranscript({
+    sourceMessages, childMessages: rewired, sourceCompactions: [], childCompactions: [],
+    sourceSessionId: "src", childSessionId: "child",
+  });
+  assert.equal(bad.equal, false);
 });
 
 test("red: fork child with tampered content but correct row count fails canonical equivalence", async () => {

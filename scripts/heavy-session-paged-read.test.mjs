@@ -209,6 +209,19 @@ test("digestsDuringVisit equals the old whole-array framing exactly", async () =
 
 function forkFixtureClone(source, childId, flags = {}) {
   const idMap = new Map(source.map((m, i) => [m.id, `child-${i}`]));
+  // Host `clone_records_for_fork` locality: a parent ref remaps only
+  // when it names a producer (callId/toolCallId) in this transcript.
+  const producers = new Set();
+  const scan = (v) => {
+    if (Array.isArray(v)) return v.forEach(scan);
+    if (v && typeof v === "object") {
+      for (const [k, val] of Object.entries(v)) {
+        if ((k === "callId" || k === "toolCallId") && typeof val === "string") producers.add(val);
+        else scan(val);
+      }
+    }
+  };
+  source.forEach(scan);
   const toolMap = new Map();
   const remint = (id) => {
     if (!toolMap.has(id)) toolMap.set(id, `ct-${id}`);
@@ -220,7 +233,14 @@ function forkFixtureClone(source, childId, flags = {}) {
     if (v && typeof v === "object") {
       const out = {};
       for (const [k, val] of Object.entries(v)) {
-        out[k] = (k === "callId" || k === "toolCallId") && typeof val === "string" ? remint(val) : walk(val);
+        out[k] =
+          (k === "callId" || k === "toolCallId") && typeof val === "string"
+            ? remint(val)
+            : (k === "parentToolCallId" || k === "nestedParentToolCallId") &&
+                typeof val === "string" &&
+                producers.has(val)
+              ? remint(val)
+              : walk(val);
       }
       return out;
     }
@@ -239,7 +259,8 @@ function forkFixtureClone(source, childId, flags = {}) {
       if (b?.type === "tool_call" && b.result?.details?.review) b.result.details.review.reversible = false;
     }
     if (flags.tamperAt === i) row.content = "TAMPERED";
-    if (flags.tamperParentAt === i) row.parentToolCallId = "ct-call-1";
+    if (flags.tamperParentAt === i) row.parentToolCallId = "call-1"; // stale leak: local parent left literal
+    if (flags.wrongParentAt === i) row.parentToolCallId = "ct-call-absent";
     return row;
   });
 }
@@ -293,6 +314,8 @@ test("streamed fork == whole-array canonicalForkTranscript (forward+dangling ref
   assert.deepEqual(streamed.notes.child.droppedKeys, whole.notes.child.droppedKeys);
   assert.equal(streamed.notes.messageIdsReminted, whole.notes.messageIdsReminted);
   assert.equal(streamed.notes.toolCallIdsReminted, whole.notes.toolCallIdsReminted);
+  assert.equal(whole.notes.parentToolCallIdsRemapped, 1, "the one local parent ref (t3 -> call-1) remaps");
+  assert.equal(streamed.notes.parentToolCallIdsRemapped, whole.notes.parentToolCallIdsRemapped);
   assert.equal(streamed.notes.source.pathRewrites, whole.notes.source.pathRewrites);
 });
 
@@ -306,12 +329,40 @@ test("streamed fork red: tampered row reports exact firstDifferingRow; whole-arr
   assert.equal(streamed.firstDifferingRow, 2);
 });
 
-test("streamed fork red: parentToolCallId rewritten to reminted id fails (stays literal)", () => {
+test("streamed fork red: local parentToolCallId left stale (literal source id) fails — host remaps it", () => {
   const source = forkSourceFixture();
   const child = forkFixtureClone(source, "child-1", { tamperParentAt: 3 });
   const streamed = streamedCompare(source, child);
   assert.equal(streamed.equal, false);
   assert.equal(streamed.firstDifferingRow, 3);
+  const whole = canonicalForkTranscript({ sourceMessages: source, childMessages: child, sourceCompactions: [], childCompactions: [], sourceSessionId: "src-1", childSessionId: "child-1" });
+  assert.equal(whole.equal, false, "whole-array form agrees: stale local parent is rejected");
+});
+
+test("streamed fork red: local parentToolCallId rewired to a wrong/absent fork id fails", () => {
+  const source = forkSourceFixture();
+  const child = forkFixtureClone(source, "child-1", { wrongParentAt: 3 });
+  const streamed = streamedCompare(source, child);
+  assert.equal(streamed.equal, false);
+  assert.equal(streamed.firstDifferingRow, 3);
+});
+
+test("streamed fork: external parent stays literal; rewriting it to the reminted id fails", () => {
+  const source = [
+    ...forkSourceFixture(),
+    { id: "a5", role: "assistant", content: "orphan", parentToolCallId: "call-external", nestedParentToolCallId: "call-external-2" },
+  ];
+  const faith = forkFixtureClone(source, "child-1");
+  assert.equal(faith[5].parentToolCallId, "call-external", "external parent literal in faithful clone");
+  assert.equal(streamedCompare(source, faith).equal, true);
+  const rewired = forkFixtureClone(source, "child-1");
+  rewired[5].parentToolCallId = "ct-call-1";
+  const streamed = streamedCompare(source, rewired);
+  assert.equal(streamed.equal, false);
+  assert.equal(streamed.firstDifferingRow, 5);
+  const staleNested = forkFixtureClone(source, "child-1");
+  staleNested[5].nestedParentToolCallId = "ct-call-1";
+  assert.equal(streamedCompare(source, staleNested).equal, false, "external nested parent rewired is rejected");
 });
 
 // ---------------------------------------------------------------------------
