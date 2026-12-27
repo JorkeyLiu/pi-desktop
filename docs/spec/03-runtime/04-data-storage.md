@@ -681,7 +681,11 @@ nothing to the run files. A snapshot is built once, on an opted-in read
 that needs it (absent, fence-stale, or a wanted call not yet terminal),
 behind a per-session singleflight registered before capture
 (followers wait holding no global/session lock — an uninterruptible
-wait, but the leader always releases it — then reload the winner), in
+wait, but the leader always releases it — then reload the winner;
+the delegated `session.get` finish queues per-session in awaitable
+RPC admission before the shared global heavy-finish bound, so its
+same-session followers never consume that bound waiting here, while
+synchronous builders still rendezvous on this singleflight), in
 three phases (`ensure_runs`): capture the fresh layout facts and the
 exact source epoch (owner stamp, pack generation, and the `Task`
 snapshot sidecar stamp) under a short session write lock; fold each

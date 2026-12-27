@@ -2004,10 +2004,11 @@ fn capture_task_record(
 }
 
 /// Incremental folder for one settled call, fed one bounded batch of
-/// captured child records at a time. Only the run accumulator (and
-/// its read-dedup set) lives across batches; child bodies are dropped
-/// after each batch folds, so peak resident memory is one batch —
-/// never the whole pack or all wanted calls at once.
+/// child records at a time (each batch is read off-lock by the caller
+/// and dropped after it folds). Only the run accumulator and its
+/// read-dedup set live across batches, so resident child bodies are
+/// one batch at a time — never the whole pack or all wanted calls at
+/// once.
 struct CallFolder {
     run: DelegationRunRecord,
     covered: CoveredDigestBuilder,
@@ -2070,7 +2071,7 @@ impl CallFolder {
         self.stopped
     }
 
-    /// Fold one captured batch. Returns `false` when the batch does
+    /// Fold one batch read off-lock by the caller. Returns `false` when the batch does
     /// not cover exactly `indices` (the call folds as Skip, exactly
     /// as a whole-call length mismatch did).
     fn fold_batch(
@@ -2319,13 +2320,17 @@ fn publish_captured(
 /// fold:
 ///
 /// 1. *Capture* (short session write lock): fresh layout, the exact
-///    [`SourceVersion`], the reload skeleton, and every fold input
-///    owned — each needed call's snapshot-overlaid Task record and
-///    child records. When `expected` is given and the live source
+///    [`SourceVersion`], the reload skeleton, and per-call pinned
+///    layout metadata (child indices) only — no record bodies are
+///    captured here. When `expected` is given and the live source
 ///    version differs, the build serves legacy (`None`) immediately:
 ///    a caller that already captured an older coherent page must
 ///    never combine it with newer live facts.
-/// 2. *Fold* (no locks): pure, over the captured records only.
+/// 2. *Fold* (no locks): each needed call's snapshot-overlaid Task
+///    record and one bounded batch of child records at a time are
+///    read off-lock, the exact captured source version is revalidated
+///    after every read, and batches fold streaming (bodies dropped
+///    after folding) — a version move aborts the whole build.
 /// 3. *Publish* (session write lock + snapshot guard + build stripe,
 ///    final window only):
 ///    [`publish_captured`] revalidates the captured source version
@@ -2353,7 +2358,6 @@ pub(crate) fn ensure_runs(
 /// [`ensure_runs`] gated on an exact captured [`SourceVersion`]: when
 /// the live source has moved since the caller's capture, serves
 /// legacy (`None`) without folding or publishing.
-#[allow(dead_code)] // stable epoch seam for the RPC capture/finish split
 pub(crate) fn ensure_runs_expected(
     data_dir: &Path,
     id: &str,

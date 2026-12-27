@@ -612,7 +612,17 @@ to later refresh and inference; the vendor picker does not collect them.
   extra syncs per child append; one snapshot publish per opted-in build;
   no measured cold-boot/append figure is claimed, acceptance is tracked
   separately, and no older-build/downgrade behaviour on a profile
-  containing run files is promised. On the display shape, composition is
+  containing run files is promised. Admission for the delegated finish
+  is bounded in two awaitable stages inside the ordinary 135 s request
+  budget, both taken before any capture: a per-session stage admits at
+  most one heavy finish per session, and only then does the request
+  consume one of at most four shared global heavy-finish permits
+  across sessions, carried into the blocking finish. Same-session
+  followers therefore queue holding no global permit, blocking thread,
+  state lock, or transcript copy, so one busy session cannot exhaust
+  the global bound and delay unrelated sessions; the summary/source
+  capture is taken fresh after both admissions, and a timed-out or
+  dropped waiter leaves its queue without wedging the session. On the display shape, composition is
   per call: calls the records serve take their facts from the records and
   every other call on the page folds exactly as the non-opted-in read
   does, so a mixed settled+running page equals the legacy page (ids and
