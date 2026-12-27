@@ -297,3 +297,105 @@ node scripts/e2e-session-delete-cost.mjs --dry-run --preset=full
 node scripts/e2e-session-delete-cost.mjs --preset=full \
   --host-bin=target/release/pi-desktop-host-core --out=delete-cost-full.json
 ```
+
+## Final acceptance: session G at 393,216,000 B (HEAD 2511d2f5)
+
+This section supersedes the unresolved verdict above for the former
+candidate binary (`8a1699fa...`, candidate UI path section) at the same
+393,216,000 B scale. The earlier one-PASS / one-30 s-timeout /
+seed-failure observations remain in the text as history for that binary;
+they are not erased and no claim is made retroactively about them.
+
+```text
+Tested source: 2511d2f5ee6dee455793400743c63d57bdea5af2
+               (branch jorkey/refactor/session-independence; runner RESULT head and
+               worktreeStatusEntries 0 recorded in both runs)
+Base:          e98d83a05f7ed048a1d54611e169dca450b59579 (origin/main)
+E2E suites:    node scripts/e2e-transcript-delete.mjs (rendered, isolated Electron),
+               PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=393216000,
+               PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1, two sequential runs
+               (g-final-2511-run1, g-final-2511-run2) via a guarded single-run
+               script aborting on HEAD/status/host-hash/other-runner mismatch
+Result:        both runs PASS, runner exit 0, one invocation each, no retry
+Environment:   darwin-arm64, node v24.12.0, isolated temp HOME/TMPDIR/profile/
+               data/project per run under session scratch, loopback fixture only;
+               no user profile, no real provider
+```
+
+Host binary for both runs (explicit `PI_DESKTOP_HOST_BIN`):
+`/Users/jorkeyliu/workspace/repos/pi-desktop-delete-snapshots/target/release/pi-desktop-host-core`,
+SHA-256 `5bd71d419e582cd489198c21ccf789bcb6e9364c665a9463efeea05883321edc`.
+The `0eeed0ea9...` source label for that binary is attributed to operator
+confirmation and is not independently derived from the binary here. Actual
+runtime exe path + SHA-256 were verified in the sampled process tree for
+both the runner-spawned (seed) hosts and the Electron-spawned hosts in both
+runs; every sampled host exe hashed to `5bd71d41...`. The former local
+binary `8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258`
+was excluded (recorded in both `meta-start.log` files) and did not execute.
+
+Heavy phase (session G, 6,000 synthetic child rows x 65,536 B =
+393,216,000 B planned):
+
+| Run | Wall (ms) | Open | Trigger | Geometry | Item | Confirm wait | Confirm | Row gone |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| g-final-2511-run1 | 6,620 | 1,529 | 71 | 259 | 20 | 16 | 36 | 4,689 |
+| g-final-2511-run2 | 2,133 | 633 | 18 | 253 | 9 | 2 | 15 | 1,202 |
+
+Stage columns are ms (`openSession`, `deleteTriggerClick`,
+`menuGeometryWait`, `menuItemClick`, `confirmationWait`, `confirmClick`,
+`rowGoneWait`); the recorded stages sum to the wall time in run 1 and to
+2,132 ms against a 2,133 ms wall in run 2 (a 1 ms difference in the
+recorded fields; both values are reported as recorded). These
+are the same measured stage fields as the earlier UI points, now on the
+binary above at the full 393,216,000 B scale.
+
+Pack retention and correctness, both runs:
+
+- The session G `children.gen0.pack` was retained at 395,213,714 B with
+  SHA-256 `9b6ebaa270d19d297cd418c5a7c0982743c74a2b4cd38ec281242315f8a5cee2`
+  in both runs; its inode was unchanged within each run from first
+  appearance to final pack evidence (run 1 inode 265816073, run 2 inode
+  265816608; the runs use separate temp roots, so the inodes differ
+  across runs). Final pack evidence lists no `gen1` pack and no leftover
+  `pack.tmp` (run 2 watcher events show one transient seeding
+  `pack.tmp` that was renamed away during seeding and is absent from
+  the final evidence).
+- Canonical G after the delete and relaunch assertions: 6,006 ids,
+  comprising the 6,000 child rows plus `del-g-u-bulk`, `del-g-carrier`,
+  `del-g-task-row`, `del-g-a-bulk`, `del-g-u-last`, `del-g-a-last`;
+  the deleted mid user+assistant pair (`del-g-u-mid`, `del-g-a-mid`)
+  is absent.
+- Revision: seed feasible in both runs, pager `2 / 2`, result
+  `deleted-current-version-2/2` in both runs.
+
+Memory (sampled `ps` RSS, KiB, ~1 s polls over the whole run including
+seeding and canonical verification; sampled peaks, not instantaneous
+maxima, and not operation-specific):
+
+| Sampled peak (KiB) | Run 1 | Run 2 |
+| --- | --- | --- |
+| Host class (sum of host-class processes in the sample) | 1,547,728 | 2,103,488 |
+| Electron-spawned host process alone | 818,176 | 820,608 |
+| Renderer | 325,744 | 351,232 |
+| Runner | 1,578,176 | 2,013,072 |
+| Combined (all classes in one sample) | 1,965,584 | 3,081,520 |
+
+Reading of the memory numbers: these are high transient whole-run costs.
+The host-class and combined peaks aggregate overlapping seed-host,
+Electron-host, renderer, and runner (including canonical-verification)
+activity across the entire run, so no peak is attributed to the delete
+operation alone, and no memory-improvement claim is made from them.
+
+Disk and load: load averages at run start were 10.89 / 13.25 / 17.17
+(run 1) and 10.30 / 12.08 / 15.89 (run 2); the runs were sequential, the
+guard aborted if another transcript-delete runner was active, and no
+parallel heavy test was run by this evidence pass. Watcher disk-free
+start / minimum / end-before-cleanup were 32,164,470,784 /
+30,394,920,960 / 30,742,323,200 (run 1) and 32,161,447,936 /
+30,391,267,328 / 30,743,371,776 (run 2) bytes; the end values above are
+before temp-root cleanup. Both 1.3 GB temp roots were then removed
+(cleanup logs), with no remaining own processes or runners and a clean
+git status after each run. Independently checked at documentation time
+(2026-12-27T23:02:21+0800), disk free was 32160653312 bytes (~32.16 GB). No real provider or
+user profile was used, and this docs-only commit changes no host or
+renderer code.
