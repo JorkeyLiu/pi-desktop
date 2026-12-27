@@ -164,8 +164,11 @@ block. No final number is asserted here in advance.
 
 ## Candidate results (post-fix host, same harness)
 
-Tested source: working tree on `bccab3176` plus the host fix (committed
-separately; binary SHA-256 below is authoritative for what executed).
+Tested source: `1bc7ad2c856989b55f1418cecfdd72e0cfcb6f8b` — feat(host-core): retained-pack splice and
+suffix-only revision reseat for history deletes (PGP-signed).
+Source tree: `5760c652497bfe1a35341517d6653fa7fe9a86a3`. The binary below was built from exactly this tree
+(`cargo build --release -p host-core --locked`); this documentation-only
+follow-up does not change the tree the binary was built from.
 Candidate host binary SHA-256:
 `8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258`
 (`cargo build --release -p host-core --locked` after the baseline binary
