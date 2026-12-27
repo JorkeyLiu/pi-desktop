@@ -205,3 +205,44 @@ Environment:    isolated synthetic temp data dirs per case; no Electron,
 UI path:        NOT RUN for this fix — pending external combined test
                 on the final build
 ```
+
+## Appendix: paired affected-turn A/B (previous candidate vs final)
+
+Paired host-only rerun on the `affected-turn` case only (full
+preset, 6,000 bulk child rows / 65,536 B each, 15 compactions
+configured in the retained reports), n=3 per arm in `ABBA+BA`
+order (`A B B A B A`, runs 1-6). This is a paired comparison
+against the **previous candidate, not the `b73379116` baseline**
+above; historical results in this document are unchanged.
+
+Provenance (from each report's `source` block; all six record
+integration head `da88348f8d1bf21f7660eedcfeee9986ba9e73f6`,
+tree `6fa4e23055656cfdc1d4db958a10ea34da420d2a`, darwin/arm64,
+node v24.12.0, isolated synthetic data dir per run):
+
+| Arm | Host binary sha256 | Runs (op ms) | Runs (menu ms) |
+| --- | --- | --- | --- |
+| A (previous candidate) | `8a1699faa59696973e5808ee21f1e08bfc517d281e40a5180a84882fa6d91258` | 5801.572, 5037.623, 4996.306 | 610.854, 458.181, 454.473 |
+| B (final, this document) | `5bd71d419e582cd489198c21ccf789bcb6e9364c665a9463efeea05883321edc` | 5117.294, 5365.760, 5098.203 | 471.526, 453.838, 460.819 |
+
+| Median (n=3) | A | B |
+| --- | --- | --- |
+| Delete op | 5037.623 ms | 5117.294 ms |
+| Menu options | 458.181 ms | 460.819 ms |
+
+All 6 cases: verdict `pass`, classification `affected-reclaim`,
+395,552,688 B pack physically deleted (0 B pack created),
+1,987 B written, restart `idsStable`/`packHashesStable` true.
+Snapshot data is isolated/unchanged in every run: the 1,301 B
+`.snapshots.jsonl` sidecar is byte-unchanged before and after;
+fixture verification per run records 6,016 messages,
+399,198,592 B persisted (395,552,688 B child pack). Load was
+not idle (n=3 each). The earlier single-pair 9.5s -> 17.1s
+observation did not reproduce in this paired series.
+
+Reading: no stable improvement is claimed from this pair of
+medians; the A and B distributions overlap (B op is ~80 ms
+slower at the median, within run-to-run spread). The final
+binary's value remains the physical reclaim behavior above,
+identical in both arms for `affected-turn`. Host read bytes
+remain null (no counters at this source).
