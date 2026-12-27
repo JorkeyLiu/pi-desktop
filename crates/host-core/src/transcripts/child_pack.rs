@@ -357,6 +357,7 @@ pub(crate) fn build_ref(
     off: u64,
     len: u64,
     pay: &str,
+    hint: Option<PackedChildHint>,
 ) -> ChildRef {
     let facts = shell_facts(record);
     let identity = task_identity(record);
@@ -383,7 +384,7 @@ pub(crate) fn build_ref(
         has_thinking: facts.has_thinking,
         read_result_line_count: facts.read_result_line_count,
         meta: record.meta.clone(),
-        child_facts_hint: crate::sessions::child_facts::derive_packed_child_hint(record),
+        child_facts_hint: hint,
     }
 }
 
@@ -481,51 +482,68 @@ fn hint_bind(id: &str, parent: &str, nested: Option<&str>, hint: &PackedChildHin
     hex::encode(hasher.finalize())
 }
 
+/// A prepared pack frame plus the single hint derived for it. The
+/// frame's bind and the ref's `childFactsHint` are both built from
+/// this one derivation — [`build_ref`] never re-derives.
+pub(crate) struct PreparedPackFrame {
+    pub(crate) frame: String,
+    pub(crate) hint: Option<PackedChildHint>,
+}
+
 /// The exact pack frame for `record`: the plain tagged line, plus —
 /// when the record derives a hint — the bind as one extra top-level
 /// field ahead of the body fields, so the existing frame checksum
 /// (`pay`) covers it and the fast probe finds it without scanning the
 /// body. The record itself is serialized once, as before.
-pub(crate) fn frame_for_record(record: &MessageRecord) -> Result<String> {
-    let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) else {
-        return tagged("message", record);
+pub(crate) fn prepare_frame(record: &MessageRecord) -> Result<PreparedPackFrame> {
+    let hint = crate::sessions::child_facts::derive_packed_child_hint(record);
+    let Some(hint_ref) = hint.as_ref() else {
+        return Ok(PreparedPackFrame {
+            frame: tagged("message", record)?,
+            hint,
+        });
     };
     let bind = hint_bind(
         &record.id,
         parent_tool_call_id(record).unwrap_or_default(),
         nested_parent_tool_call_id(record).as_deref(),
-        &hint,
+        hint_ref,
     );
     let body = tagged("message", record)?;
     let prefix = "{\"type\":\"message\",";
     let rest = body
         .strip_prefix(prefix)
         .ok_or_else(|| anyhow!("tagged message frame lacks expected prefix"))?;
-    Ok(format!(
-        "{prefix}\"{HINT_BIND_KEY}\":{bind_json},{rest}",
-        bind_json = Value::String(bind).to_string()
-    ))
+    let bind_json = Value::String(bind).to_string();
+    Ok(PreparedPackFrame {
+        frame: format!("{prefix}\"{HINT_BIND_KEY}\":{bind_json},{rest}"),
+        hint,
+    })
 }
-/// The relocation twin of [`frame_for_record`]: stamp the bind onto an
+/// The relocation twin of [`prepare_frame`]: stamp the bind onto an
 /// already-remapped tagged frame value for `record`, then serialize.
 /// Records deriving no hint serialize unchanged.
-pub(crate) fn frame_value_for_record(
+pub(crate) fn prepare_frame_value(
     record: &MessageRecord,
     frame_value: &mut Value,
-) -> Result<String> {
-    if let Some(hint) = crate::sessions::child_facts::derive_packed_child_hint(record) {
+) -> Result<PreparedPackFrame> {
+    let hint = crate::sessions::child_facts::derive_packed_child_hint(record);
+    if let Some(hint_ref) = hint.as_ref() {
         let bind = hint_bind(
             &record.id,
             parent_tool_call_id(record).unwrap_or_default(),
             nested_parent_tool_call_id(record).as_deref(),
-            &hint,
+            hint_ref,
         );
         let object = frame_value
             .as_object_mut()
             .ok_or_else(|| anyhow!("tagged message frame value must be an object"))?;
         object.insert(HINT_BIND_KEY.into(), Value::String(bind));
     }
-    Ok(frame_value.to_string())
+    Ok(PreparedPackFrame {
+        frame: frame_value.to_string(),
+        hint,
+    })
 }
 
 pub(crate) fn pack_path(data_dir: &Path, session_id: &str, gen: u64) -> Result<PathBuf> {
@@ -1090,7 +1108,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                             // dropped like every other torn child_ref.
                             continue;
                         }
-                        let frame = frame_for_record(&record)?;
+                        let PreparedPackFrame { frame, hint } = prepare_frame(&record)?;
                         pack.write_all(frame.as_bytes())?;
                         let reference = build_ref(
                             &record,
@@ -1098,6 +1116,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                             off,
                             frame.len() as u64,
                             &sha256_hex(frame.as_bytes()),
+                            hint,
                         );
                         off += frame.len() as u64;
                         owner.write_all(tagged("child_ref", &reference)?.as_bytes())?;
@@ -1128,7 +1147,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                             record.id
                         ));
                     }
-                    let frame = frame_for_record(&record)?;
+                    let PreparedPackFrame { frame, hint } = prepare_frame(&record)?;
                     pack.write_all(frame.as_bytes())?;
                     let repacked = build_ref(
                         &record,
@@ -1136,6 +1155,7 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
                         off,
                         frame.len() as u64,
                         &sha256_hex(frame.as_bytes()),
+                        hint,
                     );
                     off += frame.len() as u64;
                     owner.write_all(tagged("child_ref", &repacked)?.as_bytes())?;
@@ -1360,9 +1380,9 @@ pub(crate) fn append_child_line(
         migrate_locked(data_dir, session_id, session_created_at)?;
     }
     let gen = current_gen(data_dir, session_id).unwrap_or(0);
-    let frame = frame_for_record(record)?;
+    let PreparedPackFrame { frame, hint } = prepare_frame(record)?;
     let (off, len, pay) = append_frame(data_dir, session_id, gen, &frame)?;
-    let reference = build_ref(record, gen, off, len, &pay);
+    let reference = build_ref(record, gen, off, len, &pay, hint);
     let header = if schema.is_some() {
         None
     } else {
@@ -1385,9 +1405,9 @@ pub(crate) fn append_frame_for_splice(
     record: &MessageRecord,
 ) -> Result<String> {
     let gen = current_gen(data_dir, session_id).unwrap_or(0);
-    let frame = frame_for_record(record)?;
+    let PreparedPackFrame { frame, hint } = prepare_frame(record)?;
     let (off, len, pay) = append_frame(data_dir, session_id, gen, &frame)?;
-    tagged("child_ref", &build_ref(record, gen, off, len, &pay))
+    tagged("child_ref", &build_ref(record, gen, off, len, &pay, hint))
 }
 
 /// Publish a full rewrite's pack generation + owner temp pair (both already

@@ -347,7 +347,8 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
             if structured_changed || frame_value != original_frame {
                 changed = true;
             }
-            let frame = child_pack::frame_value_for_record(&remapped, &mut frame_value)?;
+            let child_pack::PreparedPackFrame { frame, hint } =
+                child_pack::prepare_frame_value(&remapped, &mut frame_value)?;
             pack_writer.write_all(frame.as_bytes())?;
             let rebuilt = child_pack::build_ref(
                 &remapped,
@@ -355,6 +356,7 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
                 pack_off,
                 frame.len() as u64,
                 &child_pack::sha256_hex(frame.as_bytes()),
+                hint,
             );
             pack_off = pack_off
                 .checked_add(frame.len() as u64)

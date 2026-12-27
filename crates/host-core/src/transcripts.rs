@@ -1756,7 +1756,8 @@ pub fn write_transcript_with_compactions(
             let effective = effective_of(&overlays, index, record);
             child_pack::refuse_shell(effective)?;
             if child_pack::is_child_record(effective) {
-                let frame = child_pack::frame_for_record(effective)?;
+                let child_pack::PreparedPackFrame { frame, hint } =
+                    child_pack::prepare_frame(effective)?;
                 pack_writer.write_all(frame.as_bytes())?;
                 let reference = child_pack::build_ref(
                     effective,
@@ -1764,6 +1765,7 @@ pub fn write_transcript_with_compactions(
                     pack_off,
                     frame.len() as u64,
                     &child_pack::sha256_hex(frame.as_bytes()),
+                    hint,
                 );
                 pack_off += frame.len() as u64;
                 writer.write_all(tagged("child_ref", &reference)?.as_bytes())?;
