@@ -113,12 +113,52 @@
  *                           observational; no latency threshold is
  *                           asserted). Default off: the 19-phase journey
  *                           below is unchanged.
+ *   PI_SCOPED_DELEGATION_RUNS opt-in (`=1`): seed only a separate
+ *                           synthetic ordinary session (see
+ *                           `delegationRunsFixtureMessages` below: one
+ *                           settled ordinary Task run with eligible
+ *                           children and no nested/resume/running
+ *                           segments, deliberately distinct from the
+ *                           unsupported default/large fixtures), skip
+ *                           the seed full read, open it from the
+ *                           sidebar in the real renderer, and verify
+ *                           the real renderer -> host `session.get`
+ *                           request carries BOTH `delegationRuns:true`
+ *                           and `projectChildFacts:true` (bounded
+ *                           latest main), the actual host response
+ *                           echoes `delegationRuns:true` (the literal
+ *                           boolean field at result or session level,
+ *                           recorded at the sidecar proxy via
+ *                           `delegationRunsEcho` /
+ *                           `delegationRunsMarkerSource`), the
+ *                           ordinary rendered main view still shows
+ *                           the settled Task card with facts and no
+ *                           standalone non-final child rows, and the
+ *                           authoritative delegation detail/load
+ *                           (Task card panel in the renderer plus a
+ *                           direct host delegation read) still returns
+ *                           the original child rows. The default
+ *                           19-phase journey and the large-payload
+ *                           mode keep their existing expectations
+ *                           unchanged and are not altered or weakened
+ *                           by this mode. Implies the perf profile,
+ *                           as in large-payload mode. Requires a
+ *                           renderer/host build implementing the
+ *                           `delegationRuns` request flag and its
+ *                           response echo; until then this mode fails
+ *                           at the request/response assertions rather
+ *                           than passing silently. Default off.
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 const LARGE_PAYLOAD = process.env.PI_SCOPED_LARGE_PAYLOAD === "1";
-const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1" || LARGE_PAYLOAD;
+const DELEGATION_RUNS_MODE = process.env.PI_SCOPED_DELEGATION_RUNS === "1";
+assert(
+  !(LARGE_PAYLOAD && DELEGATION_RUNS_MODE),
+  "PI_SCOPED_LARGE_PAYLOAD and PI_SCOPED_DELEGATION_RUNS seed different synthetic sessions and must not be enabled together",
+);
+const PERF_PROFILE = process.env.PI_SCOPED_PERF_PROFILE === "1" || LARGE_PAYLOAD || DELEGATION_RUNS_MODE;
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -215,6 +255,36 @@ const FINAL_REPORT =
   "Final settled report: the cache misses were traced to a stale session index after restart. " +
   "The index now refreshes from the transcript prefix before the first read, and the restart replay is bounded " +
   "to top-level records. Checkpoint generation one records the installed handoff.";
+/**
+ * Separate synthetic variant for the opt-in delegation-runs mode
+ * (`PI_SCOPED_DELEGATION_RUNS=1`). Deliberately ordinary: a single
+ * settled Task run with eligible child rows, framed by ordinary
+ * top-level rows, and nothing the existing default/large fixtures
+ * exercise (no nested Task, no resume segments, no running run, no
+ * TaskWait) — so an echo that is only defined for ordinary eligible
+ * settled runs is not conflated with those unsupported shapes. All
+ * ids are namespaced `dr-…` so they cannot collide with the default
+ * fixture's ids in the shared synthetic Host DB.
+ */
+const DR_SESSION = "scope-real-delegation-runs";
+const DR_SESSION_TITLE = "Delegation runs fixture";
+const DR_DELEGATION = "dr-delegation-1";
+const DR_CALL = "dr-call-1";
+const DR_TASK = "dr-task-msg";
+const DR_CHILD_IDS = [
+  "dr-child-0",
+  "dr-child-1",
+  "dr-child-2",
+  "dr-child-3",
+  "dr-child-4",
+  "dr-child-5",
+];
+const DR_LAST_CHILD_ID = DR_CHILD_IDS.at(-1);
+const DR_CHILD_TOKEN = "DR_AUTHORITATIVE_CHILD_TOKEN";
+const DR_REPORT =
+  "Delegation runs settled report: the ordinary run finished and this exact child text is the authoritative detail the panel must load.";
+/** Physical rows of the delegation-runs fixture: root user, settled Task, six children, tail user. */
+const DR_PHYSICAL_ROWS = 1 + 1 + DR_CHILD_IDS.length + 1;
 /**
  * The renderer's local Subagent page policy, read from the source this build
  * ships. One read returns at most this many selected child rows, so the
@@ -431,6 +501,32 @@ function fixtureMessages() {
   return rows;
 }
 
+/**
+ * The separate ordinary delegation-runs fixture (see the `DR_…`
+ * constants above). Reuses the existing `taskRow`/`childRow` builders
+ * exactly as `fixtureMessages()` does: one settled (`completed`) Task
+ * run, six plain assistant children owned by that one call, the last
+ * child carrying the authoritative report text with its token. No
+ * resume, no nested Task, no running segment.
+ */
+function delegationRunsFixtureMessages() {
+  const rows = [];
+  rows.push(message("dr-root-user", "user", `Ordinary delegation runs prompt ${DR_CHILD_TOKEN}.`));
+  rows.push(taskRow(DR_TASK, DR_CALL, DR_DELEGATION, "completed", undefined));
+  for (const [index, id] of DR_CHILD_IDS.entries()) {
+    rows.push(
+      childRow(
+        id,
+        id === DR_LAST_CHILD_ID ? `${DR_REPORT} ${DR_CHILD_TOKEN}` : `delegation runs child row ${index}`,
+        DR_CALL,
+      ),
+    );
+  }
+  rows.push(message("dr-tail-user", "user", "Ordinary tail after the settled run."));
+  assert.equal(rows.length, DR_PHYSICAL_ROWS, "the delegation-runs fixture layout is the stated physical row count");
+  return rows;
+}
+
 function summary(id, title, createdSecond) {
   return {
     id,
@@ -529,10 +625,24 @@ function summarize(method, params, result) {
         checkpointGeneration: checkpoint && checkpoint.generation,
       };
     });
+  // Delegation-runs response echo, observed without rewriting the
+  // answer: the literal boolean true on result.delegationRuns or
+  // session.delegationRuns (the shared contract's SessionDetail
+  // echo; only literal true counts, never a string or an array).
+  // Only the matching source is named; an ordinary historyRuns
+  // array at session level is never the echo (it is recorded
+  // separately as historyRuns), and mainDisplayProjection stays
+  // its own recorded field.
+  const delegationRunsMarker = [
+    ["result.delegationRuns", result.delegationRuns],
+    ["session.delegationRuns", session.delegationRuns],
+  ].find(([, value]) => value === true);
   return {
     id: session.id,
     historyScope: session.historyScope ?? null,
     mainDisplayProjection: session.mainDisplayProjection ?? null,
+    delegationRunsEcho: Boolean(delegationRunsMarker),
+    delegationRunsMarkerSource: delegationRunsMarker ? delegationRunsMarker[0] : null,
     factsRows: messages.filter((message) => message.childRunFacts).length,
     factsTaskIds: messages.filter((message) => message.childRunFacts).map((message) => message.id),
     factsByTaskId: Object.fromEntries(
@@ -1606,6 +1716,285 @@ function assertBriefDomStability(state, label) {
 /** Renderer errors captured before the large-payload flow stops the desktop. */
 let largeRendererErrors = null;
 
+/** Renderer errors captured before the delegation-runs flow stops the desktop. */
+let delegationRunsRendererErrors = null;
+
+/**
+ * Delegation-runs flow (opt-in only, `PI_SCOPED_DELEGATION_RUNS=1`):
+ * the real isolated renderer opens the separate ordinary settled
+ * synthetic session from the sidebar; the sidecar proxy records the
+ * actual renderer -> host `session.get` request and the shape of the
+ * actual host response. Asserts, in order:
+ *   1. request: the opening bounded-latest main read carries BOTH
+ *      `delegationRuns:true` and `projectChildFacts:true` (and the
+ *      established bounded-latest shape: main scope, shipped page
+ *      size, 64 KiB content limit, no paging/around/announce cursor);
+ *      it is the single first-open `session.get`, so no flag-absent
+ *      legacy re-read satisfies the check.
+ *   2. response echo: the proxy summary proves the host answer echoed
+ *      `delegationRuns:true` (`delegationRunsEcho` with a named
+ *      `delegationRunsMarkerSource`) for this ordinary eligible
+ *      settled fixture. A requested-but-unmarked answer fails here;
+ *      it is never relabelled as the optimized path.
+ *   3. ordinary rendered view: the main transcript shows the root
+ *      user row, the settled Task card and the tail row, carries run
+ *      facts on the retained Task row, and renders no child row
+ *      standalone.
+ *   4. authoritative detail/load still works: clicking the Task card
+ *      opens the delegation panel in the renderer and a direct host
+ *      delegation-scoped read through the same proxy returns the
+ *      original child rows with the authoritative report text.
+ * Records into `result.phases.delegationRuns` /
+ * `result.evidence.delegationRuns`; never alters the default or
+ * large-payload expectations. Timings are observational.
+ */
+async function runDelegationRunsOpen({ mainFrom, clickedAtMs }) {
+  assert(Number.isFinite(clickedAtMs), "delegation-runs mode records the sidebar click time");
+  const firstRead = await until(
+    () => readsFor(mainFrom, (event) => event.summary?.historyScope?.kind === "main")[0],
+    "the delegation-runs opening main-scoped read",
+    120_000,
+  );
+  await until(
+    () =>
+      desktop.evaluate(
+        `Boolean(document.querySelector('[data-scroll-owner="transcript"] [data-message-id="dr-tail-user"]'))`,
+      ),
+    "the delegation-runs tail row becomes visible",
+    120_000,
+  );
+  const clickToVisibleMs = Date.now() - clickedAtMs;
+  // (1) Actual renderer -> host request, recorded at the proxy.
+  assert.equal(firstRead.params.id, DR_SESSION, "opening read targets the delegation-runs synthetic session");
+  assert.equal(firstRead.params.historyScope.kind, "main", "opening read is main-scoped");
+  assert.equal(firstRead.params.delegationRuns, true, "live opening read sends delegationRuns:true");
+  assert.equal(firstRead.params.projectChildFacts, true, "live opening read sends projectChildFacts:true alongside delegationRuns:true");
+  assert.equal(firstRead.params.messageLimit, MAIN_PAGE_SIZE, "opening read uses the shipped main page policy");
+  assert.equal(firstRead.params.contentLimit, 64 * 1024, "opening read uses the established display content limit");
+  assert.equal(firstRead.params.messageBefore, undefined, "the opening read is the transcript tail, not a page-in");
+  assert.equal(firstRead.params.messageAround, undefined, "the opening read is latest, not an around read");
+  assert.notEqual(firstRead.params.announceOrder, true, "announce reads never project");
+  const firstOpenGets = hostEvents(mainFrom, "request").filter(
+    (event) => event.method === "session.get" && event.seq <= firstRead.seq,
+  );
+  assert.equal(firstOpenGets.length, 1, "first open performs exactly one session.get before displaying");
+  assert.equal(firstOpenGets[0].seq, firstRead.seq, "the single first-open session.get is the delegation-runs read");
+  assert.equal(firstOpenGets[0].params.delegationRuns, true, "no delegationRuns-absent re-read during first open");
+  assert.equal(firstOpenGets[0].params.projectChildFacts, true, "no projectChildFacts-absent re-read during first open");
+  // (2) Actual host response echo, summarised by the proxy from the
+  // unmodified NDJSON answer.
+  assert.equal(firstRead.summary.delegationRunsEcho, true, "host response echoes delegationRuns:true for the ordinary eligible settled run");
+  assert.equal(typeof firstRead.summary.delegationRunsMarkerSource, "string", "the delegationRuns echo names its exact response source");
+  assert(["result.delegationRuns", "session.delegationRuns"].includes(firstRead.summary.delegationRunsMarkerSource), "the delegationRuns echo is the literal boolean field, not a discriminant or array");
+  assert.equal(firstRead.summary.id, DR_SESSION, "response identity echoes the delegation-runs session");
+  assert.deepEqual(firstRead.summary.historyScope, { kind: "main" }, "canonical main scope echoes");
+  assert.equal(firstRead.summary.messageCount, DR_PHYSICAL_ROWS, "response keeps the physical message count");
+  assert.equal(firstRead.summary.messageStart, 0, "response keeps the legacy physical start cursor");
+  assert.equal(firstRead.summary.messageEnd, DR_PHYSICAL_ROWS, "response keeps the legacy physical end cursor");
+  assert.equal(firstRead.summary.hasMoreBefore, false, "the whole ordinary fixture fits the opening page");
+  assert.equal(firstRead.summary.hasMoreAfter, false, "the opening page is the transcript tail");
+  // (3) Ordinary rendered view.
+  const facts = firstRead.summary.factsByTaskId?.[DR_TASK];
+  assert(facts, "the retained Task row carries folded child-run facts");
+  assert.equal(facts.firstAgentName, "explorer", "folded facts name the child agent");
+  assert.equal(facts.hasRunFacts, true, "omitted children contribute run facts");
+  assert.equal(facts.hasAnswer, true, "omitted assistant children contribute an answer");
+  assert.deepEqual(firstRead.summary.factsTaskIds, [DR_TASK], "facts ride only on the ordinary settled Task row");
+  const mainIds = await mainRowIds();
+  assert(mainIds.includes("dr-root-user"), "the root ordinary row renders");
+  assert(mainIds.includes(DR_TASK), "the settled Task card renders in the ordinary main view");
+  assert(mainIds.includes("dr-tail-user"), "the tail ordinary row renders");
+  // Every non-final eligible child is omitted from the ordinary view.
+  // The run's final assistant row may be retained by the independent
+  // path as a recovery-critical row, so it is the one child allowed to
+  // stand in the page; all others must be absent standalone.
+  assert(
+    !mainIds.some((id) => DR_CHILD_IDS.includes(id) && id !== DR_LAST_CHILD_ID),
+    "no non-final eligible child renders standalone in the ordinary main view",
+  );
+  const sessionGet = perfSessionGet(firstRead);
+  assert(sessionGet, "delegation-runs mode records main-page NDJSON bytes/RTT at the proxy");
+  performanceProfile.delegationRunsMain = { clickToVisibleMs, sessionGet };
+  perfSampleProcesses("afterDelegationRunsDisplay");
+  await desktop.screenshot("01-delegation-runs-main.png");
+  // (4a) Authoritative detail/load in the renderer: the Task card opens
+  // its own delegation panel page with the original child rows.
+  const panelFrom = mark();
+  const panelClickedAtMs = Date.now();
+  let taskClicked = false;
+  const clickDeadlineMs = Date.now() + 90_000;
+  let attempt = 0;
+  while (!taskClicked && Date.now() < clickDeadlineMs) {
+    const fraction = [0.55, 0.35, 0.7, 0.15, 0.85, 0][attempt % 6];
+    taskClicked = await desktop.evaluate(
+      `(() => {
+        const button = document.querySelector('[data-message-id="${DR_TASK}"] button.subagent-task-card');
+        if (button) { button.click(); return true; }
+        const s = document.querySelector('[data-scroll-owner="transcript"]');
+        if (s) {
+          s.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -600 }));
+          s.scrollTop = Math.round((s.scrollHeight - s.clientHeight) * ${fraction});
+          s.dispatchEvent(new Event("scroll", { bubbles: true }));
+        }
+        return false;
+      })()`,
+    );
+    attempt += 1;
+    if (!taskClicked) await delay(400);
+  }
+  assert(taskClicked, "the ordinary settled Task card mounts and accepts a click");
+  await until(
+    () => desktop.evaluate(`Boolean(document.querySelector('.subagent-transcript-tab'))`),
+    "the delegation-runs delegation tab",
+    60_000,
+  );
+  const firstPanelRead = await until(
+    () => readsFor(panelFrom, (event) => event.summary?.historyScope?.kind === "delegation")[0],
+    "the delegation-runs panel's first delegation-scoped read",
+    120_000,
+  );
+  assert.equal(firstPanelRead.params.historyScope.id, DR_DELEGATION, "panel read scopes to the ordinary delegation");
+  assert.notEqual(firstPanelRead.params.delegationRuns, true, "delegation reads never send the delegationRuns opt-in");
+  assert.notEqual(firstPanelRead.params.projectChildFacts, true, "delegation reads never send the facts projection opt-in");
+  assert.equal(firstPanelRead.summary.historyScope.id, DR_DELEGATION, "canonical delegation identity echoes");
+  await until(
+    async () => {
+      const tab = await tabState();
+      return tab.hydrationState === "ready" && tab.messageIds.includes(DR_LAST_CHILD_ID);
+    },
+    "the delegation-runs panel's settled slice",
+    60_000,
+  );
+  const panelTab = await tabState();
+  assert.equal(panelTab.activeTabId, `subagent:${DR_DELEGATION}`);
+  assert.equal(panelTab.empty, false, "the delegation panel is not empty");
+  assert.equal(panelTab.failed, false, "the delegation panel did not fail to load");
+  for (const childId of DR_CHILD_IDS) {
+    assert(panelTab.messageIds.includes(childId), `the authoritative panel load carries ${childId}`);
+  }
+  await until(
+    () =>
+      desktop.evaluate(
+        `(() => { const text = document.querySelector('.subagent-transcript-tab')?.textContent ?? ''; return text.includes(${JSON.stringify(DR_CHILD_TOKEN)}); })()`,
+      ),
+    "the delegation panel renders the original authoritative child text",
+    60_000,
+  );
+  const clickToPanelVisibleMs = Date.now() - panelClickedAtMs;
+  await desktop.screenshot("02-delegation-runs-panel.png");
+  delegationRunsRendererErrors = {
+    consoleErrors: desktop.consoleErrors.slice(),
+    exceptions: desktop.exceptions.slice(),
+  };
+  result.evidence.consoleErrorsDelegationRuns = delegationRunsRendererErrors;
+  await stopDesktop();
+  // (4b) Authoritative detail/load directly against the host through
+  // the same proxy: the delegation-scoped read returns every original
+  // child row verbatim, independent of the rendered panel above.
+  lifecycle.assertCanLaunch("delegation-runs control host");
+  const controlHost = new Host(proxy.path, dataDir);
+  const trackedControlHost = lifecycle.trackHost(controlHost, "delegation-runs-control-host");
+  const controlFrom = mark();
+  let controlError;
+  let controlResult;
+  try {
+    await controlHost.start();
+    controlResult = await controlHost.call(
+      "session.get",
+      {
+        id: DR_SESSION,
+        messageLimit: SUBAGENT_PAGE,
+        contentLimit: 64 * 1024,
+        historyScope: { kind: "delegation", id: DR_DELEGATION },
+      },
+      120_000,
+    );
+  } catch (error) {
+    controlError = error;
+  }
+  try {
+    await trackedControlHost.stop();
+  } catch (stopError) {
+    if (!controlError) {
+      controlError = stopError;
+    } else {
+      console.error(
+        `[scoped-history-real-host] delegation-runs control host stop failed (primary error preserved; lifecycle cleanup will retry): ${stopError?.stack ?? String(stopError)}`,
+      );
+    }
+  }
+  if (controlError) throw controlError;
+  const controlEvent = await until(
+    () => readsFor(controlFrom, (candidate) => candidate.params?.id === DR_SESSION)[0],
+    "the direct authoritative delegation control read",
+    30_000,
+  );
+  assert.equal(controlEvent.summary.projectedChildRows, 0, "authoritative delegation read never projects");
+  assert.deepEqual(controlEvent.summary.historyContextIds, [DR_TASK], "authoritative delegation read keeps the Task brief as context");
+  const controlMessages = controlResult.session?.messages ?? [];
+  assert.deepEqual(
+    controlMessages.map((row) => row.id),
+    DR_CHILD_IDS,
+    "authoritative delegation read returns every original child row in order",
+  );
+  const authoritativeLastChild = controlMessages.find((row) => row.id === DR_LAST_CHILD_ID);
+  assert(authoritativeLastChild, "authoritative delegation read carries the last child row");
+  assert.equal(authoritativeLastChild.parentToolCallId, DR_CALL, "authoritative last child keeps its Task ownership");
+  assert.equal(
+    authoritativeLastChild.content,
+    `${DR_REPORT} ${DR_CHILD_TOKEN}`,
+    "authoritative delegation read preserves the original child text exactly",
+  );
+  result.phases.delegationRuns = {
+    read: compactEvent(firstRead),
+    domRows: mainIds.length,
+    taskRowObservedInMainDom: mainIds.includes(DR_TASK),
+    panelRead: compactEvent(firstPanelRead),
+    panelTab: {
+      activeTabId: panelTab.activeTabId,
+      messageIds: panelTab.messageIds,
+      hydrationLoaded: panelTab.hydrationLoaded,
+      hydrationMounted: panelTab.hydrationMounted,
+      empty: panelTab.empty,
+      failed: panelTab.failed,
+    },
+    delegationControlRead: compactEvent(controlEvent),
+  };
+  result.evidence.delegationRuns = {
+    session: DR_SESSION,
+    physicalRows: DR_PHYSICAL_ROWS,
+    childRows: DR_CHILD_IDS.length,
+    request: {
+      delegationRuns: firstRead.params.delegationRuns ?? null,
+      projectChildFacts: firstRead.params.projectChildFacts ?? null,
+      historyScope: firstRead.params.historyScope ?? null,
+      messageLimit: firstRead.params.messageLimit ?? null,
+    },
+    responseEcho: {
+      delegationRunsEcho: firstRead.summary.delegationRunsEcho ?? false,
+      delegationRunsMarkerSource: firstRead.summary.delegationRunsMarkerSource ?? null,
+      mainDisplayProjection: firstRead.summary.mainDisplayProjection ?? null,
+    },
+    observed: {
+      returnedRows: firstRead.summary.returnedRows,
+      childRowsInMainPage: firstRead.summary.childRows,
+      factsRows: firstRead.summary.factsRows,
+      clickToVisibleMs,
+      panelClickToVisibleMs: clickToPanelVisibleMs,
+    },
+    sessionGet,
+    panel: {
+      returnedRows: firstPanelRead.summary.returnedRows,
+      childRows: firstPanelRead.summary.childRows,
+      note: "panel bytes/RTT are intentionally not recorded; main-page bytes/RTT only",
+    },
+    authoritativeDetail: {
+      childIds: controlMessages.map((row) => row.id),
+      lastChildContentMatches: authoritativeLastChild.content === `${DR_REPORT} ${DR_CHILD_TOKEN}`,
+    },
+  };
+}
+
 /**
  * Large-payload flow (opt-in only): measure the cold first open of the
  * fixture session with the candidate projected main read, open its Task
@@ -2654,12 +3043,14 @@ try {
     defaultPermissionMode: "auto",
     autoGenerateTitle: false,
   });
-  const seedSessionId = LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A;
-  const importA = await host.call("session.import", LARGE_PAYLOAD
-    ? { session: summary(LARGE_SESSION, "Large payload fixture", 0), messages: largePayloadMessages() }
-    : { session: summary(SESSION_A, SESSION_A_TITLE, 0), messages: fixtureMessages() }, 120_000);
-  assert.equal(importA.imported, true, LARGE_PAYLOAD ? "large-payload fixture imported" : "delegate-heavy fixture imported");
-  if (!LARGE_PAYLOAD) {
+  const seedSessionId = DELEGATION_RUNS_MODE ? DR_SESSION : LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A;
+  const importA = await host.call("session.import", DELEGATION_RUNS_MODE
+    ? { session: summary(DR_SESSION, DR_SESSION_TITLE, 0), messages: delegationRunsFixtureMessages() }
+    : LARGE_PAYLOAD
+      ? { session: summary(LARGE_SESSION, "Large payload fixture", 0), messages: largePayloadMessages() }
+      : { session: summary(SESSION_A, SESSION_A_TITLE, 0), messages: fixtureMessages() }, 120_000);
+  assert.equal(importA.imported, true, DELEGATION_RUNS_MODE ? "delegation-runs fixture imported" : LARGE_PAYLOAD ? "large-payload fixture imported" : "delegate-heavy fixture imported");
+  if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) {
     const importB = await host.call("session.import", {
       session: summary(SESSION_B, SESSION_B_TITLE, 10),
       messages: [
@@ -2670,12 +3061,20 @@ try {
     });
     assert.equal(importB.imported, true, "ordinary fixture imported");
   }
-  // The large-payload branch must not pay a full session.get here: the
-  // first read of the ~22 MiB transcript persists the on-disk layout, so
-  // reading at seed time would warm the very open being measured.
-  const fullBefore = LARGE_PAYLOAD ? null : await host.call("session.get", { id: SESSION_A });
-  if (!LARGE_PAYLOAD) assert.equal(fullBefore.session.messageCount, TOP_LEVEL_TOTAL + CHAIN_CHILD_TOTAL);
-  result.evidence.seeded = LARGE_PAYLOAD
+  // The large-payload and delegation-runs branches must not pay a full
+  // session.get here: the first read persists the on-disk layout, so
+  // reading at seed time would warm the very open being measured
+  // (large-payload) or the measured first open (delegation-runs).
+  const fullBefore = LARGE_PAYLOAD || DELEGATION_RUNS_MODE ? null : await host.call("session.get", { id: SESSION_A });
+  if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) assert.equal(fullBefore.session.messageCount, TOP_LEVEL_TOTAL + CHAIN_CHILD_TOTAL);
+  result.evidence.seeded = DELEGATION_RUNS_MODE
+    ? {
+        physicalMessageCount: DR_PHYSICAL_ROWS,
+        topLevelRows: DR_PHYSICAL_ROWS - DR_CHILD_IDS.length,
+        childRows: DR_CHILD_IDS.length,
+        seedFullReadSkipped: true,
+      }
+    : LARGE_PAYLOAD
     ? {
         physicalMessageCount: LARGE_PHYSICAL_ROWS,
         topLevelRows: LARGE_TOP_LEVEL_ROWS,
@@ -2712,7 +3111,7 @@ try {
   // ---------------------------------------------------------- first desktop
   await launchDesktop();
   result.evidence.consoleErrorsFirstBoot = desktop.consoleErrors.slice();
-  const aRow = `[data-sidebar-session-row="${LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A}"]`;
+  const aRow = `[data-sidebar-session-row="${DELEGATION_RUNS_MODE ? DR_SESSION : LARGE_PAYLOAD ? LARGE_SESSION : SESSION_A}"]`;
   await until(
     () => desktop.evaluate(`Boolean(document.querySelector(${JSON.stringify(aRow)}))`),
     "delegate-heavy sidebar row",
@@ -2725,14 +3124,18 @@ try {
   await desktop.evaluate(
     `document.querySelector(${JSON.stringify(aRow)}).click()`,
   );
+  if (DELEGATION_RUNS_MODE) {
+    await runDelegationRunsOpen({ mainFrom, clickedAtMs: perfMainClickedAtMs });
+  }
   if (LARGE_PAYLOAD) {
     await runLargePayloadOpen({ mainFrom, clickedAtMs: perfMainClickedAtMs });
   }
-  // Default 19-phase journey. Skipped in large-payload mode, which falls
-  // through to the shared evidence/finalization after this block. The
-  // block keeps its historical indentation to keep this diff reviewable.
+  // Default 19-phase journey. Skipped in large-payload and
+  // delegation-runs modes, which fall through to the shared
+  // evidence/finalization after this block. The block keeps its
+  // historical indentation to keep this diff reviewable.
   let finalHydrationBatches = null;
-  if (!LARGE_PAYLOAD) {
+  if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) {
   await until(
     () =>
       desktop.evaluate(
@@ -4622,7 +5025,7 @@ try {
   // large-page bounded-first-run assertion before it stopped; the
   // restarted renderer re-reads only one tail page, so it is asserted
   // for a ready bounded page).
-  if (!LARGE_PAYLOAD) {
+  if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) {
     assert(firstRendererHydration, "the first renderer's hydration samples were retained before restart");
     const restartHydrationBatches = await assertHydrationBatches("the restarted renderer", { largePage: false });
     finalHydrationBatches = {
@@ -4648,23 +5051,28 @@ try {
       messageAround: event.params?.messageAround ?? null,
       messageLimit: event.params?.messageLimit ?? null,
       contentLimit: event.params?.contentLimit ?? null,
+      delegationRuns: event.params?.delegationRuns ?? null,
+      projectChildFacts: event.params?.projectChildFacts ?? null,
+      delegationRunsEcho: event.summary?.delegationRunsEcho ?? null,
       returnedRows: event.summary?.returnedRows ?? null,
       childRows: event.summary?.childRows ?? null,
       hasMoreBefore: event.summary?.hasMoreBefore ?? null,
     }));
-  const rendererErrors = LARGE_PAYLOAD
-    ? largeRendererErrors
-    : { consoleErrors: desktop.consoleErrors, exceptions: desktop.exceptions };
+  const rendererErrors = DELEGATION_RUNS_MODE
+    ? delegationRunsRendererErrors
+    : LARGE_PAYLOAD
+      ? largeRendererErrors
+      : { consoleErrors: desktop.consoleErrors, exceptions: desktop.exceptions };
   assert(rendererErrors, "renderer errors were captured before finalization");
   assert.equal(
     rendererErrors.consoleErrors.length + rendererErrors.exceptions.length,
     0,
-    `console errors/exceptions in the ${LARGE_PAYLOAD ? "large-payload" : "restarted"} renderer: ${JSON.stringify([
+    `console errors/exceptions in the ${DELEGATION_RUNS_MODE ? "delegation-runs" : LARGE_PAYLOAD ? "large-payload" : "restarted"} renderer: ${JSON.stringify([
       ...rendererErrors.consoleErrors,
       ...rendererErrors.exceptions,
     ])}`,
   );
-  if (!LARGE_PAYLOAD) {
+  if (!LARGE_PAYLOAD && !DELEGATION_RUNS_MODE) {
     assert.equal(
       result.evidence.consoleErrorsBeforeSettlement.length + result.evidence.exceptionsBeforeSettlement.length,
       0,
@@ -4697,11 +5105,12 @@ try {
           rendererEntry: result.testedSource.rendererEntry,
           mainReads: result.allReads.filter((read) => read.historyScope?.kind === "main").length,
           delegationReads: result.allReads.filter((read) => read.historyScope?.kind === "delegation").length,
-          mode: LARGE_PAYLOAD ? "large-payload" : "default",
+          mode: DELEGATION_RUNS_MODE ? "delegation-runs" : LARGE_PAYLOAD ? "large-payload" : "default",
           sidecar: result.phases.settlement?.sidecar ?? null,
-          transcriptPrefixEqual: LARGE_PAYLOAD ? null : true,
+          transcriptPrefixEqual: LARGE_PAYLOAD || DELEGATION_RUNS_MODE ? null : true,
           hydrationBatches: finalHydrationBatches,
           largePayload: result.evidence.largePayload ?? null,
+          delegationRuns: result.evidence.delegationRuns ?? null,
         },
         artifacts: artifactDir,
       }),
