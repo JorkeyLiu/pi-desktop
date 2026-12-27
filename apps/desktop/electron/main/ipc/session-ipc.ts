@@ -36,7 +36,7 @@ import { readSessionCollaboration } from "../services/session-collaboration";
 import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
-import { historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
+import { delegationRunsForwarding, historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding, runtimeProjectionForwarding } from "./history-scope-forward";
 
 type RuntimeSession = {
   id?: string;
@@ -453,6 +453,10 @@ export function registerSessionIpc({
             projectChildPayloads?: unknown;
             /** Child-run-facts display projection; only a bounded latest main read forwards it. */
             projectChildFacts?: unknown;
+            /** Independent delegation records; only rides an eligible facts or runtime read. */
+            delegationRuns?: unknown;
+            /** Runtime cold-start projection; only the unbounded unscoped read forwards it. */
+            runtimeProjection?: unknown;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -469,6 +473,8 @@ export function registerSessionIpc({
           announceOrder: _nativeAnnounceOrder,
           projectChildPayloads: _nativeProjectChildPayloads,
           projectChildFacts: _nativeProjectChildFacts,
+          delegationRuns: _nativeDelegationRuns,
+          runtimeProjection: _nativeRuntimeProjection,
           ...nativeRequest
         } = request;
         return sidecar.call("native.session.get", { id, ...nativeRequest });
@@ -538,6 +544,26 @@ export function registerSessionIpc({
           ...(request.announceOrder === true && historyScope.historyScope
             ? { announceOrder: true }
             : {}),
+          ...runtimeProjectionForwarding({
+            runtimeProjection: request.runtimeProjection,
+            historyScope: historyScope.historyScope,
+            messageLimit: request.messageLimit,
+            messageBefore: request.messageBefore,
+            messageAround: request.messageAround,
+            announceOrder: request.announceOrder,
+            contentLimit: request.contentLimit,
+          }, "host"),
+          ...delegationRunsForwarding({
+            delegationRuns: request.delegationRuns,
+            projectChildFacts: request.projectChildFacts,
+            runtimeProjection: request.runtimeProjection,
+            historyScope: historyScope.historyScope,
+            messageLimit: request.messageLimit,
+            messageBefore: request.messageBefore,
+            messageAround: request.messageAround,
+            announceOrder: request.announceOrder,
+            contentLimit: request.contentLimit,
+          }, "host"),
         }),
         sessionCapabilityContext(),
       ]);

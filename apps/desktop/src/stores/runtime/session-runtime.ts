@@ -14,6 +14,7 @@ import {
   toolPreparationScope,
   isProjectedChildMessage,
   isChildRunFactsMessage,
+  delegationRunsForRead,
   projectChildFactsForRead,
   projectChildPayloadsForRead,
 } from "@pi-desktop/shared";
@@ -137,6 +138,8 @@ export type SessionRuntime = {
       historyScope?: SessionHistoryScope;
       announceOrder?: boolean;
       projectChildPayloads?: true;
+      projectChildFacts?: true;
+      delegationRuns?: true;
     },
   ) => ReturnType<typeof api.getSession>;
   loadFullSessionMessages: (id: string, cache?: boolean) => Promise<UiMessage[] | null>;
@@ -475,6 +478,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       announceOrder?: boolean;
       projectChildPayloads?: true;
       projectChildFacts?: true;
+      delegationRuns?: true;
     },
   ) {
     // The reduced-child opt-in is clamped here, at the one runtime boundary:
@@ -496,6 +500,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     const {
       projectChildPayloads: _rawProjectChildPayloads,
       projectChildFacts: _rawProjectChildFacts,
+      delegationRuns: _rawDelegationRuns,
       ...baseOptions
     } = options ?? {};
     const idleLocal = localEngine && stateAtRequest.runningSessions[id] !== true;
@@ -503,10 +508,29 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
       idleLocal && projectChildPayloadsForRead(options ?? {}) === true ? true : undefined;
     const projectChildFacts: true | undefined =
       idleLocal && projectChildFactsForRead(options ?? {}) === true ? true : undefined;
+    // `delegationRuns` rides the clamped facts opt-in: it is sent only when
+    // the facts read itself is actually being sent (idle local session,
+    // bounded latest main shape), never on its own. The host echo changes
+    // no display state; the facts-projected window marker below still keys
+    // on the response's `mainDisplayProjection` and facts rows alone.
+    const delegationRuns: true | undefined =
+      idleLocal && projectChildFacts === true &&
+      delegationRunsForRead({
+        delegationRuns: options?.delegationRuns,
+        projectChildFacts: true,
+        historyScope: options?.historyScope,
+        messageLimit: options?.messageLimit,
+        messageBefore: options?.messageBefore,
+        messageAround: (options as { messageAround?: unknown } | undefined)?.messageAround,
+        announceOrder: options?.announceOrder,
+      }) === true
+        ? true
+        : undefined;
     const effectiveOptions = {
       ...baseOptions,
       ...(projectChildPayloads ? { projectChildPayloads: true as const } : {}),
       ...(projectChildFacts ? { projectChildFacts: true as const } : {}),
+      ...(delegationRuns ? { delegationRuns: true as const } : {}),
     };
     // In-flight identity includes the projection shape: a full read and a
     // reduced read for the same session must never join each other's promise.

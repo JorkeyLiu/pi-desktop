@@ -291,9 +291,17 @@ test("wiring: opt-in reaches only the bounded latest idle local main read, fence
   assert.match(runtime, /mainDisplayProjection/);
   const slice = readSource("../src/stores/slices/session-slice.ts");
   assert.match(slice, /projectChildFacts: true as const/);
+  assert.match(slice, /delegationRuns: true as const/, "the cold reads opt into delegationRuns beside facts");
   const forward = readSource("../electron/main/ipc/history-scope-forward.ts");
   assert.match(forward, /projectChildFactsForwarding/);
+  assert.match(forward, /delegationRunsForwarding/);
+  assert.match(forward, /delegationRunsForRead/);
+  assert.match(forward, /runtimeProjectionForwarding/, "the runtime cold-boot carrier also forwards");
   const ipc = readSource("../electron/main/ipc/session-ipc.ts");
+  assert.match(ipc, /delegationRunsForwarding/);
+  assert.match(api, /delegationRunsForRead/, "the renderer API surface fences delegationRuns by carrier");
+  assert.match(api, /hasIndependentDelegationRuns/, "only the literal true echo survives normalization");
+  assert.match(runtime, /delegationRunsForRead/, "the runtime clamp re-checks the carrier before sending");
   const action = readSource("../src/stores/runtime/transcript-action.ts");
   assert.match(action, /childRunFactsProjected/);
   const transcriptSlice = readSource("../src/stores/slices/transcript-slice.ts");

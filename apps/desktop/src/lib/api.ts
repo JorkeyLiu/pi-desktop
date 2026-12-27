@@ -184,6 +184,8 @@ import {
   validateNetworkProxy,
   validateSpeechSettings,
   JEV_API_KEY_SECRET_REF,
+  delegationRunsForRead,
+  hasIndependentDelegationRuns,
 } from "@pi-desktop/shared";
 
 export type ImportSource = "claude-code" | "opencode" | "codex" | "pi";
@@ -415,15 +417,27 @@ function normalizeSessionDetailProjection(
     : {};
 }
 
+function normalizeSessionDetailDelegationRuns(
+  detail: Pick<SessionDetail, "delegationRuns">,
+): Pick<SessionDetail, "delegationRuns"> {
+  // Only the literal `true` echo survives normalization; anything else is
+  // the legacy answer (an older host, no opt-in, or a malformed value) and
+  // the field stays absent, exactly like an unhonoured facts read.
+  return hasIndependentDelegationRuns(detail) ? { delegationRuns: true } : {};
+}
+
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
   if (!detail) return null;
   const raw = detail as SessionDetail & { mode?: unknown };
   // The summary's identity rule: the explicit id, never the legacy echo.
   const agentId = normalizeAgentId(raw.agentId);
+  // The raw echo is re-added below only as the literal `true`; stripping it
+  // from the spread keeps an untrusted non-boolean value out of the detail.
+  const { delegationRuns: _rawDelegationRuns, ...sessionDetail } = detail;
   return {
-    ...safeSessionSummary(detail),
-    messages: projectPlanHistory(detail.messages, detail.planHistory ?? [], detail.id),
+    ...safeSessionSummary(sessionDetail),
     agentId,
+    messages: projectPlanHistory(sessionDetail.messages, sessionDetail.planHistory ?? [], sessionDetail.id),
     mode: normalizeAgentId(raw.mode ?? agentId),
     // The echo is authoritative: an absent/invalid scope means the
     // transport served the legacy physical transcript, and the reader must
@@ -431,6 +445,7 @@ function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | n
     ...normalizeSessionDetailScope(detail),
     ...normalizeSessionDetailOrder(detail),
     ...normalizeSessionDetailProjection(detail),
+    ...normalizeSessionDetailDelegationRuns(detail),
   };
 }
 // One definition, owned by the shared package (renderer, IPC, and remote
@@ -446,6 +461,7 @@ export function normalizeSessionHistoryReadOptions(
     announceOrder: _rawAnnounce,
     projectChildPayloads: _rawProjectChildPayloads,
     projectChildFacts: _rawProjectChildFacts,
+    delegationRuns: _rawDelegationRuns,
     ...rest
   } = options;
   return {
@@ -457,6 +473,15 @@ export function normalizeSessionHistoryReadOptions(
       : {}),
     ...(projectChildFactsForRead({ ...options, historyScope: scope })
       ? { projectChildFacts: true as const }
+      : {}),
+    // `delegationRuns` only ever rides a carrier that is actually being
+    // sent: alongside an eligible `projectChildFacts`, or alongside the
+    // runtime cold-start projection on its unbounded unscoped shape (the
+    // shared `delegationRunsForRead` rule). Every other read drops it
+    // here, before IPC, so delegation detail reads and older/newer pages
+    // never carry it.
+    ...(delegationRunsForRead({ ...options, historyScope: scope })
+      ? { delegationRuns: true as const }
       : {}),
   };
 }

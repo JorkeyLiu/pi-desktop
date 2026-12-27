@@ -169,6 +169,20 @@ function coldReadProjectChildFacts(
   return coldReadProjectChildPayloads(state, id);
 }
 
+/**
+ * The `delegationRuns` twin: it never rides alone. The caller sends it only
+ * alongside a `projectChildFacts` cold read (same idle local eligibility),
+ * and the runtime clamp re-checks at request time that the facts opt-in is
+ * actually being sent on a bounded latest main read before forwarding it.
+ * An older host ignores the field and answers the legacy span unchanged.
+ */
+function coldReadDelegationRuns(
+  state: Pick<AppState, "sessions" | "runningSessions">,
+  id: string,
+): true | undefined {
+  return coldReadProjectChildFacts(state, id);
+}
+
 export function createSessionSlice({
   get,
   set,
@@ -567,6 +581,7 @@ export function createSessionSlice({
         historyScope: MAIN_HISTORY_SCOPE,
         ...(coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
         ...(coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
+        ...(coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
       });
     },
 
@@ -739,6 +754,7 @@ export function createSessionSlice({
           historyScope: MAIN_HISTORY_SCOPE,
           ...(knownIdleForColdRead && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
           ...(knownIdleForColdRead && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
+          ...(knownIdleForColdRead && coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
         });
         let detail: Awaited<typeof detailPromise> | undefined;
         const retainedMessages =
@@ -854,6 +870,7 @@ export function createSessionSlice({
             historyScope: MAIN_HISTORY_SCOPE,
             ...(knownIdleForReread && coldReadProjectChildPayloads(get(), id) ? { projectChildPayloads: true as const } : {}),
             ...(knownIdleForReread && coldReadProjectChildFacts(get(), id) ? { projectChildFacts: true as const } : {}),
+            ...(knownIdleForReread && coldReadDelegationRuns(get(), id) ? { delegationRuns: true as const } : {}),
           });
           if (!runtime.navigationIntentIsCurrent(intent)) return;
           if (reread.session && sessionReadLooksEmpty(reread.session)) {
