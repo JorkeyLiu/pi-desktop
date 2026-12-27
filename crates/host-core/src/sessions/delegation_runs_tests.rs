@@ -1926,3 +1926,58 @@ fn delegation_runs_delete_under_build_lock_leaves_no_resurrected_files() {
     );
     assert!(!run_file(&db, &id, ".jsonl").exists());
 }
+
+#[test]
+fn delegation_runs_unrelated_child_append_reuses_stable_prior_run() {
+    // Task A settled and recorded; a later child append for Task B must
+    // not force Task A's covered pack rows to be re-read when A is
+    // opened again (the snapshot fence advances by proven reuse).
+    let (db, id) = fresh_session();
+    standard_flow(&db, &id);
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
+
+    // Task B launches and gains a packed child (append-only suffix).
+    append(
+        &db,
+        &id,
+        &task_row("task-msg-2", CALL2, "delegation-2", "running", 7),
+    );
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "child-b-final",
+            "b final",
+            CALL2,
+            8,
+            ChildExtra {
+                usage: Some(usage(10, 5)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+
+    transcripts::read_stats::reset();
+    let view = ensure_runs(&db, &id, &[CALL]).expect("Task A view served");
+    let record = &view.by_call[CALL];
+    assert!(
+        record.eligible,
+        "Task A run reused eligible: {:?}",
+        record.reason
+    );
+    assert_eq!(record.covered_children.len() as u64, record.child_count);
+    assert_eq!(
+        transcripts::read_stats::pack_record_deserializes(),
+        0,
+        "Task A covered pack rows must not be re-read for reuse"
+    );
+    // The fence advanced: a repeated open is Ready with zero pack IO.
+    transcripts::read_stats::reset();
+    let again = ensure_runs(&db, &id, &[CALL]).expect("Task A view served again");
+    assert!(again.by_call[CALL].eligible);
+    assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+}

@@ -581,25 +581,30 @@ to later refresh and inference; the vendor picker does not collect them.
   refreshes write nothing to the run files — the fence moves and the next
   opted-in read rebuilds once from the live source, so superseded facts or
   final rows are never served (04-data-storage §2.1). The on-disk format is
-  schema 3 (domain `pi-desktop.delegation-runs.v3`; session+generation-scoped
+  schema 4 (domain `pi-desktop.delegation-runs.v4`; session+generation-scoped
   head/snapshot published last as one generation, the head self-paying and
   carrying `sessionId` and the generation, per-record Task binds, and the
   `ownerStamp = identity|len|mtime_ns|ctime_ns` source fence — at equal
   length an exact stamp is required, otherwise `Stale`; retained final
   assistant rows are capped at 256 KiB with larger runs falling back to
-  legacy — format and limits in 04-data-storage §2.1). A crash before the
+  legacy, snapshots are writer-bounded to the 64 MiB loader maximum (over-budget
+  runs demote to a slim ineligible record or are omitted — never an unreadable
+  published snapshot), and `readFiles` is bounded by total distinct-target bytes
+  (64 MiB global max, no file-count cap) — format and limits in 04-data-storage §2.1). A crash before the
   head rename keeps the previous head+generation authoritative. A
-  schema-2 interim (journal-format) or schema-1 record set is `Stale`
+  schema-2 interim (journal-format), schema-3, or schema-1 record set is `Stale`
   (never served, replaced wholesale by the next build); a schema newer
-  than 3 is a hard error. On an opted-in read, settled pre-existing
+  than 4 is a hard error. On an opted-in read, settled pre-existing
   v2/imported calls fold into the one built snapshot under the session
   write lock, the snapshot guard, and the per-session build lock (one
   locked generation publish after a live-source recheck; invalid fails
   closed; still-active, duplicate, dispatch-refused (no delegation id),
   or ambiguous calls keep the legacy answer — see 04 §2.1). A stale source
   fence never serves the stale snapshot: the opted-in read rebuilds from
-  the live source, or serves legacy if the walk aborts. While any
-  checksum, bind, coverage, or symlink failure under a present v3 head
+  the live source, or serves legacy if the walk aborts; a prior run whose covered
+  child refs still match the live layout exactly is reused without re-reading its
+  pack, so an unrelated append does not force a full re-read of stable calls. While any
+  checksum, bind, coverage, or symlink failure under a present v4 head
   fails closed, session delete, owner rewrite/migration, and fork
   replacement remove the run files with the owner under the build lock
   (the `ownerStamp` fence is the second defence). Write cost is zero

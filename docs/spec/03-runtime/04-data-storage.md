@@ -668,7 +668,7 @@ superseded facts or final row is never served, and the next opted-in read
 rebuilds once from the live source. In-place child splices/replacements
 drop the snapshot wholesale (under the session write lock).
 
-Format (schema 3, domain `pi-desktop.delegation-runs.v3`, beside the owner
+Format (schema 4, domain `pi-desktop.delegation-runs.v4`, beside the owner
 transcript): `<id>.delegation-runs.head` (one JSON line, self-paying,
 carrying `sessionId` and the generation, published last by temp+rename+
 dir-sync) names the session+generation-scoped snapshot
@@ -692,10 +692,21 @@ message count, pack generation, and the owner fence
 `ownerStamp = identity|len|mtime_ns|ctime_ns` — at equal length an exact
 stamp is required, otherwise the record set is `Stale`. Head and snapshot
 paths are symlink-fenced on read and write (on Unix `O_NOFOLLOW` at open;
-elsewhere the metadata refusal under the same locks, with digests and
+on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (0x00200000) via `OpenOptionsExt::custom_flags`,
+no new dependency, so a reparse point opens as itself and the metadata refusal
+rejects it; elsewhere the metadata refusal under the same locks, with digests and
 session binds failing closed). Limits: retained final assistant row
 ≤256 KiB (larger ⇒ run ineligible ⇒ legacy fallback, never truncated into
-the record); pre-existing calls are recorded ineligible in the snapshot
+the record); the serialized snapshot is writer-bounded to the 64 MiB loader
+maximum (`MAX_RUN_LOG_BYTES`) — a run that does not fit is demoted to a slim
+terminal-ineligible record (`snapshot-too-large`, final row and covered refs
+cleared) if that slim line fits, otherwise omitted (the legacy fold serves it),
+so a published snapshot is always readable and an over-budget header publishes
+nothing, leaving the previous snapshot authoritative; `readFiles` per run is
+bounded by total distinct-target bytes (64 MiB global max, deduped first-seen
+order preserved via a hash set — there is no file-count cap, so e.g. 276 short
+paths stay eligible; past the byte bound the run is ineligible ⇒ legacy fallback,
+never a truncated list); pre-existing calls are recorded ineligible in the snapshot
 header. Records also carry the per-call runtime-seed metadata the
 `delegationRunHistory` echo needs after shortening (06 §4): distinct
 directly-owned `childCount` including the retained final row,
@@ -707,11 +718,23 @@ count, pack generation — e.g. an outside writer, rewrite, or fork
 replacement) never serves the stale snapshot; the opted-in read rebuilds
 once from the live canonical source under the locks above and serves the
 fresh view (a movement during the walk aborts the publish and serves
-legacy for that read). Any checksum/bind/coverage/symlink failure under a
-present v3 head fails closed (checksums verified before the fence).
-Schema versions: a schema-2 interim (journal-format) or schema-1 record
+legacy for that read). On rebuild from a `Stale` (but checksum-valid) v4
+snapshot, a prior run is reused without pack IO only when its stamp/pack-gen
+gate passes and every covered child ref still matches the live layout exactly
+(id/gen/off/len/pay/nested/hint bind, Task row before the covered count, no new
+child for that call) — an unrelated append (e.g. a new `Task` B) therefore does not
+discard a provably stable Task A, and repeated opens of A do not re-read the pack;
+anything not proven (changed refs, inline children, older schema) refolds or takes
+the legacy fallback, never trusting changed refs. Publication revalidates the
+owner stamp and pack generation captured before the fold walk, never adopting a
+concurrent mutation. Build/delete/invalidate rendezvous on a fixed stripe set
+hashed by key (same key ⇒ same stripe, always locked — including delete; a single
+stripe is taken per operation after the session write lock and snapshot guard, so
+no lock-order inversion arises). Any checksum/bind/coverage/symlink failure under a
+present v4 head fails closed (checksums verified before the fence).
+Schema versions: a schema-2 interim (journal-format), schema-3, or schema-1 record
 set is `Stale` — never served, replaced wholesale by the next build; a
-schema newer than 3 is a hard error. Canonical child frames are verified
+schema newer than 4 is a hard error. Canonical child frames are verified
 during the fold (frame id against the ref, recorded parent against the
 call, no nested/structural misattribution, a stamped hint when present
 must equal the derived hint; hintless v2 refs fold from the derived hint

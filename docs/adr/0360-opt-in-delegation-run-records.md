@@ -1,13 +1,18 @@
 # ADR 0360: Opt-in durable delegation run records as the bounded-read authority
 
-- Status: Accepted — public contract and on-disk format (schema 3) are
+- Status: Accepted — public contract and on-disk format (schema 4) are
   implemented in `crates/host-core/src/transcripts/delegation_runs.rs`.
   Schema 3 replaces the unshipped schema-2 journal format: measured ABBA
   write cost of per-child durable publication (100×4KiB children
   1414→3316 ms; 128 KiB children 2087→5083 ms) made the tail an
   unacceptable tax on every append, so records are now built once per
   opted-in read from the canonical source instead of maintained per
-  child. The schema-2 files were never shipped; a v2 head fences as
+  child. Schema 4 (replacing the likewise unshipped schema 3) adds a writer-bounded
+  64 MiB snapshot (demotion/omission instead of publishing unreadable state),
+  covered-child refs so a fence-stale rebuild reuses provably stable runs
+  without pack IO instead of discarding every run on any append, striped
+  build locks that always rendezvous, and per-run `readFiles` bounded by total
+  distinct-target bytes rather than a file count. The schema-2 files were never shipped; a v2 head fences as
   `Stale` and is replaced wholesale by the next build.
   Acceptance (broad tests, release validation, measured costs) is
   tracked separately; this record claims no benchmark result.
@@ -63,7 +68,7 @@ physical child references (`child_ref` lines) and payload packs are
 retained unchanged as the body authority: a record never replaces a
 child body, and no destructive migration rewrites existing transcripts,
 references, or packs. Histories written before these records existed
-Format (schema 3, domain `pi-desktop.delegation-runs.v3`; beside the
+Format (schema 4, domain `pi-desktop.delegation-runs.v4`; beside the
 owner transcript, in the sessions directory): per session
 `<id>.delegation-runs.head` (one JSON line, published last) and
 `<id>.delegation-runs.gen<N>.snap` (header line plus one digested line
@@ -92,7 +97,12 @@ it. All paths are symlink-fenced on read and write.
 
 Limits are part of the format: a retained final assistant row is capped
 at 256 KiB (a larger final row makes its run ineligible and falls back
-to the legacy path, never truncated into the record); and pre-existing
+to the legacy path, never truncated into the record); the serialized snapshot
+is writer-bounded to the 64 MiB loader maximum (a run that does not fit demotes
+to a slim terminal-ineligible record or is omitted, so no published snapshot is
+unreadable and a prior snapshot stays authoritative when nothing fits);
+`readFiles` is bounded by total distinct-target bytes (64 MiB global max,
+first-seen order preserved, hash-set dedup — no file-count cap); and pre-existing
 calls (present before any snapshot was built for the session) are
 recorded ineligible in the snapshot header so they resolve to the
 legacy path rather than to absent facts. Individual unsupported shapes
@@ -159,7 +169,7 @@ resolve through the legacy paths until an opted-in read builds them
 (see below); calls recorded `PREEXISTING` are never served as facts —
 safe explicit fallback, not a silent empty view. An *invalid* record
 set — any checksum, bind, coverage, or symlink failure under a present
-v3 head — fails the read closed instead. Checksums are verified before
+v4 head — fails the read closed instead. Checksums are verified before
 the fence is consulted, so tampering cannot masquerade as staleness.
 
 Crash safety is head-last publication: the snapshot is synced and
@@ -167,12 +177,12 @@ renamed before the head that names it, so a crash anywhere leaves
 either the old complete pair or a complete new pair, never a mix, and
 an orphaned newer snapshot is simply unreferenced. Schema versions: a
 schema-2 interim record set is `Stale` (legacy fallback, never served,
-replaced wholesale by the next build); a schema newer than 3 is a hard
+replaced wholesale by the next build); a schema newer than 4 is a hard
 error.
 
 Building is source-driven and read-triggered: `ensure_runs` runs only
 on an opted-in read (`delegationRuns: true` display/runtime shapes).
-It loads first (a present-but-invalid v3 snapshot fails closed; absent
+It loads first (a present-but-invalid v4 snapshot fails closed; absent
 or stale starts from the live source), then, under the session write
 lock, the shared snapshot guard, and the per-session build lock, folds
 each needed settled call from the canonical layout + pack + snapshot
@@ -313,10 +323,10 @@ cleanup.
 - **Pre-existing v2 and imported histories: build on opted-in read,
   else explicit legacy fallback.** With a live source and no head,
   nothing is seeded empty; schema-2 interim and schema-1 record sets
-  are `Stale` (schema >3 is a hard error). On an opted-in read
+  are `Stale` (schema >4 is a hard error). On an opted-in read
   (`delegationRuns: true` display/runtime shapes only), absent, stale,
   or non-terminal views build their wanted calls: `ensure_runs` loads
-  first (an invalid present v3 snapshot fails closed), then, under the
+  first (an invalid present v4 snapshot fails closed), then, under the
   session write lock, the shared snapshot guard, and the per-session
   build lock, folds each needed settled call from the canonical layout
   + pack + snapshot overlay in bounded batches. Only complete calls
@@ -395,12 +405,12 @@ cleanup.
 
 ## Implementation status
 
-Schema 3 is implemented in `crates/host-core/src/transcripts/delegation_runs.rs`
-(domain `pi-desktop.delegation-runs.v3`): head-last snapshot publication
+Schema 4 is implemented in `crates/host-core/src/transcripts/delegation_runs.rs`
+(domain `pi-desktop.delegation-runs.v4`): head-last snapshot publication
 with no tail/journal and no in-process run cache, `ownerStamp`
 exact-match fencing with one rebuild from the live source on the next
-opted-in read, schema-2 `Stale` fallback (replaced wholesale, never
-served) and schema >3 hard error, build-on-opted-in-read for imported /
+opted-in read, schema-2/3 `Stale` fallback (replaced wholesale, never
+served) and schema >4 hard error, build-on-opted-in-read for imported /
 pre-existing v2 histories (`ensure_runs`), delete/rewrite/fork cleanup
 serialized under the per-session build lock, and the
 `delegationRunHistory` record content and cold-response echo (§5) —
