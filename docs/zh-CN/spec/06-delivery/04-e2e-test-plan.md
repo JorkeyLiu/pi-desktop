@@ -6288,6 +6288,9 @@ eleven-tool-round desktop paths are verified by
 | C / E / F / 品质 — 统一上下文重建：最新最终化回答及此前历史按消息流折叠、未答尾部按任务流处理（遗留 ID 保留） | E2E-REBUILD-message-flow-user-path |
 | C / F / 品质 — 重建后切换会话时的窗口化检查点可见性 | E2E-REBUILD-switch-session-after-rebuild |
 | C / E / F / 品质 —— 按消息锚定的上下文重建（锚点后缀保持原始） | E2E-REBUILD-anchored-user-path |
+| C / E / F / 品质 —— 排队中的非锚定重建在接受时冻结其安全前缀（冻结后缀保持原始） | E2E-REBUILD-queued-nonanchored-freeze-user-path |
+| C / E / F / 品质 —— 忙碌（排队）重建分隔线跟随逻辑冻结切分，实时 / 重载 / 重启 | E2E-REBUILD-busy-divider-user-path |
+| C / E / 品质 —— 交接摘要请求看见完整工具文本与直属任务上下文 | E2E-HANDOFF-summary-request-input |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10474,3 +10477,122 @@ PI_DESKTOP_HOST_BIN=target/debug/pi-desktop-host-core \
   含持久化元数据与实时提示的 `@path` 恢复用例）覆盖；真实 DOM 的 UI 夹具在更早运行中已
   通过，本次未重跑，因为该修订只改变运行时测量来源与投影规则，不改变渲染标签逻辑。
 - **历史记录：** 上方 PASS 记录早于本修订，按原样保留。
+
+## E2E-PACKED-CHILD-FACTS：有界最新 `main` 的 `projectChildFacts` 读取的 pack 预规划（spec 03-runtime §04 §2.1 / §06 §4）
+
+夹具是合成的 schema-v2 会话（owner `child_ref` 行 +
+`sessions/<id>.children.gen<N>.pack` 帧），建在隔离的临时数据目录中；
+无真实提供商、无运行中的用户应用、无 `verify:ui:*`。
+（owner `child_ref` 行 + `sessions/<id>.children.gen<N>.pack` 帧），建在
+隔离的临时数据目录中；无真实提供商、无运行中的用户应用、无
+`verify:ui:*`。受测的可观察契约仅为差分：对同一合格请求
+（`projectChildFacts: true`、`historyScope: { kind: "main" }`、正数
+`messageLimit`、无 `messageBefore`/`messageAround`/`announceOrder`），
+pack 预规划路径与旧的先物化折叠必须给出完全相同的 `session.get` JSON
+回答（行、顺序、`childRunFacts`、`mainDisplayProjection`、
+`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`、压缩记录）。
+新引用在打包时盖戳一个紧凑的可选提示，带提示的帧本身还携带一个覆盖
+该提示及该行 id、父级与嵌套 lineage 的 `childFactsHintBind`（由帧校验和
+`pay` 覆盖）；无提示的旧引用及其未盖戳帧照常物化，因此该差分对不同
+年代的语料都成立。规划不做 pack IO，也不保留 prime 或缓存信任：每次
+读取仍读取并校验每个被省略的帧（SHA-256 + id + 提示绑定），同时对
+合格行做到零个 pack 记录反序列化。
+
+### E2E-PACKED-CHILD-FACTS-differential-json
+
+- **设置：** 一个合格的父 `Task` 调用，带一串打包子行，覆盖：普通助手
+  文本/thinking 行、`user` steering 行、普通命名 `tool` 行、usage 有效的
+  助手行（占用 > 0）与 usage 无效的行、error 行、附件/不支持形状行、
+  仍在流式输出的行、多块行（两个 thinking 块；另有内容定义块之前有两个
+  text 块）、携带 `tool_call` 块的非 `tool` 行、嵌套父行
+  （`meta.nestedParentToolCallId`，包括空字符串拼写）、重复父级 /
+  在 layout 中不可见的别名
+  （`functions.Task`）父行，以及页内重复的消息 id。
+- **比较：** (a) 旧回答 —— 同一请求但关掉 `projectChildFacts`，物化每一个
+  被选中的帧并折叠已服务的行；(b) pack 预规划回答 —— 同一请求但打开
+  该标志。
+- **断言：** 序列化回答深度相等（包括 `firstAgentName` / `latestUsage`
+  的胜出者及其页内顺序）；当且仅当至少省略了一行时才出现
+  `mainDisplayProjection: "childRunFacts"`；每个被省略行的帧都在该次
+  读取按其引用校验（SHA-256 + id + 提示绑定），故伪造提示不能改变
+  回答；不支持、多块、嵌套（包括空字符串 `nestedParentToolCallId`）、
+  别名父行、重复 id 与未知父行在两个回答中都以物化形式服务，并按
+  keep-last 去重语义折叠；嵌套行本身保持完整服务；带 `contentLimit`
+  时，两个路径上的封顶存在性判定一致；不合格形状（任何非字面量标志
+  值、`messageBefore`、`messageAround`、`announceOrder`、`delegation`
+  作用域、无作用域读取）返回确切的旧回答且不带投影判别符。
+
+### E2E-PACKED-CHILD-FACTS-pack-frame-count-scaling
+
+- **设置：** N = 0、1、100、1,000 与 10,000 个打包子行的页，同一被保留的
+  `Task` 父级，另有超出页跨度的同一父级页外打包子行。（宿主级 Rust 测试
+  已覆盖 100/1,000/10,000 的差分与零反序列化计数。）
+- **测量：** 一次合格 `projectChildFacts` 读取期间读取的 pack 帧数与完整
+  pack 帧反序列化次数（宿主测试插桩：
+  `crates/host-core/src/transcripts.rs` 中的
+  `read_stats::pack_frames_read` / `pack_record_deserializes`）—— 以计数
+  报告，绝不作墙钟时间主张。
+- **断言：** 规划本身不做 pack IO。页内合格带提示帧贡献帧读取（SHA-256
+  + id + 提示绑定校验，经同一 `pack_frames_read` 计数）但反序列化次数
+  为**零** —— 包括首次读取，无 prime、无缓存信任。页内被保留、不合格、
+  多块、无提示与别名父行的帧仍被读取、校验并反序列化；页外子行永不被
+  读取、永不聚合（事实只来自页跨度内的行）。期望是合格帧的*反序列化*
+  为零，不是零 IO：每个被省略帧都在该次读取被读取并校验。帧/反序列化
+  计数不得随页外打包子行数量增长。
+
+### E2E-PACKED-CHILD-FACTS-ref-lifecycle
+
+- **写入器盖戳：** 经宿主写入器对一个打包子行做
+  append/rewrite/splice/migrate；新引用携带其提示、其帧携带匹配的
+  `childFactsHintBind`，后续任意进程中的首次合格读取都省略其行体
+  （该行反序列化 0 次）且差分回答不变。覆盖的写入器：子行 append、
+  splice append、完整 rewrite、首次使用迁移/重打包、数据搬迁重建。
+- **旧引用：** 从引用行删去提示字段（或使用提示出现前的语料）：该行
+  物化并按旧路径确切折叠，与带提示行同页共存。把提示拷到旧的未盖戳帧
+  上则不折叠（见损坏场景）。
+- **已盖戳帧、普通读取方：** 已盖戳帧对从不提及绑定的读取方仍反序列化
+  为完全相同的普通记录；绑定永不到达被服务的记录或摘要投影。
+- **重启：** 在同一数据目录上终止并重启宿主进程；提示在引用行上、绑定
+  在帧内（不在进程内存中），故重启后加载的新写引用仍在不反序列化的
+  情况下被省略。不得出现单独的提示文件或缓存产物。
+- **layout 缓存：** layout 磁盘缓存被存入又读回（格式 7）后，提示、id、
+  嵌套标志与 Task 嵌套标志在往返中存活；7 之前的缓存未命中并重新扫描。
+
+### E2E-PACKED-CHILD-FACTS-corruption-fails-closed
+
+每个分支都必须在被投影的读取本身上失败关闭地报错 —— 没有任何回退会
+服务未修复的省略：
+
+- **先有一次读取后的行体篡改：** 在一次成功的投影读取之后，不改变 owner
+  引用（`pay`/`off`/`len`）而翻转某个带提示打包帧行体内的字节。下一次
+  合格读取校验该帧（SHA-256 + id + 提示绑定）且必须报错；对同一行的
+  完整读取以同样方式报错。不服务把部分转录冒充完整的回答。
+- **引用篡改：** 改动 owner 引用中的 `pay`、`off` 或 `len`（或将其指向
+  外来/损坏帧）。每条读取路径 —— 投影、保留与完整 —— 都必须校验失败并
+  报错；投影读取不得把提示折叠到外来字节上。
+- **owner id 篡改：** 就地改动 owner 引用的 `id`。投影读取把帧 id 与引用
+  id 比对、由该引用重算期望绑定并报错。
+- **仅提示篡改：** 只改 owner 提示（usage、首个 agent 名、内容/thinking/
+  error 判定，或父级）而帧不动，即使此前已有一次校验成功的读取。帧上
+  盖戳的 `childFactsHintBind` 不再等于由被改提示加该引用 id、父级与嵌套
+  lineage 重算的绑定，故每次投影读取都失败关闭地报错；没有 prime 或
+  缓存信任可回退。
+- **把提示移植到未盖戳帧：** 把提示拷到其旧帧不带 `childFactsHintBind`
+  的引用上（或从已盖戳帧剥掉绑定）。投影读取找不到匹配绑定并报错；
+  同一行去掉该提示后仍照常物化。
+- **保留/不支持形状的失败关闭：** 损坏一个被该页保留的帧（不支持形状、
+  多块行、别名/嵌套父行，或无作用域/完整读取上的任何行），并断言读取
+  报错（哈希/id 不符），且不把任何部分转录当作完整转录服务。
+- **缺失/符号链接 pack：** 删去某带提示行所属的 pack 代，或以符号链接
+  替换它；投影读取确切地像已解析读取那样报错。
+
+**宿主级覆盖：** `crates/host-core/src/sessions/history_scope_tests.rs` 中的
+`child_facts_*` Rust 测试（`cargo test -p host-core child_facts`）覆盖差分/
+零反序列化、缩放、append、rewrite 重打包、旧引用/重启、owner 损坏、重复
+id、嵌套与 contentLimit 行为，另有绑定测试
+`child_facts_hint_only_tamper_fails_closed_on_every_read`、
+`child_facts_hint_transplanted_to_unstamped_frame_fails_closed`、
+`child_facts_empty_nested_parent_never_folds` 与
+`child_facts_stamped_frame_reads_as_plain_record`。规划本身不做 pack IO，
+每个被省略的帧都在该次读取上接受 SHA-256 + id + 提示绑定的校验；这就是
+上方已接受的边界。

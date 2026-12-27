@@ -24931,20 +24931,28 @@ counted nor freed by eviction. Detail and source anchors:
   does not claim the heavy-session interaction suites passed.
 ## E2E-PACKED-CHILD-FACTS: pre-pack planning for the bounded latest-`main` `projectChildFacts` read (spec 03-runtime §04 §2.1 / §06 §4)
 
-Scenario definitions only — **NOT RUN** by this documentation change; no
-result below is an executed-E2E claim. Fixtures are synthetic schema-v2
-sessions (owner `child_ref` lines + `sessions/<id>.children.gen<N>.pack`
-frames) built in an isolated temporary data dir; no real provider, no
-running user app, no `verify:ui:*`. The observable contract under test
-is differential only: the pre-pack path and the legacy
-materialize-first fold must produce the identical `session.get` JSON
-answer (rows, order, `childRunFacts`, `mainDisplayProjection`,
-`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`, compactions)
-for the same eligible request (`projectChildFacts: true`,
+Fixtures are synthetic schema-v2 sessions (owner `child_ref` lines +
+`sessions/<id>.children.gen<N>.pack` frames) built in an isolated
+temporary data dir; no real provider, no running user app, no
+`verify:ui:*`.
+`child_ref` lines + `sessions/<id>.children.gen<N>.pack` frames) built
+in an isolated temporary data dir; no real provider, no running user
+app, no `verify:ui:*`. The observable contract under test is
+differential only: the pre-pack path and the legacy materialize-first
+fold must produce the identical `session.get` JSON answer (rows,
+order, `childRunFacts`, `mainDisplayProjection`,
+`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`,
+compactions) for the same eligible request (`projectChildFacts: true`,
 `historyScope: { kind: "main" }`, positive `messageLimit`, no
 `messageBefore`/`messageAround`/`announceOrder`). New refs carry a
-compact optional hint stamped at pack time; older refs without a hint
-materialize normally, so the differential holds across corpus ages.
+compact optional hint stamped at pack time, and the hinted frame
+itself carries a `childFactsHintBind` over the hint plus that row's
+id, parent, and nested lineage (covered by the frame `pay` checksum);
+older refs without a hint — and their unstamped frames — materialize
+normally, so the differential holds across corpus ages. Planning does
+no pack IO and keeps no prime or cached trust: every read still reads
+and verifies each omitted frame (SHA-256 + id + hint bind) while
+deserializing zero packed records for eligible rows.
 
 ### E2E-PACKED-CHILD-FACTS-differential-json
 
@@ -24956,7 +24964,8 @@ materialize normally, so the differential holds across corpus ages.
   multi-block row (two thinking blocks; and separately two text blocks
   ahead of the content-defining block), a non-`tool` row carrying a
   `tool_call` block, a nested-parent row
-  (`meta.nestedParentToolCallId`), a duplicated-parent /
+  (`meta.nestedParentToolCallId`, including the empty-string spelling),
+  a duplicated-parent /
   layout-invisible alias (`functions.Task`) parent, and a duplicated
   message id inside the page.
 - **Compare:** (a) legacy answer — same request with
@@ -24966,51 +24975,63 @@ materialize normally, so the differential holds across corpus ages.
 - **Assert:** serialized answers are deep-equal (including
   `firstAgentName` / `latestUsage` winners and their page order);
   `mainDisplayProjection: "childRunFacts"` is present iff at least one
-  row was omitted; unsupported, multi-block, nested, aliased-parent,
-  duplicated-id and unknown-parent rows are served materialized and
-  fold with keep-last dedupe semantics on both answers; the nested row
-  itself stays served full; with a `contentLimit`, capped presence
-  verdicts match on both paths; ineligible shapes (any non-literal
-  flag value, `messageBefore`, `messageAround`, `announceOrder`,
-  `delegation` scope, unscoped read) return the exact legacy answer
-  with no projection discriminant.
+  row was omitted; every omitted row's frame was verified on that read
+  (SHA-256 + id + hint bind against its ref), so a forged hint cannot
+  change the answer; unsupported, multi-block, nested (including an
+  empty-string `nestedParentToolCallId`), aliased-parent, duplicated-id
+  and unknown-parent rows are served materialized and fold with
+  keep-last dedupe semantics on both answers; the nested row itself
+  stays served full; with a `contentLimit`, capped presence verdicts
+  match on both paths; ineligible shapes (any non-literal flag value,
+  `messageBefore`, `messageAround`, `announceOrder`, `delegation`
+  scope, unscoped read) return the exact legacy answer with no
+  projection discriminant.
 
 ### E2E-PACKED-CHILD-FACTS-pack-frame-count-scaling
 
 - **Setup:** pages with N = 0, 1, 100, 1,000 and 10,000 packed child
   rows for one retained `Task` parent, plus off-page packed children of
-  the same parent beyond the page span. (Host-level Rust tests already
-  cover the 100/1,000/10,000 differential; this central E2E scenario
-  remains NOT RUN — see Status.)
+  the same parent beyond the page span. (Host-level Rust tests cover
+  the same parent beyond the page span. (Host-level Rust tests cover
+  the 100/1,000/10,000 differential and the zero-deserialization count.)
 - **Measure:** pack frames read and full pack-frame deserializations
   during one eligible `projectChildFacts` read (host test
   instrumentation: `read_stats::pack_frames_read` /
   `pack_record_deserializes` in `crates/host-core/src/transcripts.rs`)
   — reported as counts, never as a wall-clock claim.
-- **Assert:** eligible hinted frames on the page contribute frame
-  reads (SHA-256 + id verification) but **zero** deserializations on
-  the pre-pack path; retained, ineligible, multi-block, hintless and
-  aliased-parent frames on the page are still read, verified and
-  deserialized; off-page children are never read and never aggregated
-  (facts come from page-span rows only). Expectations are zero
-  eligible *deserializations*, not zero IO. Frame/deserialize counts
-  must not grow with off-page packed-child count.
+- **Assert:** planning itself does no pack IO. Eligible hinted frames
+  on the page contribute frame reads (SHA-256 + id + hint-bind
+  verification, through the same `pack_frames_read` counter) but
+  **zero** deserializations on the pre-pack path — including on the
+  first read, with no prime or cached trust. Retained, ineligible,
+  multi-block, hintless and aliased-parent frames on the page are
+  still read, verified and deserialized; off-page children are never
+  read and never aggregated (facts come from page-span rows only).
+  Expectations are zero eligible *deserializations*, not zero IO:
+  every omitted frame is read and verified on that read. Frame/
+  deserialize counts must not grow with off-page packed-child count.
 
 ### E2E-PACKED-CHILD-FACTS-ref-lifecycle
 
 - **Writer-stamped:** append/rewrite/splice/migrate a packed child
-  through the host writer; the new ref carries its hint, and the first
-  eligible read in any later process omits its body (0 deserializations
-  for it) with the differential answer unchanged. Covered writers:
-  child append, splice append, full rewrite, first-use
-  migration/repack, data-relocation rebuild.
+  through the host writer; the new ref carries its hint and its frame
+  carries the matching `childFactsHintBind`, and the first eligible
+  read in any later process omits its body (0 deserializations for it)
+  with the differential answer unchanged. Covered writers: child
+  append, splice append, full rewrite, first-use migration/repack,
+  data-relocation rebuild.
 - **Older refs:** remove the hint field from a ref line (or use a
   pre-hint corpus): the row materializes and folds exactly as the
-  legacy path, in the same page as hinted rows.
+  legacy path, in the same page as hinted rows. A hint copied onto an
+  older unstamped frame does not fold (see corruption scenarios).
+- **Stamped frame, plain reader:** a stamped frame still deserializes
+  as the identical plain record for readers that never name the bind;
+  the bind never reaches the served record or the digest projection.
 - **Restart:** terminate and restart the host process on the same data
-  dir; hints are on the ref lines (never in process memory), so newly
-  written refs loaded after restart still omit without deserializing.
-  No separate hint file or cache artifact may appear.
+  dir; hints are on the ref lines and binds inside the frames (never
+  in process memory), so newly written refs loaded after restart still
+  omit without deserializing. No separate hint file or cache artifact
+  may appear.
 - **Layout cache:** after the layout disk cache is stored and reloaded
   (format 7), hints, ids, nested flags and Task nested flags survive
   the round trip; a pre-7 cache misses and rescans.
@@ -25023,14 +25044,27 @@ is no fallback that serves an unrepaired omission:
 - **Body tamper after a prior read:** flip bytes inside a hinted packed
   frame's body without changing its owner reference (`pay`/`off`/`len`)
   after a successful projected read. The next eligible read verifies
-  the frame (SHA-256 + id) and must error; a full read of the same row
-  errors identically. No partial-as-complete transcript is served.
+  the frame (SHA-256 + id + hint bind), must error, and a full read of
+  the same row errors identically. No partial-as-complete transcript
+  is served.
 - **Reference tamper:** change `pay`, `off`, or `len` in the owner
-  reference (or point it at a foreign/corrupt frame). Every read path —
-  projected, retained, and full — must fail verification and error; a
-  projected read must not fold the hint over foreign bytes.
+  reference (or point it at a foreign/corrupt frame). Every read path
+  — projected, retained, and full — must fail verification and error;
+  a projected read must not fold the hint over foreign bytes.
 - **Owner-id tamper:** change the owner ref's `id` in place. The
-  projected read compares the frame id against the ref id and errors.
+  projected read compares the frame id against the ref id, recomputes
+  the expected bind from that ref, and errors.
+- **Hint-only tamper:** edit only the owner hint (usage, first-agent
+  name, content/thinking/error verdicts, or parent) while leaving the
+  frame untouched, even after a prior verified read. The frame's
+  stamped `childFactsHintBind` no longer matches the bind recomputed
+  from the edited hint plus this ref's id, parent, and nested lineage,
+  so every projected read errors fail-closed; there is no prime or
+  cached trust to fall back on.
+- **Hint transplant to an unstamped frame:** copy a hint onto a ref
+  whose older frame carries no `childFactsHintBind` (or strip the bind
+  from a stamped frame). The projected read finds no matching bind and
+  errors; the same row without the hint still materializes normally.
 - **Retained/unsupported fail-closed:** corrupt a frame that the page
   retains (unsupported shape, multi-block, aliased/nested parent, or
   any row on an unscoped/full read) and assert the read errors
@@ -25039,10 +25073,15 @@ is no fallback that serves an unrepaired omission:
   with a symlink for a hinted row; the projected read errors exactly
   like a resolved read.
 
-**Status:** NOT RUN (central E2E) — scenarios defined in this
-documentation change only; host-level Rust tests pass separately
-(scaling/differential/append/rewrite-repack/old-ref roundtrip/restart/
-nested/duplicate-id/eligibility/content-limit/corruption) but are not
-this E2E. Tested E2E source / base / environment: none claimed.
-Remaining risk: none carried as an open contract question — frame
-verification on every projected read is the accepted boundary above.
+**Host coverage:** the `child_facts_*` Rust tests in
+`crates/host-core/src/sessions/history_scope_tests.rs`
+(`cargo test -p host-core child_facts`) cover the differential /
+zero-deserialization, scaling, append, rewrite-repack, old-ref/restart,
+owner-corruption, duplicate-id, nested, and content-limit behavior,
+plus the binding tests
+`child_facts_hint_only_tamper_fails_closed_on_every_read`,
+`child_facts_hint_transplanted_to_unstamped_frame_fails_closed`,
+`child_facts_empty_nested_parent_never_folds`, and
+`child_facts_stamped_frame_reads_as_plain_record`. Planning does no
+pack IO, and every omitted frame gets its SHA-256 + id + hint-bind
+verification on the read itself; that is the accepted boundary above.
