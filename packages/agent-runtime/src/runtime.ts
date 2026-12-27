@@ -243,6 +243,7 @@ import {
   type DelegationChain,
   } from "./delegation-history.js";
 import {
+  chainNeedsFullHistory,
   chainRowsNeedFullHistory,
   fetchFullDelegationRows,
   mergeFetchedDelegationRows,
@@ -1088,6 +1089,16 @@ export type AgentRuntimeOptions = {
   /** Persisted transcript to seed the agent with (session isolation: each
    * session's agent carries only its own history). */
   history?: UiMessage[];
+  /**
+   * True only when `history` was served by the host's independent
+   * delegation-run path (the sidecar boot opted in and the answer echoed
+   * `delegationRuns: true`): non-structural child rows were omitted with
+   * no shells, so every chain rebuilt from this seed still owes its full
+   * recorded history and must lazy-fetch it before a resume seeds from
+   * it — even a chain with zero child rows in memory. Absent/false keeps
+   * the legacy rules (shell-marked rows, or a full older-host seed).
+   */
+  historyFromIndependentDelegationRuns?: boolean;
   /** Latest host-owned checkpoint used only to rebuild model context. */
   compaction?: ContextCompactionRecord;
   /**
@@ -1781,6 +1792,17 @@ export class DesktopAgentRuntime {
    * one chain join the same fetch/merge instead of racing two snapshots
    * into the transcript (the loser re-validates the fresh chain after). */
   private readonly delegationHistoryFetches = new Map<string, Promise<void>>();
+  /**
+   * Chains rebuilt from an independent delegation-run boot seed whose full
+   * recorded history has not been fetched yet, keyed by delegate session
+   * id. The boot omitted their non-structural child rows without leaving
+   * shells, so shell detection alone cannot tell these chains owe a fetch
+   * — membership here is the proof, and a chain stays a member until a
+   * fetch merges its authoritative rows. Live rows appended after boot
+   * never clear membership (the snapshot predates them; the merge keeps
+   * them). Empty on every legacy boot.
+   */
+  private readonly pendingIndependentDelegationHistory = new Set<string>();
   /** In-flight user continues by messageId: parallel duplicates join the
    * same spawn instead of forking the chain a second time (ADR 0353). */
   private readonly pendingContinues = new Map<
@@ -2411,6 +2433,14 @@ export class DesktopAgentRuntime {
     this.delegationChains.hydrate(
       rebuildChainsFromTranscript(this.transcriptHistory),
     );
+    if (opts.historyFromIndependentDelegationRuns === true) {
+      // Every chain this seed proves owes its full recorded history: the
+      // independent boot omitted the rows without shells, so membership —
+      // not shell detection — is what makes the first resume fetch.
+      for (const chain of this.delegationChains.list()) {
+        this.pendingIndependentDelegationHistory.add(chain.delegateSessionId);
+      }
+    }
     this.recoveredDelegations.hydrate(this.transcriptHistory);
     this.rebuildToolCatalog();
     // Parts: [0] is the selected primary Agent persona; [1:] are the operational
@@ -4860,6 +4890,18 @@ export class DesktopAgentRuntime {
     return new Set(executingDelegationIds(this.delegations.values()));
   }
 
+  /** Whether this chain still owes its authoritative full history: a
+   * shell in memory, or pending independent-boot hydration (rows omitted
+   * without shells). The pending set is keyed by the stable chain id, so
+   * live appends and chain-object replacement never clear it early. */
+  private chainNeedsFullHistory(chain: DelegationChain): boolean {
+    return chainNeedsFullHistory(
+      this.transcriptHistory,
+      chain,
+      this.pendingIndependentDelegationHistory,
+    );
+  }
+
   /**
    * Single-flight front door for the fetch below: parallel resumes of one
    * chain share one host snapshot and one merge. A joiner may hold an older
@@ -4868,7 +4910,7 @@ export class DesktopAgentRuntime {
    * the entry is dropped as the fetch settles, so a later retry re-reads.
    */
   private ensureFullDelegationHistory(chain: DelegationChain): Promise<void> {
-    if (!chainRowsNeedFullHistory(this.transcriptHistory, chain)) {
+    if (!this.chainNeedsFullHistory(chain)) {
       return Promise.resolve();
     }
     const key = chain.delegateSessionId;
@@ -4889,12 +4931,13 @@ export class DesktopAgentRuntime {
    * Upgrade a chain's in-memory rows from a projected cold seed to their
    * full recorded bodies before a resume replays them. A chain whose rows
    * are already full (live-built, or an older host that ignored the
-   * projection flag) never reaches the host. Any fetch failure throws: the
+   * projection flag) never reaches the host; a chain pending independent-
+   * boot hydration always does, shells or not. Any fetch failure throws: the
    * caller refuses the resume rather than seeding a run from stripped tool
    * bodies, and the chain stays registered for a later retry.
    */
   private async fetchAndMergeDelegationHistory(chain: DelegationChain): Promise<void> {
-    if (!chainRowsNeedFullHistory(this.transcriptHistory, chain)) return;
+    if (!this.chainNeedsFullHistory(chain)) return;
     const fetched = await fetchFullDelegationRows(
       {
         call: (method, params) => this.host.call(method, params),
@@ -4915,6 +4958,11 @@ export class DesktopAgentRuntime {
         "the host returned no full rows to replace the reduced delegation history",
       );
     }
+    // The authoritative scoped chain is merged: this chain no longer owes
+    // a fetch. Clearing happens only here — after a validated fetch and a
+    // shell-free merge — so a failed or partial fetch keeps the chain
+    // pending and the next resume retries instead of seeding degraded.
+    this.pendingIndependentDelegationHistory.delete(chain.delegateSessionId);
     // The merge restores the exact statistics and report evidence the
     // compact seed could only carry in preserved form: recompute the read
     // totals from the full rows and refresh this chain's recovered entries
@@ -5310,7 +5358,7 @@ export class DesktopAgentRuntime {
                 );
               }
               resumedChain = fresh.chain;
-              if (!chainRowsNeedFullHistory(this.transcriptHistory, resumedChain)) break;
+              if (!this.chainNeedsFullHistory(resumedChain)) break;
               if (attempt >= 2) {
                 throw new Error(
                   "the delegation history kept changing while it was loading",

@@ -157,3 +157,45 @@ export function runtimeProjectionForRead(options: {
   if (options.contentLimit !== undefined && options.contentLimit !== null) return undefined;
   return true;
 }
+
+/**
+ * The one eligibility rule for the independent delegation-run opt-in: the
+ * literal `delegationRuns: true` plus exactly one of its two companions —
+ * an eligible `runtimeProjection` cold boot (`runtimeProjectionForRead`) or
+ * an eligible bounded latest main display read (`projectChildFactsForRead`).
+ * Every other shape resolves to `undefined`: a bare `delegationRuns` flag,
+ * a non-`true` value, or a companion on an ineligible read shape drops it,
+ * so no scoped, windowed, ordered, or content-limited read can ever omit
+ * child rows. When honoured, the host serves the independent path and
+ * echoes `SessionDetail.delegationRuns`; absence after an opted-in read
+ * means an older host answered with the legacy projection.
+ */
+export function delegationRunsForRead(options: {
+  delegationRuns?: unknown;
+  runtimeProjection?: unknown;
+  projectChildFacts?: unknown;
+  historyScope?: unknown;
+  messageLimit?: unknown;
+  messageBefore?: unknown;
+  messageAround?: unknown;
+  announceOrder?: unknown;
+  contentLimit?: unknown;
+}): true | undefined {
+  if (options.delegationRuns !== true) return undefined;
+  if (runtimeProjectionForRead(options) === true) return true;
+  return projectChildFactsForRead(options);
+}
+
+/**
+ * Whether a `session.get` answer was served by the host's independent
+ * delegation-run path. Only the literal `true` on the detail counts; any
+ * other value (absent, `false`, a string) is a legacy or malformed answer
+ * and reads as absent. Callers combine this with their own proof that they
+ * opted in (`delegationRunsForRead`): an unsolicited echo on a read that
+ * never asked for the independent path must not change legacy handling.
+ */
+export function hasIndependentDelegationRuns(detail: {
+  delegationRuns?: unknown;
+}): boolean {
+  return detail.delegationRuns === true;
+}

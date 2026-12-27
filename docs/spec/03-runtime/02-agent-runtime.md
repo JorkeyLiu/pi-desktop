@@ -2614,6 +2614,38 @@ are unchanged. The runtime never persists a shelled row, and no other
 `session.get` call site sends the flag; an older host answers the legacy
 full read.
 
+The independent delegation-run path is opt-in on the same single cold-boot
+read: `delegationRuns: true` is honoured only alongside an eligible
+`runtimeProjection: true` (the sidecar cold boot above) or an eligible
+`projectChildFacts: true` (a bounded latest main display read;
+`delegationRunsForRead`). A bare or non-literal `delegationRuns`, and any
+scoped, windowed, ordered, or content-limited shape, drops the flag. When
+honoured the host answers from the independent path and echoes
+`SessionDetail.delegationRuns: true` — the literal only; absent, `false`,
+or any other value means the legacy answer above, shells included. An
+older host that predates the flag ignores it and answers legacy. The echo
+counts only when the caller opted in: an unsolicited or malformed echo on
+a read that never asked for the independent path is legacy, so an older
+`runtimeProjection` consumer can never mistake it for a seed whose
+omitted rows must be fetched on resume. Display is unchanged: the
+bounded latest main read still carries the existing `ChildRunFacts`
+shape per retained `Task` row, with no new display shape.
+
+Under the independent path the boot seed keeps main rows, structural
+`Task`/`TaskWait` rows including nested ones, and the recovery-critical
+final assistant row per `Task` call — the rows delegation recovery reads
+as report evidence — and may omit every other child row entirely: no
+shells are left behind, so shell detection alone cannot prove the seed
+complete. Every chain rebuilt from such a seed is therefore marked
+pending-hydration at boot (`historyFromIndependentDelegationRuns`).
+Resuming a pending chain always lazy-fetches its authoritative scoped
+chain first — even when the projected run holds zero child rows, and
+even after live appends have landed on top of the seed — and membership
+clears only after a validated fetch merges shell-free; a failed or
+partial fetch keeps the chain pending, refuses that resume, and retries
+on the next one. Live rows are never overwritten by the merge and never
+leak into the parent context, canonical surfaces, or compaction.
+
 Bodies the compact seed lacks are hydrated lazily, only when a consumer
 needs them: `Task(resume)` seeding (the primary path, including
 user-continue resume), a `ReadParentConversation` that must serve a shelled

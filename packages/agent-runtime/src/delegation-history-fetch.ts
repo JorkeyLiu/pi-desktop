@@ -1,7 +1,11 @@
 /**
  * Lazy full-history fetch for a delegation chain whose cold-start seed was
  * loaded under the host's `runtimeProjection` (expensive child tool bodies
- * excluded, shells marked with `childPayloadSummary`).
+ * excluded, shells marked with `childPayloadSummary`) or under the
+ * independent delegation-run path (`delegationRuns` echoed true), which
+ * omits the non-structural child rows outright and leaves no shells — so
+ * such a chain is tracked as pending hydration and fetched on the same
+ * terms, even with zero child rows in memory.
  *
  * The compact seed is enough for everything that only reads preserved facts:
  * parent context (child rows never enter it), recovered reports (final
@@ -55,6 +59,30 @@ export function chainRowsNeedFullHistory(
   chain: Pick<DelegationChain, "toolCallIds" | "agentName">,
 ): boolean {
   return selectChainRows(transcript, chain).some(isProjectedChildRow);
+}
+
+/**
+ * Whether seeding this chain must lazy-fetch its authoritative scoped
+ * history first. Two independent proofs, either one sufficient:
+ *
+ * - a marked shell is still in memory (the legacy `runtimeProjection`
+ *   seed), or
+ * - the chain is pending independent-boot hydration: the host's
+ *   independent delegation-run path omitted its non-structural child
+ *   rows without leaving shells, so the in-memory rows alone — even
+ *   zero child rows, even rows appended live after boot — cannot prove
+ *   the recorded history is complete. Membership clears only after a
+ *   fetched merge replaces the shells, never on live appends.
+ */
+export function chainNeedsFullHistory(
+  transcript: readonly UiMessage[],
+  chain: Pick<DelegationChain, "toolCallIds" | "agentName" | "delegateSessionId">,
+  pendingIndependentDelegationHistory: ReadonlySet<string>,
+): boolean {
+  return (
+    pendingIndependentDelegationHistory.has(chain.delegateSessionId) ||
+    chainRowsNeedFullHistory(transcript, chain)
+  );
 }
 
 /**

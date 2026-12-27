@@ -3,6 +3,8 @@ import { test } from "vitest";
 import type { SessionDetail, UiMessage } from "./types.js";
 import {
   delegationHistoryScope,
+  delegationRunsForRead,
+  hasIndependentDelegationRuns,
   MAIN_HISTORY_SCOPE,
   normalizeSessionHistoryScope,
   projectChildFactsForRead,
@@ -221,6 +223,61 @@ test("runtime projection is eligible only on the unbounded unscoped cold read", 
   ]) {
     assert.equal(runtimeProjectionForRead({ runtimeProjection: true, ...extra }), undefined);
   }
+});
+
+test("independent delegation runs require the literal opt-in plus a supported companion", () => {
+  // Sidecar cold boot companion.
+  assert.equal(
+    delegationRunsForRead({ delegationRuns: true, runtimeProjection: true }),
+    true,
+  );
+  // Bounded latest main display companion.
+  assert.equal(
+    delegationRunsForRead({
+      delegationRuns: true,
+      projectChildFacts: true,
+      historyScope: MAIN_HISTORY_SCOPE,
+      messageLimit: 100,
+    }),
+    true,
+  );
+  const ineligible: Record<string, unknown>[] = [
+    // Bare opt-in with neither companion.
+    { delegationRuns: true },
+    { delegationRuns: true, runtimeProjection: false },
+    { delegationRuns: true, projectChildFacts: false },
+    // Non-literal opt-in values.
+    { delegationRuns: false, runtimeProjection: true },
+    { delegationRuns: "true", runtimeProjection: true },
+    { delegationRuns: 1, runtimeProjection: true },
+    // Boot companion on an ineligible read shape.
+    { delegationRuns: true, runtimeProjection: true, historyScope: { kind: "main" } },
+    { delegationRuns: true, runtimeProjection: true, historyScope: { kind: "delegation", id: "d1" } },
+    { delegationRuns: true, runtimeProjection: true, messageLimit: 10 },
+    { delegationRuns: true, runtimeProjection: true, messageBefore: 3 },
+    { delegationRuns: true, runtimeProjection: true, messageAround: "row-1" },
+    { delegationRuns: true, runtimeProjection: true, announceOrder: true },
+    { delegationRuns: true, runtimeProjection: true, contentLimit: 100 },
+    // Display companion on an ineligible read shape.
+    { delegationRuns: true, projectChildFacts: true, historyScope: delegationHistoryScope("d1"), messageLimit: 100 },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, messageBefore: 40 },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, messageAround: "row-1" },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, announceOrder: true },
+    // The payload companion is not a supported companion.
+    { delegationRuns: true, projectChildPayloads: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100 },
+  ];
+  for (const options of ineligible) {
+    assert.equal(delegationRunsForRead(options), undefined, JSON.stringify(options));
+  }
+});
+
+test("only the literal delegationRuns echo marks the independent path", () => {
+  assert.equal(hasIndependentDelegationRuns({ delegationRuns: true }), true);
+  for (const value of [undefined, null, false, "true", 1, {}]) {
+    assert.equal(hasIndependentDelegationRuns({ delegationRuns: value }), false);
+  }
+  assert.equal(hasIndependentDelegationRuns({}), false);
 });
 
 test("a projected child summary validates with or without readResultLineCount", () => {

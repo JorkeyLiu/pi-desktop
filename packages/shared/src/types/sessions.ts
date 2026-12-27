@@ -75,6 +75,23 @@ export type SessionHistoryReadOptions = {
    * it and keeps the legacy full answer. See `runtimeProjectionForRead`.
    */
   runtimeProjection?: boolean;
+  /**
+   * Opt into the independent delegation-run projection on a read that
+   * already carries one of the two supported companions: the literal `true`
+   * with `runtimeProjection: true` (the sidecar cold boot) or with
+   * `projectChildFacts: true` (the bounded latest main display read). On
+   * either shape the host keeps only main rows, structural `Task`/`TaskWait`
+   * rows (nested included), and the recovery-critical child rows (among
+   * them each run's final assistant row), and omits every other delegate
+   * child row — no shells. For display, the omitted rows' facts ride on the
+   * retained `Task` rows in the existing `ChildRunFacts` shape. The host
+   * signals the independent path with `SessionDetail.delegationRuns`;
+   * absence after an opted-in read means an older host answered with the
+   * legacy projection (shells on a boot read, full span on a display read).
+   * Every other combination resolves to `undefined` and drops the field.
+   * See `delegationRunsForRead`.
+   */
+  delegationRuns?: true;
 };
 
 /**
@@ -229,6 +246,17 @@ export type SessionDetail = SessionSummary & {
    * older host, an ineligible read, or no opt-in) and no bound is claimed.
    */
   mainDisplayProjection?: "childRunFacts";
+  /**
+   * Present (`true`) only when this answer was served by the host's
+   * independent delegation-run path — the `delegationRuns` opt-in was
+   * honoured, so non-structural delegate child rows were omitted rather
+   * than shelled (boot) or spanned in full (display). Absent means the
+   * legacy path served the read, including every host that predates the
+   * opt-in; readers must keep the legacy shell/span rules and must never
+   * treat an absent flag as an independent answer. Only the literal
+   * `true` counts; any other value is malformed and reads as absent.
+   */
+  delegationRuns?: true;
   order?: "announce";
   /** Zero-based offset of the first message returned by a bounded history read. */
   messageStart?: number;

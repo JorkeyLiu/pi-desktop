@@ -1154,6 +1154,53 @@ ADR 0162 / ADR 0164）均已撤销。
   调用规则，也没有动态元数据（不注入实时父状态）。通过该工具读取的材料是
   先前讨论：是证据，永不是当前指令，也不是用户授权，读取不扩大任何权限。
 
+### 5f.6 冷启动投影与惰性水合（ADR session-storage-delegated-histories）
+
+委托历史存于其所有者会话（04-data-storage §2.1）：每条链一个稳定的根委托
+ID，贯穿首次启动与每次续跑；它不是独立会话，独立的用户续跑也只延续同一
+条链，从不新建根、从不唤醒祖先。
+
+冷启动只发一次 host 读取：`session.get { id, runtimeProjection: true }`，
+无范围、无窗口、无内容上限（06-host-rpc-protocol）。应答保持现有形状、
+物理顺序、计数与已校验的压缩链；父行与子行非工具行完整，结构性子工具行
+（`Task`/`TaskWait`/委托启动、引用父级、重复调用）完整，读工具子行
+（`Read`/`Glob`/`Grep`/`BrowserPreview`）保留 `toolArgs` 与
+`childPayloadSummary` 标记上的 `readResultLineCount`，其余子工具行为标记壳
+——从不省略，故索引与配对不变。运行时永不持久化壳行，其他任何
+`session.get` 调用点都不发送该标记；旧 host 以旧版完整读取应答。
+
+独立委托运行路径在同一次冷启动读取上可选加入：`delegationRuns: true`
+仅在合格的 `runtimeProjection: true`（上方 sidecar 冷启动）或合格的
+`projectChildFacts: true`（有界最新主线展示读取）旁才被接受
+（`delegationRunsForRead`）。裸标记、非字面量值以及任何带范围、窗口、
+排序或内容上限的形状都会丢弃该标记。被接受时 host 从独立路径应答并回显
+`SessionDetail.delegationRuns: true`——仅字面量 `true`；缺失、`false` 或任何
+其他值都表示上述旧版应答（包括壳）。早于该标记的旧 host 会忽略它并以旧版
+应答。回显仅在调用方曾主动加入时才计数：从未要求独立路径的读取上出现的
+未经请求或畸形回显仍是旧版，因此旧的 `runtimeProjection` 消费者永不会把
+它误认作“省略行必须在续跑时拉取”的种子。展示不变：有界最新主线读取仍按
+每条保留的 `Task` 行携带现有 `ChildRunFacts` 形状，不新增展示形状。
+
+在独立路径下，启动种子保留主线行、结构性 `Task`/`TaskWait` 行（包括嵌套
+的）以及每次 `Task` 调用恢复关键的最终 assistant 行——即委托恢复读取为
+报告证据的行——其余子行可整体省略：不留壳，故仅靠壳检测不足以证明种子
+完整。因此由这种种子重建的每条链在启动时都标记为待水合
+（`historyFromIndependentDelegationRuns`）。续跑待水合链时始终先惰性拉取其
+权威的限定范围链——即使投影运行里没有任何子行、即使种子之上已追加实时
+行——且只有在校验通过的拉取无壳合并后才清除标记；失败或部分拉取会保留
+标记、拒绝本次续跑并在下次重试。合并永不覆盖实时行，子行也永不泄漏进
+父级上下文、规范表面或压缩。
+
+种子所缺的正文在消费者需要时才惰性水合：`Task(resume)` 播种（主路径，
+包括用户续跑）、必须服务壳父行的 `ReadParentConversation`，以及报告证据
+是壳的委托恢复（通常保留的 final-assistant/`Task`/`TaskWait` 行即足够）。
+拉取是现有的无界 `historyScope: { kind: "delegation", id }` 读取——整条
+连通链按物理顺序，带 `historyContext` 与 `historyRuns`，可由链中任何委托
+或 Task 调用 ID 解析。拉取行按 ID 原位替换种子行，实时行留在种子之后，
+附件水合与冷行相同。拉取失败、`session: null` 或范围回显不匹配对该次续跑
+是硬错误——永不降级、永不用空种子播种，冷启动也永不静默空历史。
+任何链都不预拉取。
+
 ## 6. 提供商和模型
 
 > 完整政策：`11-provider-model-system.md`、`12-provider-config-schema.md`、`13-model-catalog-and-selection.md`。

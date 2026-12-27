@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { UiMessage } from "@pi-desktop/shared";
 import {
+  chainNeedsFullHistory,
   chainRowsNeedFullHistory,
   fetchFullDelegationRows,
   mergeFetchedDelegationRows,
@@ -118,6 +119,32 @@ describe("chainRowsNeedFullHistory", () => {
     ];
     expect(chainRowsNeedFullHistory(full, chain())).toBe(false);
     expect(chainRowsNeedFullHistory([], chain())).toBe(false);
+  });
+});
+
+describe("chainNeedsFullHistory", () => {
+  it("fetches a pending independent-boot chain even with zero or full child rows", () => {
+    const pending = new Set(["del-1"]);
+    const noChildRows = [taskRow()];
+    const fullRows = [
+      taskRow(),
+      childToolRow("read-row", { toolResult: { content: [] } }),
+      childAssistant("a-1"),
+    ];
+    expect(chainNeedsFullHistory(noChildRows, chain(), pending)).toBe(true);
+    expect(chainNeedsFullHistory(fullRows, chain(), pending)).toBe(true);
+    expect(chainNeedsFullHistory([], chain(), pending)).toBe(true);
+  });
+
+  it("still fetches a non-pending chain only when a shell survives", () => {
+    const empty = new Set<string>();
+    const shelled = [taskRow(), projectedReadRow(), childAssistant("a-1")];
+    const full = [taskRow(), childAssistant("a-1")];
+    expect(chainNeedsFullHistory(shelled, chain(), empty)).toBe(true);
+    expect(chainNeedsFullHistory(full, chain(), empty)).toBe(false);
+    expect(
+      chainNeedsFullHistory(full, chain({ delegateSessionId: "other" }), new Set(["del-1"])),
+    ).toBe(false);
   });
 });
 

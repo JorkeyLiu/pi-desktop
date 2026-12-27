@@ -205,7 +205,11 @@ type HostScript = {
   scoped?: unknown | Error;
 };
 
-function createRuntime(history: UiMessage[], script: HostScript) {
+function createRuntime(
+  history: UiMessage[],
+  script: HostScript,
+  options: { independentDelegationRunsBoot?: boolean } = {},
+) {
   const durable = compactionSourceResponder({ messages: history, compactions: [] });
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
@@ -242,6 +246,9 @@ function createRuntime(history: UiMessage[], script: HostScript) {
     commandShell,
     thinkingLevel: "medium",
     history,
+    ...(options.independentDelegationRunsBoot
+      ? { historyFromIndependentDelegationRuns: true as const }
+      : {}),
     onEvent: vi.fn(),
   });
   (runtime as any).mintMainRunControl();
@@ -466,6 +473,194 @@ describe("runtime projection cold seed", () => {
     }
     expect(scopedCalls(calls)).toHaveLength(0);
     expect(subagentRuns.calls).toHaveLength(1);
+    await runtime.dispose();
+  });
+});
+
+/**
+ * Independent delegation-run boot: the host omitted every non-structural
+ * child row (no shells), keeping main rows, the structural `Task` row,
+ * and the run's final assistant row. Recovery reads the retained final
+ * row with no fetch; resume still owes the authoritative scoped chain,
+ * because zero shells in memory cannot prove the recorded history is
+ * complete.
+ */
+function independentBootHistory(): UiMessage[] {
+  return [
+    parentUser(),
+    parentAssistant(),
+    taskRow(),
+    childAssistant("a-final", "final report body", 5),
+  ];
+}
+
+describe("independent delegation-run boot seed", () => {
+  it("recovers the report with no fetch, then lazy-fetches the chain on resume", async () => {
+    const { runtime, calls } = createRuntime(independentBootHistory(), {
+      scoped: fullScopedAnswer(),
+    }, { independentDelegationRunsBoot: true });
+    const internals = runtime as any;
+
+    const recovered = internals.recoveredDelegations.lookup("del-1");
+    expect(recovered.report).toBe("final report body");
+    expect(recovered.reportSource).toBe("delegate-message");
+    expect(scopedCalls(calls)).toHaveLength(0);
+
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-2", {
+        agent: "explorer",
+        task: "Now cover the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+      expect((started.details as any).resumedFrom).toBe("del-1");
+    } finally {
+      subagentRuns.deferred = false;
+    }
+
+    expect(scopedCalls(calls)).toEqual([
+      {
+        method: "session.get",
+        params: {
+          id: "session-1",
+          historyScope: { kind: "delegation", id: "del-1" },
+        },
+      },
+    ]);
+    const initial = subagentRuns.calls[0].initialMessages as any[];
+    const toolResult = initial.find((message) => message.role === "toolResult");
+    expect(toolResult?.content).toEqual([{ type: "text", text: "one\ntwo" }]);
+
+    // The fetched rows merged at their physical positions after the Task.
+    expect(
+      internals.transcriptHistory
+        .filter((row: UiMessage) => row.parentToolCallId === "task-1")
+        .map((row: UiMessage) => row.id),
+    ).toEqual(["a-1", "read-row", "a-final"]);
+    // Pending cleared: read stats now come from the full rows.
+    expect(internals.delegationChains.lookup("del-1").readLineCount).toBe(2);
+
+    await runtime.dispose();
+  });
+
+  it("fetches even when the projected run contains zero child rows", async () => {
+    const history = [parentUser(), parentAssistant(), taskRow()];
+    const { runtime, calls } = createRuntime(history, {
+      scoped: fullScopedAnswer(),
+    }, { independentDelegationRunsBoot: true });
+
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-2", {
+        agent: "explorer",
+        task: "Now cover the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+    } finally {
+      subagentRuns.deferred = false;
+    }
+    expect(scopedCalls(calls)).toHaveLength(1);
+    const initial = subagentRuns.calls[0].initialMessages as any[];
+    expect(
+      initial.some((message) => message.role === "toolResult"),
+    ).toBe(true);
+
+    await runtime.dispose();
+  });
+
+  it("keeps live appends across the fetch and never overwrites them", async () => {
+    let resolveFetch!: (value: unknown) => void;
+    const fetchPromise = new Promise<unknown>((resolve) => {
+      resolveFetch = resolve;
+    });
+    const { runtime, calls } = createRuntime(independentBootHistory(), {
+      scoped: fetchPromise,
+    }, { independentDelegationRunsBoot: true });
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    const pending = taskTool(runtime).execute("task-2", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(scopedCalls(calls)).toHaveLength(1);
+      });
+      const internals = runtime as any;
+      internals.transcriptHistory.push(
+        childAssistant("a-live", "appended live during fetch", 6),
+      );
+      resolveFetch(fullScopedAnswer());
+      const started = await pending;
+      expect((started.details as any).error).toBeUndefined();
+    } finally {
+      subagentRuns.deferred = false;
+    }
+    const seeded = JSON.stringify(subagentRuns.calls[0].initialMessages);
+    expect(seeded).toContain("appended live during fetch");
+    expect(seeded).toContain("one\\ntwo");
+
+    await runtime.dispose();
+  });
+
+  it("refuses the resume on fetch failure and retries cleanly once the host recovers", async () => {
+    const script: HostScript = { scoped: new Error("disk unavailable") };
+    const { runtime } = createRuntime(independentBootHistory(), script, {
+      independentDelegationRunsBoot: true,
+    });
+    subagentRuns.calls.length = 0;
+    const refused = await taskTool(runtime).execute("task-2", {
+      agent: "explorer",
+      task: "Now cover the lexer.",
+      resume: "del-1",
+    });
+    const error = String((refused.details as any).error);
+    expect(error).toContain("cannot be resumed yet");
+    expect(error).toContain("full recorded history could not be loaded");
+    expect(subagentRuns.calls).toHaveLength(0);
+    expect((runtime as any).delegationChains.lookup("del-1")).toBeDefined();
+
+    script.scoped = fullScopedAnswer();
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-3", {
+        agent: "explorer",
+        task: "Retry the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+    } finally {
+      subagentRuns.deferred = false;
+    }
+    expect(subagentRuns.calls).toHaveLength(1);
+
+    await runtime.dispose();
+  });
+
+  it("never fetches for a legacy full seed without the independent boot flag", async () => {
+    const { runtime, calls } = createRuntime(independentBootHistory(), {
+      scoped: new Error("must not be called"),
+    });
+    subagentRuns.calls.length = 0;
+    subagentRuns.deferred = true;
+    try {
+      const started = await taskTool(runtime).execute("task-2", {
+        agent: "explorer",
+        task: "Now cover the lexer.",
+        resume: "del-1",
+      });
+      expect((started.details as any).error).toBeUndefined();
+    } finally {
+      subagentRuns.deferred = false;
+    }
+    expect(scopedCalls(calls)).toHaveLength(0);
+    expect(subagentRuns.calls).toHaveLength(1);
+
     await runtime.dispose();
   });
 });
