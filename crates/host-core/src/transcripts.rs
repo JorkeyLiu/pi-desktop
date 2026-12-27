@@ -996,77 +996,14 @@ fn header_line_with_schema(
     )
 }
 
-/// Record a just-appended exact-Task row (or child row) in the delegation
-/// run log. The canonical append already succeeded durably, so a run-log
-/// failure is warn-logged and evicts the writer cache — never failed back
-/// into the canonical write, and never left serving stale aggregates.
-fn note_run_task(data_dir: &Path, session_id: &str, record: &MessageRecord) {
-    if let Some((call_id, delegation_id)) = child_pack::exact_task_identity(record) {
-        match layout::session_layout(data_dir, session_id) {
-            Ok(layout) => {
-                if let Err(error) = delegation_runs::note_task_row(
-                    data_dir,
-                    session_id,
-                    &layout,
-                    record,
-                    &call_id,
-                    delegation_id,
-                ) {
-                    tracing::warn!(session = %session_id, %error, "delegation-run task hook failed");
-                    delegation_runs::invalidate(data_dir, session_id);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
-            }
-        }
-    }
-}
-
-fn note_run_child(data_dir: &Path, session_id: &str, record: &MessageRecord) {
-    let Some(parent_call_id) = child_pack::parent_tool_call_id(record) else {
-        return;
-    };
-    let parent_call_id = parent_call_id.to_string();
-    match layout::session_layout(data_dir, session_id) {
-        Ok(layout) => {
-            let index = layout.message_count().saturating_sub(1);
-            if layout.parent_call_id(index) != Some(parent_call_id.as_str()) {
-                delegation_runs::invalidate(data_dir, session_id);
-                return;
-            }
-            if let Err(error) = delegation_runs::note_child_appended(
-                data_dir,
-                session_id,
-                &layout,
-                record,
-                &parent_call_id,
-                index,
-            ) {
-                tracing::warn!(session = %session_id, %error, "delegation-run child hook failed");
-                delegation_runs::invalidate(data_dir, session_id);
-            }
-        }
-        Err(error) => {
-            tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
-        }
-    }
-}
-
-fn note_run_child_replaced(data_dir: &Path, session_id: &str, record: &MessageRecord) {
-    match layout::session_layout(data_dir, session_id) {
-        Ok(layout) => {
-            if let Err(error) =
-                delegation_runs::note_child_replaced(data_dir, session_id, &layout, record)
-            {
-                tracing::warn!(session = %session_id, %error, "delegation-run replace hook failed");
-                delegation_runs::invalidate(data_dir, session_id);
-            }
-        }
-        Err(error) => {
-            tracing::warn!(session = %session_id, %error, "delegation-run layout refresh failed");
-        }
-    }
+/// Delegation run records are a derived snapshot built once on an
+/// opted-in read (see `delegation_runs::ensure_runs`); appends write
+/// nothing there. The one write-path obligation is in-place mutation:
+/// a spliced/replaced row can change covered content without moving
+/// the fence, so the snapshot is dropped wholesale here (under the
+/// caller's session write lock) and rebuilt on the next opted-in read.
+fn note_run_child_replaced(data_dir: &Path, session_id: &str) {
+    delegation_runs::note_child_replaced(data_dir, session_id);
 }
 
 /// Append one message to the live transcript, creating the file (with its
@@ -1082,7 +1019,6 @@ pub fn append_message(
     if child_pack::is_child_record(record) {
         child_pack::append_child_line(data_dir, session_id, session_created_at, record)
             .with_context(|| format!("append packed child for session {session_id}"))?;
-        note_run_child(data_dir, session_id, record);
         return Ok(());
     }
     child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
@@ -1093,7 +1029,6 @@ pub fn append_message(
         tagged("message", record)?,
     )
     .with_context(|| format!("append transcript {}", path.display()))?;
-    note_run_task(data_dir, session_id, record);
     Ok(())
 }
 
@@ -1969,9 +1904,7 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
             // any accepted overlay for the same call is now stale.
             snapshots::forget(data_dir, session_id, record)?;
             if child_pack::is_child_record(effective) {
-                note_run_child_replaced(data_dir, session_id, effective);
-            } else {
-                note_run_task(data_dir, session_id, effective);
+                note_run_child_replaced(data_dir, session_id);
             }
             return Ok(true);
         }
@@ -2056,9 +1989,7 @@ pub fn update_message(data_dir: &Path, session_id: &str, record: &MessageRecord)
     // for its Task call, so its accepted overlay is discarded.
     snapshots::forget(data_dir, session_id, record)?;
     if child_pack::is_child_record(record) {
-        note_run_child_replaced(data_dir, session_id, record);
-    } else {
-        note_run_task(data_dir, session_id, record);
+        note_run_child_replaced(data_dir, session_id);
     }
     Ok(true)
 }
@@ -2394,6 +2325,10 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     if let Err(error) = snapshots::discard(data_dir, session_id) {
         tracing::warn!(%error, "snapshot cleanup failed");
     }
+    // Run snapshots go with the owner, head first, before any file the
+    // fence might still verify against is removed (remove_packs also
+    // invalidates; this keeps the ordering explicit in one place).
+    delegation_runs::invalidate(data_dir, session_id);
     child_pack::remove_packs(data_dir, session_id);
     for path in [
         transcript.with_extension("jsonl.tmp"),

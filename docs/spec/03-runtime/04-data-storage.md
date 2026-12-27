@@ -662,57 +662,73 @@ canonical/detail/child access that does open the body; full, detail,
 and resume reads keep full integrity. Records are append-safe across
 restart: a real append after restart — including the same-id `Task`
 settlement snapshot refresh (§2.1 snapshots sidecar) and a late child
-append — must update or invalidate the affected record so a superseded
-facts or final row are never served.
+append — writes nothing to the run files; the fence (covered count,
+`ownerStamp`, pack generation, retained-final revalidation) moves, so a
+superseded facts or final row is never served, and the next opted-in read
+rebuilds once from the live source. In-place child splices/replacements
+drop the snapshot wholesale (under the session write lock).
 
-Format (schema 2, domain `pi-desktop.delegation-runs.v2`, beside the owner transcript): `<id>.delegation-runs.head`
-(one JSON line, self-paying, carrying `sessionId` and the generation and
-published last by temp+rename+dir-sync) names the session+generation-scoped
-generation `<id>.delegation-runs.gen<N>.snap` (header line plus one digested
-line per run) and
-`<id>.delegation-runs.gen<N>.tail` (append-only digested revisions chained
-by `prev`). Every line carries `pay = sha256(domain||body)`; each record
-carries a `taskBind` to its `Task` row (`taskMessageId`/`callId`/
-`delegationId`); the head binds snap/tail hash+length, tail count+sequence,
-covered message count, pack generation, and the owner fence
+Format (schema 3, domain `pi-desktop.delegation-runs.v3`, beside the owner
+transcript): `<id>.delegation-runs.head` (one JSON line, self-paying,
+carrying `sessionId` and the generation, published last by temp+rename+
+dir-sync) names the session+generation-scoped snapshot
+`<id>.delegation-runs.gen<N>.snap` (header line plus one digested line per
+run; the whole file is bound by the head's snapshot hash+length). There is
+no tail/journal: child appends and `Task` snapshot settlements write
+nothing to the run files. A snapshot is built once, on an opted-in read
+that needs it (absent, fence-stale, or a wanted call not yet terminal),
+under the session write lock, the shared snapshot write guard, and the
+per-session build lock, by folding each needed settled call from the
+canonical layout + pack + snapshot overlay in bounded batches (`ensure_runs`);
+the whole snapshot is then published as one generation — snapshot temp +
+sync + rename, directory sync, head temp + sync + rename, directory sync,
+then the superseded generation is deleted — after rechecking the live
+owner stamp, pack generation, and layout extent. A crash before the head
+rename leaves the previous head+generation authoritative; an orphaned
+newer snapshot is unreferenced until a later build overwrites it. Each
+record carries a `taskBind` to its `Task` row
+(`taskMessageId`/`callId`/`delegationId`); the head binds the covered
+message count, pack generation, and the owner fence
 `ownerStamp = identity|len|mtime_ns|ctime_ns` — at equal length an exact
-stamp is required, otherwise the record set is `Stale`. Per revision
-(session write lock): sync the tail line, fold into the in-process cache,
-rename the head. Compaction (512 tail revisions or 512 KiB) writes
-generation N+1's snapshot and empty tail, syncs both, publishes its head,
-then deletes generation N. All head/snapshot/tail paths are symlink-fenced
-on read and write. Limits: retained final assistant row ≤256 KiB (larger ⇒
-run ineligible ⇒ legacy fallback, never truncated into the record);
-pre-existing calls are recorded ineligible in the snapshot header. Records
-also carry the per-call runtime-seed metadata the `delegationRunHistory`
-echo needs after shortening (06 §4): distinct directly-owned `childCount`
-including the retained final row, `readFiles`/`readLineCount` under the
-runtime `extractReadFiles` rule (read tools only, order-preserving dedup,
-`details.agent` authoritative), and `lastRowAt` as the numeric maximum
-epoch-ms `createdAt` across all children. Stale-vs-invalid: a source-fence
-mismatch (owner stamp, covered count, pack generation — e.g. an outside
-writer, rewrite, or fork replacement) falls back to the legacy read for the
-session, never serving stale facts and never re-seeding an empty record set
-over a live source; any checksum/chain/bind/coverage/symlink failure under
-a present head fails closed (checksums verified before the fence). Crash
-recovery is committed-prefix recovery: the tail chain is verified through
-the head's committed prefix; an unpublished suffix beyond that prefix is
-truncated under the session writer lock before the next append continues
-the chain, and a tail shorter than the head describes or whose committed
-prefix mismatches fails closed. Schema versions: a schema-1 record set is
-`Stale` (legacy fallback, never served); a schema newer than 2 is a hard
-error. Seeding is source-driven: with a live source and no head, the first
-seed records every existing call `PREEXISTING` (ineligible). On an opted-in read (`delegationRuns: true` display/runtime shapes only), absent or verified-ready views backfill their preexisting calls: `ensure_preexisting_runs` loads first (an invalid present log fails closed; `Stale` never backfills and publishes nothing), then, under the session write lock, the snapshot write guard, and the per-session writer lock, folds each needed settled call from the canonical layout + pack + snapshot overlay in bounded batches, reusing the same fold semantics as the live append hooks. Only complete calls needed on that read are processed. Canonical child frames are verified (frame id against the ref, recorded parent against the call, no nested/structural misattribution, and a stamped hint when present must equal the derived hint; hintless v2 refs fold from the derived hint alone). Settlement may arrive via the snapshot sidecar overlay. All terminal dispositions are published as one generation (`publish_generation`) after rechecking the live owner stamp, pack generation, and layout extent; prior runs are preserved, the owner transcript, pack, and snapshots are never mutated, and there is no per-child fsync backfill path. A settled call becomes eligible, or terminally ineligible (recorded once, cheap to revisit with no pack IO); still-active, duplicate, or otherwise ambiguous calls stay preexisting and keep the exact legacy fallback. A source movement during the walk aborts the publish and serves legacy for that read. Session delete, owner
-rewrite/migration, and fork replacement remove every run file (and cache
-entry) with the owner so no stale snapshot resurrects against a replaced
-owner; the `ownerStamp` fence is the second defence. Write cost, stated
-honestly: 3 extra sync operations per child append plus periodic snapshot
-compaction every 512 tail revisions; no benchmark is claimed and acceptance
-measurement (broad tests, release validation, measured cold-boot/append
-costs) is separate. Backward compatibility: these additive sibling files
-change no schema gate; no older-build/downgrade behaviour on a profile
-containing run files is claimed, and backup/copy/relocation paths must
-carry or remove the run files with the owner file.
+stamp is required, otherwise the record set is `Stale`. Head and snapshot
+paths are symlink-fenced on read and write (on Unix `O_NOFOLLOW` at open;
+elsewhere the metadata refusal under the same locks, with digests and
+session binds failing closed). Limits: retained final assistant row
+≤256 KiB (larger ⇒ run ineligible ⇒ legacy fallback, never truncated into
+the record); pre-existing calls are recorded ineligible in the snapshot
+header. Records also carry the per-call runtime-seed metadata the
+`delegationRunHistory` echo needs after shortening (06 §4): distinct
+directly-owned `childCount` including the retained final row,
+`readFiles`/`readLineCount` under the runtime `extractReadFiles` rule (read
+tools only, order-preserving dedup, `details.agent` authoritative), and
+`lastRowAt` as the numeric maximum epoch-ms `createdAt` across all
+children. Stale-vs-invalid: a source-fence mismatch (owner stamp, covered
+count, pack generation — e.g. an outside writer, rewrite, or fork
+replacement) never serves the stale snapshot; the opted-in read rebuilds
+once from the live canonical source under the locks above and serves the
+fresh view (a movement during the walk aborts the publish and serves
+legacy for that read). Any checksum/bind/coverage/symlink failure under a
+present v3 head fails closed (checksums verified before the fence).
+Schema versions: a schema-2 interim (journal-format) or schema-1 record
+set is `Stale` — never served, replaced wholesale by the next build; a
+schema newer than 3 is a hard error. Canonical child frames are verified
+during the fold (frame id against the ref, recorded parent against the
+call, no nested/structural misattribution, a stamped hint when present
+must equal the derived hint; hintless v2 refs fold from the derived hint
+alone). Settlement may arrive via the snapshot sidecar overlay. A settled
+call becomes eligible, or terminally ineligible (recorded once, cheap to
+revisit with no pack IO); still-active, duplicate, dispatch-refused (no
+delegation id), or otherwise ambiguous calls keep the exact legacy
+fallback. Session delete, owner rewrite/migration, and fork replacement
+remove every run file with the owner — head first, under the per-session
+build lock, so an in-flight build can never resurrect deleted files; the
+`ownerStamp` fence is the second defence. Write cost: zero extra syncs
+per child append (the canonical append's own syncs are the only ones);
+one snapshot publish per opted-in build. Backward compatibility: these
+additive sibling files change no schema gate; no older-build/downgrade
+behaviour on a profile containing run files is claimed, and
+backup/copy/relocation paths must carry or remove the run files with the
+owner file.
 
 First-use migration converts one v1 session with child rows at a time,
 under the per-session write lock, on a layout scan (identity probes may

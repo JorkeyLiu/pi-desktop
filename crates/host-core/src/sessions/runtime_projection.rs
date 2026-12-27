@@ -439,7 +439,7 @@ pub(crate) fn get_session_runtime_projection(
     if delegation_runs {
         if let Some(detail) = runtime_runs_detail(db, id, summary.clone())? {
             return Ok(Some(RuntimeProjectionDetail {
-                detail,
+                detail: detail.detail,
                 read_result_line_counts: HashMap::new(),
             }));
         }
@@ -490,6 +490,80 @@ pub(crate) fn get_session_runtime_projection(
     }))
 }
 
+/// Whether `value` is a canonical agent id (`isValidAgentId` in
+/// shared agent-tools: lowercase/digit start, lowercase/digits/dashes,
+/// at most 64 chars, and not a reserved session-mode word).
+fn is_valid_agent_id(value: &str) -> bool {
+    !matches!(value, "plan" | "goal" | "chat")
+        && !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+/// The persisted agent identity a served `Task` row records, mirroring
+/// `persistedTaskIdentity` (delegation-history.ts): display name from
+/// `details.agent` when trimmed-non-empty, else the legacy slug of
+/// `args.agent`; `None` when the row recorded no usable identity. (The
+/// identity's agent-id half only gates chain *linkage*, which the
+/// caller resolves via the resume edge below, never emission.)
+fn persisted_task_agent_name(task: &UiMessage) -> Option<String> {
+    if let Some(name) = task_seed_agent_name(task) {
+        return Some(name);
+    }
+    let raw = task.tool_args.as_ref()?.get("agent")?.as_str()?;
+    let basename = raw.replace('\\', "/");
+    let basename = basename.trim_end_matches('/');
+    let basename = basename.rsplit('/').next().unwrap_or_default();
+    let basename = basename.strip_suffix(".md").unwrap_or(basename);
+    // `.md` strip is case-insensitive in TS; approximate with a lowercased
+    // check on the final segment before slugging.
+    let lowered = basename.to_lowercase();
+    let slug_source = lowered.strip_suffix(".md").unwrap_or(&lowered);
+    let slug: String = slug_source
+        .split(|c: char| c.is_whitespace() || c == '_')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .trim()
+        .to_string();
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// Delegation id a served `Task` row records (`details.delegationId`,
+/// non-empty). A row without one never dispatched a delegate.
+fn task_delegation_id(task: &UiMessage) -> Option<String> {
+    task.tool_result
+        .as_ref()?
+        .get("details")?
+        .get("delegationId")?
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// Resume target a served `Task` row records (`args.resume`, trimmed).
+fn task_resume_target(task: &UiMessage) -> Option<String> {
+    task.tool_args
+        .as_ref()?
+        .get("resume")?
+        .as_str()
+        .map(str::trim)
+        .filter(|resume| !resume.is_empty())
+        .map(str::to_string)
+}
+
+/// Internal runtime-projection detail; boxed so an `Option` of it stays
+/// the size of a pointer (clippy `large_enum_variant`).
+struct RuntimeRunsDetail {
+    detail: SessionDetail,
+}
+
 /// The run-record runtime answer, or `None` for the exact legacy path
 /// (absent/stale view, or no eligible call). Sources are layout +
 /// parent-inline rows only: eligible calls' children are never
@@ -499,7 +573,7 @@ fn runtime_runs_detail(
     db: &Database,
     id: &str,
     summary: super::SessionSummary,
-) -> Result<Option<SessionDetail>> {
+) -> Result<Option<Box<RuntimeRunsDetail>>> {
     use transcripts::delegation_runs::ensure_preexisting_runs;
     let layout = transcripts::layout::session_layout(db.data_dir(), id)?;
     // Backfill settled preexisting calls on this opt-in read; stale or an
@@ -582,24 +656,133 @@ fn runtime_runs_detail(
     indexed.sort_by_key(|(slot, _)| *slot);
     let parent_records: Vec<MessageRecord> =
         indexed.iter().map(|(_, record)| record.clone()).collect();
-    // Seed per call from the served Task rows (`details.agent`).
+    // Served Task rows by call (last copy wins, matching dedupe), and
+    // the replayable-identity facts the runtime's chain rebuild derives
+    // from them. A summary may be emitted ONLY for a call the rebuild
+    // would chain: the row is a served exact-Task row carrying a
+    // non-empty delegation id and a persisted agent identity, and either
+    // it opens a chain (no resume) or its resume target resolves to a
+    // chained call with a compatible identity. A dispatch-refused Task
+    // (no delegation id, no chain) is served as an ordinary parent row
+    // and NEVER gets a summary — the strict boot refuses unknown calls.
     let parent_messages =
         super::records_to_messages(parent_records.clone(), &SessionReadOptions::default());
-    let mut seed_by_call: HashMap<String, String> = HashMap::new();
+    #[derive(Clone)]
+    struct ServedTask {
+        delegation_id: Option<String>,
+        agent_name: Option<String>,
+        agent_id: Option<String>,
+        resume: Option<String>,
+    }
+    let mut served_tasks: HashMap<String, ServedTask> = HashMap::new();
     for task in parent_messages
         .iter()
         .filter(|m| m.tool_name.as_deref() == Some("Task"))
     {
-        if let Some(call) = task.tool_call_id.as_deref() {
-            if let Some(seed) = task_seed_agent_name(task) {
-                seed_by_call.entry(call.to_string()).or_insert(seed);
-            }
+        let Some(call) = task.tool_call_id.as_deref().filter(|call| !call.is_empty()) else {
+            continue;
+        };
+        let agent_id = task
+            .tool_result
+            .as_ref()
+            .and_then(|result| result.get("details"))
+            .and_then(|details| details.get("agentId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                task.tool_args
+                    .as_ref()
+                    .and_then(|args| args.get("agent"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|agent| is_valid_agent_id(agent))
+                    .map(str::to_string)
+            });
+        served_tasks.insert(
+            call.to_string(),
+            ServedTask {
+                delegation_id: task_delegation_id(task),
+                agent_name: persisted_task_agent_name(task),
+                agent_id,
+                resume: task_resume_target(task),
+            },
+        );
+    }
+    // Fixpoint over resume edges, mirroring `rebuildChainsFromTranscript`:
+    // roots are served calls with a delegation id, an agent identity, and
+    // no resume; a resume joins its parent's chain only when the parent
+    // is chained and neither recorded identity contradicts the chain
+    // root's. A call whose resume parent is not chained never chains.
+    let mut chained: HashSet<String> = HashSet::new();
+    let mut root_of: HashMap<String, String> = HashMap::new();
+    let chainable = |task: &ServedTask| task.delegation_id.is_some() && task.agent_name.is_some();
+    for (call, task) in &served_tasks {
+        if task.resume.is_none() && chainable(task) {
+            root_of.insert(call.clone(), call.clone());
+            chained.insert(call.clone());
         }
     }
-    // Gated finals keyed by call, with their physical index.
+    let by_delegation: HashMap<String, String> = served_tasks
+        .iter()
+        .filter_map(|(call, task)| {
+            task.delegation_id
+                .as_ref()
+                .map(|delegation| (delegation.clone(), call.clone()))
+        })
+        .collect();
+    loop {
+        let mut progressed = false;
+        for (call, task) in &served_tasks {
+            if chained.contains(call) || !chainable(task) {
+                continue;
+            }
+            let Some(resume) = &task.resume else { continue };
+            let Some(parent_call) = by_delegation.get(resume) else {
+                continue;
+            };
+            let Some(root_call) = root_of.get(parent_call).cloned() else {
+                continue;
+            };
+            let root = &served_tasks[&root_call];
+            let same_by_id = match (&root.agent_id, &task.agent_id) {
+                (Some(root_id), Some(task_id)) => Some(root_id == task_id),
+                _ => None,
+            };
+            let same_by_name = match (&root.agent_name, &task.agent_name) {
+                (Some(root_name), Some(task_name)) => Some(root_name == task_name),
+                _ => None,
+            };
+            if same_by_id == Some(false) || same_by_name == Some(false) {
+                continue;
+            }
+            if same_by_id != Some(true) && same_by_name != Some(true) {
+                continue;
+            }
+            root_of.insert(call.clone(), root_call);
+            chained.insert(call.clone());
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    // Gated finals keyed by call, with their physical index. History
+    // summaries only for chained (actually shortened, replayable) calls.
     let mut final_by_index: HashMap<usize, MessageRecord> = HashMap::new();
     let mut history: Vec<DelegationRunHistoryEntry> = Vec::new();
     for (call, record) in &eligible {
+        if !chained.contains(call.as_str()) {
+            continue;
+        }
+        let served = &served_tasks[call.as_str()];
+        // The record must name this call's delegation: a record bound to
+        // a different (or no) delegation than the served row's cannot be
+        // the shortened form of a chain call.
+        if record.delegation_id != served.delegation_id {
+            continue;
+        }
         history.push(DelegationRunHistoryEntry {
             call_id: call.clone(),
             child_count: record.child_count,
@@ -607,7 +790,8 @@ fn runtime_runs_detail(
             read_line_count: record.read_line_count,
             last_row_at: record.last_row_at_ms,
         });
-        if let Some(row) = gated_final(record, seed_by_call.get(call).map(String::as_str)) {
+        let seed = served.agent_name.as_deref();
+        if let Some(row) = gated_final(record, seed) {
             if let Some(index) = record.final_assistant_index {
                 final_by_index.entry(index).or_insert(row);
             }
@@ -617,7 +801,7 @@ fn runtime_runs_detail(
     // Physical merge: parents/structural at their slots, finals at
     // theirs — the retained set in exact full-read order.
     let mut merged: Vec<(usize, MessageRecord)> = indexed;
-    merged.extend(final_by_index.into_iter().map(|(index, row)| (index, row)));
+    merged.extend(final_by_index);
     merged.sort_by_key(|(index, _)| *index);
     let records: Vec<MessageRecord> = merged.iter().map(|(_, record)| record.clone()).collect();
     let mut messages = super::records_to_messages(records, &SessionReadOptions::default());
@@ -686,24 +870,26 @@ fn runtime_runs_detail(
         projected
     };
     let compaction = compactions.last().cloned();
-    Ok(Some(SessionDetail {
-        summary,
-        messages,
-        navigation_parent: None,
-        message_start: None,
-        message_end: None,
-        has_more_after: None,
-        has_more_before: None,
-        compaction,
-        compactions,
-        history_scope: None,
-        history_context: Vec::new(),
-        history_runs: Vec::new(),
-        order: None,
-        main_display_projection: None,
-        delegation_runs: Some(true),
-        delegation_run_history: Some(history),
-    }))
+    Ok(Some(Box::new(RuntimeRunsDetail {
+        detail: SessionDetail {
+            summary,
+            messages,
+            navigation_parent: None,
+            message_start: None,
+            message_end: None,
+            has_more_after: None,
+            has_more_before: None,
+            compaction,
+            compactions,
+            history_scope: None,
+            history_context: Vec::new(),
+            history_runs: Vec::new(),
+            order: None,
+            main_display_projection: None,
+            delegation_runs: Some(true),
+            delegation_run_history: Some(history),
+        },
+    })))
 }
 
 #[cfg(test)]

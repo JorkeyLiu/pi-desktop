@@ -577,36 +577,45 @@ to later refresh and inference; the vendor picker does not collect them.
   `delegationRuns: true` echo in the cold answer (no echo, legacy resume
   path), and a failed fetch, `session: null`, or scope-echo mismatch
   remains a hard error for that resume. Records are additive and
-  append-safe across restart, including same-id settlement-snapshot
-  refresh and late child appends, which must update or invalidate the
-  affected record (04-data-storage §2.1). The on-disk format is schema 2 (domain
-  `pi-desktop.delegation-runs.v2`; session+generation-scoped
-  head/snapshot/tail, the head self-paying and carrying `sessionId` and
-  the generation, per-line digests, a per-record Task bind, and the
+  append-safe across restart: child appends and same-id settlement-snapshot
+  refreshes write nothing to the run files — the fence moves and the next
+  opted-in read rebuilds once from the live source, so superseded facts or
+  final rows are never served (04-data-storage §2.1). The on-disk format is
+  schema 3 (domain `pi-desktop.delegation-runs.v3`; session+generation-scoped
+  head/snapshot published last as one generation, the head self-paying and
+  carrying `sessionId` and the generation, per-record Task binds, and the
   `ownerStamp = identity|len|mtime_ns|ctime_ns` source fence — at equal
   length an exact stamp is required, otherwise `Stale`; retained final
   assistant rows are capped at 256 KiB with larger runs falling back to
-  legacy — format and limits in 04-data-storage §2.1). Crash recovery is
-  committed-prefix recovery: the tail is verified through the head's
-  committed prefix and an unpublished suffix is truncated under the
-  session writer lock before the next append; a shorter or mismatching
-  tail fails closed. A schema-1 record set is `Stale` (legacy fallback,
-  never served); a schema newer than 2 is a hard error. Seeding is
-  source-driven: with a live source and no head, every existing call is
-  recorded `PREEXISTING` (ineligible); on an opted-in read, settled
-  pre-existing v2/imported calls backfill into records (one locked
-  generation publish after a source recheck; `Stale` never publishes,
-  invalid fails closed, still-active/ambiguous calls keep the legacy
-  answer — see 04 §2.1). A stale source fence likewise falls back to
-  the legacy answer whole and never publishes or re-seeds.
-  While any checksum, chain, bind, coverage, or symlink failure under a
-  present head fails closed, session delete, owner rewrite/migration,
-  and fork replacement remove the run files with the owner (the
-  `ownerStamp` fence is the second defence). Write cost is 3 extra sync
-  operations per child append plus periodic snapshot compaction every
-  512 tail revisions; no measured cold-boot/append figure is claimed,
-  acceptance is tracked separately, and no older-build/downgrade
-  behaviour on a profile containing run files is promised.
+  legacy — format and limits in 04-data-storage §2.1). A crash before the
+  head rename keeps the previous head+generation authoritative. A
+  schema-2 interim (journal-format) or schema-1 record set is `Stale`
+  (never served, replaced wholesale by the next build); a schema newer
+  than 3 is a hard error. On an opted-in read, settled pre-existing
+  v2/imported calls fold into the one built snapshot under the session
+  write lock, the snapshot guard, and the per-session build lock (one
+  locked generation publish after a live-source recheck; invalid fails
+  closed; still-active, duplicate, dispatch-refused (no delegation id),
+  or ambiguous calls keep the legacy answer — see 04 §2.1). A stale source
+  fence never serves the stale snapshot: the opted-in read rebuilds from
+  the live source, or serves legacy if the walk aborts. While any
+  checksum, bind, coverage, or symlink failure under a present v3 head
+  fails closed, session delete, owner rewrite/migration, and fork
+  replacement remove the run files with the owner under the build lock
+  (the `ownerStamp` fence is the second defence). Write cost is zero
+  extra syncs per child append; one snapshot publish per opted-in build;
+  no measured cold-boot/append figure is claimed, acceptance is tracked
+  separately, and no older-build/downgrade behaviour on a profile
+  containing run files is promised. On the display shape, composition is
+  per call: calls the records serve take their facts from the records and
+  every other call on the page folds exactly as the non-opted-in read
+  does, so a mixed settled+running page equals the legacy page (ids and
+  facts) with the echo on when at least one call was served. On the cold
+  shape, `delegationRunHistory` carries one entry only per call that was
+  actually shortened and whose served Task row carries a replayable chain
+  identity (a non-empty delegation id and a persisted agent identity,
+  chained through any resume edge the runtime rebuild would follow); a
+  dispatch-refused Task with no delegation id never emits a summary.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed

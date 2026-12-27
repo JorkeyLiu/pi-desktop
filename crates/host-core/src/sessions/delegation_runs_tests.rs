@@ -84,31 +84,34 @@ fn taskwait_message(ts: usize) -> UiMessage {
     }))
 }
 
-fn child_assistant(id: &str, content: &str, ts: usize, parent: &str) -> UiMessage {
-    child_assistant_full(id, content, None, None, Some(AGENT), parent, ts, false)
+/// Optional child-row facets for `child_assistant_full` (keeps the
+/// helper's argument list bounded).
+#[derive(Default)]
+struct ChildExtra {
+    thinking: Option<&'static str>,
+    usage: Option<Value>,
+    agent_name: Option<&'static str>,
+    error_row: bool,
 }
 
 fn child_assistant_full(
     id: &str,
     content: &str,
-    thinking: Option<&str>,
-    usage: Option<Value>,
-    agent_name: Option<&str>,
     parent: &str,
     ts: usize,
-    error_row: bool,
+    extra: ChildExtra,
 ) -> UiMessage {
     let mut value = json!({
         "id": id, "role": "assistant", "content": content, "createdAt": stamp(ts),
-        "parentToolCallId": parent, "agentName": agent_name,
+        "parentToolCallId": parent, "agentName": extra.agent_name.map_or(Value::Null, |name| json!(name)),
     });
-    if let Some(thinking) = thinking {
+    if let Some(thinking) = extra.thinking {
         value["thinking"] = json!(thinking);
     }
-    if let Some(usage) = usage {
-        value["usage"] = usage;
+    if let Some(usage) = &extra.usage {
+        value["usage"] = usage.clone();
     }
-    if error_row {
+    if extra.error_row {
         value["status"] = json!("error");
         value["error"] = json!({ "code": "provider", "message": "boom" });
     }
@@ -157,12 +160,14 @@ fn standard_flow(db: &crate::db::test_support::TestDb, session_id: &str) {
         &child_assistant_full(
             "child-final",
             "settled final",
-            Some("worked through it"),
-            Some(usage(120, 30)),
-            Some(AGENT),
             CALL,
             2,
-            false,
+            ChildExtra {
+                thinking: Some("worked through it"),
+                usage: Some(usage(120, 30)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(db, session_id, &child_tool("child-read", "Read", 3, CALL));
@@ -323,12 +328,14 @@ fn preexisting_messages(status: &str) -> Vec<UiMessage> {
         child_assistant_full(
             "child-final",
             "settled final",
-            Some("worked through it"),
-            Some(usage(120, 30)),
-            Some(AGENT),
             CALL,
             2,
-            false,
+            ChildExtra {
+                thinking: Some("worked through it"),
+                usage: Some(usage(120, 30)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
         child_tool("child-read", "Read", 3, CALL),
         ui(
@@ -377,7 +384,7 @@ fn ensure_runs(
     db: &crate::db::test_support::TestDb,
     id: &str,
     wanted: &[&str],
-) -> Option<transcripts::delegation_runs::RunsView> {
+) -> Option<Box<transcripts::delegation_runs::RunsView>> {
     let layout = transcripts::layout::session_layout(db.data_dir(), id).unwrap();
     let wanted: Vec<String> = wanted.iter().map(|call| (*call).to_string()).collect();
     transcripts::delegation_runs::ensure_preexisting_runs(db.data_dir(), id, &layout, &wanted)
@@ -455,12 +462,14 @@ fn delegation_runs_display_matches_legacy_at_content_limits_incl_below_three_and
                     &child_assistant_full(
                         "child-long",
                         "abcdefgh",
-                        Some("thinkinglong"),
-                        Some(usage(10, 5)),
-                        Some(AGENT),
                         CALL,
                         2,
-                        false,
+                        ChildExtra {
+                            thinking: Some("thinkinglong"),
+                            usage: Some(usage(10, 5)),
+                            agent_name: Some(AGENT),
+                            ..ChildExtra::default()
+                        },
                     ),
                 );
                 append(db, id, &task_message("completed", 3));
@@ -477,12 +486,13 @@ fn delegation_runs_display_matches_legacy_at_content_limits_incl_below_three_and
                     &child_assistant_full(
                         "child-ws",
                         "          ",
-                        Some("            "),
-                        None,
-                        Some(AGENT),
                         CALL,
                         2,
-                        false,
+                        ChildExtra {
+                            thinking: Some("            "),
+                            agent_name: Some(AGENT),
+                            ..ChildExtra::default()
+                        },
                     ),
                 );
                 append(db, id, &task_message("completed", 3));
@@ -598,7 +608,16 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
     append(
         &db,
         &id,
-        &child_assistant("c1-early", "early report", 2, CALL),
+        &child_assistant_full(
+            "c1-early",
+            "early report",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
     append(
         &db,
@@ -606,12 +625,12 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c1-mismatch",
             "mismatch report",
-            None,
-            None,
-            Some("other"),
             CALL,
             3,
-            false,
+            ChildExtra {
+                agent_name: Some("other"),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -620,27 +639,42 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c1-error",
             "error report",
-            None,
-            None,
-            Some(AGENT),
             CALL,
             4,
-            true,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                error_row: true,
+                ..ChildExtra::default()
+            },
         ),
     );
-    append(&db, &id, &child_assistant("c1-empty", "   ", 5, CALL));
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "c1-empty",
+            "   ",
+            CALL,
+            5,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
     append(
         &db,
         &id,
         &child_assistant_full(
             "c1-final",
             "settled final",
-            None,
-            Some(usage(7, 3)),
-            Some(AGENT),
             CALL,
             6,
-            false,
+            ChildExtra {
+                usage: Some(usage(7, 3)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -660,7 +694,16 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
     append(
         &db,
         &id,
-        &child_assistant("c2-good", "will be gated", 9, CALL2),
+        &child_assistant_full(
+            "c2-good",
+            "will be gated",
+            CALL2,
+            9,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
     append(
         &db,
@@ -668,12 +711,12 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c2-mismatch",
             "nameless winner",
-            None,
-            None,
-            Some("other"),
             CALL2,
             10,
-            false,
+            ChildExtra {
+                agent_name: Some("other"),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -695,12 +738,12 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c3-named",
             "will be gated",
-            None,
-            None,
-            Some(AGENT),
             CALL3,
             13,
-            false,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -709,12 +752,12 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c3-empty",
             "empty agent final",
-            None,
-            None,
-            Some(""),
             CALL3,
             14,
-            false,
+            ChildExtra {
+                agent_name: Some(""),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -723,12 +766,12 @@ fn delegation_runs_runtime_final_is_settled_assistant_per_call_per_recovery_gate
         &child_assistant_full(
             "c3-noname",
             "final without agent",
-            None,
-            None,
-            None,
             CALL3,
             14,
-            false,
+            ChildExtra {
+                agent_name: None,
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -765,7 +808,16 @@ fn delegation_runs_runtime_history_last_row_at_is_max_and_read_stats_dedup_per_c
     append(
         &db,
         &id,
-        &child_assistant("child-final", "settled final", 2, CALL),
+        &child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
     // Trailing reads after the final assistant. The second appends with an
     // EARLIER createdAt than the first, so `lastRowAt` (max epoch ms over
@@ -793,7 +845,16 @@ fn delegation_runs_runtime_history_last_row_at_is_max_and_read_stats_dedup_per_c
     append(
         &db,
         &id,
-        &child_assistant("c2-final", "second final", 12, CALL2),
+        &child_assistant_full(
+            "c2-final",
+            "second final",
+            CALL2,
+            12,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
     append(&db, &id, &child_tool("c2-read", "Grep", 13, CALL2));
     append(
@@ -802,13 +863,10 @@ fn delegation_runs_runtime_history_last_row_at_is_max_and_read_stats_dedup_per_c
         &task_row("call2-msg", CALL2, "delegation-2", "completed", 14),
     );
 
-    // Record level: `lastRowAt` folds the maximum child timestamp.
-    let layout = transcripts::layout::session_layout(db.data_dir(), &id).unwrap();
-    let view = match transcripts::delegation_runs::load_runs(db.data_dir(), &id, &layout).unwrap() {
-        transcripts::delegation_runs::LoadedRuns::Ready(view) => view,
-        transcripts::delegation_runs::LoadedRuns::Absent => panic!("no run records recorded"),
-        transcripts::delegation_runs::LoadedRuns::Stale => panic!("run view is stale"),
-    };
+    // Record level: `lastRowAt` folds the maximum child timestamp. Under
+    // the snapshot-on-read lifecycle the records exist only after an
+    // opted-in read builds them (child appends publish nothing).
+    let view = ensure_runs(&db, &id, &[CALL, CALL2]).expect("opted-in build serves a view");
     let record = view.by_call.get(CALL).expect("call-1 record");
     assert_eq!(
         record.last_row_at_ms,
@@ -856,12 +914,14 @@ fn delegation_runs_late_child_append_after_settlement_updates_final_and_usage() 
         &child_assistant_full(
             "child-late",
             "late final",
-            Some("late thinking"),
-            Some(usage(200, 50)),
-            Some(AGENT),
             CALL,
             8,
-            false,
+            ChildExtra {
+                thinking: Some("late thinking"),
+                usage: Some(usage(200, 50)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
 
@@ -882,7 +942,16 @@ fn delegation_runs_same_id_settlement_snapshot_after_restart_stays_eligible() {
     append(
         &db,
         &id,
-        &child_assistant("child-1", "first final", 2, CALL),
+        &child_assistant_full(
+            "child-1",
+            "first final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
 
     // Restart: drop the in-process run cache, then the normal same-id
@@ -896,12 +965,13 @@ fn delegation_runs_same_id_settlement_snapshot_after_restart_stays_eligible() {
         &child_assistant_full(
             "child-2",
             "post-restart final",
-            None,
-            Some(usage(33, 7)),
-            Some(AGENT),
             CALL,
             5,
-            false,
+            ChildExtra {
+                usage: Some(usage(33, 7)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     append(
@@ -928,7 +998,7 @@ fn delegation_runs_same_id_settlement_snapshot_after_restart_stays_eligible() {
 }
 
 #[test]
-fn delegation_runs_tampered_head_snap_or_tail_fails_closed() {
+fn delegation_runs_tampered_head_or_snap_fails_closed() {
     let (db, id) = fresh_session();
     standard_flow(&db, &id);
     assert_eq!(
@@ -942,11 +1012,12 @@ fn delegation_runs_tampered_head_snap_or_tail_fails_closed() {
         .as_u64()
         .unwrap();
     let snap_path = run_file(&db, &id, &format!(".delegation-runs.gen{gen}.snap"));
-    let tail_path = run_file(&db, &id, &format!(".delegation-runs.gen{gen}.tail"));
     let snap_bytes = std::fs::read(&snap_path).unwrap();
-    let tail_bytes = std::fs::read(&tail_path).unwrap();
+    // The snapshot-only format has no tail/journal: no tail file exists
+    // to tamper with, and a build never creates one.
+    assert!(!run_file(&db, &id, &format!(".delegation-runs.gen{gen}.tail")).exists());
 
-    for target in [&head_path, &snap_path, &tail_path] {
+    for target in [&head_path, &snap_path] {
         if target == &head_path {
             // Tamper the head's own digest bind, not its version field.
             flip_hex_digit_in_field(target, "snapPay");
@@ -976,7 +1047,6 @@ fn delegation_runs_tampered_head_snap_or_tail_fails_closed() {
         // Restore the pristine bytes for the next target.
         std::fs::write(&head_path, &head_text).unwrap();
         std::fs::write(&snap_path, &snap_bytes).unwrap();
-        std::fs::write(&tail_path, &tail_bytes).unwrap();
     }
     assert_eq!(
         display_read(&db, &id, true, None).delegation_runs,
@@ -988,6 +1058,10 @@ fn delegation_runs_tampered_head_snap_or_tail_fails_closed() {
 fn delegation_runs_unsupported_head_version_fails_closed_not_fallback() {
     let (db, id) = fresh_session();
     standard_flow(&db, &id);
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
     let head_path = run_file(&db, &id, ".delegation-runs.head");
     let mut head: Value =
         serde_json::from_str(&std::fs::read_to_string(&head_path).unwrap()).unwrap();
@@ -1041,6 +1115,12 @@ fn corrupt_pack_body(db: &crate::db::test_support::TestDb, session_id: &str) {
 fn delegation_runs_body_only_corruption_is_deferred_then_caught_by_full_detail() {
     let (db, id) = fresh_session();
     standard_flow(&db, &id);
+    // Build the snapshot first (the build itself verifies frames); body
+    // corruption landing afterwards is deferred exactly as before.
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
     corrupt_pack_body(&db, &id);
 
     // The run-record reads never open child bodies: both shapes still serve.
@@ -1092,10 +1172,19 @@ fn delegation_runs_missing_records_backfill_on_opted_in_reads() {
     let session = create_session(&db, None, None, None, None, None).unwrap();
     // Written directly through the transcript (the pre-records way): no run
     // files exist for this session at all.
-    let messages = vec![
+    let messages = [
         ui(json!({ "id": "root-user", "role": "user", "content": "root", "createdAt": stamp(0) })),
         task_message("completed", 1),
-        child_assistant("child-final", "settled final", 2, CALL),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
         child_tool("child-read", "Read", 3, CALL),
         ui(
             json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(4) }),
@@ -1144,10 +1233,19 @@ fn delegation_runs_preexisting_imported_call_backfills() {
     let id = session.id.clone();
     // An imported/older history: Task + children already durable before this
     // build ever appended anything (so the call predates any record seeding).
-    let messages = vec![
+    let messages = [
         ui(json!({ "id": "root-user", "role": "user", "content": "root", "createdAt": stamp(0) })),
         task_message("completed", 1),
-        child_assistant("child-final", "settled final", 2, CALL),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     ];
     let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
     transcripts::write_transcript_with_compactions(
@@ -1199,7 +1297,16 @@ fn delegation_runs_unsupported_child_shape_falls_back_to_legacy_facts() {
     append(
         &db,
         &id,
-        &child_assistant("child-final", "settled final", 3, CALL),
+        &child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            3,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
     );
     append(&db, &id, &task_message("completed", 4));
 
@@ -1359,12 +1466,14 @@ fn delegation_runs_still_active_preexisting_falls_back_until_settled() {
         &child_assistant_full(
             "child-late",
             "late final",
-            Some("late thinking"),
-            Some(usage(200, 50)),
-            Some(AGENT),
             CALL,
             6,
-            false,
+            ChildExtra {
+                thinking: Some("late thinking"),
+                usage: Some(usage(200, 50)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     settle_via_snapshot(&db, &id, 7);
@@ -1409,7 +1518,7 @@ fn delegation_runs_terminal_ineligible_preexisting_is_cheap_to_revisit() {
 }
 
 #[test]
-fn delegation_runs_stale_source_never_backfills() {
+fn delegation_runs_stale_source_rebuilds_once_from_live_source() {
     let (db, id) = import_v2_session(preexisting_messages("completed"));
     assert_eq!(
         display_read(&db, &id, true, None).delegation_runs,
@@ -1425,13 +1534,23 @@ fn delegation_runs_stale_source_never_backfills() {
 
     let delegated = display_read(&db, &id, true, None);
     let legacy = display_read(&db, &id, false, None);
-    assert_eq!(delegated.delegation_runs, None, "stale never backfills");
+    // The same-length edit fences the snapshot stale (owner stamp): the
+    // stale facts are never served. The opted-in read rebuilds once from
+    // the live (edited) source under the locks and serves the fresh
+    // facts, equal to the legacy answer over the same source.
+    assert_eq!(delegated.delegation_runs, Some(true), "stale rebuilds once");
     assert_eq!(ids(&delegated), ids(&legacy));
-    assert_eq!(runtime_runs_read(&db, &id).delegation_runs, None);
     assert_eq!(
-        std::fs::read(run_file(&db, &id, ".delegation-runs.head")).unwrap(),
-        head_before
+        find(&delegated, "main-final").content,
+        find(&legacy, "main-final").content,
+        "served content is the live edited content, not the stale snapshot"
     );
+    assert_ne!(
+        std::fs::read(run_file(&db, &id, ".delegation-runs.head")).unwrap(),
+        head_before,
+        "the stale generation was replaced exactly once"
+    );
+    assert_eq!(runtime_runs_read(&db, &id).delegation_runs, Some(true));
 }
 
 #[test]
@@ -1490,12 +1609,13 @@ fn delegation_runs_concurrent_backfills_and_append_stay_consistent() {
         &child_assistant_full(
             "child-late",
             "late final",
-            None,
-            Some(usage(200, 50)),
-            Some(AGENT),
             CALL,
             8,
-            false,
+            ChildExtra {
+                usage: Some(usage(200, 50)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
         ),
     );
     let delegated = display_read(&db, &id, true, None);
@@ -1517,7 +1637,16 @@ fn delegation_runs_foreign_child_row_is_never_attributed() {
     let (db, id) = import_v2_session(vec![
         user_message("root-user", 0),
         task_message("completed", 1),
-        child_assistant("child-final", "settled final", 2, CALL),
+        child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
         ui(
             json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(3) }),
         ),
@@ -1565,4 +1694,235 @@ fn delegation_runs_foreign_child_row_is_never_attributed() {
         ids(&runtime).contains(&"child-final"),
         "legacy keeps the row"
     );
+}
+
+#[test]
+fn delegation_runs_child_appends_write_no_run_files_until_opted_in_read() {
+    // ABBA regression guard: the write path (child appends + settlement
+    // snapshots) must not publish run state per child. 100 child appends
+    // create no run files at all; one opted-in read builds the snapshot
+    // exactly once; further appends touch nothing until the next read.
+    let (db, id) = fresh_session();
+    append(&db, &id, &user_message("root-user", 0));
+    append(&db, &id, &task_message("running", 1));
+    for n in 0..100 {
+        append(
+            &db,
+            &id,
+            &child_assistant_full(
+                &format!("child-{n}"),
+                "chatter",
+                CALL,
+                10 + n,
+                ChildExtra {
+                    agent_name: Some(AGENT),
+                    ..ChildExtra::default()
+                },
+            ),
+        );
+    }
+    let base = transcripts::base_dir(db.data_dir());
+    let run_files: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.contains(".delegation-runs."))
+        })
+        .collect();
+    assert!(
+        run_files.is_empty(),
+        "child appends published run files: {run_files:?}"
+    );
+
+    append(&db, &id, &task_message("completed", 200));
+    let delegated = display_read(&db, &id, true, None);
+    assert_eq!(delegated.delegation_runs, Some(true));
+    let head = run_file(&db, &id, ".delegation-runs.head");
+    let head_bytes = std::fs::read(&head).unwrap();
+    // A second opted-in read with no source movement rebuilds nothing.
+    let again = display_read(&db, &id, true, None);
+    assert_eq!(again.delegation_runs, Some(true));
+    assert_eq!(std::fs::read(&head).unwrap(), head_bytes);
+
+    // Late appends again write nothing; the next opted-in read rebuilds.
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "child-late",
+            "late",
+            CALL,
+            201,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), head_bytes);
+    let rebuilt = display_read(&db, &id, true, None);
+    assert_eq!(rebuilt.delegation_runs, Some(true));
+    assert_ne!(
+        std::fs::read(&head).unwrap(),
+        head_bytes,
+        "stale fence rebuilt once"
+    );
+}
+
+#[test]
+fn delegation_runs_mixed_settled_and_running_page_equals_legacy() {
+    // Per-call composition: call-2 settled (record-served), call-3 still
+    // running with children (legacy-folded). The opted-in MAIN page must
+    // equal the non-opted-in page for BOTH calls — ids and facts — with
+    // the echo on (103-vs-100 E2E root: unserved calls were dropped).
+    let (db, id) = fresh_session();
+    append(&db, &id, &user_message("root-user", 0));
+    append(
+        &db,
+        &id,
+        &task_row("task-2", CALL2, "delegation-2", "running", 1),
+    );
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "c2-final",
+            "settled two",
+            CALL2,
+            2,
+            ChildExtra {
+                thinking: Some("thinking two"),
+                usage: Some(usage(50, 10)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+    append(
+        &db,
+        &id,
+        &task_row("task-2", CALL2, "delegation-2", "completed", 3),
+    );
+    append(
+        &db,
+        &id,
+        &task_row("task-3", CALL3, "delegation-3", "running", 4),
+    );
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "c3-a",
+            "running a",
+            CALL3,
+            5,
+            ChildExtra {
+                usage: Some(usage(11, 1)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "c3-b",
+            "running b",
+            CALL3,
+            6,
+            ChildExtra {
+                usage: Some(usage(22, 2)),
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+    append(&db, &id, &child_tool("c3-c", "Read", 7, CALL3));
+    append(
+        &db,
+        &id,
+        &ui(
+            json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(8) }),
+        ),
+    );
+
+    let delegated = display_read(&db, &id, true, None);
+    let legacy = display_read(&db, &id, false, None);
+    assert_eq!(
+        delegated.delegation_runs,
+        Some(true),
+        "one served call echoes"
+    );
+    assert_eq!(ids(&delegated), ids(&legacy), "mixed page ids equal legacy");
+    assert_facts_opt_eq(&delegated, &legacy, "task-2");
+    assert_facts_opt_eq(&delegated, &legacy, "task-3");
+    assert!(ids(&delegated).contains(&"c3-a") == ids(&legacy).contains(&"c3-a"));
+}
+
+#[test]
+fn delegation_runs_dispatch_refused_task_emits_no_summary() {
+    // A Task row with no delegation id never dispatched (refused): no
+    // chain, no replayable identity. It must not appear in
+    // delegationRunHistory (the strict boot refuses unknown calls), while
+    // a real settled call beside it still serves + summarizes.
+    let (db, id) = fresh_session();
+    append(&db, &id, &user_message("root-user", 0));
+    // Refused task: details.agent present but NO delegationId, error result.
+    append(
+        &db,
+        &id,
+        &ui(json!({
+            "id": "task-refused", "role": "tool", "content": "", "createdAt": stamp(1),
+            "toolName": "Task", "toolCallId": "f13b-ptask-nexus", "toolStatus": "error",
+            "toolArgs": { "agent": "nexus", "task": "inspect" },
+            "toolResult": { "details": { "agent": "Nexus", "status": "failed" } },
+        })),
+    );
+    standard_flow(&db, &id);
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(runtime.delegation_runs, Some(true));
+    assert!(
+        ids(&runtime).contains(&"task-refused"),
+        "refused Task row stays served as a parent row"
+    );
+    assert!(
+        history_entry(&runtime, CALL).is_some(),
+        "real call summarized"
+    );
+    assert!(
+        history_entry(&runtime, "f13b-ptask-nexus").is_none(),
+        "dispatch-refused call must not emit a summary"
+    );
+}
+
+#[test]
+fn delegation_runs_delete_under_build_lock_leaves_no_resurrected_files() {
+    // Deletion safety: invalidate serializes behind an in-flight build
+    // (per-session build lock), so a build that started before the
+    // delete cannot resurrect sensitive run files afterwards.
+    let (db, id) = fresh_session();
+    standard_flow(&db, &id);
+    assert_eq!(
+        display_read(&db, &id, true, None).delegation_runs,
+        Some(true)
+    );
+    delete_session(&db, &id).unwrap();
+    let base = transcripts::base_dir(db.data_dir());
+    let leftovers: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&format!("{id}.delegation-runs.")))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "run files resurrected after delete: {leftovers:?}"
+    );
+    assert!(!run_file(&db, &id, ".jsonl").exists());
 }

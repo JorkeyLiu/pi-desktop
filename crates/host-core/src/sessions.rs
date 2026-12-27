@@ -598,8 +598,6 @@ pub struct DelegationRunHistoryEntry {
     pub last_row_at: Option<u64>,
 }
 
-/// Alias under the response-field name.
-
 /// Where one context Task row's run begins in the physical transcript.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3098,7 +3096,7 @@ fn scoped_read_parts(
     // When run records serve, packed children of served calls are
     // omitted directly by layout parentage — no per-child planning,
     // no frame IO — and their facts fold from the records instead.
-    let plan = if facts_eligible && run_records.is_none() {
+    let plan = if facts_eligible && !runs_cover_page {
         child_facts::plan_packed_child_facts(layout, &read_indices, options.content_limit)
     } else {
         None
@@ -3220,7 +3218,12 @@ fn scoped_read_parts(
         .map(|plan| {
             plan.omissions
                 .into_iter()
-                .filter(|o| omitted_positions.contains(&o.position))
+                .filter(|o| {
+                    omitted_positions.contains(&o.position)
+                        && run_records
+                            .as_ref()
+                            .is_none_or(|records| !records.contains_key(&o.parent_call_id))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -3409,6 +3412,37 @@ pub fn get_session_scoped(
     fill_canonical_positions(&mut messages, &parts.coords);
     let mut main_display_projection: Option<String> = None;
     let mut delegation_runs_echo: Option<bool> = None;
+    // Per-call composition: the legacy fold runs first, excluding the
+    // calls run records will serve, so a mixed page (one settled call
+    // served from records, one still-running call folded legacy) folds
+    // every unserved call exactly as the non-opted-in read does and no
+    // served call is overridden. Records attach afterwards.
+    let record_served: std::collections::HashSet<String> = match &parts.delegation_run_records {
+        Some(records) if parts.delegation_runs => {
+            child_facts::record_served_calls(&messages, records)
+        }
+        _ => std::collections::HashSet::new(),
+    };
+    if options.project_child_facts {
+        let applied = if parts.child_facts_planned {
+            child_facts::apply_child_run_facts_projection_excluding(
+                &mut messages,
+                Some(&parts.child_facts_served_positions),
+                &parts.child_facts_omissions,
+                &record_served,
+            )
+        } else {
+            child_facts::apply_child_run_facts_projection_excluding(
+                &mut messages,
+                None,
+                &[],
+                &record_served,
+            )
+        };
+        if applied {
+            main_display_projection = Some("childRunFacts".to_string());
+        }
+    }
     if parts.delegation_runs {
         if let Some(records) = &parts.delegation_run_records {
             let served = child_facts::apply_child_run_facts_from_records(
@@ -3421,20 +3455,6 @@ pub fn get_session_scoped(
                 delegation_runs_echo = Some(true);
                 main_display_projection = Some("childRunFacts".to_string());
             }
-        }
-    }
-    if delegation_runs_echo.is_none() && options.project_child_facts {
-        let applied = if parts.child_facts_planned {
-            child_facts::apply_child_run_facts_projection_with_packed_omissions(
-                &mut messages,
-                &parts.child_facts_served_positions,
-                &parts.child_facts_omissions,
-            )
-        } else {
-            child_facts::apply_child_run_facts_projection(&mut messages)
-        };
-        if applied {
-            main_display_projection = Some("childRunFacts".to_string());
         }
     }
     let mut history_context = records_to_messages(parts.context, &options);

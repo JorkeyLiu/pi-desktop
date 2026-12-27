@@ -41,8 +41,23 @@ use super::{ChildRunFacts, MessageUsage, UiMessage};
 /// cold child row was actually omitted (the caller then marks the response
 /// with the `childRunFacts` discriminant); a page with nothing to omit is
 /// left byte-identical and reports `false`.
+#[cfg(test)]
 pub(crate) fn apply_child_run_facts_projection(messages: &mut Vec<UiMessage>) -> bool {
-    apply_child_run_facts_inner(messages, None, &[])
+    apply_child_run_facts_inner(messages, None, &[], &HashSet::new())
+}
+
+/// Legacy projection that leaves `exclude_calls` entirely to another
+/// facts source (verified run records): their child rows are neither
+/// folded nor removed here and their Task rows never receive legacy
+/// facts, so a later record attach cannot be overridden. Every other
+/// call folds exactly as the unrestricted projection does.
+pub(crate) fn apply_child_run_facts_projection_excluding(
+    messages: &mut Vec<UiMessage>,
+    served_positions: Option<&[usize]>,
+    omissions: &[PackedChildOmission],
+    exclude_calls: &HashSet<String>,
+) -> bool {
+    apply_child_run_facts_inner(messages, served_positions, omissions, exclude_calls)
 }
 
 /// One packed child row a bounded MAIN facts read plans to omit:
@@ -62,21 +77,6 @@ pub(crate) struct PackedChildFactsPlan {
     pub(crate) omissions: Vec<PackedChildOmission>,
 }
 
-/// Apply the projection to a page whose served rows are `messages`
-/// (aligned with `served_positions`, the rows' positions in the sorted
-/// return set) together with the packed omissions a plan proved before
-/// pack IO. Facts fold in page order across both sources, so
-/// `firstAgentName` / `latestUsage` pick the same winners the legacy
-/// materialize-first projection would. Returns `true` when anything was
-/// omitted (served or planned).
-pub(crate) fn apply_child_run_facts_projection_with_packed_omissions(
-    messages: &mut Vec<UiMessage>,
-    served_positions: &[usize],
-    omissions: &[PackedChildOmission],
-) -> bool {
-    apply_child_run_facts_inner(messages, Some(served_positions), omissions)
-}
-
 /// Attach display facts from verified delegation run records to the
 /// retained `Task` rows on this page, and drop any served (inline)
 /// child rows of the calls those records served. Packed children of
@@ -87,6 +87,43 @@ pub(crate) fn apply_child_run_facts_projection_with_packed_omissions(
 /// whole-run aggregates through its `display_facts` (the page's
 /// `contentLimit` cap applied exactly as the legacy fold caps it).
 /// Returns the call ids actually served by records on this page.
+/// The calls run records would actually serve on this page: exactly one
+/// qualified, non-nested structural `Task` row per call whose id is the
+/// record's bound `taskMessageId`. Read-only counterpart of
+/// `apply_child_run_facts_from_records`; the legacy fold excludes these
+/// calls so mixed pages compose per call.
+pub(crate) fn record_served_calls(
+    messages: &[UiMessage],
+    records_by_call: &std::collections::HashMap<
+        String,
+        crate::transcripts::delegation_runs::DelegationRunRecord,
+    >,
+) -> HashSet<String> {
+    let (qualified_calls, nested_task_calls) = task_qualification(messages);
+    let mut served = HashSet::new();
+    for message in messages {
+        if message.role != "tool" || message.child_payload_summary.is_some() {
+            continue;
+        }
+        let Some(call_id) = message
+            .tool_call_id
+            .as_deref()
+            .filter(|call_id| !call_id.trim().is_empty())
+        else {
+            continue;
+        };
+        if !qualified_calls.contains(call_id) || nested_task_calls.contains(call_id) {
+            continue;
+        }
+        if let Some(record) = records_by_call.get(call_id) {
+            if record.eligible && record.task_message_id == message.id {
+                served.insert(call_id.to_string());
+            }
+        }
+    }
+    served
+}
+
 pub(crate) fn apply_child_run_facts_from_records(
     messages: &mut Vec<UiMessage>,
     records_by_call: &std::collections::HashMap<
@@ -233,6 +270,7 @@ fn apply_child_run_facts_inner(
     messages: &mut Vec<UiMessage>,
     served_positions: Option<&[usize]>,
     omissions: &[PackedChildOmission],
+    exclude_calls: &HashSet<String>,
 ) -> bool {
     if let Some(positions) = served_positions {
         if positions.len() != messages.len() {
@@ -267,6 +305,7 @@ fn apply_child_run_facts_inner(
             let omission = omission_iter.next().expect("peeked above");
             if !qualified_calls.contains(&omission.parent_call_id)
                 || nested_task_calls.contains(&omission.parent_call_id)
+                || exclude_calls.contains(&omission.parent_call_id)
             {
                 continue;
             }
@@ -279,7 +318,10 @@ fn apply_child_run_facts_inner(
         let Some(parent_call_id) = message.parent_tool_call_id.as_deref() else {
             continue;
         };
-        if !qualified_calls.contains(parent_call_id) || nested_task_calls.contains(parent_call_id) {
+        if !qualified_calls.contains(parent_call_id)
+            || nested_task_calls.contains(parent_call_id)
+            || exclude_calls.contains(parent_call_id)
+        {
             continue;
         }
         // Structural delegation-start rows stay at every depth: a nested
@@ -330,6 +372,7 @@ fn apply_child_run_facts_inner(
     for omission in omission_iter {
         if qualified_calls.contains(&omission.parent_call_id)
             && !nested_task_calls.contains(&omission.parent_call_id)
+            && !exclude_calls.contains(&omission.parent_call_id)
         {
             fold_packed_facts(&mut facts_by_call, omission);
             folded_omissions += 1;
@@ -345,6 +388,9 @@ fn apply_child_run_facts_inner(
     let mut retained_facts: HashMap<String, ChildRunFacts> = facts_by_call;
     for message in messages.iter_mut() {
         if let Some(call_id) = message.tool_call_id.as_deref() {
+            if exclude_calls.contains(call_id) {
+                continue;
+            }
             if let Some(facts) = retained_facts.remove(call_id) {
                 message.child_run_facts = Some(facts);
             }
