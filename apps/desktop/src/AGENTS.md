@@ -48,8 +48,8 @@ of any shared primitive is a spec violation.
 
 ### When to add a new primitive
 
-Add to `components/ui.tsx` when the same pattern appears (or will appear)
-in three or more files. The new component must:
+Add to `components/ui.tsx` when the same pattern is genuinely reused
+across renderer components (or is planned for reuse). The new component must:
 
 1. Use existing CSS classes from `styles/ui-kit.css` or `styles/settings.css`
 2. Accept `className` for composition

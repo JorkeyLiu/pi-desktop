@@ -75,10 +75,6 @@ the `plugins/`, `db/`, `providers/`, and `plans/` submodules. The shared
 The facade paths preserve existing imports and public contracts. New logic
 belongs in the domain module that owns its state or process boundary.
 
-Source budgets are reported and enforced by
-[`scripts/check-architecture.mjs`](../../architecture/README.md). Its
-allowlist records only existing extraction debt with a reason.
-
 ## 2. Package responsibilities
 
 ### `apps/desktop`

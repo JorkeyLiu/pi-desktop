@@ -1,11 +1,11 @@
 # PI-Desktop Spec
 
-> Frozen baseline: `0.4.20` · current app line: `0.14.x`
+> Baseline: `0.4.20` · current app line: `0.14.x`
 > Updated: `2026-10-02`
 > Language: **English-first**
 > Stack: Electron + **Rust host core** + pi Agent Harness + user-installable plugins
 
-The baseline is a frozen decision artifact, not a complete list of every
+The baseline is a recorded decision artifact, not a complete list of every
 feature in the current app. The current implementation adds Goal contracts,
 standalone MCP/Skills/Subagents, plugin marketplace and launcher flows, session
 import, scheduled tasks, next-turn composer configuration, and host-owned
@@ -17,8 +17,8 @@ is v16 (see `00-baseline.md`).
 | Doc | Description |
 |---|---|
 | [NAV.md](NAV.md) | One-page full navigation |
-| [00-baseline.md](00-baseline.md) | Frozen baseline |
-| [08-meta/decisions-log.md](08-meta/decisions-log.md) | Frozen detail decisions |
+| [00-baseline.md](00-baseline.md) | Baseline (recorded decisions) |
+| [08-meta/decisions-log.md](08-meta/decisions-log.md) | Recorded detail decisions |
 | [01-product/00-overview.md](01-product/00-overview.md) | Overview |
 | [01-product/01-product-scope.md](01-product/01-product-scope.md) | Current product scope (one open harness, no modes) |
 | [02-architecture/01-architecture.md](02-architecture/01-architecture.md) | Architecture |
@@ -84,7 +84,7 @@ limits); for the tool's user-visible design, follow
 5. `07-plugins/10-plugin-devex.md`
 6. `examples/plugins/hello`
 
-## Frozen decisions (short)
+## Recorded baseline decisions (short)
 
 1. Electron shell
 2. English-first product/docs

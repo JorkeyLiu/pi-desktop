@@ -8,6 +8,12 @@
   `05-security/02-remote-control-security.md` §3.4,
   `06-delivery/07-remote-control-rollout.md` §2 R2
 
+> **Amendment — 1500-LOC pin retired:** The statements pinning
+> `apps/desktop/electron/main/index.ts` at 1500 LOC via
+> `scripts/check-architecture.mjs` (Context, Decision 9, Consequences) are
+> retired. The kernel modules, seams, invariants, and security decisions
+> remain in force. The historical context below is retained unchanged.
+
 ## Context
 
 ADR 0285 delivered the `RACP-WS` transport and pairing on both ends. The

@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Core Immutable Rules
+## 1. Core Rules
 
-The rules below govern every change to the PI-Desktop codebase and documentation. R1–R4 and R7 restate the durable change-quality rules in `AGENTS.md` (spec-sync, small coherent changes, E2E coverage, verification records, and code-bearing E2E); R5 and R6 restate its GitHub issue and pull request handling sections. They cannot be relaxed by an agent without explicit human override.
+The rules below govern every change to the PI-Desktop codebase and documentation. R1–R4 and R7 restate the durable change-quality rules in `AGENTS.md` (spec-sync, task scope and unrelated work, E2E coverage, verification records, and code-bearing E2E); R5 and R6 restate its GitHub issue and pull request handling sections. An agent must not waive them on its own; change them only on explicit human instruction, recorded with the change.
 
 ### R1 — Spec-first / Spec-sync
 
@@ -16,15 +16,15 @@ The rules below govern every change to the PI-Desktop codebase and documentation
 
 - Every code, config, or UX change that alters observable behavior must update the relevant `docs/spec/` document before or alongside the change.
 - Architectural boundary changes (process model, IPC contract, storage ownership, security boundary) also require an ADR — see `docs/adr/README.md`.
-- Pure refactor that preserves behavior and API contracts does not require spec updates.
+- A change that alters no observable behavior or API contract does not by itself require spec updates; update the specs where the behavior or contract they describe changes.
 
-### R2 — Small, coherent changes
+### R2 — Task scope and unrelated work
 
-> **Prefer the smallest coherent change that fully addresses the task.**
+> **Work within the scope the task authorizes. Unrelated work is preserved.**
 
-- One logical concern per change. Avoid drive-by cleanup, mass formatting, unrelated dependency bumps, and big-bang rewrites.
-- Keep the change reviewable and easy to roll back.
-- Structural changes the task actually needs have the same priority as feature work (see `AGENTS.md` § 6).
+- Do not discard, move, or overwrite work you did not produce, and do not include unrelated changes in the delivery.
+- The size and structure of a change follow the task and the documented impacts (§§ 3–4 and 10–12 of `AGENTS.md`); no size or structure is presumed correct or incorrect in advance.
+- Structural changes the task actually needs are judged on the same evidence as feature work (see `AGENTS.md` § 6).
 
 ### R3 — E2E coverage doc
 
@@ -61,8 +61,9 @@ unambiguous issue number for this repository.
   misunderstanding): comment with the verification evidence and close the issue
   when that conclusion is clear. If verification is inconclusive, comment with
   what was tried and leave the issue open.
-- If the problem exists: implement the smallest coherent change, and once the
-  resolution has landed, comment with the resolution and close the issue.
+- If the problem exists: implement the change that addresses the verified
+  problem, and once the resolution has landed, comment with the resolution
+  and close the issue.
 - Write the GitHub comment in the language of the original issue title and
   body. Code, commits, specs, and other repository documentation stay English.
 - An issue link authorizes commenting on and closing **that** issue only. It
@@ -70,9 +71,9 @@ unambiguous issue number for this repository.
 - Do not comment on or close unrelated issues. Do not reopen a closed issue
   unless the user explicitly asks.
 
-### R6 — Land a linked pull request only when it fixes the root cause with a minimal diff
+### R6 — Land a linked pull request only when it fixes the root cause
 
-> **A linked GitHub pull request lands only when it actually removes the reported failure mode at the root, with the smallest coherent change. A sound direction is not enough. Completeness nits may follow after merge; an incomplete fix may not.**
+> **A linked GitHub pull request lands only when it actually removes the reported failure mode at the root. A sound direction is not enough. Completeness nits may follow after merge; an incomplete fix may not.**
 
 This rule applies when the user prompt includes a GitHub pull request URL or
 an unambiguous pull request number for this repository.
@@ -82,14 +83,13 @@ an unambiguous pull request number for this repository.
   implementation or requesting a rewrite.
 - Independently verify all of:
   1. The reported problem is real and in scope (same bar as R5).
-  2. The change must fix the reported root cause with the smallest coherent
-     change — not a nearby symptom, a docs-only restatement, a config
-     contract test, or a partial workaround that leaves the original path
-     intact.
-  3. Extra files, refactors, and spec theater do not compensate for an
-     incomplete fix. The approach must still be compatible with the
-     baseline, security boundaries, and architecture (or be a justified
-     spec-backed amendment).
+  2. The change must fix the reported root cause — not a nearby symptom, a
+     docs-only restatement, a config contract test, or a partial
+     workaround that leaves the original path intact.
+  3. Additional files, refactors, or spec work do not compensate for an
+     incomplete fix. The approach's impacts on recorded baseline decisions,
+     security boundaries, data, and public contracts are documented, with
+     migration and compatibility impacts stated where it changes them.
 - Do not reimplement the pull request as a replacement, close it for nits, or
   ask the contributor to start over when (1)–(3) hold.
 - If (1)–(3) hold:
@@ -103,18 +103,21 @@ an unambiguous pull request number for this repository.
      blockers.
   3. Landing blockers that would break the integration target (the change does
      not compile, fails existing tests for the changed area, or has merge
-     conflicts) may receive the smallest additional commits **on top of** the
-     author's work so the change can land. Do not discard the author. Do not
-     rewrite the design. Do not expand the diff beyond the root-cause fix.
+     conflicts) may receive the additional commits needed to clear the
+     blocker **on top of** the author's work so the change can land. Do not
+     discard the author. Do not rewrite the design without the user's
+     instruction. Keep landing fixes to clearing the blocker and the root
+     cause.
   4. Further improvements are ordinary follow-up work.
   5. Comment on the pull request in its language: acknowledge the
      contribution, state what was merged, and list follow-up if any.
 - If (1)–(3) fail, or a harm blocker exists (secrets, sandbox or privilege
   bypass, malicious or clearly destructive changes, out-of-scope reversal of
-  a frozen decision, unrelated drive-by payload): do not merge, do not
+  a recorded baseline decision without documented impact, unrelated
+  payload): do not merge, do not
   approve as "direction is fine, follow up later", and comment with the
-  evidence in the pull request's language. Prefer a minimal completion of
-  the author's approach when that approach can actually reach the root
+  evidence in the pull request's language. Prefer completing the author's
+  approach when that approach can actually reach the root
   cause. Do not silently reimplement the same idea as if the pull request
   never existed unless the user asks to take the work over.
 - Do not merge a draft pull request the author has not marked ready, unless
@@ -145,7 +148,7 @@ an unambiguous pull request number for this repository.
   commits; relabelling other work as `fix` or `perf` does not qualify it.
 - Feature intent goes to a feature request issue, not to a pull request.
 - `fix` and `perf` pull requests still carry the full R6 bar: the real root
-  cause, the smallest coherent change, and no harm blockers.
+  cause is actually removed, and no harm blockers are present.
 - Closing a pull request whose type is out of scope does not violate R6's "do
   not discard contributor work" clause; that clause protects an in-scope
   root-cause fix.
@@ -200,11 +203,11 @@ Do not weaken these required fields. Blank issues stay disabled.
 
 ## 2. Development Loop
 
-Every change follows this sequence. Steps may be iterated if the implementation reveals new requirements. If the prompt includes a GitHub issue, complete R5 verification before step 1. If the prompt includes a GitHub pull request, complete the R6 root-cause review (and merge only when the change actually fixes the problem with a minimal diff) before starting a replacement or follow-up implementation.
+Every change follows this sequence. Steps may be iterated if the implementation reveals new requirements. If the prompt includes a GitHub issue, complete R5 verification before step 1. If the prompt includes a GitHub pull request, complete the R6 root-cause review (and merge only when the change actually fixes the problem at its root cause) before starting a replacement or follow-up implementation.
 
 ```
 0. If a GitHub issue is linked: verify the claim (R5) before any implementation
-0b. If a GitHub pull request is linked: review root cause and minimality (R6); merge only when it actually fixes the problem before starting follow-up
+0b. If a GitHub pull request is linked: review root cause (R6); merge only when it actually fixes the problem before starting follow-up
 1. Prepare: confirm the workspace state and preserve unrelated work
 2. Read baseline + relevant specs
 3. Plan change + list impacted specs and necessary validation
@@ -224,14 +227,14 @@ Every change follows this sequence. Steps may be iterated if the implementation 
 | Step | Action | Output |
 |---|---|---|
 | **0. Issue verify** | When a GitHub issue is linked, fetch it and independently verify that the reported problem exists. Stop here (comment, and close only if conclusive) when it does not. | Verified issue, or a comment and close/leave-open decision. |
-| **0b. PR review** | When a GitHub pull request is linked, fetch it and independently verify that it fixes the reported root cause with the smallest coherent change. Merge only when it does; start follow-up only after it lands. Stop (comment, do not rewrite) when it does not. | Merged contributor PR plus follow-up plan, or a comment and no merge. |
+| **0b. PR review** | When a GitHub pull request is linked, fetch it and independently verify that it actually fixes the reported root cause. Merge only when it does; start follow-up only after it lands. Stop (comment, do not rewrite) when it does not. | Merged contributor PR plus follow-up plan, or a comment and no merge. |
 | **1. Prepare** | Confirm the workspace state, preserve unrelated work, and set up the change. | A scoped workspace for the task. |
 | **2. Read** | Read `00-baseline.md` and any specs relevant to the change area. | Mental model of constraints. |
 | **3. Plan** | Describe the intended change. List every spec, ADR, and e2e scenario that will need updates, and assess whether validation is necessary. | Change plan + impact and validation list. |
 | **4. Implement** | Write code, config, or assets. | Changed files. |
 | **5. Spec-sync** | Update specs per the impact list. Add ADR if architectural. Update `decisions-log.md` if an implementation default changes. | Updated docs/spec/\* and/or docs/adr/\*. |
 | **6. E2E doc** | When R3 applies, add or update scenario entries in `04-e2e-test-plan.md` and link to acceptance criteria IDs (A–H). Otherwise, confirm no scenario update is needed. | Updated e2e test plan, or confirmed not applicable. |
-| **7. Validate** | Use change risk and regression scope to select the smallest useful checks. For a code-bearing change run the relevant E2E suites; a suite that cannot run is recorded as `NOT RUN` and keeps delivery incomplete. | Targeted check and E2E results, or an explicit environment limitation. |
+| **7. Validate** | Use change risk and regression scope to select checks that address the identified risk and regression scope. For a code-bearing change run the relevant E2E suites; a suite that cannot run is recorded as `NOT RUN` and keeps delivery incomplete. | Targeted check and E2E results, or an explicit environment limitation. |
 | **8. Record evidence** | Record the tested source, base, checks, E2E suites, result, and environment (R4). | Verification evidence. |
 | **9. BOARD** | If the change completes a milestone deliverable, update `docs/project/BOARD.md`. | Updated board. |
 | **10. Deliver** | Deliver the change through whatever integration flow the operator uses. | Integrated change, or a recorded blocker. |
@@ -247,8 +250,8 @@ Every change follows this sequence. Steps may be iterated if the implementation 
   code-bearing changes.
 - Changes with material regression risk, including security boundaries,
   protocol contracts, data migrations, build configuration, or widely shared
-  behavior, normally require the smallest targeted non-E2E validation that can
-  address that risk. A full local suite is not the default.
+  behavior, normally require targeted non-E2E validation that addresses
+  that risk. A full local suite is not the default.
 - E2E scenario documentation and E2E execution are separate concerns. R3 still
   requires scenario updates for user-visible or protocol-visible behavior.
 - Every code-bearing change must run the union of E2E suites required by the
@@ -328,8 +331,7 @@ Which change types require which doc updates.
 
 ## 4. Change Hygiene
 
-- Keep changes small, focused, and reviewable (R2). One logical concern per
-  change; no drive-by cleanup.
+- Keep unrelated work out of the change (R2).
 - Never include secrets, API keys, tokens, passwords, local-only data (user
   configs, session data, logs), `node_modules/`, build artifacts, release
   packages, or generated files that should be rebuilt.
@@ -445,7 +447,7 @@ the commits first, or retain the tree explicitly.
 
 A change is **Done** when all applicable conditions are true:
 
-1. Code (or doc) implements the planned change as a small, coherent change (R2).
+1. Code (or doc) implements the planned change within the authorized task scope, with unrelated work preserved (R2).
 2. All impacted specs are updated (R1).
 3. E2E scenarios are documented, or confirmed not needed per §3 (R3).
 4. Necessary targeted validation passes.
@@ -461,8 +463,8 @@ A change is **Done** when all applicable conditions are true:
    the issue received a comment in its language; and the issue was closed when
    the outcome was conclusive (R5).
 10. If a GitHub pull request was linked: the root-cause bar was reviewed; the
-    pull request was accepted only when it actually fixed the problem with a
-    minimal diff; the contributor's work was not discarded (R6).
+    pull request was accepted only when it actually fixed the problem at
+    its root cause; the contributor's work was not discarded (R6).
 11. If launch was requested after delivery: the app was built and started.
 
 ### Release / version-tag gate
@@ -492,14 +494,14 @@ D164, and D260. GitHub release notes are not a substitute.
 | Treating the full local test/check suite as an automatic prerequisite | Ignores risk-based validation and delays delivery without evidence of need |
 | Discarding, moving, or overwriting unrelated work | Destroys another task's work |
 | Mixing unrelated changes into the same change | Blurs scope and weakens review |
-| Modifying baseline frozen decisions without ADR + version bump | Baseline is frozen; changes need formal process |
+| Modifying recorded baseline decisions without an ADR, a baseline version bump, and documented migration/compatibility impacts | Undocumented reversal of a recorded decision; downstream specs and reviews cannot rely on it |
 | Including generated artifacts that should be rebuilt | Repo bloat, merge conflicts |
 | Reporting a skipped or unrun command as passing | Dishonest evidence; hides unverified behavior |
 | Implementing a linked GitHub issue without verifying the problem exists | Violates R5; wastes work on invalid or already-fixed claims |
 | Closing a linked GitHub issue without a comment in the issue language | Violates R5; leaves no public record of the outcome |
-| Closing, rewriting, or requesting a restart of a linked pull request that already fixes the root cause with a minimal diff, solely for nits | Violates R6; discards the contributor's work |
+| Closing, rewriting, or requesting a restart of a linked pull request that already fixes the root cause, solely for nits | Violates R6; discards the contributor's work |
 | Blocking merge of a root-cause-complete linked pull request solely for missing specs, extra tests, style, or agent-workflow completeness | Violates R6; those are follow-up after merge |
-| Merging a linked pull request that only has a sound direction, leaves the original failure mode, or is larger than the smallest coherent fix without a stated reason | Violates R6; direction is not enough |
+| Merging a linked pull request that only has a sound direction or leaves the original failure mode in place | Violates R6; direction is not enough |
 | Merging a linked pull request that introduces a harm blocker | Violates R6 |
 | Discarding a contributor's work to land a linked pull request | Violates R6; landing fixes go on top of the author's commits |
 | Tagging a stable app release without updating `packages/shared/src/changelog.ts` for every shipped locale | Violates D164 / D345 / release runbook; in-app What's new is empty for that locale and version |
@@ -528,7 +530,7 @@ This workflow spec itself is accepted when:
 - [ ] Linked GitHub issues are verified before implementation, then commented
       on in the issue language and closed when conclusive.
 - [ ] Linked GitHub pull requests land only when they fix the reported root
-      cause with a minimal diff; contributor work is not discarded for nits.
+      cause; contributor work is not discarded for nits.
 - [ ] Outside contributions are limited to `perf` and `fix` pull requests while
       the temporary type restriction in R6.1 is in force.
 

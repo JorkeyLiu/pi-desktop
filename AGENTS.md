@@ -53,8 +53,8 @@ Before non-trivial work:
    * `docs/spec/06-delivery/03-ai-development-workflow.md`
    * `docs/spec/06-delivery/04-e2e-test-plan.md`
    * `docs/spec/06-delivery/05-change-checklist.md`
-6. Decide "direct change" vs "refactor first" per § 6, and identify which
-   risks require automated tests per § 12.
+6. Assess structural, compatibility, security, persistence, and testing
+   impacts per §§ 3–4, 6, and 10–12.
 
 Source of truth is the current code, `package.json`, type definitions,
 schemas, and executable scripts. When documentation contradicts the
@@ -62,8 +62,8 @@ implementation, verify first and call out the drift in delivery.
 
 Only ask the user when different interpretations would materially change
 public contracts, user-visible behavior, data compatibility, or produce
-irreversible effects. Otherwise proceed on a minimal, reversible
-assumption and state it clearly.
+irreversible effects. Otherwise proceed on a
+reversible assumption stated explicitly in delivery.
 
 ### Workflow policy precedence
 
@@ -85,43 +85,29 @@ defined in this file:
 
 ## 2. Instruction Scope
 
-Do not maintain per-file lists in this root file. Route to the nearest
-`AGENTS.md`, the package `README.md`, and the tests instead.
-
-Common scoped rules:
-
-| Area | Rules |
-| --- | --- |
-| Electron main process | `apps/desktop/electron/AGENTS.md` |
-| Renderer & UI | `apps/desktop/src/AGENTS.md` |
-| Rust host-core | `crates/host-core/AGENTS.md` |
-| Node agent runtime | `packages/agent-runtime/AGENTS.md` |
-| Plugin SDK | `packages/plugin-sdk/AGENTS.md` |
-| Shared contracts | `packages/shared/AGENTS.md` |
-| IPC surface | `apps/desktop/electron/ipc/AGENTS.md` |
+This root file is the repository-wide contract. A directory may carry its
+own nested `AGENTS.md`; read the nearest one to the target when it exists.
+Deeper files can tighten root rules for their area, and on conflict the
+closest file to the target wins. This file does not govern the content of
+nested guides.
 
 Directories without a local `AGENTS.md` follow this file, the package
-README, existing tests, and current code patterns.
+README, existing tests, and current code patterns. Do not maintain a
+per-directory inventory of guides in this root file; locate the nearest
+guide, README, and tests for the area being changed.
 
 ---
 
-## 3. Preserve Existing Behavior by Default
+## 3. Compatibility and Behavior Changes
 
-Unless the task explicitly requires behavior to change:
+Changes to user-visible behavior, defaults, persisted data semantics,
+IPC / RPC contracts, Plugin SDK contracts, existing functionality, or
+public interfaces must state their impacts before or alongside the change.
+Never hide a behavior change behind a label that claims behavior
+preservation, and never weaken security or permissions as a side effect
+(see § 11).
 
-* do not remove existing functionality
-* do not change user-visible behavior
-* do not change default values
-* do not change persisted data semantics
-* do not change IPC / RPC contracts
-* do not change Plugin SDK contracts
-* do not weaken security or permissions
-* do not introduce breaking changes
-
-Refactoring must be behavior-preserving by default. Never hide a
-behavior change behind a label that claims behavior preservation.
-
-If a breaking change is truly required, document:
+Document, for any breaking or compatibility-affecting change:
 
 * what breaks
 * why it is necessary
@@ -133,7 +119,7 @@ If a breaking change is truly required, document:
 
 ## 4. Respect the Architecture
 
-Frozen process model:
+Current process model:
 
 ```text
 Renderer
@@ -168,8 +154,9 @@ Mandatory boundaries:
 * `packages/shared` must not depend on desktop implementation code.
 * Plugin permission and sandbox boundaries must not be bypassed.
 
-Changing a frozen architecture, public interface, data ownership model,
-or security boundary requires an ADR.
+Changing the process model, a public interface, the data ownership model,
+or a security boundary requires an ADR recording the alternatives
+considered, the migration impact, and the compatibility impact.
 
 ### ADR discipline
 
@@ -180,9 +167,12 @@ or security boundary requires an ADR.
   tests, and mechanical checks. When ADRs disagree with the
   implementation, verify current behavior first; if the ADR is stale,
   update it in the same change.
-- To change frozen architecture, propose alternatives and migration
-  impact to the user first, then implement, then record a new ADR.
-  Do not change only the ADR to claim behavior has changed.
+- When a task requires changing the process model or another boundary
+  listed above, document the alternatives and migration impact, implement
+  the change, and record a new ADR. Ask the user before implementation
+  when § 1 requires it (material public-contract, user-visible, data
+  compatibility, or irreversible effects). Do not change only the ADR to
+  claim behavior has changed.
 
 ---
 
@@ -193,8 +183,9 @@ Assume multiple agents work concurrently in this repository.
 * Preserve changes from the user and other agents. Never overwrite,
   revert, move, or delete work you did not produce, even when it looks
   unexplained or out of scope; it is not yours to clean up.
-* Keep your change scoped. Do not include unrelated changes in your
-  task, and do not depend on another agent's unfinished work.
+* Do not include unrelated changes in your task; work only within the
+  scope the task authorizes, and do not depend on another agent's
+  unfinished work.
 * Do your implementation, validation, and conflict resolution in your
   own working checkout.
 
@@ -206,124 +197,56 @@ useful, and use a simpler flow when that is clearer.
 
 ---
 
-## 6. Small, Coherent Changes — and When to Refactor
+## 6. Structure and Boundaries
 
-The goal is the simplest, clearest, long-term maintainable solution
-inside the current task scope. Structural changes that the task actually
-needs have the same priority as feature work.
+The structure of a change follows the task, the boundaries crossed, and
+the impacts documented under §§ 3–4. Judge a structural change by the same
+evidence as any other change: the responsibility it affects, the contracts
+and persisted data it touches, and the tests that prove the result.
 
-Prefer:
+Consider, where relevant to the task:
 
-```text
-small diff · clear responsibility · one coherent purpose
-easy review · easy rollback
-```
+* whether new behavior would cross a package boundary, dependency
+  direction, public export, or ownership line in § 4;
+* whether the same rule, state, or transition would otherwise exist in
+  more than one place, creating a second source of truth or a parallel
+  execution path;
+* whether the target module mixes responsibilities that this change adds
+  state, protocol, a data source, or a side effect to;
+* whether a direct change would need special branches, temporary flags,
+  compatibility patches, circular dependencies, catch-all `Options`, or
+  stringly-typed conventions;
+* whether selection, validation, state, or error mapping can be tested
+  reliably where it is, or needs a separable unit to be proven;
+* whether the change adds a variation axis (new provider, host, storage
+  backend, protocol version, policy) that the existing dispatch would
+  have to grow to accommodate;
+* whether unclear state ownership, resource lifecycle, concurrency
+  control, or error propagation is the root cause being addressed;
+* whether a public contract or persisted model needs a version boundary,
+  adapter, or migration path to evolve safely.
 
-Avoid:
-
-* feature + unrelated refactor
-* drive-by cleanup
-* mass formatting
-* unrelated dependency upgrades
-* giant commits
-* big-bang rewrites
-
-Use incremental, behavior-preserving extraction for large refactors.
-Every intermediate stage must remain buildable and testable.
-
-### Refactor when
-
-Any of the following, verifiable within the task scope, means refactor
-first (or make it the first stage of implementation):
-
-* New behavior in the current location would violate package boundaries,
-  dependency direction, public exports, or clear ownership.
-* The same rule / state / transition would be duplicated across
-  locations, creating a second source of truth or parallel execution
-  path.
-* The target module already mixes multiple responsibilities and this
-  change adds more state, protocol, data source, or side effect.
-* A direct fix requires special branches, temporary flags,
-  compatibility patches, circular deps, catch-all `Options`, or
-  stringly-typed conventions that a structural change would eliminate.
-* Core selection / validation / state / error mapping cannot be tested
-  reliably because of I/O, global state, or a large UI tree; extraction
-  of pure logic first is required to build a real test.
-* The change adds a known variation axis (new provider, host, storage
-  backend, protocol version, policy) and the existing switch chain
-  keeps growing.
-* The bug root cause is unclear state ownership, resource lifecycle,
-  concurrency control, or error propagation, and a surface-level fix
-  would leave the same class of failure in place.
-* A public contract or persisted model can no longer evolve without
-  first introducing a version boundary, adapter, or migration path.
-
-### Do not refactor when
-
-* It is only personal taste, naming, or formatting; the current shape
-  is clear, correct, and consistent with repo conventions.
-* The change is local, logic is direct, ownership is correct, tests are
-  easy, and no duplication / coupling / special path would be added.
-* You are speculating about a future need — no second implementation,
-  real variation axis, or committed roadmap exists today.
-* The finding is unrelated to the current task and does not block a
-  correct implementation. Report it in delivery instead.
-* The benefit cannot be justified by dependency simplification,
-  responsibility narrowing, duplication removal, testability, or a
-  clear reduction in future extension cost.
-* Refactoring would drag in unrelated public API, user-visible, data
-  format, or large migration changes. Shrink the scope; if it truly
-  cannot be avoided, brief the user before continuing.
-
-### When you do refactor
-
-1. Name the structural problem being removed, the invariants preserved,
-   the scope, and the completion criteria.
-2. Split behavior-preserving structural change from behavior change into
-   stages that can be verified separately: establish tests or a baseline
-   first, then refactor, then implement.
-3. Remove replaced paths, temporary adapters, and dead code created
-   during the change. Do not leave old and new implementations coexisting.
-4. If the refactor crosses packages, public contracts, or data
-   migration boundaries, brief the user on rationale, alternatives,
-   risks, and validation plan before implementing.
+State the structural problem (if any) being addressed, the invariants
+that must hold, and how the result will be verified. If the change
+intentionally preserves behavior, say so and prove the preserved
+invariants with tests; if it changes behavior, document that under § 3.
+Remove paths and temporary adapters the change replaces; do not leave
+old and new implementations coexisting without a recorded reason. If a
+structural change crosses packages, public contracts, or data migration
+boundaries, document the rationale, alternatives, risks, migration and
+compatibility impacts, and validation plan in the delivery (and ask the
+user first when § 1 requires it).
 
 ---
 
-## 7. Architecture Ratchet
+## 7. Module Responsibilities
 
-New work must not continuously increase architectural entropy.
-
-Known hotspots — treat as **SHRINK OR STAY STABLE**:
-
-```text
-apps/desktop/electron/main/index.ts
-apps/desktop/src/stores/app-store.ts
-apps/desktop/src/components/ChatTranscript.tsx
-apps/desktop/src/components/Composer.tsx
-crates/host-core/src/plugins.rs
-crates/host-core/src/db.rs
-crates/host-core/src/providers.rs
-crates/host-core/src/plans.rs
-```
-
-Do not use a historical God Module as the default place for new
-functionality, and do not solve one God Module by creating another.
-
-Split by real domain / responsibility / ownership / lifecycle, not
-arbitrary line count. Guidance:
-
-* new TS / TSX modules normally stay below ~500 LOC
-* reconsider responsibilities around ~800 LOC
-* new Rust modules normally stay below ~700 LOC
-* reconsider responsibilities around ~1000 LOC
-
-Generated files, locales, changelogs, fixtures, and declarative data
-are exempt.
-
-Keep entry files thin: registration, routing, exports, wiring. Business
-rules, parsing, state, and side effects live behind existing
-responsibility boundaries.
+Modules are organized by domain, responsibility, ownership, and lifecycle.
+Entry files stay thin — registration, routing, exports, wiring — with
+business rules, parsing, state, and side effects behind the responsibility
+boundaries in § 4 and § 8. When a task changes a module that carries
+several responsibilities, document the responsibility and lifecycle impacts
+under § 6 rather than deciding by size alone.
 
 ---
 
@@ -480,7 +403,7 @@ Never finish the code and then argue "the change is small, skip tests."
 | --- | --- |
 | Bug fix | Failing repro or explicit baseline, regression test, fix, relevant checks green |
 | New feature | Implementation, user-path + key-behavior tests, i18n / user docs where applicable, changelog if a released surface |
-| Internal refactor | State the preserved invariants and prove them via existing tests, differential tests, or contract tests |
+| Internal refactor | State the invariants that must hold and prove them via existing tests, differential tests, or contract tests |
 | Public contract change | Cover producers and consumers, define compat / migration, add protocol / schema / API contract tests |
 | UI interaction change | Component / interaction tests; use targeted Electron E2E only for real cross-process risk. Do not run `verify:ui:*` unless the user asks |
 | Docs / copy / no-logic config | Verify links, paths, commands, and facts; no unit tests required |
@@ -511,8 +434,8 @@ Never finish the code and then argue "the change is small, skip tests."
   error recovery on important surfaces.
 
 If code is hard to test **because** of mixed responsibilities, I/O
-coupling, or global state, refactor per § 6 to create testable seams
-first. "Currently hard to test" is not an excuse to skip tests.
+coupling, or global state, separate the logic (see § 6) to create
+testable seams first. "Currently hard to test" is not an excuse to skip tests.
 
 ### May skip new tests when
 
@@ -525,7 +448,7 @@ New tests may be omitted (verification is still required) only when:
   or content layout.
 * Generated files updated mechanically from a verified source; test
   the generator or source, not the generated output.
-* Behavior-preserving mechanical refactor already covered by existing
+* Behavior-preserving mechanical change already covered by existing
   tests, no new branches / states / boundaries — actually run those
   tests and cite the coverage.
 * Branchless thin exports, type re-forwarders, or DI wiring whose
@@ -621,13 +544,14 @@ copied or symlinked directory at the worktree root.
 Observable behavior changes must update the relevant spec.
 
 Changes to architecture, public interfaces, data ownership, security
-boundaries, or frozen decisions require an ADR when appropriate.
+boundaries, or recorded baseline decisions require an ADR when appropriate.
 
 User-visible or protocol-visible behavior changes update the
 corresponding E2E scenario documentation.
 
-Pure behavior-preserving refactors normally do not require product-spec
-changes.
+A change that alters no observable behavior, contract, or persisted
+format does not by itself require a product-spec change; update the specs
+where the behavior or contract they describe changes.
 
 Development-workflow or validation-policy changes synchronize the
 relevant files under `docs/spec/06-delivery/`.
@@ -685,23 +609,22 @@ For a linked pull request, fetch it first. Do not replace the
 contributor's work until the review below is complete.
 
 A sound direction is not enough to land. Independently verify that the
-change must fix the reported root cause with the smallest coherent
-change:
+change actually fixes the reported failure mode at its root cause:
 
 1. The reported problem is real (same bar as § 14).
 2. The diff removes that failure mode at the root — not a nearby
    symptom, a docs-only restatement, a config contract test, or a
    partial workaround that leaves the original path intact.
-3. Extra files, refactors, and spec theater do not compensate for an
-   incomplete fix.
+3. Additional files, refactors, or spec work do not compensate for an
+   incomplete fix that leaves the reported failure mode in place.
 
 If (2) or (3) fail:
 
 * do not merge
 * do not approve as "direction is fine, follow up later"
 * comment with the evidence in the pull request's language
-* prefer a minimal completion of the author's approach when that
-  approach can actually reach the root cause
+* prefer completing the author's approach when that approach can actually
+  reach the root cause
 * do not rewrite from scratch or silently reimplement
   unless the user asks to take the work over
 
@@ -712,8 +635,8 @@ If (1)–(3) hold:
 * missing specs, extra tests, i18n, naming, or formatting are
   follow-up only when they are not required to prove the root-cause
   fix (see § 12)
-* make only minimal landing fixes when a landing blocker would
-  break `main`
+* make the landing fixes needed to clear a blocker that would break
+  `main`, on top of the author's commits and preserving authorship
 
 Do not merge a draft PR unless explicitly authorized or marked ready.
 
@@ -730,7 +653,6 @@ Landing blockers:
 * privilege / sandbox bypass
 * unresolved incompatible protocol change
 * does not actually fix the reported root cause
-* larger than the smallest coherent fix without a stated reason
 
 A sound idea does not override a failing landing gate.
 

@@ -4,6 +4,14 @@
 - Date: 2026-09-12
 - Deciders: PI-Desktop maintainers
 
+> **Amendment — source-size gates retired:** Decision 4 (source-size
+> budgets enforced by `node scripts/check-architecture.mjs` and its
+> allowlist), the size-limit statements in Consequences, and the
+> undocumented-size-exception alternative are retired, as is the
+> architecture-checker run in Decision 5. Decisions 1–3 and the remaining
+> Decision 5 gates remain in force. The historical context and rationale
+> below are retained unchanged.
+
 ## Context
 
 The desktop application had several large modules that combined wiring with

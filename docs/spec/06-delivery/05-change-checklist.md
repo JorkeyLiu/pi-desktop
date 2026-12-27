@@ -35,9 +35,9 @@ change or starting follow-up:
 - [ ] Pull request title, body, files, commits, comments, checks, draft
   state, base/head, and linked issues were fetched.
 - [ ] The **root-cause bar** was independently judged: real in-scope problem;
-  the change actually removes that failure mode at the root; the diff is the
-  smallest coherent fix; approach compatible with baseline, security, and
-  architecture.
+  the change actually removes that failure mode at the root; impacts on
+  recorded baseline decisions, security, data, and public contracts are
+  documented.
 - [ ] Completeness gaps (specs, extra tests, i18n, e2e docs, style, naming)
   were not treated as merge blockers **unless** they are required to prove
   the root-cause fix.
@@ -53,7 +53,7 @@ change or starting follow-up:
 - [ ] The contributor's work was not rewritten or discarded. Unrelated
   publishing was not inferred from the pull request link.
 
-See [R6 — Land a linked pull request only when it fixes the root cause with a minimal diff](03-ai-development-workflow.md#r6-—-land-a-linked-pull-request-only-when-it-fixes-the-root-cause-with-a-minimal-diff).
+See [R6 — Land a linked pull request only when it fixes the root cause](03-ai-development-workflow.md#r6-—-land-a-linked-pull-request-only-when-it-fixes-the-root-cause).
 
 ---
 
@@ -63,7 +63,6 @@ Before editing any file for a new request:
 
 - [ ] The workspace state is understood and existing uncommitted work is
   identified and preserved.
-- [ ] The change is scoped to one logical concern.
 - [ ] The delivery scope is noted: what the user asked to change, and whether
   remote publishing was requested.
 - [ ] Unrelated work — from the user or other agents — is left untouched.
@@ -79,7 +78,7 @@ Before starting implementation, answer these questions:
 - [ ] Does this change touch an architectural boundary? (process model, IPC, storage, security, plugin API)
 - [ ] Does this change affect user-visible or protocol-visible behavior?
 - [ ] Is local validation necessary for this change's risk and regression
-  scope? If so, what is the smallest targeted check set?
+  scope? If so, which targeted checks address that risk?
 - [ ] Which milestone deliverable does this relate to? (M1–M6, or none)
 - [ ] If the change adds or alters a tool (name, arguments, or result
   contract): the chosen surface (tool row, domain projection, or explicit
@@ -102,7 +101,7 @@ After implementation (or alongside it):
   `CLAUDE.md`.
 - [ ] If architectural boundary changed: ADR is written or updated in `docs/adr/`.
 - [ ] If an implementation default changed: `decisions-log.md` entry updated.
-- [ ] If baseline frozen decisions are affected: baseline bump + explicit ADR (not MVP-normal).
+- [ ] If recorded baseline decisions are affected: baseline version bump + explicit ADR documenting alternatives, migration, and compatibility impacts.
 - [ ] Cross-references between specs are still correct (no stale links).
 
 ---
@@ -116,8 +115,9 @@ After implementation (or alongside it):
 - [ ] Unit tests added or updated when the change's risk makes them necessary.
 - [ ] Integration tests added or updated when an IPC/RPC contract change or
   cross-component regression risk makes them necessary.
-- [ ] The smallest necessary targeted local checks passed, or local validation
-  was assessed as unnecessary with no separate approval or waiver required.
+- [ ] Targeted local checks addressing the identified risk passed, or local
+  validation was assessed as unnecessary with no separate approval or
+  waiver required.
 - [ ] For a code-bearing change, the relevant E2E suites were selected and run
   against the built change; required validation needs no separate user request.
   Documentation-only changes retain their exemption.
@@ -139,7 +139,7 @@ After implementation (or alongside it):
 
 ## 5. Change Hygiene Checklist
 
-- [ ] Change is one logical unit (or split into focused changes).
+- [ ] Change contains only work authorized for this task; unrelated work preserved.
 - [ ] No secrets, tokens, or local data in the diff.
 - [ ] No `node_modules/`, build artifacts, or release packages in the diff.
 - [ ] No unrelated work was discarded, moved, or overwritten.
@@ -207,7 +207,7 @@ user's delivery scope:
 
 | # | Gate | Source |
 |---|---|---|
-| 1 | Change is small and coherent, with one logical concern | [R2 — Small, coherent changes](03-ai-development-workflow.md#r2-—-small-coherent-changes) |
+| 1 | Change is within the authorized task scope; unrelated work preserved | [R2 — Task scope and unrelated work](03-ai-development-workflow.md#r2-—-task-scope-and-unrelated-work) |
 | 2 | Code/doc implements the planned change | Step 4 of [development loop](03-ai-development-workflow.md#_2-development-loop) |
 | 3 | All impacted specs updated | [R1 — Spec-sync](03-ai-development-workflow.md#r1-—-spec-first-spec-sync) |
 | 4 | E2E scenarios documented (or confirmed not needed) | [R3 — E2E coverage doc](03-ai-development-workflow.md#r3-—-e2e-coverage-doc) |
@@ -217,7 +217,7 @@ user's delivery scope:
 | 8 | No secrets, local data, or generated artifacts in the change | [Change hygiene](03-ai-development-workflow.md#_4-change-hygiene) |
 | 9 | Unrelated work was preserved | [Git Usage](03-ai-development-workflow.md#_5-git-usage) |
 | 10 | If a GitHub issue was linked: verified before work; commented in the issue language; closed when conclusive | [R5 — Verify linked GitHub issues](03-ai-development-workflow.md#r5-—-verify-linked-github-issues-before-work-then-reply-and-close) |
-| 11 | If a GitHub pull request was linked: root-cause bar reviewed; accepted only when it actually fixes the problem with a minimal diff; contributor work not discarded | [R6 — Land a linked pull request only when it fixes the root cause with a minimal diff](03-ai-development-workflow.md#r6-—-land-a-linked-pull-request-only-when-it-fixes-the-root-cause-with-a-minimal-diff) |
+| 11 | If a GitHub pull request was linked: root-cause bar reviewed; accepted only when it actually fixes the problem at its root cause; contributor work not discarded | [R6 — Land a linked pull request only when it fixes the root cause](03-ai-development-workflow.md#r6-—-land-a-linked-pull-request-only-when-it-fixes-the-root-cause) |
 | 12 | If launch was requested: the app was built and started | Step 12 of development loop |
 
 If any applicable gate fails, the requested integration is **not Done**; report

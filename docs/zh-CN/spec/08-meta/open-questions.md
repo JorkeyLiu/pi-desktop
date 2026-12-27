@@ -4,7 +4,7 @@
 
 
 > 已按基线 `0.4.16`（自定义全局界面字体）更新。
-> 冻结的决策位于 [decisions-log.md](/zh-CN/spec/08-meta/decisions-log) 中；已解决
+> 已记录的决策位于 [decisions-log.md](/zh-CN/spec/08-meta/decisions-log) 中；已解决
 > 物品会移动到那里而不是停留在这里。
 
 ## 最近解决（参见决策日志）
@@ -51,6 +51,6 @@
 
 ## 决策规则
 
-- 冻结的决定转到 `decisions-log.md`（D 条目）
+- 已记录的决定转到 `decisions-log.md`（D 条目）
 - 架构边界更改需要 ADR
 - 非阻塞抛光保留在这里，直到实施临近

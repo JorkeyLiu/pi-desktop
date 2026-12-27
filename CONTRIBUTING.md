@@ -3,9 +3,10 @@
 Thanks for helping improve PI-Desktop. This guide applies to human and AI
 contributors working on the repository.
 
-PI-Desktop is released software with real users. Prefer small, reviewable
-changes that preserve existing behavior, user data, security boundaries, and
-public interfaces.
+PI-Desktop is released software with real users. Changes must document
+their impacts on existing behavior, user data, security boundaries, and
+public interfaces; compatibility, migration, and security impacts are
+recorded in the delivery (see `AGENTS.md` §§ 3–4 and 10–11).
 
 ## Before You Start
 
@@ -16,8 +17,8 @@ Read the documents relevant to your change:
   relative symlink to `AGENTS.md`, which is the single source of the policy.
   Edit `AGENTS.md` only; never copy policy text into `CLAUDE.md`.
 - [`README.md`](README.md) — product overview and development context.
-- [`docs/spec/00-baseline.md`](docs/spec/00-baseline.md) — frozen architecture
-  and product decisions.
+- [`docs/spec/00-baseline.md`](docs/spec/00-baseline.md) — recorded baseline
+  architecture and product decisions.
 - Relevant documents under [`docs/spec/`](docs/spec/) and
   [`docs/adr/`](docs/adr/).
 - [`docs/spec/06-delivery/03-ai-development-workflow.md`](docs/spec/06-delivery/03-ai-development-workflow.md)
@@ -30,7 +31,8 @@ For a suspected security vulnerability, do not open a public issue. Follow
 
 - Preserve uncommitted work you did not produce. Do not reset, stash, move, or
   overwrite another contributor's work.
-- Keep each change scoped to one logical concern and out of unrelated work.
+- Do not include unrelated work in a change; work within the scope the
+  task authorizes.
 - Use English for code, identifiers, comments, commits, repository
   documentation, and specifications. GitHub discussions may use the language
   of the original author.
@@ -61,7 +63,7 @@ Before editing:
 
 While editing:
 
-- Keep one logical concern per change and avoid unrelated cleanup.
+- Do not include unrelated cleanup in a change.
 - Preserve the process boundary: Renderer → Preload IPC → Electron Main → Rust
   host core / agent runtime.
 - Keep SQLite ownership in Rust host core and keep Electron Main a thin
@@ -72,7 +74,8 @@ While editing:
   `E2E-SESSION-switch-does-not-show-stale-transcript`; do not allocate a new
   global numeric counter.
 - Add an ADR when changing an architectural boundary, public contract,
-  security boundary, or frozen decision.
+  security boundary, or a recorded baseline decision, documenting the
+  alternatives, migration impact, and compatibility impact.
 
 ## Validate the Change
 
@@ -120,13 +123,14 @@ The restriction governs outside contributions only. Maintainers — accounts wit
 write access to this repository, plus the branches and automated agent work they
 direct — keep every change type. A `feat`, `refactor`, `docs`, `test`, `chore`,
 `build`, or `ci` pull request for planned maintainer work remains a valid
-delivery path under `AGENTS.md` R1–R7.
+delivery path under R1–R7 in
+[`docs/spec/06-delivery/03-ai-development-workflow.md`](docs/spec/06-delivery/03-ai-development-workflow.md).
 
 - Feature ideas: open an issue with the feature request form instead of a pull
   request. Features are planned and delivered by the maintainers here; an
   unsolicited `feat` pull request is not a delivery path during this window.
 - Bug fixes and performance regressions: `fix` and `perf` pull requests stay
-  welcome and are reviewed under the root-cause and minimality bar of R6 in
+  welcome and are reviewed under the root-cause bar of R6 in
   [`docs/spec/06-delivery/03-ai-development-workflow.md`](docs/spec/06-delivery/03-ai-development-workflow.md).
 - Mixed changes: land the `fix` part first and describe the rest in an issue.
   Do not hide other work inside a `fix` or `perf` pull request.
