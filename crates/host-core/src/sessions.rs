@@ -4888,10 +4888,21 @@ pub fn append_compaction(
     }
     let session_created = session_created_at(db, session_id)?;
     // A record that carries a source is only valid for the durable line it was
-    // captured from. The caller holds the host state lock, so the read below
-    // and the append that follows cannot interleave with another writer.
+    // captured from. Proof verification and the append below run under the
+    // session write lock as one atomic unit: the host state lock alone does
+    // not exclude the off-lock scoped-delete publish, which takes the
+    // session lock only at file-publish time, so a delete could otherwise
+    // land between the proof read and the append and the checkpoint would
+    // be filed against a line that no longer stands. The lock guard must
+    // be held across the whole function (it is not reentrant, so the
+    // append goes through the locked helper). First-use pack migration
+    // takes the same (non-reentrant) lock, so it runs before the guard:
+    // afterwards the reads below see the current schema and migration
+    // inside them is a lock-free no-op.
     // Legacy records (no source) keep the anchor-only rule they were written
     // under (plus the throughCoord stamp below).
+    transcripts::child_pack::migrate_if_needed(db.data_dir(), session_id, "")?;
+    let _guard = transcripts::child_pack::session_write_lock(db.data_dir(), session_id);
     // Stamp authority: host computes through row effective coord from layout
     // (first physical occurrence, matching live dedupe slot) at append.
     let stamp = |anchor_id: &str| -> Option<(i64, CanonicalPosition)> {
@@ -4948,7 +4959,13 @@ pub fn append_compaction(
         .unzip();
     stamped.logical_through_coord = logical_coord;
     stamped.logical_through_position = logical_position;
-    transcripts::append_compaction(db.data_dir(), session_id, &session_created, &stamped)
+    // (sourced records were proof-verified above; source-less records
+    // keep their anchor-only rule, still filed under this same lock).
+    // Deterministic test pause after proof verification, still under
+    // the session write lock: an off-lock delete publish contends on
+    // this same lock, so it cannot land in the proof/append window.
+    transcripts::append_compaction_test_hook(session_id);
+    transcripts::append_compaction_locked(db.data_dir(), session_id, &session_created, &stamped)
 }
 
 /// Check a source-bearing checkpoint against the durable line it names.
@@ -5239,6 +5256,90 @@ fn resolve_compactions(
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
     checkpoint_proof::resolve_chain(records, compactions)
+}
+/// Resolve and coverage-filter a rewrite's checkpoint chain, in that
+/// order of decision: coverage retirement runs on the ORIGINAL chain
+/// first (see `compactions_surviving_rewrite`), and only the survivors
+/// are resolved against the kept rows. Filtering after resolution
+/// would lose the poison of a record resolution drops on its own (an
+/// anchored undo whose first-kept names a dropped row): the records
+/// filed after it embed its tail, so they fall with it even when
+/// their own coverage ends before the drop.
+fn rewrite_compactions(
+    preimage_records: &[MessageRecord],
+    kept_records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let covering = compactions_surviving_rewrite(preimage_records, kept_records, compactions);
+    resolve_compactions(kept_records, &covering)
+}
+
+/// The checkpoint chain a rewrite that drops rows may keep.
+///
+/// A checkpoint's payload — its summary and its `retainedTail` — is
+/// generated from the durable prefix its anchors name, and later
+/// checkpoints embed the active tail, so a dropped row can ride inside
+/// a record that names surviving anchors only (an anchored/source-less
+/// rebuild filed at a surviving later boundary, its tail carrying the
+/// dropped turn). Resolution against the kept rows cannot see that:
+/// the proof anchor precedes the drop and the through anchor survives.
+///
+/// Coverage is therefore decided in the preimage's own order, the last
+/// row the record's anchors (physical through, logical through,
+/// first-kept and source through) reach. No native field proves a
+/// payload *starts* after the dropped range — `firstKept` is the
+/// through row for rebuild-family records, and a summary's source is
+/// its capture boundary, not its summarised window — so a record whose
+/// coverage reaches a dropped row is retired, and every later record
+/// with it: each embeds the active tail, so none is provably clean
+/// once an earlier one fell. Records whose coverage ends before the
+/// first dropped row are provably unaffected and survive untouched.
+/// Identity is anchor-based only; payload text is never inspected.
+fn compactions_surviving_rewrite(
+    preimage_records: &[MessageRecord],
+    kept_records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Vec<CompactionRecord> {
+    let kept_ids: std::collections::HashSet<&str> = kept_records
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    let first_dropped = preimage_records
+        .iter()
+        .position(|record| !kept_ids.contains(record.id.as_str()));
+    let Some(first_dropped) = first_dropped else {
+        return compactions.to_vec();
+    };
+    let position_of: std::collections::HashMap<&str, usize> = preimage_records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.id.as_str(), index))
+        .collect();
+    let mut surviving = Vec::with_capacity(compactions.len());
+    let mut poisoned = false;
+    for record in compactions {
+        let coverage_end = [
+            Some(record.through_message_id.as_str()),
+            record.first_kept_message_id.as_deref(),
+            record.logical_through_message_id.as_deref(),
+            record
+                .source
+                .as_ref()
+                .map(|source| source.through_message_id.as_str()),
+        ]
+        .iter()
+        .flatten()
+        .filter_map(|id| position_of.get(*id))
+        .max();
+        let affected = coverage_end.is_some_and(|end| *end >= first_dropped);
+        if affected {
+            poisoned = true;
+        }
+        if !poisoned {
+            surviving.push(record.clone());
+        }
+    }
+    surviving
 }
 
 /// The checkpoint chain one read may show.
@@ -5695,7 +5796,7 @@ fn rewrite_transcript_body_retiring(
     let (records, texts) = records_and_texts(messages);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
@@ -6837,6 +6938,10 @@ pub(crate) fn prepare_tail_splice(
                 .first_kept_message_id
                 .as_ref()
                 .is_some_and(|id| tail_ids.contains(id.as_str()))
+            || record
+                .logical_through_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
     });
     // Every guard input above was read under the fence; once the source
     // has moved, none of their verdicts — refusal or clearance — stand.
@@ -7363,9 +7468,13 @@ pub(crate) fn prepare_scoped_full(
         }
         crate::session_collaboration::validate_replacement(&kept, &preimage.records)?;
         let (records, texts) = records_and_texts(&kept);
+        // Same coverage retirement as the locked rewrite path: this
+        // off-lock preparation is what `publish_prepared_scoped_full`
+        // writes unchanged, so a checkpoint covering a discarded row
+        // must fall here, not only in `rewrite_transcript_body_retiring`.
         let compactions = restamp_for_rewrite(
             &records,
-            &resolve_compactions(&records, &preimage.compactions)?,
+            &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
         );
         Ok(Some(PreparedScopedFull {
             stamp: stamp0.clone(),
@@ -8105,7 +8214,9 @@ pub fn delete_tail_from(
     // A checkpoint filed below the cut can still name a row inside it; folding
     // or projecting it after the cut would summarize history that no longer
     // exists. `compaction_offsets` is the physical evidence of a divider in the
-    // discarded suffix; the source check covers the logical dependency.
+    // discarded suffix; the source and logical-through checks cover the
+    // logical dependency. A record reaching coverage into the tail by
+    // its logical anchor refuses exactly like one naming it physically.
     let source_depends_on_tail = compactions.iter().any(|record| {
         record.id == anchor_message_id
             || record
@@ -8114,6 +8225,10 @@ pub fn delete_tail_from(
                 .is_some_and(|source| tail_ids.contains(source.through_message_id.as_str()))
             || record
                 .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+            || record
+                .logical_through_message_id
                 .as_ref()
                 .is_some_and(|id| tail_ids.contains(id.as_str()))
     });
@@ -9243,7 +9358,7 @@ fn commit_revision_transcript(
     let (records, texts) = records_and_texts(combined);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     archive_dropped_live_branches(db, session_id, live, combined, already_stored)?;
     transcripts::write_transcript_with_compactions(
@@ -9451,7 +9566,7 @@ pub fn activate_message_revision(
     // dropped with the branch it summarised, exactly as on truncation.
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than
@@ -10182,6 +10297,8 @@ mod delete_fast_path_tests;
 mod delete_options_tests;
 #[cfg(test)]
 mod delete_scope_tests;
+#[cfg(test)]
+mod deleted_context_checkpoint_tests;
 #[cfg(test)]
 mod fork_tests;
 #[cfg(test)]

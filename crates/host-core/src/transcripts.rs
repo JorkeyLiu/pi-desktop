@@ -1043,6 +1043,9 @@ pub fn append_message(
 }
 
 /// Append a model-context checkpoint without rewriting visible messages.
+/// Test-only: production appends go through `append_compaction_locked`
+/// under a session write lock the caller already holds.
+#[cfg(test)]
 pub fn append_compaction(
     data_dir: &Path,
     session_id: &str,
@@ -1050,6 +1053,19 @@ pub fn append_compaction(
     record: &CompactionRecord,
 ) -> Result<CompactionRecord> {
     let _guard = child_pack::session_write_lock(data_dir, session_id);
+    append_compaction_locked(data_dir, session_id, session_created_at, record)
+}
+
+/// The same append for a caller already holding the session write lock
+/// (the lock is not reentrant): proof verification and this append run
+/// as one atomic unit against off-lock publishes that take the same
+/// lock only at file-publish time.
+pub(crate) fn append_compaction_locked(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    record: &CompactionRecord,
+) -> Result<CompactionRecord> {
     child_pack::recover_torn_child_ref_tail(data_dir, session_id)?;
     let path = transcript_path(data_dir, session_id)?;
     append_line(
@@ -2201,6 +2217,20 @@ pub(crate) fn splice_prep_test_hook(session_id: &str) {
     }
 }
 
+/// Test-only deterministic pause between a sourced checkpoint's proof
+/// verification and its append (same gate registry as the splice hook,
+/// taken once per session). Production appends run proof+append under
+/// the session write lock, so an off-lock delete publish cannot land
+/// in this window; the gate lets a test prove that interleave.
+#[cfg(test)]
+pub(crate) fn append_compaction_test_hook(session_id: &str) {
+    splice_prep_test_hook(session_id);
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn append_compaction_test_hook(_session_id: &str) {}
+
 #[cfg(not(test))]
 pub(crate) fn splice_prep_test_hook(_session_id: &str) {}
 
@@ -2817,7 +2847,22 @@ pub(crate) fn prepare_splice_discard(
             ),
         ))
     };
+    // Records the splice cannot copy verbatim are retired from the
+    // staged owner instead of refusing the splice: the first record
+    // that names a discarded row, whose coverage reaches the discard
+    // (see the coverage note below), or whose sourced anchor sits
+    // after it poisons itself and every later record (each embeds
+    // the active tail), and the staged file is rewritten without
+    // their lines. Survivors keep the exact stamp checks below. This
+    // keeps the fast path for ordinary turn deletes on rebuilt
+    // histories instead of forcing a full staging repack.
+    let mut retired_compactions: HashSet<String> = HashSet::new();
+    let mut coverage_poisoned = false;
     for record in &compactions {
+        if coverage_poisoned {
+            retired_compactions.insert(record.id.clone());
+            continue;
+        }
         let references_discarded = [
             Some(record.through_message_id.as_str()),
             record.first_kept_message_id.as_deref(),
@@ -2831,16 +2876,46 @@ pub(crate) fn prepare_splice_discard(
         .flatten()
         .any(|id| discarded_ids.contains(*id));
         if references_discarded {
-            let _ = fs::remove_file(&tmp);
-            return Ok(None);
+            coverage_poisoned = true;
+            retired_compactions.insert(record.id.clone());
+            continue;
         }
-        if record.source.is_some() {
-            if let Some(&anchor_physical) = first_index_of.get(record.through_message_id.as_str()) {
-                if anchor_physical > first_discarded {
-                    let _ = fs::remove_file(&tmp);
-                    return Ok(None);
-                }
-            }
+        // Coverage: a checkpoint whose payload ends at or after the
+        // discarded range may embed the discarded rows in its summary
+        // or retained tail even when none of its anchors names them
+        // (an anchored/source-less rebuild filed at a surviving later
+        // boundary, its tail carrying the discarded turn). No native
+        // field proves a later payload start, so coverage reaching
+        // the range retires the record — and, by poisoning, every
+        // later record — from the staged owner instead of refusing
+        // the splice; the rewrite path applies the identical rule
+        // (`sessions::compactions_surviving_rewrite`).
+        let coverage_end = [
+            Some(record.through_message_id.as_str()),
+            record.first_kept_message_id.as_deref(),
+            record.logical_through_message_id.as_deref(),
+            record
+                .source
+                .as_ref()
+                .map(|source| source.through_message_id.as_str()),
+        ]
+        .iter()
+        .flatten()
+        .filter_map(|id| first_index_of.get(*id))
+        .max();
+        if coverage_end.is_some_and(|end| *end >= first_discarded) {
+            coverage_poisoned = true;
+            retired_compactions.insert(record.id.clone());
+            continue;
+        }
+        let sourced_after_discard = record.source.is_some()
+            && first_index_of
+                .get(record.through_message_id.as_str())
+                .is_some_and(|&anchor_physical| anchor_physical > first_discarded);
+        if sourced_after_discard {
+            coverage_poisoned = true;
+            retired_compactions.insert(record.id.clone());
+            continue;
         }
         // Restamp identity: the rewrite funnel reproduces exactly the
         // filed coordinates, so copying the lines verbatim is exact.
@@ -2859,6 +2934,55 @@ pub(crate) fn prepare_splice_discard(
         let want_through = expected_through.unwrap_or((None, None));
         let want_logical = expected_logical.unwrap_or((None, None));
         if filed_through != want_through || filed_logical != want_logical {
+            let _ = fs::remove_file(&tmp);
+            return Ok(None);
+        }
+    }
+    // Retired records were copied into the staged owner during the
+    // staging pass above (their coverage is only decidable once every
+    // physical id is known). Rewrite the staged owner without their
+    // lines: every other line — header, retained rows, surviving
+    // checkpoint lines — is copied byte-for-byte, so pack refs, stamps
+    // and snapshots are untouched. Any failure here refuses the
+    // splice into the fallback rewrite with nothing mutated.
+    if !retired_compactions.is_empty() {
+        let staged = (|| -> Result<()> {
+            let kept_tmp = child_pack::unique_tmp_path(&path.with_extension("jsonl.tmp"));
+            let copied = (|| -> Result<()> {
+                let read_file = File::open(&tmp)?;
+                let mut staged_reader = BufReader::new(read_file);
+                let mut writer = BufWriter::new(child_pack::create_new_file(&kept_tmp)?);
+                let mut staged_line = String::new();
+                loop {
+                    staged_line.clear();
+                    if staged_reader.read_line(&mut staged_line)? == 0 {
+                        break;
+                    }
+                    if !staged_line.ends_with('\n') {
+                        anyhow::bail!("torn final line in staged splice owner");
+                    }
+                    let trimmed = staged_line.trim_end();
+                    if sniff_line_kind(trimmed) == Some("compaction") {
+                        let record: CompactionRecord = serde_json::from_str(trimmed)
+                            .context("decode compaction in staged splice owner")?;
+                        if retired_compactions.contains(&record.id) {
+                            continue;
+                        }
+                    }
+                    writer.write_all(staged_line.as_bytes())?;
+                }
+                writer.flush()?;
+                writer.get_ref().sync_data()?;
+                Ok(())
+            })();
+            if copied.is_err() {
+                let _ = fs::remove_file(&kept_tmp);
+                return copied;
+            }
+            swap_into_place(&kept_tmp, &tmp)?;
+            Ok(())
+        })();
+        if staged.is_err() {
             let _ = fs::remove_file(&tmp);
             return Ok(None);
         }

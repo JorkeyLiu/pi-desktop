@@ -363,6 +363,32 @@ Rules:
   what the transcript draws its rows from, so a checkpoint outlives the
   compaction that produced it. A record whose `throughMessageId` anchor no
   longer exists is dropped, per record, on read and on fork.
+  A row-dropping rewrite (scoped turn/after delete, revision switch)
+  additionally retires every checkpoint whose payload coverage reaches
+  a dropped row: coverage is the last row, in preimage order, named by
+  the record's physical/logical through, first-kept, or source anchors,
+  and once one record falls every later record falls with it, because
+  each embeds the active tail. No native field proves a payload starts
+  after the dropped range, so coverage reaching it is the conservative
+  retirement rule; records ending before the first dropped row are
+  provably unaffected and survive. Retirement is decided on the
+  original chain before resolution against the kept rows, so a record
+  resolution would drop on its own still poisons every later record.
+  The splice fast path applies the same rule by omitting the retired
+  records' lines from the staged owner (survivor lines, stamps, and
+  child packs stay byte-identical), and every rewrite funnel —
+  locked, off-lock prepared, and revision — applies it before
+  republishing. Tail deletion refuses a checkpoint whose physical,
+  logical, first-kept, or source anchor reaches into the discarded
+  tail. This decides on anchors only, never on payload text. A
+  source-bearing append verifies its proof and files under the
+  session write lock as one atomic unit, so an off-lock delete
+  publish cannot land between proof and append. The guarantee covers
+  records committed before the delete. It does not cover a
+  checkpoint appended *after* the delete with a payload generated
+  before it: a source-less record carries no capture-time
+  certificate, so that race needs a lifecycle/contract decision, not
+  a native guess.
   `throughMessageId` is the durable transcript boundary. The host stamps an
   coordinate under the one rule above (the through row's effective
   coordinate: its per-run remapped stamp when >0, else its barrier
