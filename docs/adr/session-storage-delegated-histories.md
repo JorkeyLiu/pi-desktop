@@ -285,44 +285,79 @@ visibility boundary; the normative predicates stay in
   ordinary read path seeds a proof: a whole-history read verifies the
   frames it resolves for itself and registers nothing. When no proof
   hits, the strict preparation hash/shape-verifies every retained frame
-  under the key captured before that verification; once the
-  end-of-preparation source-stamp recheck passes, the verified digests
-  are established under that original key (`store_digest_with_captured_key`)
-  before any commit — a source that moved during the work leaves the
-  recheck unequal and registers nothing. Even if that commit never
-  happens, the proof still points exactly at the original unchanged
-  source. A successful commit then re-registers the same digests under
-  the post-rename source key (again only when the re-capture at
-  registration still matches), so a later delete can reuse them.
-- **Evidence.** One bounded aggregate per session: the exact source key
-  (owner identity/length/mtime plus every pack generation stamp), a
-  digest over the ordered packed-ref identities `(id, gen, off, len,
-  pay)` in physical order, and a digest over the ordered derived index
-  columns. Digests only — no frame bodies and no copies of child history
-  are retained, resident size per session is constant, entry count and
-  aggregate evidence bytes hashed per lookup/store are bounded. A
-  planted proof is also persisted as a versioned sidecar
-  (`<session_id>.retained-proof.json`, atomically replaced) holding
-  only that key and those digests, so it can survive a restart: it is
-  disposable derived state (deleting or corrupting it only costs the
-  strict pass), never a message fact, never trusted across a stamp
-  change, admitted after a restart only through the same exact-key
-  plus packed-digest fence as a memory hit — a missing, corrupt,
-  wrong-schema, or stamp/digest-mismatched sidecar is a plain miss —
-  and dropped with its session (sidecar and its publication temps).
-  The database is a drift check, never the proof's source.
-- **Hit conditions.** A lookup recomputes the source key and the ordered
-  packed-ref digest from the current files and layout and compares; the
-  caller revalidates stored index rows against the columns digest before
-  committing (inline survivors are compared row by row in the same pass,
-  so a packed proof hit never masks inline drift). Any append, repack,
-  in-place edit that moves a stamp, or ref tamper moves the key or the
-  digest; any missed, stale, oversized, or mismatched proof runs the
-  original strict per-frame verification whose verdict is unchanged.
-  The identical fence governs a durable sidecar hit after a restart
-  (restored key exactly equal to the current key, stored packed digest
-  exactly the current refs' digest) before that same columns
-  revalidation applies.
+  end-of-preparation source-stamp recheck passes, the verified
+  digests are established in memory only under that original key
+  (`store_digest_with_captured_key`, non-publishing) — a source that
+  moved during the work leaves the recheck unequal and registers
+  nothing. Off-lock preparation holds no lock and its commit may
+  still refuse, so it never publishes durably: a preparation whose
+  commit never lands leaves no sidecar behind. Durable publication
+  happens only on the locked splice commit, after its rename
+  succeeds, re-registering the same digests under the post-rename
+  source key (again only when the re-capture at registration still
+  matches), or in the locked rewrite funnel — so a later delete can
+  reuse them across a restart only for splices/rewrites that
+  actually landed.
+- **Evidence.** One bounded aggregate per session. The planting
+  key captured before verification is still the exact source key
+  (owner identity/length/mtime plus every pack generation stamp):
+  a proof is stored only when a re-capture still equals it. The
+  reusable evidence under that key is narrower: a digest over the
+  ordered packed refs (identity `(id, gen, off, len, pay)` plus
+  call/tool/lineage/hint metadata) in physical order, and a digest
+  over the ordered derived index columns. Digests only — no frame
+  bodies and no copies of child history are retained, resident size
+  per session is constant, entry count and aggregate evidence bytes
+  hashed per lookup/store are bounded. A planted proof is also
+  persisted as a versioned, self-checked sidecar (schema 2;
+  `<session_id>.retained-proof.json`, atomically replaced) holding
+  only the session id, the pack generation stamps, those digests,
+  and an unkeyed checksum over them — no owner stamp, no paths —
+  so it can survive a restart, including across owner-only
+  appends: it is disposable derived state (deleting or corrupting
+  it only costs the strict pass), never a message fact, admitted
+  after a restart only through the same pack-stamp plus
+  packed-digest fence as a memory hit — a missing, corrupt,
+  wrong-schema (including schema 1), self-check-failing, or
+  pack/digest-mismatched sidecar is a plain miss — and dropped
+  with its session (sidecar and its publication temps). The sidecar
+  is read only through a bounded regular-file read: a symlink
+  (final component), a non-regular path, an oversize or non-UTF-8
+  file, and growth past the bound during the read are all plain
+  misses, and source stamps likewise require regular files. Proof
+  keys carry the data directory as a `PathBuf` end to end — never a
+  lossy string conversion — so non-UTF-8 data dirs key, compare,
+  and open exactly. Schema 1 sidecars are never migrated or seeded
+  into schema 2: there is no conversion on load, startup, or
+  ordinary read, so a missing, proven-less legacy, or schema-1
+  durable state still pays the strict first validation; only the
+  next durable publication (locked splice commit or locked rewrite
+  funnel) rewrites the sidecar as schema 2. The database is a
+  drift check, never the proof's source.
+- **Hit conditions.** A lookup recomputes the ordered packed-ref
+  digest from the current layout and compares it against the proven
+  digest under the current pack stamps (exact pack
+  generation/stamp equality for the same session and data
+  directory); the owner stamp is deliberately not part of the
+  reusable evidence, so appends that only extend the owner (inline
+  rows, checkpoints — e.g. repeated `appendCompaction` writes)
+  carry a proof over a restart instead of defeating it. That does
+  not loosen the splice itself: the caller's full operation fence
+  (owner+packs+snapshot source stamp rechecked at preparation end
+  and at commit, pack coverage, checkpoint restamp identity,
+  ownership) still guards every splice, and the caller revalidates
+  stored index rows against the columns digest before committing
+  (inline survivors are compared row by row in the same pass, so a
+  packed proof hit never masks inline drift). Any repack,
+  pack-stamp move, in-place pack edit, or ref tamper — identity or
+  metadata (call id, tool name, nested parent, hint) — moves the
+  packs or the digest; any missed, stale, oversized, or mismatched
+  proof runs the original strict per-frame verification whose
+  verdict is unchanged. The identical fence governs a durable
+  sidecar hit after a restart (valid self-check, stored pack
+  stamps exactly the current packs, stored packed digest exactly
+  the current refs' digest) before that same columns revalidation
+  applies.
 - **Accepted visibility boundary.** A frame whose body alone is corrupted
   in place at the same length with its reference and file stamp preserved
   is not detected by a proof-hit splice; the splice neither serves nor
@@ -334,7 +369,15 @@ visibility boundary; the normative predicates stay in
   frames. Persistence does not move this boundary: a same-length,
   same-stamp body corruption is likewise detected only at the next
   true read after a durable (post-restart) hit, never at splice time.
-  True reads keep full integrity on every path.
+  True reads keep full integrity on every path. The sidecar
+  self-check is an unkeyed checksum, not a MAC or signature: it
+  catches corruption and single-field edits that do not recompute
+  it, but a local writer who recomputes it is inside the same
+  trusted local boundary as the transcript files themselves. Even
+  a self-check-valid sidecar grants nothing beyond the fences
+  above, and frame bodies are hash/shape-verified only at plant
+  time, on the strict fallback, and on true reads — a proof hit is
+  never evidence about a retained body it did not read.
 - **Scope.** Only the ordinary explicit scoped `turn`/`after` paths that
   revalidate stored columns against the proof may reuse it. The tail
   splice, legacy ids-only deletes, and `revision` deletions are not
@@ -419,11 +462,18 @@ The invariants above are pinned by tests in the tree
 fork-through-a-packed-child regression with remapped ids —,
 `crates/host-core/src/rpc/runtime_projection_tests.rs`,
 `crates/host-core/src/sessions/retained_proof_tests.rs` (the aggregate
-retained proof: warm/cold hits, durable restart hits, ref tamper,
-hash-valid malformed frame, body-only delayed detection (warm and
-durable), index-column drift, packed/columns digest tamper in the
-durable sidecar, a raced source move, and sidecar/temp removal on
-session deletion), and the runtime resume/fetch tests under
+retained proof: warm/cold hits, durable restart hits including
+carryover across an owner-stamp-only change and repeated
+checkpoint appends, pack-stamp and ref-metadata misses, ref
+tamper, hash-valid malformed frame, body-only delayed detection
+(warm and durable), self-check-failing and wrong-schema
+(including schema-1) sidecar plain misses, oversize and non-UTF-8
+sidecar strict fallback, non-regular sidecar/source-stamp
+refusal, off-lock preparation staying memory-only until the
+locked commit publishes, index-column drift, packed/columns
+digest tamper in the durable sidecar, a raced source move, and
+sidecar/temp removal on session deletion), and the runtime
+resume/fetch tests under
 `packages/agent-runtime/src/`).
 
 Product-path evidence (base `366e3eb70`; tested source: uncommitted tree,

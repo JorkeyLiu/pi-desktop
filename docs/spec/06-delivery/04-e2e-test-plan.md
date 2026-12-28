@@ -25750,26 +25750,60 @@ verification on the read itself; that is the accepted boundary above.
 Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
 with retained packed child sub-histories may reuse an aggregate
 retained proof instead of re-reading the retained frames. The proof
-covers digests only (exact source stamp, ordered packed refs, derived
-index columns). A planted proof is also persisted as a versioned
-sidecar holding only those stamps and digests
-(`<session_id>.retained-proof.json`, atomically replaced), so it
-survives a restart; a durable hit is admitted only through the same
-exact-key plus packed-digest fence as a memory hit, and a missing,
-corrupt, wrong-schema, or stamp-mismatched sidecar is a plain miss to
-strict verification. The sidecar is derived state, never a message
-fact. Proofs are established by a publishing rewrite or by a strict
+covers digests only (the exact planting source key captured before
+verification, ordered packed refs by identity plus
+call/tool/lineage/hint metadata, derived index columns). A planted
+proof is also persisted as a versioned, self-checked schema-2
+sidecar holding only the session id, the pack generation stamps,
+its digests, and an unkeyed checksum over them — no owner stamp,
+no paths (`<session_id>.retained-proof.json`, atomically replaced)
+— so it survives a restart, including across owner-only appends
+(inline/checkpoint rows, e.g. repeated `appendCompaction` writes;
+the owner stamp is deliberately not part of the reusable evidence,
+while the splice's own full owner+packs+snapshot operation stamp
+still fences the operation itself); a durable hit is admitted only
+through the same pack-stamp plus packed-digest fence as a memory
+hit (valid self-check, stored packs exactly the current packs,
+current ordered refs hashing to the stored packed digest), subject
+to the caller's stored-columns revalidation, and a missing,
+corrupt, wrong-schema (including schema 1), self-check-failing, or
+pack/digest-mismatched sidecar is a plain miss to strict
+verification. Schema-1 sidecars are never migrated or seeded into
+schema 2 (no conversion on load, startup, or ordinary read): the
+strict path runs until the next durable publication (locked splice
+commit after its rename succeeds, or locked rewrite funnel)
+rewrites the sidecar as schema 2 — off-lock preparation plants in
+memory only and never publishes, so a commit that never lands
+leaves no sidecar behind — and re-planting identical schema-2
+evidence does not rewrite it. The sidecar is read only through a
+bounded regular-file read (symlink final component, non-regular
+path, oversize, non-UTF-8, and growth past the bound during the
+read are plain misses; source stamps likewise require regular
+files). The sidecar is derived state, never a message
+fact. The self-check is an unkeyed checksum, not a MAC or
+signature — it catches corruption and single-field edits that do
+not recompute it, while a local writer who recomputes it is inside
+the same trusted local boundary as the transcript files — and a
+proof hit is never evidence about a retained body it did not read:
+frame bodies are hash/shape-verified only at plant time, on the
+strict fallback, and on true reads, so body-only corruption of a
+retained frame is detected at its next true read, not at splice
+time. Proofs are established by a publishing rewrite or by a strict
 explicit
 `turn`/`after` preparation (no ordinary read path seeds one): strict
-preparation establishes the digests under the original source key once
-its end-of-preparation stamp recheck passes, before any commit — even
-if that commit never happens the proof still points at the original
-unchanged source — and a successful commit re-registers them under the
-post-rename key. Host-level Rust tests
+preparation establishes the digests in memory only under the original
+source key once its end-of-preparation stamp recheck passes (off-lock
+preparation never publishes durably, so a commit that never lands
+leaves no sidecar behind), and the locked commit — after its rename
+succeeds — durably re-registers them under the post-rename key. Host-level Rust tests
 in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
 behavior below with test-only read counters (`pack_bytes_read` /
 `pack_frames_read`); frame counts are reported as counts, never as
 wall-clock claims, and no volatile bound value is asserted here.
+Status for the schema-2 contract: rendered Electron e2e is NOT RUN
+in this revision and no e2e success is claimed for it; the scenarios
+below are pinned at host level by the named Rust tests, not by a
+rendered-path run.
 
 ### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames
 
@@ -25793,13 +25827,15 @@ wall-clock claims, and no volatile bound value is asserted here.
   durable sidecar, or dropped memory and sidecar) the first scoped
   delete pays the strict per-frame hash+shape verification (retained
   frames are read), succeeds identically; the preparation establishes
-  the proof under the original source key once its
-  end-of-preparation stamp recheck passes (before commit), and the
-  successful commit re-registers it under the post-rename key for the
-  next delete. After a restart, a surviving sidecar whose stamps and
-  digests still match exactly yields the same zero-read hit; a
-  missing, corrupt, wrong-schema, or stamp-mismatched sidecar returns
-  to this cold strict path.
+  the proof in memory only under the original source key once its
+  end-of-preparation stamp recheck passes (off-lock preparation never
+  publishes durably), and the locked commit, after its rename
+  succeeds, durably re-registers it under the post-rename key for the
+  next delete. After a restart, a surviving schema-2 sidecar whose
+  self-check is valid and whose pack stamps and digests still match
+  exactly yields the same zero-read hit; a missing, corrupt,
+  wrong-schema (including schema 1), self-check-failing, or
+  pack-mismatched sidecar returns to this cold strict path.
 - **Reference tamper:** re-pin a retained ref's payload hash (or move a
   pack generation): the proof misses, strict verification decides, and
   the delete refuses without mutating the owner or the pack.
@@ -25811,6 +25847,36 @@ wall-clock claims, and no volatile bound value is asserted here.
   preparation is paused: no proof is planted for the moved source, the
   splice misses to retry/fallback locked, and the next delete over the
   live source verifies strictly again.
+- **Owner-only appends carry the proof (schema 2):** after the
+  in-memory proof is dropped (cold restart), move only the owner
+  stamp, or file three `appendCompaction` checkpoint appends (owner
+  moves, packs and ordered refs untouched) and then reset memory:
+  the scoped delete still reuses the durable proof at zero retained
+  pack bytes/frames read, and the appended checkpoints survive.
+  Covered by
+  `owner_stamp_only_change_after_restart_still_reuses_durable_proof`
+  and
+  `durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset`.
+  The splice operation itself keeps its full owner+packs+snapshot
+  operation fence; only the reusable evidence excludes the owner
+  stamp.
+- **Pack-stamp and ref-metadata misses:** move only a pack stamp, or
+  rewrite only a retained ref's metadata (e.g. its call id) in the
+  owner, after a memory clear: the proof misses, the strict path
+  reads the retained frame, and the scoped answer is unchanged.
+  Covered by `pack_stamp_change_after_restart_falls_back_to_strict`
+  and `ref_metadata_change_after_restart_falls_back_to_strict`.
+- **Schema-1 and self-check misses, no migration seeding:** a
+  schema-1 sidecar, a corrupt sidecar, or a digest tampered without
+  recomputing the self-check is a plain miss to the strict path; no
+  load, startup, or ordinary read converts or seeds a schema-1
+  proof into schema 2 — only the next durable publication (locked
+  splice commit after its rename succeeds, or locked rewrite funnel)
+  rewrites the sidecar as schema 2; off-lock preparation alone never
+  publishes. Covered by
+  `corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict` and
+  the `tampered_*_in_durable_sidecar_*` tests. Rendered-path e2e for
+  this schema-2 behavior is NOT RUN; no e2e success is claimed.
 
 ### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection
 

@@ -10687,7 +10687,7 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 
 ## E2E-RETAINED-PROOF：scoped turn/after 拼接的聚合保留证明（03-runtime §04 §2.1/§5，ADR session-storage-delegated-histories 补充）
 
-含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用聚合保留证明而不重读保留帧。证明仅覆盖摘要（精确来源戳、有序 packed ref、派生索引列）。已登记证明同时以版本化 sidecar 持久化（仅含上述来源戳与摘要，`<session_id>.retained-proof.json`，原子替换），重启后仍可复用；持久命中须通过与内存命中相同的精确来源键 + packed 摘要围栏，sidecar 缺失、损坏、版本不符或来源戳已变均为普通失配并回退严格校验。sidecar 是派生状态，永不作为消息事实。证明由发布重写或严格显式 scoped 准备建立（普通读取路径不播种）：严格准备在末端来源戳复验通过后、任何 commit 之前即在原始来源键下建立摘要——即使该 commit 永不发生，证明仍指向未变的原始来源；commit 成功后按重命名后键重新登记。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
+含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用聚合保留证明而不重读保留帧。证明仅覆盖摘要（验证前捕获的精确登记来源键、有序 packed ref 身份及 call/tool/lineage/hint 元数据、派生索引列）。已登记证明同时以版本化、自校验的 schema 2 sidecar 持久化（仅含 session id、每代 pack 戳、两份摘要及其无密钥校验和，不含 owner 戳与路径，`<session_id>.retained-proof.json`，原子替换），重启后仍可复用，包括跨越仅追加 owner 的写入（内联行/检查点，如反复 `appendCompaction`；owner 戳刻意不属于可复用证据，而拼接操作本身仍由完整的 owner+packs+snapshot 操作戳围栏）；持久命中须通过与内存命中相同的 pack 戳 + packed 摘要围栏（自校验有效、存入 pack 与当前 pack 全等、当前有序引用哈希与存入摘要全等）且仍接受存储列复核，sidecar 缺失、损坏、自校验失败、版本不符（含 schema 1）或 pack 戳/摘要不符均为普通失配并回退严格校验。schema 1 sidecar 永不迁移或播种为 schema 2（加载、启动与普通读取均不转换），严格路径运行至下一次持久发布（锁定拼接 commit 重命名成功后或锁定 rewrite funnel）改写为 schema 2，离锁准备仅内存登记、永不发布，未落地的 commit 不留下 sidecar，重复发布相同 schema 2 证据不重写 sidecar。sidecar 只以有界普通文件读取（symlink、非普通文件、超界、非 UTF-8 均为普通失配，来源戳同样要求普通文件）。sidecar 是派生状态，永不作为消息事实；自校验只是无密钥校验和而非 MAC/签名（能重算它的本地写入者与转录文件同处受信本地边界），证明命中也永不构成对未读保留正文的证据——正文只在登记、严格回退与真正读取时校验，同长度仅正文损坏延至下一次真正读取才检出。schema 2 合同的渲染 Electron e2e 为 NOT RUN，本节不主张 e2e 成功，下述行为由宿主级 Rust 测试锁定。证明由发布重写或严格显式 scoped 准备建立（普通读取路径不播种）：严格准备在末端来源戳复验通过后仅在内存中于原始来源键下建立摘要（离锁准备永不持久发布，未落地的 commit 不留下 sidecar）；锁定拼接 commit 重命名成功后才按重命名后键持久重新登记。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
 
 ### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames（热证明跳过保留帧）
 
@@ -10697,10 +10697,13 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 
 ### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict（冷证明与失配回退严格路径）
 
-- **冷进程：** 无活证明（新进程且无有效持久 sidecar，或内存与 sidecar 均被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功；严格准备在末端来源戳复验通过后（commit 之前）即在原始来源键下建立证明，其成功 commit 再按重命名后键重新登记供下次删除复用。重启后若存活 sidecar 的来源戳与摘要仍精确匹配，则得相同零读取命中；sidecar 缺失、损坏、版本不符或来源戳已变时回到本冷严格路径。
+- **冷进程：** 无活证明（新进程且无有效持久 sidecar，或内存与 sidecar 均被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功；严格准备在末端来源戳复验通过后仅在内存中于原始来源键下建立证明（离锁准备永不持久发布），其锁定 commit 在重命名成功后才按重命名后键持久重新登记供下次删除复用。重启后若存活 schema 2 sidecar 的自校验有效且 pack 戳与摘要仍精确匹配，则得相同零读取命中；sidecar 缺失、损坏、自校验失败、版本不符（含 schema 1）或 pack 戳已变时回到本冷严格路径。
 - **引用篡改：** 改钉保留引用的载荷哈希（或移动 pack 代）：证明失配，严格校验裁决，删除拒绝且不修改 owner 与 pack。
 - **哈希合法畸形帧：** 损坏保留帧正文并把引用哈希改钉到损坏字节：证明失配（ref 身份移动），严格形状校验恰如完整反序列化般拒绝；该行真正读取同样失败关闭。
 - **竞态源移动：** 在严格准备暂停时移动来源戳：不为移动后的源建立证明，拼接失配而重试/回退锁定路径；其后对活源的删除重新严格校验。
+- **仅追加 owner 的携带（schema 2）：** 内存证明被弃（冷重启）后仅移动 owner 戳，或经三次 `appendCompaction` 检查点追加（owner 移动、pack 与有序引用不变）后重置内存：scoped 删除仍以零保留 pack 字节/帧读取复用持久证明，追加的检查点保留；拼接操作本身仍保留完整的 owner+packs+snapshot 操作围栏，仅可复用证据排除 owner 戳。由 `owner_stamp_only_change_after_restart_still_reuses_durable_proof` 与 `durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset` 覆盖。
+- **pack 戳与引用元数据失配：** 内存清空后仅移动 pack 戳，或仅改写保留引用的元数据（如 callId）：证明失配，严格路径读取保留帧，scoped 答案不变。由 `pack_stamp_change_after_restart_falls_back_to_strict` 与 `ref_metadata_change_after_restart_falls_back_to_strict` 覆盖。
+- **schema 1 与自校验失配、无迁移播种：** schema 1 sidecar、损坏 sidecar 或未重算自校验的摘要篡改均为普通失配回退严格路径；加载、启动与普通读取不把 schema 1 证明转换或播种为 schema 2，只有下一次持久发布（锁定拼接 commit 重命名成功后或锁定 rewrite funnel）才改写为 schema 2，离锁准备单独永不发布；缺失、无证明的旧态或 schema 1 持久状态仍付首次严格校验。由 `corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict` 与 `tampered_*_in_durable_sidecar_*` 覆盖，离锁准备内存-only 语义由 `off_lock_prep_store_does_not_publish_durable_sidecar` 覆盖，有界读取由 `oversize_and_non_utf8_durable_sidecar_fall_back_to_strict` 与 `non_regular_durable_sidecar_and_source_stamp_are_refused` 覆盖。渲染路径 e2e 对此 schema 2 行为为 NOT RUN，不主张 e2e 成功。
 
 ### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection（仅正文损坏的延迟检出）
 
