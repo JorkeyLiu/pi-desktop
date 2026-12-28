@@ -888,6 +888,14 @@ export function createSessionSlice({
           ? {
               messageStart: detail.session.messageStart ?? 0,
               hasMoreBefore: detail.session.hasMoreBefore === true,
+              // Carried from the durable read's own metadata, captured
+              // before the retained-live merge below reorders rows.
+              ...(detail.session.statisticsBoundaryMessageId !== undefined
+                ? { statisticsBoundaryMessageId: detail.session.statisticsBoundaryMessageId }
+                : {}),
+              ...(detail.session.statisticsReadMode !== undefined
+                ? { statisticsReadMode: detail.session.statisticsReadMode }
+                : {}),
               contentLimited: true,
               ...((detail.session.messages ?? []).some(isProjectedChildMessage)
                 ? { childPayloadProjected: true }

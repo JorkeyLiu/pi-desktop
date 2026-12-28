@@ -1500,6 +1500,32 @@ Minimal interface:
   reports appends it could not write — a paused host or a quarantined append —
   and the read still answers, with that outcome logged; `main` and unscoped reads
   are not fenced this way.
+- `session/statistics({ id, messageBefore })` (`sessionGetStatistics`) — the
+  inspector's narrow earlier-rows read: `messageBefore` is a mandatory
+  non-negative integer physical exclusive boundary. The renderer supplies
+  the optional `boundaryMessageId` anchor (empty string legal) when it can
+  obtain the physical window's first-row id; the host then verifies that
+  row exists and matches, failing with the exact `1008` / `STALE_BOUNDARY`
+  code (visible, no fallback) on mismatch, and clamps as before when the
+  anchor is absent or `null`. The token comes from the durable
+  `session.get` response before live rows are merged and is carried with
+  the window — never from `state.messages[0]`; it is supported for local
+  latest physical windows only, not announce-order rank scopes. A local
+  supported session answers `{ supported: true, rows, startsWithBoundary }`
+  unchanged from the host's `session.getStatistics` (03-runtime/06);
+  remote and native ids answer an explicit `{ supported: false }`. Main
+  maps exactly `{ unsupportedReason: "ambiguousMessageIdentity" }`,
+  `{ unsupportedReason: "legacyPackedIdentity" }`, and
+  `{ unsupportedReason: "unstableSource" }` to `{ supported: false }`, and
+  converts an older local host only on the exact `-32601` + `NOT_FOUND`
+  pair. `supported: true` with `rows: null` means the host does not know
+  the session — an error state (live window only), never a fallback
+  signal — and only a literal `{ supported: false }` falls back to the
+  legacy 1000/256 pager. An unknown reason, a malformed envelope, invalid
+  parameters, a duplicate row id in the host response (a protocol error —
+  the host guarantees canonical ids), and decode/IO/permission/timeout
+  failures surface with no silent fallback. Closing the inspector or
+  switching sessions aborts the read and discards its result.
 - `session/search({ query, offset? }) -> SessionSearchPage` forwards to
   `search.sessions`; host-core owns discovery, counts, filtering, and pagination.
 - `session/searchContext(SessionSearchContextRequest) -> SessionSearchContext`

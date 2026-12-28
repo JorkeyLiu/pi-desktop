@@ -890,6 +890,14 @@ fn owner_stamp_for(path: &Path, metadata: &fs::Metadata) -> String {
     format!("{identity}|{}|{}|{}", metadata.len(), mtime_ns, ctime_ns)
 }
 
+/// The owner-transcript stamp alone (`identity|len|mtime|ctime`),
+/// for readers whose coherence depends only on the owner file and
+/// the session summary — never on pack generations or snapshot
+/// sidecars. Metadata only; reads no bodies.
+pub(crate) fn owner_stamp(data_dir: &Path, id: &str) -> String {
+    live_owner_stamp(data_dir, id)
+}
+
 fn live_owner_stamp(data_dir: &Path, id: &str) -> String {
     let Ok(path) = super::transcript_path(data_dir, id) else {
         return String::new();

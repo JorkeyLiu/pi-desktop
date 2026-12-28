@@ -101,6 +101,7 @@ import type {
   SessionSearchContext,
   SessionSearchContextRequest,
   SessionSummary,
+  SessionGetStatisticsResult,
   CreatedSessionWorktree,
   WorktreeMergeOutcome,
   WorktreeMergePreview,
@@ -423,6 +424,66 @@ function normalizeSessionDetailDelegationRuns(
   // the legacy answer (an older host, no opt-in, or a malformed value) and
   // the field stays absent, exactly like an unhonoured facts read.
   return hasIndependentDelegationRuns(detail) ? { delegationRuns: true } : {};
+}
+
+/**
+ * Renderer-internal boundary anchor for a `getSession` answer: the durable
+ * page's first row id, captured from the raw detail before any live merge
+ * can reorder rows. Presence (an empty-string id included) claims that the
+ * row sits at the detail's physical `messageStart`; absence makes no claim.
+ * Never persisted and never sent anywhere except the statistics call that
+ * verifies the prefix still ends at this window.
+ */
+export type SessionDetailWithStatisticsBoundary = SessionDetail & {
+  statisticsBoundaryMessageId?: string;
+  /**
+   * Renderer-internal fence for the statistics read: `"physical"` only for
+   * a local MAIN latest physical read; `"legacy"` for every other new
+   * read shape (announce/rank, delegation scope, paged cursors, remote).
+   * Absence on an older cached window keeps the pre-fence physical
+   * compatibility; a token alone never decides eligibility.
+   */
+  statisticsReadMode?: "physical" | "legacy";
+};
+
+function statisticsReadMode(
+  detail: SessionDetail | null,
+  options: SessionHistoryReadOptions | undefined,
+): "physical" | "legacy" | undefined {
+  if (!detail) return undefined;
+  const isMainRead =
+    options?.historyScope?.kind === "main" || detail.historyScope?.kind === "main";
+  const isPhysical =
+    !isRemoteSession(detail) &&
+    isMainRead &&
+    options?.announceOrder !== true &&
+    detail.order !== "announce" &&
+    options?.messageBefore === undefined &&
+    options?.messageAround === undefined;
+  return isPhysical ? "physical" : "legacy";
+}
+
+/**
+ * The token exists only on the local MAIN latest physical read: no
+ * `announceOrder` (canonical-rank reads are not physical windows), no
+ * `messageBefore`/`messageAround` page cursor (older pages anchor to their
+ * own reads, not this window's edge), and not a remote session (its cursors
+ * are opaque host item coordinates). An empty page claims nothing.
+ */
+function statisticsBoundaryMessageId(
+  detail: SessionDetail | null,
+  options: SessionHistoryReadOptions | undefined,
+): string | undefined {
+  if (!detail || isRemoteSession(detail)) return undefined;
+  if (options?.announceOrder === true || detail.order === "announce") return undefined;
+  if (options?.messageBefore !== undefined || options?.messageAround !== undefined) {
+    return undefined;
+  }
+  const isMainRead =
+    options?.historyScope?.kind === "main" || detail.historyScope?.kind === "main";
+  if (!isMainRead) return undefined;
+  const first = detail.messages?.[0];
+  return first ? first.id : undefined;
 }
 
 function normalizeSessionDetail(detail: SessionDetail | null): SessionDetail | null {
@@ -776,10 +837,35 @@ export const api = {
     invoke<{ session: SessionDetail | null }>(IPC.invoke.sessionGet, {
       id,
       ...(options ? normalizeSessionHistoryReadOptions(options) : {}),
-    }).then((result) => ({
-      ...result,
-      session: normalizeSessionDetail(result.session),
-    })),
+    }).then((result) => {
+      const session = normalizeSessionDetail(result.session);
+      // Capture the boundary token from this normalized durable answer now,
+      // before runtime merges retained live rows around (or ahead of) the
+      // page; later readers must carry the window's own metadata, never
+      // re-derive it from a merged array.
+      const statisticsBoundaryMessageIdValue = statisticsBoundaryMessageId(session, options);
+      const statisticsReadModeValue = statisticsReadMode(session, options);
+      const withBoundary: SessionDetailWithStatisticsBoundary | null = session
+        ? {
+            ...session,
+            ...(statisticsBoundaryMessageIdValue !== undefined
+              ? { statisticsBoundaryMessageId: statisticsBoundaryMessageIdValue }
+              : {}),
+            ...(statisticsReadModeValue !== undefined
+              ? { statisticsReadMode: statisticsReadModeValue }
+              : {}),
+          }
+        : session;
+      return { ...result, session: withBoundary };
+    }),
+  getSessionStatistics: (id: string, messageBefore: number, boundaryMessageId?: string) =>
+    invoke<SessionGetStatisticsResult>(IPC.invoke.sessionGetStatistics, {
+      id,
+      messageBefore,
+      // Anchors the prefix to the live window's physical edge; absent keeps
+      // the host's unanchored clamp semantics (older windows/hosts).
+      ...(boundaryMessageId === undefined ? {} : { boundaryMessageId }),
+    }),
   getSessionCollaboration: (sessionId: string) =>
     invoke<SessionCollaborationSummary>(IPC.invoke.sessionCollaboration, { sessionId }),
   generateSessionTitle: (input: { sessionId: string; prompt: string; fallbackTitle: string }) =>

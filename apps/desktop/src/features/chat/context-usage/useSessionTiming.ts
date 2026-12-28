@@ -3,13 +3,15 @@ import type {
   AgentActivity,
   MessageUsage,
   SessionSummary,
+  SessionTimingStatsRow,
   UiMessage,
 } from "@pi-desktop/shared";
 import { api } from "../../../lib/api";
 import {
   calculateSessionTimingBreakdown,
   calculateSessionTiming,
-  loadEarlierSessionTiming,
+  foldSessionTimingStatisticsWithLive,
+  loadEarlierSessionTimingWithStatistics,
   type SessionTimingBreakdown,
   type SessionTiming,
   type SessionTimingTotals,
@@ -22,7 +24,15 @@ import { mergeSessionUsageSelections, selectSessionUsage } from "../../../lib/se
 type HistoryLoadState = {
   key: string;
   status: "loading" | "ready" | "error";
+  /** Legacy paged fold; the only history the cross-session cache may keep. */
   totals?: SessionTimingTotals;
+  /**
+   * Statistics rows for the currently open inspector only: folded against
+   * the live window on every render and released on close/switch/unmount.
+   * Never written to the cross-session cache below.
+   */
+  statisticsRows?: SessionTimingStatsRow[];
+  statisticsStartsWithBoundary?: boolean;
 };
 
 type CachedSessionTiming = {
@@ -75,7 +85,16 @@ export function useSessionTiming({
 }): SessionTimingView {
   const messageStart = history?.messageStart ?? 0;
   const hasMoreBefore = history?.hasMoreBefore === true;
-  const historyKey = `${sessionId ?? ""}:${messageStart}:${session?.updatedAt ?? ""}`;
+  // The window's own boundary anchor (captured from the durable read, never
+  // derived from the merged messages): absent keeps the host's unanchored
+  // clamp semantics for older windows.
+  const boundaryMessageId = history?.statisticsBoundaryMessageId;
+  // Read-mode fence: a new window explicitly marked legacy (announce/rank,
+  // delegation, paged cursors, remote) never enters the physical-prefix
+  // statistics path; an absent mode (older cached window) keeps the
+  // pre-fence unanchored physical compatibility.
+  const statisticsLegacyMode = history?.statisticsReadMode === "legacy";
+  const historyKey = `${sessionId ?? ""}:${messageStart}:${statisticsLegacyMode ? "legacy" : boundaryMessageId ?? ""}:${session?.updatedAt ?? ""}`;
   const historyCache = useRef(new Map<string, CachedSessionTiming>());
   const [historyLoad, setHistoryLoad] = useState<HistoryLoadState>();
   const [now, setNow] = useState(() => Date.now());
@@ -104,8 +123,12 @@ export function useSessionTiming({
 
     const controller = new AbortController();
     setHistoryLoad({ key: historyKey, status: "loading" });
-    void loadEarlierSessionTiming(
+    void loadEarlierSessionTimingWithStatistics(
       messageStart,
+      async (before, boundary) =>
+        statisticsLegacyMode
+          ? { supported: false }
+          : api.getSessionStatistics(sessionId, before, boundary),
       async (options) => {
         const result = await api.getSession(sessionId, options);
         return result.session
@@ -117,9 +140,23 @@ export function useSessionTiming({
           : null;
       },
       controller.signal,
+      boundaryMessageId,
     ).then(
-      (totals) => {
+      (loaded) => {
         if (controller.signal.aborted) return;
+        if (loaded.kind === "statistics") {
+          // Active model only: held in this hook's state for the open
+          // panel and history key, folded with the live window below and
+          // released by the effect cleanup on close/switch/unmount.
+          setHistoryLoad({
+            key: historyKey,
+            status: "ready",
+            statisticsRows: loaded.rows,
+            statisticsStartsWithBoundary: loaded.startsWithBoundary,
+          });
+          return;
+        }
+        const { totals } = loaded;
         if (
           !historyCache.current.has(sessionId) &&
           historyCache.current.size >= MAX_CACHED_SESSION_TIMINGS
@@ -136,18 +173,35 @@ export function useSessionTiming({
       },
     );
 
-    return () => controller.abort();
-  }, [enabled, hasMoreBefore, historyKey, messageStart, sessionId]);
+    return () => {
+      controller.abort();
+      // Release this key's active statistics rows with the panel/window
+      // that owned them; a newer load's state is keyed differently and
+      // stays untouched.
+      setHistoryLoad((current) => (current?.key === historyKey ? undefined : current));
+    };
+  }, [enabled, hasMoreBefore, historyKey, messageStart, sessionId, boundaryMessageId, statisticsLegacyMode]);
 
   const historyStatus = !hasMoreBefore
     ? "ready"
     : historyLoad?.key === historyKey
       ? historyLoad.status
       : "loading";
-  const earlierTotals =
-    historyStatus === "ready" && historyLoad?.key === historyKey
-      ? historyLoad.totals
-      : undefined;
+  const activeLoad =
+    historyStatus === "ready" && historyLoad?.key === historyKey ? historyLoad : undefined;
+  // Statistics path: ONE fold over prefix + live window as a single
+  // sequence (live rows win same-id overlaps), recomputed each render so
+  // streaming updates fold in without another statistics request. Legacy
+  // path: the cached paged totals, combined with the live fold as before.
+  const statisticsTotals = activeLoad?.statisticsRows
+    ? foldSessionTimingStatisticsWithLive(
+        activeLoad.statisticsRows,
+        messages,
+        activeLoad.statisticsStartsWithBoundary ?? false,
+        now,
+      )
+    : undefined;
+  const earlierTotals = activeLoad?.totals;
   const timing = enabled && session
     ? calculateSessionTiming({
         createdAt: session.createdAt,
@@ -155,15 +209,32 @@ export function useSessionTiming({
         isRunning,
         messages,
         now,
-        earlierModelResponseMs: earlierTotals?.modelResponseMs ?? 0,
+        // Statistics path: the timing contract reads the SAME single fold
+        // as the breakdown (authoritative computed figure, no re-sum).
+        // Legacy path: earlier paged figure + live-only model sum.
+        earlierModelResponseMs: statisticsTotals ? 0 : (earlierTotals?.modelResponseMs ?? 0),
+        ...(statisticsTotals
+          ? {
+              computedModelResponse: {
+                modelResponseMs: statisticsTotals.modelResponseMs,
+                hasModelResponse: statisticsTotals.hasModelResponse,
+              },
+            }
+          : {}),
       })
     : undefined;
   const breakdown = timing
     ? calculateSessionTimingBreakdown({
         elapsedMs: timing.elapsedMs,
-        messages,
+        // The statistics totals already fold the live window; folding it
+        // again here would double-count the seam.
+        messages: statisticsTotals ? [] : messages,
         now,
-        ...(earlierTotals ? { earlierTotals } : {}),
+        ...(statisticsTotals
+          ? { earlierTotals: statisticsTotals }
+          : earlierTotals
+            ? { earlierTotals }
+            : {}),
         ...(modelRequestActivity?.phase === "waiting-model"
           ? { activeNetworkRequestStartedAt: modelRequestActivity.since }
           : {}),
@@ -173,7 +244,9 @@ export function useSessionTiming({
   // window fold through one additive figure, so paging never narrows it to
   // the latest turn. Computed only while the inspector reads it.
   const throughput = enabled
-    ? addThroughputTotals(earlierTotals?.throughput, sumOwnSessionThroughput(messages))
+    ? statisticsTotals
+      ? statisticsTotals.throughput
+      : addThroughputTotals(earlierTotals?.throughput, sumOwnSessionThroughput(messages))
     : undefined;
   // Cumulative own provider usage, same windowing as throughput: earlier
   // pages plus the live window re-union by operation identity, so a row
@@ -185,12 +258,15 @@ export function useSessionTiming({
   // One selection pass over the live window, merged seam-aware with the
   // earlier pages' selection: a turn spanning the history boundary keeps
   // both sides, and the merged session figure re-unions operations.
-  const liveUsage = enabled ? selectSessionUsage(messages) : undefined;
-  const mergedUsage = enabled
-    ? mergeSessionUsageSelections(earlierTotals?.usageSelection, liveUsage)
-    : undefined;
-  const usage = mergedUsage?.sessionUsage;
-  const latestTurnUsage = mergedUsage?.latestTurnUsage;
+  const liveUsage = enabled && !statisticsTotals ? selectSessionUsage(messages) : undefined;
+  const mergedUsage =
+    enabled && !statisticsTotals
+      ? mergeSessionUsageSelections(earlierTotals?.usageSelection, liveUsage)
+      : undefined;
+  const usage = statisticsTotals ? statisticsTotals.usage : mergedUsage?.sessionUsage;
+  const latestTurnUsage = statisticsTotals
+    ? statisticsTotals.usageSelection?.latestTurnUsage
+    : mergedUsage?.latestTurnUsage;
 
   return { timing, breakdown, historyStatus, throughput, usage, usageComplete, latestTurnUsage };
 }

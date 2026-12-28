@@ -44,6 +44,7 @@ test("session timing uses elapsed wall time and includes the live model request"
   assert.deepEqual(idle, {
     elapsedMs: 10_000,
     modelResponseMs: 4_000,
+    hasModelResponse: true,
     modelResponsePercent: 40,
   });
 
@@ -58,6 +59,7 @@ test("session timing uses elapsed wall time and includes the live model request"
   assert.deepEqual(running, {
     elapsedMs: 12_000,
     modelResponseMs: 7_000,
+    hasModelResponse: true,
     modelResponsePercent: 58,
   });
 
@@ -290,4 +292,31 @@ test("session timing folds own settled request throughput and skips nested/faile
     sumSessionTiming([{ role: "assistant" }, { role: "user" }]).throughput,
     undefined,
   );
+});
+
+
+// F1/F2 ---------------------------------------------------------------
+test("computed model response is authoritative for timing (same fold, no live re-sum)", () => {
+  const timing = calculateSessionTiming({
+    createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: "2026-10-01T00:00:10.000Z",
+    isRunning: false,
+    messages: [{ role: "assistant", responseDurationMs: 111 }],
+    now: Date.parse("2026-10-01T00:00:12.000Z"),
+    earlierModelResponseMs: 999,
+    computedModelResponse: { modelResponseMs: 2_000, hasModelResponse: true },
+  });
+  assert.equal(timing.modelResponseMs, 2_000);
+  assert.equal(timing.hasModelResponse, true);
+  assert.equal(timing.elapsedMs, 10_000);
+  const noModel = calculateSessionTiming({
+    createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: "2026-10-01T00:00:10.000Z",
+    isRunning: false,
+    messages: [{ role: "assistant", responseDurationMs: 111 }],
+    now: Date.parse("2026-10-01T00:00:12.000Z"),
+    computedModelResponse: { modelResponseMs: 0, hasModelResponse: false },
+  });
+  assert.equal(noModel.modelResponseMs, 0);
+  assert.equal(noModel.hasModelResponse, false);
 });

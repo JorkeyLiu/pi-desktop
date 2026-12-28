@@ -4,6 +4,7 @@ mod scheduled_rpc;
 mod scheduled_tools;
 mod session_get;
 mod session_mutate;
+mod session_statistics;
 mod todos;
 mod window_corner_rpc;
 mod worktree_rpc;
@@ -3188,6 +3189,9 @@ async fn handle_request(
                 inject_read_result_line_counts(&mut session, &read_line_counts);
             }
             Ok(json!({ "session": session }))
+        }
+        "session.getStatistics" => {
+            session_statistics::serve_session_statistics(state.clone(), params).await
         }
         "session.getSummary" => {
             // Metadata-only read for internal callers that need the session

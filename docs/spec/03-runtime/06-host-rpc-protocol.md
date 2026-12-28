@@ -680,6 +680,98 @@ to later refresh and inference; the vendor picker does not collect them.
   metadata failure included) takes the full scan.
   `session.getSummary` itself never reads the transcript and gains no
   compaction field. Additive; no protocol version bump.
+- `session.getStatistics({ id, messageBefore, boundaryMessageId? })` — narrow
+  prefix read for the context usage inspector's earlier own rows, served
+  without transferring message bodies. `id` and `messageBefore` are both
+  mandatory: `id` a string and `messageBefore` a non-negative integer
+  physical message-line exclusive boundary, selecting the prefix
+  `[0, messageBefore)` clamped to the layout's message count; any other
+  shape is `INVALID_PARAMS` (1002). An optional third field,
+  `boundaryMessageId`, anchors the boundary: a string (the empty string is
+  a legal value), or `null`/absent, which the host treats as absent; any
+  other type is `INVALID_PARAMS`. The durable boundary token is read by
+  the API from the first row of the durable `session.get` response, before
+  live rows are merged, and is carried along the window — never derived
+  from `state.messages[0]`. When the token is supplied, the Host verifies
+  that the physical row at index `messageBefore` exists and its id matches
+  the anchor; on mismatch or absence it fails with the exact stale code
+  `1008` / `STALE_BOUNDARY`, which surfaces as a visible error state at
+  the renderer with no fallback to the legacy pager. Without an anchor the
+  boundary simply clamps. This prevents a prefix rewritten or deleted
+  during the read from being mixed with a stale live window. The token is
+  supported for local sessions' latest physical window only; announce-order
+  rank scopes do not use it.
+  It returns either the success shape, unchanged,
+  `{ rows: StatsRow[] | null, startsWithBoundary: boolean }`, or exactly
+  `{ unsupportedReason: "ambiguousMessageIdentity" | "legacyPackedIdentity"
+  | "unstableSource" }` and nothing else — a defined
+  unsupported-read-representation answer, not a generic error.
+  An unknown session answers `rows: null` with `startsWithBoundary: false`;
+  on the supported path that is an error state at the renderer (live window
+  only), never a fallback signal.
+  `createdAt`; the optional fields are `status`, `responseDurationMs`,
+  `modelStreamDurationMs`, `throughput`, and `usage`, plus — for `tool`
+  rows, from the first `tool_call` block — `toolStatus`, `toolCompletedAt`,
+  and `toolDurationMs`. Conversion mirrors `record_to_ui` field-for-field
+  over this subset (meta status/usage/durations/`throughput`, first-block
+  tool fields); `providerWaitMs` is never synthesised, and no body/`blocks`,
+  checkpoint, snapshot, or child-payload content crosses the boundary.
+  Within the prefix the canonical dedupe applies: one stats row per own
+  message id, keep-last content at the first slot. A main id duplicated
+  across 1000 raw physical lines is therefore counted exactly once — the
+  legacy pager may double-count such a row, and the new correct value
+  deliberately does not preserve that legacy bug. No claim of full-field
+  bit parity with the legacy pager is made. Ownership mirrors the JS
+  truth: a row is nested when `parentToolCallId` or
+  `nestedParentToolCallId` is a non-empty string; an empty string or a
+  non-string value mirrors an absent field and stays own. Supported cost
+  boundary: packed child rows are classified from the layout's `child_ref`
+  identity alone — the owner line is not read, the pack frame is never
+  opened, and no pack body is read (zero pack-body bytes). Legacy inline
+  child rows are not in the layout, so the current correctness path reads
+  those inline lines inside the prefix only to extract identity/metadata
+  for the cross-ownership check; it never materialises or returns their
+  bodies, and no zero-child-body claim is made for inline children.
+  Identity that cannot be proven safely is a defined unsupported
+  representation, not a generic error: a message id appearing as both an
+  own row and a child row inside the prefix answers
+  `unsupportedReason: "ambiguousMessageIdentity"`; a legacy packed ref
+  whose identity cannot be proven answers
+  `unsupportedReason: "legacyPackedIdentity"`. A missing own id or bad
+  JSON on a candidate line remains a real error (`INTERNAL`). Snapshots
+  and checkpoints are not read: a Task snapshot overlay copies only the
+  launch row's first `tool_call` result/text, so every projected field is
+  identical with or without the overlay. `startsWithBoundary` reports
+  whether the canonical sequence's first physical row is an own
+  `user`/`system` row (the survivor after dedupe), and the renderer
+  applies it as the seam of the folded prefix. Capture is brief, the
+  own-row projection runs off the global lock, and the result is
+  revalidated against an owner-file fingerprint plus the session summary
+  before serving — snapshot or child-pack version changes alone do not
+  invalidate the statistics answer. Owner changes allow at most two
+  projection attempts (initial plus one retry); after the second attempt
+  the gate is released and the answer is
+  `unsupportedReason: "unstableSource"`. The outer 135 s budget bounds the
+  request; it does not permit recomputation until that budget expires.
+  Aggregation stays the single existing JavaScript fold (`sumSessionTiming`);
+  the Host only projects fields. On the local Electron seam,
+  `sessionGetStatistics` (`pi-desktop/session/statistics`) answers
+  `{ supported: true, rows, startsWithBoundary }`, or an explicit
+  `{ supported: false }` for remote and native ids. Main maps the host
+  answer exactly: success passes through unchanged; exactly
+  `{ unsupportedReason: "ambiguousMessageIdentity" }`,
+  `{ unsupportedReason: "legacyPackedIdentity" }`, or
+  `{ unsupportedReason: "unstableSource" }` maps to `{ supported: false }`;
+  an older local host converts only on the exact `-32601` + `NOT_FOUND`
+  pair. An unknown reason, a malformed envelope, an IO/decode/permission/
+  timeout failure, invalid parameters, and the `STALE_BOUNDARY` stale
+  error never convert and never fall back — they surface to the renderer's
+  error state. Only the explicit unsupported answer falls back to the
+  legacy 1000/256 pager, unchanged. A duplicate row id inside a host
+  response is a protocol error at validation (the host guarantees
+  canonical ids); it never reaches the fold.
+  Additive read; no protocol version bump and no change to the frozen
+  process model.
 - `session.getCompactionSource` — sidecar-only read of the durable input the
   next model-context checkpoint is derived from. It returns `{ messages,
   compactions, source }`: `messages` is the persisted logical transcript in

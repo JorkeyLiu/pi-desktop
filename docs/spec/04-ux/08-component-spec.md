@@ -2491,6 +2491,38 @@ Single message render — either user (plaintext) or assistant (markdown streami
   from the persisted checkpoint chain on session open, so a reload keeps it
   until a newer provider measurement exists. The transcript still shows one
   row per compaction (D203).
+  While the inspector is open for a local session whose retained window
+  starts after the first physical row, earlier timing history is read once
+  through `sessionGetStatistics` (`pi-desktop/session/statistics`) with
+  `messageBefore` at the retained window's physical start, and the returned
+  rows are folded exactly once through the existing `sumSessionTiming` fold;
+  the host's `startsWithBoundary` is applied as the prefix seam when the
+  earlier totals merge seam-aware with the live window. The boundary token
+  is the durable window's first-row id, read by the API from the durable
+  `session.get` response before live rows are merged and carried with the
+  window — never `state.messages[0]`; it is supported for local sessions'
+  latest physical window only, not announce-order rank scopes. On anchor
+  mismatch the host fails with `1008` / `STALE_BOUNDARY`, a visible error
+  state with no fallback. The supported consumer holds the returned rows
+  in an active read-only rows model for the current open panel's lifetime
+  only: they are not written to the central store and do not join the
+  legacy 16-entry cross-session timing cache; closing the panel or
+  switching sessions clears them. Prefix statistics and the current live
+  window merge by canonical message id, keep-last at the first slot, and
+  fold once through the existing JavaScript fold. A retained older live
+  window legitimately overlaps the prefix: the live row's newest value
+  wins and its timing/usage count exactly once — overlap is neither an
+  error nor a double count. A duplicate id inside the host response
+  itself remains a protocol error at validation (the host guarantees
+  canonical ids) and never reaches the fold. Explicit unsupported answers
+  keep the existing legacy totals and pager cache unchanged. A real error
+  shows live-window figures only with the partial marker. This turn and
+  whole-session cumulative figures follow the canonical fold above,
+  including the corrected duplicate-id value: a main id repeated across
+  1000 raw physical lines counts once, where the legacy pager may
+  double-count it from its cross-page seam behaviour — a known delta on
+  that figure, never preserved as correct, and no full-field bit parity
+  with the legacy pager is claimed.
 - The panel keeps one cohesive action footer with two separate controls for the
   visible session — Rebuild context and Undo rebuild. Neither footer control
   appears in the chat stream or on a rebuild row. The sanctioned exception is

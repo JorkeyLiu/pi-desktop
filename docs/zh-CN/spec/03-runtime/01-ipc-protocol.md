@@ -1029,6 +1029,7 @@ ID、或会话无法解析出默认目标时，得到 `supportsReasoning: false`
   `normalizeSessionHistoryScope` 跨 IPC，未经信任或格式异常的取值会解析为 `undefined`，即上面的
   未过滤读取，绝不会变成静默过滤读取。委派 id 会先裁剪并限制在 512 个字符内；空或其它无效 id
   回落到旧式读取，而不是返回空委派分页。
+- `session/statistics({ id, messageBefore, boundaryMessageId? })`（`sessionGetStatistics`）— 检查器的狭窄早期行读取：`messageBefore` 为必填的非负整数物理排他边界。渲染器能取得物理窗口首行 id 时提供可选锚 `boundaryMessageId`（空串合法，`null`/缺失按缺失），主机验证该行存在且匹配，不符以确切 `1008` / `STALE_BOUNDARY` 可见失败、不回退；该 token 取自 durable `session.get` 响应在 live 行合并前并沿窗口保存，绝不取自 `state.messages[0]`，仅支持本地最新物理窗口、不用于 announceOrder rank scopes；无锚时与此前一样钳制。本地受支持会话以主机的 `session.getStatistics`（03-runtime/06）原样回答 `{ supported: true, rows, startsWithBoundary }`；remote 与 native id 回答显式 `{ supported: false }`。main 精确映射恰 `{ unsupportedReason: "ambiguousMessageIdentity" }`、`{ unsupportedReason: "legacyPackedIdentity" }`、`{ unsupportedReason: "unstableSource" }` 为 `{ supported: false }`，旧本地主机仅确切 `-32601` + `NOT_FOUND` 配对转换。`supported: true` 且 `rows: null` 表示主机不认识该会话——错误状态（仅实时窗口），绝不是回退信号——仅字面 `{ supported: false }` 才回退到旧 1000/256 pager。未知 reason、畸形信封、无效参数、host 响应内重复 id（协议错误，host 保证 canonical id）、解码/IO/权限/超时都呈现出来、无静默回退。关闭检查器或切换会话会中止该读取并丢弃结果。
 - `session/delete`
 - `session/deleteMessages({ sessionId, messageId }) -> SessionDeleteMessagesResult`
   转发到同名主机方法，返回 `{ ok, sessionId, deletedIds, keptCount, lastSeq }`。

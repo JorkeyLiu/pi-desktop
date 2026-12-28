@@ -95,6 +95,21 @@ export type SessionHistoryWindow = {
   messageStart: number;
   hasMoreBefore: boolean;
   /**
+   * Renderer-internal boundary anchor: the durable page's first row id at
+   * physical `messageStart`, captured by `api.getSession` before any live
+   * merge. Presence (empty string included) lets the timing statistics
+   * load verify its prefix still ends at this window; absence (older
+   * windows/hosts) keeps the unanchored clamp semantics. Cache-bound;
+   * never persisted, never re-derived from the merged messages array.
+   */
+  statisticsBoundaryMessageId?: string;
+  /**
+   * Renderer-internal statistics fence carried with the window (see
+   * `SessionDetailWithStatisticsBoundary`): `"legacy"` windows never issue
+   * a statistics request; absent keeps older physical-window compatibility.
+   */
+  statisticsReadMode?: "physical" | "legacy";
+  /**
    * The scope this window was read with; absent keeps the legacy physical
    * window. Paging the window keeps reading the same scope.
    */

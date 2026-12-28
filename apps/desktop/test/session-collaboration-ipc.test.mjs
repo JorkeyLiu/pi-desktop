@@ -8,6 +8,7 @@ import ts from "typescript";
 import * as historyScopeForward from "../electron/main/ipc/history-scope-forward.ts";
 import { ErrorCodes } from "../../../packages/shared/src/errors.ts";
 import { IPC, IPC_WHITELIST } from "../../../packages/shared/src/protocol.ts";
+const backendRouterModule = await import("../electron/main/remote/backend-router.ts");
 
 function load(relative, imports, globals = {}) {
   const file = new URL(relative, import.meta.url);
@@ -38,6 +39,8 @@ const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
   "./history-scope-forward": historyScopeForward,
   "../services/session-collaboration": collaboration,
   "../bootstrap/remote-hosts.js": { getActiveRemoteHostsBoot: () => null },
+"../remote/backend-router": backendRouterModule,
+"../remote/backend-router.js": backendRouterModule,
   "../services/session-search": { searchSessionsAcrossSources: async () => ({ hits: [], nextOffset: null }) },
 });
 const summary = {

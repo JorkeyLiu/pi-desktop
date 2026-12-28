@@ -25611,3 +25611,148 @@ wall-clock claims, and no volatile bound value is asserted here.
   resurrect. An explicit edit of the `Task` row between restorations wins
   permanently and is never folded back over. Covered by
   `double_revision_restore_of_running_launch_settles_twice_without_resurrection`.
+
+#### E2E-STATISTICS-early-rows-narrow-read: Inspector earlier-row statistics use one narrow read
+
+- **Scope:** Local supported sessions only; the `session.getStatistics` host
+  contract and `sessionGetStatistics` (`pi-desktop/session/statistics`)
+  Electron seam in `03-runtime/06-host-rpc-protocol.md` and
+  `03-runtime/01-ipc-protocol.md`, and the inspector behaviour in
+  `04-ux/08-component-spec.md` / `04-ux/09-interaction-patterns.md`.
+- **Preconditions:** A local session whose earlier own rows fall outside the
+  retained transcript window, with a hand-checked expected fold over the
+  same physical prefix; a huge and a corrupt packed delegation child payload
+  and an installed checkpoint also present in the layout.
+- **Steps:** 1) Open the context usage inspector and count the reads.
+  2) Compare every displayed figure against the expected fold.
+  3) Open it again with the corrupt packed child/checkpoint fixture in place.
+  4) Send invalid parameters and an unknown session id directly.
+  5) Delay the statistics answer, then close the panel, switch sessions,
+  and deliver answers out of order. 6) Repeat on a native id, a remote id,
+  and an older host.
+  7) During a delayed read that supplied `boundaryMessageId`, rewrite or
+  delete the prefix, then deliver the answer. 8) Open a session whose
+  retained older live window legitimately overlaps the earlier prefix,
+  sharing one message id across the overlap. 9) Churn the owner source
+  between projection attempts.
+- **Expected:** Opening issues exactly one narrow statistics request for the
+  earlier rows and zero legacy 1000/256 pager requests for them; the host
+  does not open pack frames or read snapshots/checkpoints and returns no
+  message body. Whole-session cumulative figures (operation-deduped usage,
+  timing rows, throughput) equal the expected fold exactly. `This turn` is
+  the summed usage of the latest usage-bearing own parent turn across all
+  of its requests, including requests on the earlier side of the history
+  seam, and the supported fold yields that whole-turn figure. A main id
+  repeated across 1000 raw physical lines counts exactly once (canonical
+  keep-last at the first slot); the legacy pager may double-count such a
+  row, and parity with the legacy pager is not claimed for every field —
+  the corrected supported value is the acceptance value, while the legacy
+  fallback keeps its previous algorithm unchanged. Whole-session cumulative
+  totals are unchanged either way.
+  Invalid `id`/`messageBefore` (missing, negative, non-integer) is
+  `INVALID_PARAMS`. A supported `rows: null` (unknown session), a malformed
+  envelope, an unknown `unsupportedReason`, a duplicate row id inside the
+  host response (a protocol error at validation; the host guarantees
+  canonical ids), and every other host error — I/O, decode, auth, params,
+  stale — are error states showing live-window figures only, never silently
+  replaced by legacy figures. A result delivered after close, after a session
+  switch, or after unmount is discarded and never cached for the session the
+  user left; an out-of-order late answer never overwrites the current session,
+  and the active read-only rows are held only for the open panel's lifetime.
+  Native/remote ids, an older host answering only the exact `-32601` +
+  `NOT_FOUND` pair, and a host answer of exactly
+  `{unsupportedReason: 'ambiguousMessageIdentity' | 'legacyPackedIdentity' | 'unstableSource'}`
+  (nothing else in the envelope) map in the main process to explicit
+  unsupported and keep the legacy pager; any other older-host error or
+  unknown-reason answer stays visible. Packed cross-owner conflicts are
+  `ambiguousMessageIdentity`; a legacy packed ref whose identity cannot be
+  proven is `legacyPackedIdentity`; missing own id and bad JSON remain real
+  errors with no fallback. Under owner-source churn the host makes at most
+  two projection attempts (initial plus one retry), then releases the gate
+  and returns `unstableSource`; the outer request budget is not permission
+  to keep recomputing.
+  A read that supplied `boundaryMessageId` never mixes a rewritten/deleted
+  prefix with the stale live window: after such a rewrite/delete the anchored
+  read fails with the visible `1008` / `STALE_BOUNDARY` error and no
+  legacy-pager fallback. Without an anchor (`boundaryMessageId` absent or
+  `null`) the boundary clamps as before; an empty-string anchor is legal and
+  is validated like any other string. The durable anchor is the first row id
+  of the durable `session.get` response before live rows merge, carried with
+  the window — never the current live list's first row. Where the retained
+  older live window legitimately overlaps the prefix, the prefix rows and
+  current live rows merge by canonical id with keep-last at the first slot:
+  the live newest value wins, timing and usage are counted exactly once, and
+  the overlap is not an error — unlike a duplicate id inside the host
+  response itself, which remains a protocol error. Cost regression: on a
+  hot layout, the synchronous read counter is independent of the packed
+  child count (packed refs contribute layout id only, zero pack-body
+  bytes); a cold layout metadata scan may still cost O(owner-file bytes),
+  so no CPU-independent-of-child-count claim is made for the cold path.
+  Legacy inline child rows are read by the current correctness path only
+  to extract identity/metadata for the cross-ownership check — their
+  bodies are never materialised or returned — so this scenario makes no
+  zero-child-body claim for inline children. Snapshot/child-pack version
+  changes alone do not invalidate the statistics answer (owner-file
+  fingerprint plus session summary).
+- **Upper layer must verify (NOT RUN here):** the recorded 11.148s baseline
+  comparison for the earlier-row read; nonzero duration/throughput values
+  against golden figures; source churn ending in exactly two projection
+  attempts, fallback, and a freed gate; the three known-identity unsupported
+  reasons mapping to explicit unsupported (legacy pager) alongside a real
+  I/O error that does not fall back; live overlap merging, close/load
+  discard, and the anchor stale path. Golden cumulative figures of
+  2.01M/1M are a measured-ratio example only — they are not a
+  fixed-fixture exact acceptance value; acceptance is equality with the
+  expected fold computed for the fixture actually used.
+- **Linked specs:** `03-runtime/06-host-rpc-protocol.md`
+  (`session.getStatistics`), `03-runtime/01-ipc-protocol.md`
+  (`session/statistics`), `04-ux/08-component-spec.md` (context inspector),
+  `04-ux/09-interaction-patterns.md` (context checkpoint lifecycle).
+- **Coverage:** Host unit tests in `crates/host-core/src/rpc/session_statistics.rs`
+  cover the wire contract and projection; this rendered Electron scenario
+  is run by the upper layer — no runner result is claimed here.
+- **Host-boundary script (separate layer, not this scenario's PASS):**
+  `scripts/e2e-session-statistics.mjs` drives the built Host binary over
+  its real NDJSON RPC against a temporary data directory (seeded only
+  via public `session.create`/`session.appendMessage`; no Desktop
+  window, Electron, provider, or network):
+
+  ```bash
+  PI_DESKTOP_HOST_BIN=target/release/pi-desktop-host-core \
+    node scripts/e2e-session-statistics.mjs
+  ```
+
+  Requires a Host binary built from the tested source
+  (`pnpm build:host`) and built shared packages (`pnpm build:js`);
+  with `PI_DESKTOP_HOST_BIN` unset the resolver in
+  `scripts/e2e/host.mjs` tries `target/debug/pi-desktop-host-core`.
+  Its checks cover the Host prefix projection only: `zero-prefix`,
+  `early-window-boundary`, `assistant-fields`, `valid-anchor`,
+  `tool-fields`, `clamp-and-child-filter`, `stale-anchors`,
+  `null-anchor`, `unknown-session`, `invalid-params`, and
+  `child-first-no-boundary`, with body markers and forbidden row keys
+  asserted absent on every answer. A PASS from this script is a
+  Host-boundary result under its printed name
+  `E2E-SESSION-STATISTICS` only — it does **not** pass this rendered
+  scenario. Still requiring Electron/upper-layer verification:
+  inspector rendering and the one-request/zero-pager count, corrupt
+  pack/checkpoint fixtures, delayed/out-of-order delivery with
+  close/switch/unmount discard, native/remote/older-host fallback
+  mapping, renderer live-overlap merge, anchor rewrite/delete during
+  a delayed read, and owner churn to `unstableSource`. The
+  cross-owner duplicate-id (`ambiguousMessageIdentity`),
+  `legacyPackedIdentity`, and churn verdicts are not constructible
+  through the script's public seeding and stay covered by Host unit
+  tests in `crates/host-core/src/rpc/session_statistics.rs`.
+- **Status: NOT RUN** (documentation sync only; a Host-script PASS
+  recorded separately under `E2E-SESSION-STATISTICS` does not change
+  this scenario's status). The upper-layer run must
+  record:
+
+  ```text
+  Tested source: <actual code source at run time — commit and/or worktree diff>
+  Base: 905e30c8a7
+  E2E suites: <upper-layer runner named at run time>
+  Result: NOT RUN
+  Environment: <OS, build, and profile isolation recorded at run time>
+  ```

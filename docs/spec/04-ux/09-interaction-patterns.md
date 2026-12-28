@@ -1088,7 +1088,24 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
   response time (thinking and answer), and top-level tool execution time.
   Each row shows its share of the elapsed session span. Nested delegate timing
   is excluded, and overlapping top-level tool calls count once. Long transcripts
-  load earlier timing metadata in bounded pages only while the inspector is open.
+  read earlier own-row statistics in one narrow `session.getStatistics` read
+  only while the inspector is open, held in an active read-only rows model
+  for that open panel's lifetime (no central-store write, no entry in the
+  legacy cross-session timing cache; close or switch clears it). The
+  boundary token is the durable window's first-row id from the pre-merge
+  durable response, carried with the window — local latest physical
+  windows only, not announce-order rank scopes; anchor mismatch fails
+  `1008` / `STALE_BOUNDARY` with no fallback, and without an anchor the
+  boundary clamps. Prefix rows and the live window merge by canonical id
+  (keep-last at the first slot): a retained older live window legitimately
+  overlaps the prefix, the live newest value wins, and timing/usage count
+  once — overlap is not an error. An explicit unsupported answer (remote,
+  native, the exact older-host `-32601` + `NOT_FOUND` pair, or exactly one
+  of `ambiguousMessageIdentity` / `legacyPackedIdentity` /
+  `unstableSource`) keeps the legacy totals and pager cache; every other
+  failure (unknown session, malformed envelope, duplicate id inside the
+  host response, stale boundary) is an error state showing live-window
+  figures only, and closing, switching, or unmounting discards the result.
   Older messages use their existing response duration for the model row; their
   request-wait time is unavailable.
 

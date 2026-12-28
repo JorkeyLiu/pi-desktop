@@ -17,7 +17,7 @@ import {
   projectChildFactsForRead,
   projectChildPayloadsForRead,
 } from "@pi-desktop/shared";
-import { api } from "../../lib/api";
+import { api, type SessionDetailWithStatisticsBoundary } from "../../lib/api";
 import { createNavigationIntentController } from "../../lib/navigation-intent";
 import {
   applyPreparingTool,
@@ -219,7 +219,7 @@ export type SessionRuntime = {
 
 type ToolStart = NonNullable<ReturnType<SessionRuntime["getToolStart"]>>;
 
-type SessionDetailRead = { session: SessionDetail | null };
+type SessionDetailRead = { session: SessionDetailWithStatisticsBoundary | null };
 
 /**
  * Legacy compatibility for unscoped physical windows.
@@ -559,6 +559,15 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           cacheSessionTranscript(id, messages, {
             messageStart: detail.session.messageStart ?? 0,
             hasMoreBefore: detail.session.hasMoreBefore === true,
+            // The cache authority pairs the physical cursor with the
+            // boundary token captured from this durable read; retained
+            // live rows merged below never rewrite it.
+            ...(detail.session.statisticsBoundaryMessageId !== undefined
+              ? { statisticsBoundaryMessageId: detail.session.statisticsBoundaryMessageId }
+              : {}),
+            ...(detail.session.statisticsReadMode !== undefined
+              ? { statisticsReadMode: detail.session.statisticsReadMode }
+              : {}),
             contentLimited: options?.contentLimit !== undefined,
             ...(messages.some(isProjectedChildMessage)
               ? { childPayloadProjected: true }
