@@ -1804,6 +1804,24 @@ resolves stable IDs against physical JSONL positions, and displays canonical
 JSONL text without modifying SQLite or the live transcript cache. See
 [ADR session-content-search](../../adr/session-content-search.md).
 
+Public search never observes a `Task` settlement held only in its snapshot
+sidecar entry, and neither search surface reads the sidecar. Discovery
+(`search.sessions`) counts, paginates, and snippets from indexed
+`messages.text` over user/assistant rows; a `Task` tool row stores no index
+text (`record_index_text` is `None` for `tool`), so report text that exists
+only as sidecar text is unsearchable by construction. Context
+(`search.context`) resolves a stable ID against physical JSONL positions and
+projects the raw window without applying the snapshot overlay: every field
+it serves from a record (`id`, `role`, `created_at`, `tool_name`, and
+`content` from `record_index_text`) is overlay-invariant for a `Task` row —
+an accepted snapshot replaces only the changed tool-call block's
+`result`/`text`, and a tool row's index text is always `None`, so its
+`content` is empty with or without the overlay. Applying the overlay would
+charge a whole-sidecar read to every context window for no observable
+difference. The effective row remains available on the ordinary session
+reads that expose result details, and previous/next match navigation
+follows the indexed text (§5, stale-turn outbox replay).
+
 ```sql
 CREATE VIRTUAL TABLE messages_fts USING fts5(
   text,
@@ -2119,7 +2137,7 @@ is the source of truth, the index is derived and self-healing.
 |---|---|---|
 | prompt accepted | append user message line | `last_seq` alloc (RETURNING) + index row + touch `sessions.updated_at`; then insert `turns(running)` |
 | assistant/tool message end | append message line; remove the in-flight checkpoint when its id matches | validate optional `turnId` belongs to this session; if stale/missing, keep the message with a null turn link and emit a warning; otherwise insert the index row and touch session |
-| stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized |
+| stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line — except a `Task` row whose stored line already carries an accepted snapshot overlay: the replay record is stale evidence beside a settlement that may live only in its sidecar entry (pure-discard ownership, §4.7b), so the repair writes no transcript line and forgets no entry, and the effective row reseats below. Rows without an overlay keep the replay repair | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized. The rebuild indexes the effective (overlaid) rows, so a repaired `Task` settlement becomes the indexed row without folding the sidecar entry away |
 | streaming reply checkpoint (`session.saveInflightMessage`, D299) | atomically replace `<id>.inflight.json`; no-op for an empty message or an id already indexed | — |
 | context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule. The host stamps `throughCoord` on the filed record and returns it (`{ok:true, compaction}`); when the record carries a distinct `logicalThroughMessageId` (a busy rebuild's frozen cut), the host likewise stamps and reprojects `logicalThroughCoord` / `logicalThroughPosition` from that id — never from caller-supplied values — while `throughMessageId`, `throughCoord`/`throughPosition`, and `source` keep their physical filing meaning | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
@@ -2197,6 +2215,12 @@ previous checkpoint authoritative rather than creating a memory-only state.
 An append failure after the file write leaves the transcript authoritative while
 its derived index is repaired by the next rewrite or by replaying an unindexed
 outbox message with a stale turn reference; repeated ids are deduped keep-last.
+That repair is overlay-aware: when the stored `Task` line already carries an
+accepted snapshot overlay, the replay is stale evidence beside a settlement
+that may live only in the sidecar entry, so the repair skips the transcript
+line rewrite (which would forget that entry) entirely and only reseats the
+index from the effective row; rows without an overlay keep the replay repair
+above.
 
 The renderer never needs the whole JSONL file to open a session. Its
 `session.get` request may specify a zero-based exclusive `messageBefore`, a
@@ -2523,7 +2547,9 @@ columns for anything the host filters, joins, sums, or indexes.
    intact up to the last fsync'd message line; a torn trailing line is
    skipped on read
 4. Kill -9 between file append and index commit: the message still renders
-   after restart; search misses it only until the next transcript rewrite
+   after restart; search misses it only until the next transcript rewrite or
+   unindexed-replay repair reseats it (a `Task` settlement repaired that way
+   indexes its effective overlaid row while its sidecar entry stays intact)
 5. Opening a pre-v7 database archives it as `pi.sqlite.v6.bak` and starts a
    fresh v7 file; reopening the fresh file is a plain open
 6. Scheduled tasks CRUD + run history round-trip through host RPC only

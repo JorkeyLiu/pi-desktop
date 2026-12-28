@@ -10686,5 +10686,17 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 ### E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter（作用域限制与菜单预筛）
 
 - **tail / legacy：** 证明已热时，tail 拼接（`session.deleteTailFrom`）与 legacy ids-only 删除仍走严格逐帧校验（保留帧被读）；证明仅限普通显式 scoped `turn`/`after`。带非空快照侧车的幸存为空 `"revision"` 切除仍保持排除，不因证明放宽；**无侧车**的幸存为空 `"revision"` 切除同样逐帧严格校验保留 packed 帧（帧被读、无保留证明命中）——`revision` 删除无论有无侧车都不因证明放宽。
-- **非空侧车：** 保留内联 `Task` 启动行上的生产者形状覆盖在 `"turn"` 拼接时就地折叠、保留 packed 帧零读取，其已决侧车条目在发布后修剪；垃圾/外国会话侧车行不接受任何覆盖，不强制读帧；packed 保留 `Task` 行永不走覆盖无关捷径。
+- **非空侧车：** 保留内联 `Task` 启动行上的生产者形状覆盖在 `"turn"` 拼接时就地保留、保留 packed 帧零读取 —— 保留内联原始启动字节与既有的精确 `(callId, delegationId)` 侧车条目在发布后都不变（不折进 owner、不机会性裁剪，因此已结算报告不会被复制也不会被重写），有效行读取仍从保留的覆盖返回该已结算报告；垃圾/外国会话侧车行不接受任何覆盖，不强制读帧；packed 保留 `Task` 行永不走覆盖无关捷径。被拒绝（declined）的情形仍经完整重写漏斗物化，由该漏斗把有效保留快照折进 owner 并修剪其已决条目。
 - **删除选项菜单：** `session.deleteMessageOptions` 对 packed 行只跳过所有来源一致证明为非 `Task` 的帧（ref、layout task 索引与索引行 role/toolName 一致）；packed `Task` 行与任何身份缺失/不一致都读帧并由既有覆盖校验决定，各情形下可观察菜单答案与完整结果一致。
+
+#### E2E-SESSION-public-search-ignores-sidecar-settlement-text
+
+- **范围**：以证明方式确认安全的普通显式范围 `turn`/`after` 纯丢弃之后，只存在于快照旁侧条目里的 `Task` 结算在公共搜索中的行为，以及该行的未索引重放修复（03-runtime §04 §4.7b/§4.8/§5；ADR session-storage-delegated-histories）。与证明丢弃本身保留启动字节与旁侧条目的 `E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter`（非空侧车）配套。
+- **前提**：会话首回合启动一个 `Task`，其原始 owner 行仍读作 `running`，结算（`completed` 加一段相异的报告短语）只活在被接受的精确 `(callId, delegationId)` 侧车条目里；对后续回合的以证明方式确认安全的 `turn` 丢弃已经执行，原始 owner 仍携带着 running 启动行。丢弃之后追加一条携带着唯一标记的真实已索引 user 行，随后向旁侧文件注入数千行畸形行加一行无效 UTF-8，并让覆盖缓存保持冷状态。
+- **步骤**：1）对只存在于结算中的报告短语和真实标记分别运行发现（`search.sessions`）与 legacy 消息搜索（`search.query`）。2）对真实命中调用 `search.context`。3）删除该 `Task` 行的 `messages` 索引条目以模拟索引插入失败，再以过期/不存在的 turn id 重放原始 running 启动行，并再次读取会话与旁侧文件。
+- **预期**：两个搜索界面都不会浮现只存在于结算中的短语 —— `Task` 工具行不存索引文本，因此它从构造上不可搜索 —— 而真实标记在两个界面上都带真实片段命中。上下文提供不应用快照覆盖的原始窗口：窗口顺序即转写顺序，`Task` 行提供的字段（`role`、`toolName`、`created_at`）即原始启动行值，`content` 为空，没有一行包含结算短语，上一条/下一条匹配 ID 只跟随已索引文本。两个界面都不扫描旁侧文件（全扫描计数不动、畸形行不报错），也不重写它。重放之后，修复不写转写行、不遗忘任何旁侧条目（旁侧字节与身份保持不变，热与冷读取都是 `completed`），索引由有效覆盖行回填；无覆盖的行保留普通重放修复。结算本身只在暴露结果详情的普通会话读取上可观察。
+- **覆盖**：主机级 Rust 测试 `search_context_and_public_search_ignore_sidecar_settlement_text` 与 `unindexed_replay_repair_keeps_settlement_after_pure_discard`（`crates/host-core/src/sessions/child_storage_tests.rs`）；纯丢弃保留本身由上文保留证明作用域场景覆盖。
+- **链接规格**：`03-runtime/04-data-storage.md`（§4.7b、§4.8、§5）、`03-runtime/06-host-rpc-protocol.md`（搜索）、ADR session-storage-delegated-histories、ADR session-content-search。
+- **状态**：主机级单元已覆盖；完整渲染旅程为草稿（仅在明确要求时运行）。
+- **准备期结算竞态：** 在拼接证明内部（戳已捕获、尚未复验时）暂停准备，同时经生产者接口（producer seam）为一条保留的 running 启动行落入结算。移动后的旁侧戳以 `Retry` 拒绝陈旧提交：没有丢弃、没有折叠，owner 仍是 running 启动行，竞态落入的结算成为其报告的唯一副本。随后从移动后的源重新准备，丢弃合法应用，启动字节与旁侧文件逐字节不变，冷读取仍能提供该结算。由 `scoped_splice_settlement_race_retries_and_retained_settlement_survives` 覆盖。
+- **双重修订恢复：** 经生产者接口两次恢复同一 running 启动行变体，两次都结算且不复活。第一次恢复把旁侧结算折进恢复后的 owner 并修剪其条目（owner 行此后是唯一副本）；第二次恢复先把当前已结算的 live 分支归档进它自己的变体再恢复，产生同样的已结算可见行，没有条目可供复活。两次恢复之间对 `Task` 行的显式编辑永久获胜，永不被折叠覆盖。由 `double_revision_restore_of_running_launch_settles_twice_without_resurrection` 覆盖。

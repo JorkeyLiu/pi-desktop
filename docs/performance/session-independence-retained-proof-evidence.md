@@ -38,10 +38,26 @@ that define the proof's correctness live in the spec, not here.
   After both rounds the host restarted and `session.get` verified the
   presented count (6,012), retained samples, and absent targets, timed
   separately. Two snapshot shapes: *small* (the golden's ~1.3 KiB
-  sidecar) and *large* (a 184 MiB sidecar injected per case: 184 lines
-  of 1 MiB target each, 193,055,296 bytes on disk — the ~0.11 MiB excess
-  over the nominal 184 MiB is the pre-existing golden sidecar rows plus
-  line framing, not measurement error).
+  sidecar) and *large* (per case, 92 lines injected directly into a
+  copy of that sidecar). The "184 MiB" is the injection loop's target
+  (`snapTargetBytes` = 192,937,984 bytes), not a line count: each
+  injected line embeds its 1 MiB pad twice — as `syntheticPad` in
+  the tool result and again in that result serialized as the block
+  `text` — plus JSON framing, so each line is 2,098,420–2,098,428
+  bytes (~2.00 MiB) on disk. The loop therefore stops after 92
+  lines: 1,301-byte golden base + 193,055,296 injected bytes =
+  193,056,597 bytes before the deletes, 118,613 bytes (~0.11 MiB)
+  past the target because the 92nd line crosses it. The injected
+  lines are direct-written, schema-1 MessageRecord-shaped records
+  under synthetic-unrelated keys (`snap-unrel-*`), not producer
+  `appendMessage` rows, so *large* exercises sidecar
+  scan/cache/rewrite over ~184 MiB without being a producer-shaped
+  184 MiB sidecar. After round 1 the sidecar records 193,055,296
+  bytes (same size and hash after round 2), 1,301 bytes below the
+  pre-delete size — exactly the golden base size. The retained
+  logs record only that post-delete size and hash, not which base
+  rows were dropped or rewritten, so this evidence identifies the
+  arithmetic but makes no claim about the base rows' fate.
 
 ## Results (final eight runs, `6ea0439e7` vs `fae6f245a`)
 

@@ -21045,6 +21045,54 @@ plugin-form fixtures in an isolated temporary directory at runtime.
 - **Status**: Draft; Rust and renderer unit regressions cover the data/query
   boundaries. Full rendered E2E requires an explicitly authorized run.
 
+#### E2E-SESSION-public-search-ignores-sidecar-settlement-text
+
+- **Scope**: Public search behavior for a `Task` settlement held only in its
+  snapshot sidecar entry after a proven safe ordinary scoped `turn`/`after`
+  pure discard, plus the unindexed-replay repair of that row (03-runtime
+  §04 §4.7b/§4.8/§5; ADR session-storage-delegated-histories). Pairs with
+  `E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter` (nonempty sidecar),
+  which proves the discard itself preserves the launch bytes and sidecar entry.
+- **Preconditions**: A session whose first turn launches a `Task` whose raw
+  owner line still reads `running` and whose settlement (`completed` with a
+  distinct report phrase) lives only in the accepted exact-`(callId,
+  delegationId)` sidecar entry; the proven safe `turn` discard of a later
+  turn has already run, so the raw owner still carries the running launch.
+  A genuine indexed user row carrying a unique marker is appended after the
+  discard, and the sidecar is then fuzzed with thousands of malformed lines
+  plus an invalid-UTF-8 line, with the overlay cache cold.
+- **Steps**: 1) Run discovery (`search.sessions`) and legacy message search
+  (`search.query`) for the settlement-only report phrase and for the genuine
+  marker. 2) Call `search.context` around the genuine hit. 3) Delete the
+  `Task` row's `messages` index entry to simulate the failed index insert,
+  then replay the raw running launch with a stale/nonexistent turn id, and
+  read the session and sidecar again.
+- **Expected**: Neither search surface surfaces the settlement-only phrase —
+  the `Task` tool row stores no index text, so it is unsearchable by
+  construction — while the genuine marker hits on both surfaces with a real
+  snippet. The context serves the raw window with no snapshot overlay:
+  window order is transcript order, the `Task` row's served fields (`role`,
+  `toolName`, `createdAt`) are its raw launch values and `content` is empty,
+  no served row contains the settlement phrase, and previous/next match IDs
+  follow indexed text only. Neither surface scans the sidecar (the full-scan
+  counter does not move, malformed lines do not error) or rewrites it. After
+  the replay, the repair writes no transcript line and forgets no sidecar
+  entry (sidecar bytes and identity intact, warm and cold reads both
+  `completed`), the index reseats from the effective overlaid row, and a row
+  without an overlay keeps the ordinary replay repair. The settlement itself
+  remains observable only on the ordinary session read that exposes result
+  details.
+- **Coverage**: Host-level Rust tests
+  `search_context_and_public_search_ignore_sidecar_settlement_text` and
+  `unindexed_replay_repair_keeps_settlement_after_pure_discard`
+  (`crates/host-core/src/sessions/child_storage_tests.rs`); the pure-discard
+  preservation itself is covered by the retained-proof scope scenario above.
+- **Specs linked**: `03-runtime/04-data-storage.md` (§4.7b, §4.8, §5),
+  `03-runtime/06-host-rpc-protocol.md` (Search), ADR
+  session-storage-delegated-histories, ADR session-content-search.
+- **Status**: Unit-covered at host level; full rendered journey Draft
+  (run only when explicitly requested).
+
 ### MCP market scenarios (`pnpm test:e2e:mcp-market`, headless protocol-level)
 
 | ID | Scenario | Verification |
@@ -25435,3 +25483,21 @@ wall-clock claims, and no volatile bound value is asserted here.
   `Task` rows and any missing/disagreeing identity read the frame and
   let the existing overlay validation decide, with the observable menu
   answer identical to the full result in every case.
+- **Settlement race during preparation:** preparation is paused inside the
+  splice proof (after its stamp was captured, before it is rechecked) while
+  a settlement for a retained running launch is filed through the producer
+  seam. The moved sidecar stamp refuses the stale commit (`Retry`): nothing
+  is discarded or folded, the owner still holds the running launch, and the
+  raced settlement is the sole copy of its report. Re-preparing from the
+  moved source then applies the discard legitimately with the launch bytes
+  and sidecar byte-identical, and cold reads still serve the settlement.
+  Covered by `scoped_splice_settlement_race_retries_and_retained_settlement_survives`.
+- **Double revision restore:** restoring the same running-launch variant
+  twice through the producer seam settles twice without resurrection. The
+  first restore folds the sidecar settlement into the restored owner and
+  prunes its entry (the owner line is then the sole copy); the second restore
+  archives that settled live branch into its own variant first and restores
+  it again, producing the same settled visible row with no entry left to
+  resurrect. An explicit edit of the `Task` row between restorations wins
+  permanently and is never folded back over. Covered by
+  `double_revision_restore_of_running_launch_settles_twice_without_resurrection`.
