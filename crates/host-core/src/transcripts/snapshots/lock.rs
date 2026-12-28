@@ -64,7 +64,12 @@ pub(crate) fn discard(data_dir: &Path, session_id: &str) -> Result<()> {
     // [`discard_locked`]; when neither exists there is nothing to do.
     let path = snapshot_path(data_dir, session_id)?;
     let tmp = path.with_extension("snapshots.tmp");
-    if !path.exists() && !tmp.exists() {
+    // Crash-orphaned stage temps/markers are this session's residue
+    // too: with a sidecar gone they would otherwise leak forever
+    // (maintenance reap only runs for sessions that fold again).
+    // Their presence takes the guarded path below, where reaping
+    // removes only provably ownerless (unlocked-marker) stages.
+    if !path.exists() && !tmp.exists() && !super::fold::has_stage_files(data_dir, session_id) {
         clear_cache(data_dir, session_id);
         return Ok(());
     }
@@ -82,6 +87,11 @@ pub(crate) fn discard(data_dir: &Path, session_id: &str) -> Result<()> {
 /// a leftover temp is disposed of.
 pub(super) fn discard_locked(data_dir: &Path, session_id: &str) -> Result<()> {
     clear_cache(data_dir, session_id);
+    // Reap this session's ownerless stage temps/markers first (the
+    // write guard is already held by the caller — no recursion into
+    // `reap_stale_stages`, which would re-take it). A live stage's
+    // marker stays locked, so a concurrent fold's temp survives.
+    super::fold::reap_stale_stages_locked(data_dir, session_id);
     let path = snapshot_path(data_dir, session_id)?;
     let tmp = path.with_extension("snapshots.tmp");
     match fs::remove_file(&tmp) {

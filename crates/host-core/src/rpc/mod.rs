@@ -468,6 +468,10 @@ pub async fn serve(state: Arc<Mutex<AppState>>) -> Result<()> {
             tracing::warn!(error = %error, "RPC request task failed during shutdown");
         }
     }
+    // Snapshot maintenance: no request tasks or AppState lock held here,
+    // so draining the worker cannot deadlock against a session/snapshot
+    // guard; queued folds finish (or back off) before we return.
+    transcripts::snapshots::drain_snapshot_maintenance();
     drop(tx);
     if !writer_done {
         input_error = match tokio::time::timeout(STDOUT_WRITER_SHUTDOWN, writer_done_rx).await {

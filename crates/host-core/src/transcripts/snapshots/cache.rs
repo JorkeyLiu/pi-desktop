@@ -1,22 +1,18 @@
 //! In-process overlay cache: bounded entries, incremental LRU accounting,
 //! and the decoupled fold-failure retry registry.
 
+use anyhow::{Context, Result};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-#[cfg(test)]
-use std::sync::Arc;
-
-use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::super::layout::{file_identity, FileIdentity};
-use super::fold::COMPACT_MAX_SCAN_BYTES;
 use super::record::{index_key, snapshot_path, SnapshotLine, SNAPSHOT_SCHEMA};
 use super::MessageRecord;
 
@@ -33,8 +29,6 @@ pub(super) const SNAPSHOT_CACHE_MAX_ESTIMATED_BYTES: u64 = 64 * 1024 * 1024;
 /// entry is one session key, one file identity, and two scalars — no
 /// message bodies — so a slot bound (LRU) is its whole budget.
 pub(super) const FOLD_RETRY_MAX_ENTRIES: usize = 128;
-/// Estimated charge for one superseded `(start, end)` range slot.
-const ESTIMATED_PER_SUPERSEDED_RANGE: u64 = 48;
 /// Estimated aside from string capacities for one accepted key: the
 /// two index-map slots (`by_key`, `spans`), their hash overhead, and
 /// the span tuple / `MessageRecord` headers the capacities don't cover.
@@ -57,18 +51,17 @@ pub(super) struct SnapshotCache {
     /// component and the charges of the fourth; foreign/malformed/
     /// newer lines never enter either map.
     pub(super) spans: HashMap<String, (u64, u64, u64, u64)>,
-    /// Exact `(start, end)` ranges of accepted lines a newer accepted line
-    /// for the same key superseded, recorded at read time. A fold drops
-    /// precisely these ranges and copies everything else verbatim — it
-    /// never re-parses to decide keep/drop. Each range is charged once.
-    pub(super) superseded: HashSet<(u64, u64)>,
-    /// Total bytes of superseded accepted lines (sum over `superseded`).
+    /// Bytes of accepted lines a newer accepted line for the same key
+    /// superseded, a scalar derived from the latest spans alone:
+    /// complete accepted bytes minus live span bytes. Tracking is this
+    /// one counter — never a per-update range set — so updates past any
+    /// file size cost O(1) memory each. A fold decides keep/drop from
+    /// the latest ranges it stages against, never from this scalar.
     pub(super) obsolete_bytes_total: u64,
-    /// True once the sidecar exceeded the scan ceiling: superseded
-    /// tracking is released and stopped (latest-per-key reads continue)
-    /// until the identity/length reset rebuilds the entry for a
-    /// shrunken or replaced file.
-    pub(super) superseded_overflowed: bool,
+    /// Complete accepted bytes read into this entry (live + superseded);
+    /// the scalar above is this minus the live span sum. Kept
+    /// incrementally so a cache hit never re-walks the spans.
+    pub(super) accepted_bytes_total: u64,
     /// Fold backoff floor loaded from the decoupled retry registry
     /// (see `FoldRetryState`) at cache-entry load: after a failed
     /// fold, do not retry until `obsolete_bytes_total` reaches this
@@ -77,16 +70,11 @@ pub(super) struct SnapshotCache {
     /// this entry cannot lose the backoff.
     pub(super) next_fold_obsolete: u64,
     /// Estimated resident bytes charged for this entry: owned heap in
-    /// the key, every `by_key` message, the span/superseded maps, and
-    /// a fixed per-entry aside for the struct/maps themselves. Updated
-    /// incrementally at the only mutation points (accepted-line
-    /// insert/replace and superseded tracking changes in the tail
-    /// scan), so a cache hit never re-walks resident messages to
-    /// re-charge them.
+    /// the key, every `by_key` message, and the span map, plus a fixed
+    /// per-entry aside. Updated incrementally at accepted-line
+    /// insert/replace in the tail scan, so a cache hit never re-walks
+    /// resident messages to re-charge them.
     pub(super) estimated_bytes: u64,
-    /// The part of `estimated_bytes` attributable to `superseded`
-    /// ranges, released when tracking stops or the set is dropped.
-    pub(super) superseded_estimated_bytes: u64,
     /// LRU tick of last `with_cache` use (see `SnapshotCacheState`).
     pub(super) last_used: u64,
     /// True when the bytes past `file_len` form an unterminated tail that
@@ -135,12 +123,10 @@ pub(super) struct SnapshotCacheState {
     pub(super) full_scans: HashMap<CacheKey, u64>,
 }
 
-// Production: plain &'static Mutex behind one OnceLock, as before the
-// test seam existed. Test builds additionally need an Arc global so a
-// thread-local scoped store can share the accessor's return type.
-#[cfg(not(test))]
-static SNAPSHOT_CACHE: OnceLock<Mutex<SnapshotCacheState>> = OnceLock::new();
-#[cfg(test)]
+/// Process-global store. Always an `Arc` so maintenance jobs can
+/// carry the store they were queued against (and test thread-local
+/// scoped stores share the accessor's return type); call sites lock
+/// immediately, so the clone is hidden by deref.
 static SNAPSHOT_CACHE: OnceLock<Arc<Mutex<SnapshotCacheState>>> = OnceLock::new();
 
 // Test-only override slot for `snapshot_cache`: when a test installs
@@ -186,19 +172,18 @@ impl Drop for ScopedTestCache {
     }
 }
 
-/// Production accessor: the process-global store as a plain
-/// `&'static Mutex` behind one `OnceLock` — no per-lookup refcount,
-/// thread-local, or allocation cost. Identical in shape to the
-/// pre-seam accessor; every call site locks immediately.
+/// Production accessor: the process-global store. Maintenance jobs
+/// capture this at queue time so a job always runs against the store
+/// its append refreshed.
 #[cfg(not(test))]
-pub(super) fn snapshot_cache() -> &'static Mutex<SnapshotCacheState> {
-    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(SnapshotCacheState::default()))
+pub(super) fn snapshot_cache() -> Arc<Mutex<SnapshotCacheState>> {
+    SNAPSHOT_CACHE
+        .get_or_init(|| Arc::new(Mutex::new(SnapshotCacheState::default())))
+        .clone()
 }
 
 /// Test-build accessor: the scoped thread-local store when one is
-/// installed, otherwise the process-global `Arc` store. The `Arc`
-/// clone (one refcount bump per cache operation) is paid only in
-/// tests, where the accessor must be able to return either store.
+/// installed, otherwise the process-global `Arc` store.
 #[cfg(test)]
 pub(super) fn snapshot_cache() -> Arc<Mutex<SnapshotCacheState>> {
     if let Some(scoped) = SCOPED_SNAPSHOT_CACHE.with(|slot| slot.borrow().clone()) {
@@ -343,8 +328,17 @@ pub(super) fn with_cache<R>(
     session_id: &str,
     f: impl FnOnce(&SnapshotCache) -> R,
 ) -> Result<R> {
+    with_cache_in(&snapshot_cache(), data_dir, session_id, f)
+}
+
+/// [`with_cache`] against an explicit store (maintenance worker).
+pub(super) fn with_cache_in<R>(
+    cache_store: &Arc<Mutex<SnapshotCacheState>>,
+    data_dir: &Path,
+    session_id: &str,
+    f: impl FnOnce(&SnapshotCache) -> R,
+) -> Result<R> {
     let path = snapshot_path(data_dir, session_id)?;
-    let cache_store = snapshot_cache();
     let mut guard = cache_store
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -417,24 +411,9 @@ pub(super) fn with_cache<R>(
     };
     let mut by_key = std::mem::take(&mut entry.by_key);
     let mut spans = std::mem::take(&mut entry.spans);
-    let mut superseded = std::mem::take(&mut entry.superseded);
     let mut obsolete_bytes_total = entry.obsolete_bytes_total;
+    let mut accepted_bytes_total = entry.accepted_bytes_total;
     let mut torn_tail_accepted = entry.torn_tail_accepted;
-    // A sidecar past the scan ceiling will never fold on the append path,
-    // so stop paying memory to track its superseded ranges: release the
-    // set (capacity included) and charge nothing further, while
-    // latest-per-key reads continue. Tracking resumes when the reset
-    // above rebuilds the entry (identity change or shrunken file) for a
-    // file back under the ceiling.
-    let mut tracking = !entry.superseded_overflowed && metadata.len() <= COMPACT_MAX_SCAN_BYTES;
-    if !tracking {
-        entry.estimated_bytes = entry
-            .estimated_bytes
-            .saturating_sub(entry.superseded_estimated_bytes);
-        entry.superseded_estimated_bytes = 0;
-        superseded = HashSet::new();
-        obsolete_bytes_total = 0;
-    }
     let mut file_len = entry.file_len;
     let mut scan_error: Option<anyhow::Error> = None;
     if file_len < metadata.len() {
@@ -472,13 +451,12 @@ pub(super) fn with_cache<R>(
                 // not an overlay it may apply: it is skipped here and preserved by
                 // [`super::rewrite::rewrite_sidecar`], so a newer build still finds it.
                 if line.last() != Some(&b'\n') {
-                    // Classify the tail this scan already buffered (at any
-                    // size — the scan ceiling bounds fold tracking below,
-                    // never this correctness classification): a tail fully
-                    // parsing as this session's schema-1 line must be
-                    // fenced at the next append, or the bare newline that
-                    // append writes ahead of its record would promote it
-                    // into an accepted overlay. It is never accepted here.
+                    // Classify the tail this scan already buffered: a
+                    // tail fully parsing as this session's schema-1 line
+                    // must be fenced at the next append, or the bare
+                    // newline that append writes ahead of its record
+                    // would promote it into an accepted overlay. It is
+                    // never accepted here.
                     if let Ok(text) = std::str::from_utf8(&line).map(|t| t.trim()) {
                         if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
                             torn_tail_accepted =
@@ -493,43 +471,21 @@ pub(super) fn with_cache<R>(
                     if let Ok(record) = serde_json::from_str::<SnapshotLine>(text) {
                         if record.schema == SNAPSHOT_SCHEMA && record.session_id == session_id {
                             let key = index_key(&record.call_id, &record.delegation_id);
-                            // Charge the resident copy we are about to
-                            // own. Computed once, here, where the line
-                            // was just parsed; replacing a key releases
-                            // the old copy's charge in the same step.
                             let charge = ESTIMATED_PER_ACCEPTED_KEY
                                 .saturating_add(2 * key.capacity() as u64)
                                 .saturating_add(message_estimated_bytes(&record.message));
-                            // The previously accepted line for this key is now
-                            // superseded: record its exact range and charge its
-                            // bytes once. Only a fully accepted line (this parse,
-                            // schema 1, this session) can supersede or be charged —
-                            // foreign/malformed/newer lines never enter the maps.
-                            if tracking && file_len > COMPACT_MAX_SCAN_BYTES {
-                                // Ceiling crossed mid-pass: drop what was collected
-                                // and stop tracking the rest of this pass.
-                                tracking = false;
-                                superseded = HashSet::new();
-                                obsolete_bytes_total = 0;
-                                entry.estimated_bytes = entry
-                                    .estimated_bytes
-                                    .saturating_sub(entry.superseded_estimated_bytes);
-                                entry.superseded_estimated_bytes = 0;
-                            }
-                            if let Some((prev_start, prev_end, prev_len, prev_charge)) = spans
+                            // Only a fully accepted line (this parse,
+                            // schema 1, this session) counts: it adds its
+                            // bytes to the accepted total and supersedes
+                            // the key's previous live line, by scalar.
+                            accepted_bytes_total = accepted_bytes_total.saturating_add(read as u64);
+                            if let Some((_, _, prev_len, prev_charge)) = spans
                                 .insert(key.clone(), (line_start, file_len, read as u64, charge))
                             {
                                 entry.estimated_bytes =
                                     entry.estimated_bytes.saturating_sub(prev_charge);
-                                if tracking && superseded.insert((prev_start, prev_end)) {
-                                    obsolete_bytes_total += prev_len;
-                                    entry.superseded_estimated_bytes = entry
-                                        .superseded_estimated_bytes
-                                        .saturating_add(ESTIMATED_PER_SUPERSEDED_RANGE);
-                                    entry.estimated_bytes = entry
-                                        .estimated_bytes
-                                        .saturating_add(ESTIMATED_PER_SUPERSEDED_RANGE);
-                                }
+                                obsolete_bytes_total =
+                                    obsolete_bytes_total.saturating_add(prev_len);
                             }
                             entry.estimated_bytes = entry.estimated_bytes.saturating_add(charge);
                             by_key.insert(key, record.message);
@@ -545,9 +501,8 @@ pub(super) fn with_cache<R>(
     }
     entry.by_key = by_key;
     entry.spans = spans;
-    entry.superseded = superseded;
     entry.obsolete_bytes_total = obsolete_bytes_total;
-    entry.superseded_overflowed = !tracking;
+    entry.accepted_bytes_total = accepted_bytes_total;
     entry.torn_tail_accepted = torn_tail_accepted;
     entry.file_len = file_len;
     entry.identity = identity;
@@ -567,7 +522,16 @@ pub(super) fn with_cache<R>(
 /// `publish_entry`, which drops only the overlay entry and leaves the
 /// retry registry intact so a reload cannot loop a failing fold.
 pub(super) fn clear_cache(data_dir: &Path, session_id: &str) {
-    if let Ok(mut guard) = snapshot_cache().lock() {
+    clear_cache_in(&snapshot_cache(), data_dir, session_id);
+}
+
+/// [`clear_cache`] against an explicit store (maintenance worker).
+pub(super) fn clear_cache_in(
+    store: &Arc<Mutex<SnapshotCacheState>>,
+    data_dir: &Path,
+    session_id: &str,
+) {
+    if let Ok(mut guard) = store.lock() {
         let key = cache_key(data_dir, session_id);
         if let Some(evicted) = guard.entries.remove(&key) {
             guard.resident_bytes = guard.resident_bytes.saturating_sub(evicted.estimated_bytes);
@@ -575,7 +539,6 @@ pub(super) fn clear_cache(data_dir: &Path, session_id: &str) {
         guard.retry.remove(&key);
     }
 }
-
 #[cfg(test)]
 pub(crate) fn reset_cache_for_tests() {
     if let Ok(mut guard) = snapshot_cache().lock() {

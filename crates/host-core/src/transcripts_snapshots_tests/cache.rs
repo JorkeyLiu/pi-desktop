@@ -199,11 +199,14 @@ fn fold_retry_floor_survives_overlay_eviction_and_reload() {
     let _cache = ScopedTestCache::install();
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
-    let path = snapshot_path(dir.path(), "s1").unwrap();
-    let tmp = path.with_extension("snapshots.tmp");
-    fs::create_dir(tmp.parent().unwrap()).ok();
-    fs::create_dir(&tmp).unwrap();
+    let _hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 48, 256 * 1024);
+    drain_maintenance_for_tests();
     let floor_before = fold_retry_floor_for_tests(dir.path(), "s1")
         .expect("failed folds must record a decoupled retry floor");
     assert!(
@@ -254,26 +257,27 @@ fn fold_retry_floor_survives_overlay_eviction_and_reload() {
         obsolete >= 8 * 1024 * 1024,
         "obsolete re-derived on reload: {obsolete}"
     );
-    // The temp path is still obstructed. One more append below the
-    // floor must not retry the fold: a retry would fail and raise the
-    // floor; no retry leaves it byte-identical and the line count
-    // grows by exactly one.
+    // Staging still fails. One more append below the floor must not
+    // retry the fold: a retry would fail and raise the floor; no retry
+    // leaves it byte-identical and the line count grows by exactly one.
     let lines_before = snapshot_line_count(dir.path(), "s1");
     let progress = bulky_progress("post-eviction-1", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+    drain_maintenance_for_tests();
     assert_eq!(snapshot_line_count(dir.path(), "s1"), lines_before + 1);
     assert_eq!(
         fold_retry_floor_for_tests(dir.path(), "s1"),
         Some(floor_before),
         "no fold retry below the surviving floor after reload"
     );
-    // Free the temp path and grow obsolete past the floor: the fold
-    // does retry, converges, and clears the registry entry.
-    let _ = fs::remove_dir(&tmp);
+    // Let staging succeed again and grow obsolete past the floor: the
+    // fold does retry, converges, and clears the registry entry.
+    drop(_hooks);
     let mut converged = false;
     for turn in 0..40 {
         let progress = bulky_progress(&format!("post-eviction-retry-{turn}"), 256 * 1024);
         assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+        drain_maintenance_for_tests();
         if snapshot_line_count(dir.path(), "s1") <= 10 {
             converged = true;
             break;
@@ -295,22 +299,24 @@ fn fold_retry_recorded_for_captured_identity_after_eviction_between_plan_and_fai
     let _cache = ScopedTestCache::install();
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
-    let path = snapshot_path(dir.path(), "s1").unwrap();
-    let tmp = path.with_extension("snapshots.tmp");
-    fs::create_dir(tmp.parent().unwrap()).ok();
-    fs::create_dir(&tmp).unwrap();
+    let _hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 48, 256 * 1024);
+    drain_maintenance_for_tests();
     // Start clean: invalidation drops the seeding-era entry and
     // floor, but the sidecar (and its obsolete accounting) remains.
     clear_cache(dir.path(), "s1");
     assert_eq!(fold_retry_floor_for_tests(dir.path(), "s1"), None);
     // Capture a fold plan exactly as `maybe_fold_after_append` does:
     // ranges, the file identity at plan time, and the obsolete total.
-    let (ranges, identity, obsolete) = with_cache(dir.path(), "s1", |cache| {
-        fold_plan(cache).map(|ranges| (ranges, cache.identity.clone(), cache.obsolete_bytes_total))
-    })
-    .unwrap()
-    .expect("seeded obsolete bytes must plan a fold");
+    let plan = with_cache(dir.path(), "s1", fold_plan)
+        .unwrap()
+        .expect("seeded obsolete bytes must plan a fold");
+    let obsolete = plan.obsolete;
     assert!(obsolete >= COMPACT_MIN_OBSOLETE_BYTES);
     // Evict s1's overlay slot *after* the plan clone and *before* the
     // fold runs: slot pressure from 130 tiny real sessions (their
@@ -339,13 +345,13 @@ fn fold_retry_recorded_for_captured_identity_after_eviction_between_plan_and_fai
         None,
         "no floor recorded yet at eviction time"
     );
-    // The fold now fails (temp path obstructed). With no resident
-    // entry to update, `note_fold_failure` must still record the
-    // floor in the decoupled registry, for the identity captured at
-    // plan time — taking only the cache mutex, so the write guard
-    // held by the production caller cannot deadlock against it.
-    let outcome = fold_superseded(dir.path(), "s1", &ranges, &identity, obsolete);
-    assert!(outcome.is_err(), "fold against obstructed temp must fail");
+    // The fold now fails (injected stage failure). With no resident
+    // entry to update, the failure path must still record the floor
+    // in the decoupled registry, for the identity captured at plan
+    // time — taking only the cache mutex, so the write guard held by
+    // the production caller cannot deadlock against it.
+    let outcome = fold_now_for_tests(dir.path(), "s1");
+    assert!(outcome.is_err(), "fold with injected stage failure must fail");
     let expected_floor = obsolete.saturating_add(COMPACT_RETRY_INCREMENT_BYTES);
     assert_eq!(
         fold_retry_floor_for_tests(dir.path(), "s1"),
@@ -359,6 +365,7 @@ fn fold_retry_recorded_for_captured_identity_after_eviction_between_plan_and_fai
     let lines_before = snapshot_line_count(dir.path(), "s1");
     let progress = bulky_progress("after-plan-eviction", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+    drain_maintenance_for_tests();
     assert_eq!(
         snapshot_line_count(dir.path(), "s1"),
         lines_before + 1,
@@ -369,7 +376,6 @@ fn fold_retry_recorded_for_captured_identity_after_eviction_between_plan_and_fai
         Some(expected_floor),
         "floor unchanged through reload+append: identity matched, no retry"
     );
-    let _ = fs::remove_dir(&tmp);
 }
 
 #[test]
@@ -378,25 +384,24 @@ fn sidecar_invalidation_clears_the_decoupled_retry_floor() {
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
     let path = snapshot_path(dir.path(), "s1").unwrap();
-    let tmp = path.with_extension("snapshots.tmp");
-    fs::create_dir(tmp.parent().unwrap()).ok();
-    fs::create_dir(&tmp).unwrap();
+    let hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    drain_maintenance_for_tests();
     assert!(
         fold_retry_floor_for_tests(dir.path(), "s1").is_some(),
         "failed folds recorded a floor"
     );
     // forget drops the entry (and the whole sidecar): file-changed
     // invalidation, unlike capacity eviction, clears the floor too.
-    // (Free the obstructed temp path first: discard's temp removal
-    // fails on a directory, which is the fold path's concern, not
-    // this invalidation's.)
-    let _ = fs::remove_dir(&tmp);
     forget(dir.path(), "s1", &base).unwrap();
     assert!(!path.exists(), "forget discarded the sidecar");
     assert_eq!(fold_retry_floor_for_tests(dir.path(), "s1"), None);
     assert!(!snapshot_cache_contains(dir.path(), "s1"));
-    let _ = fs::remove_dir(&tmp);
     // A fresh snapshot for the same session starts with no stale
     // backoff gating it, and overlays normally.
     let progress = bulky_progress("after-invalidation", 256 * 1024);
@@ -408,10 +413,19 @@ fn sidecar_invalidation_clears_the_decoupled_retry_floor() {
     assert_eq!(fold_retry_floor_for_tests(dir.path(), "s1"), None);
 
     // Re-record a floor, then discard (session deletion): also cleared.
-    fs::create_dir(&tmp).unwrap();
+    // (Releasing the previous install-drop and re-installing simulates
+    // a later process/run still failing folds.)
+    drop(hooks);
+    drain_maintenance_for_tests();
+    let _hooks2 = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    drain_maintenance_for_tests();
     assert!(fold_retry_floor_for_tests(dir.path(), "s1").is_some());
-    let _ = fs::remove_dir(&tmp);
     discard(dir.path(), "s1").unwrap();
     assert_eq!(fold_retry_floor_for_tests(dir.path(), "s1"), None);
     assert!(!snapshot_cache_contains(dir.path(), "s1"));
