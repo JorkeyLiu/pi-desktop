@@ -103,6 +103,22 @@
 //      geometry phase's session-D tail probes move to turn 39 for the same
 //      reason (turn 40 is now single-scope and gets a direct-confirmation
 //      probe instead of a menu opening).
+//   7. Opt-in Task-snapshot phase (session H, only with
+//      `PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1`; the default run seeds no
+//      session H and no sidecar): a real running Task launch plus
+//      duplicate producer-shaped progress/settled appends of the same Task
+//      id land BEFORE launch through `session.appendMessage`, so the saved
+//      `<sessionId>.snapshots.jsonl` sidecar is pre-present. A rendered
+//      ordinary turn deletion elsewhere in the transcript must preserve
+//      that exact sidecar file (sha256 + inode + size), and after a
+//      restart the effective settled report must still present through
+//      the public `session.get`. Seeding/delete/get timings are recorded
+//      in the RESULT evidence so an old-host (pre-fix) run and a new-host
+//      run compare on the same fields; the assertions never weaken for
+//      the new host — the old host fails the exact-preservation check.
+//      Session H is independent of the opt-in heavy-child session G
+//      above: either flag alone, or both together, seed and exercise
+//      only their own session.
 //
 // ADAPT POINTS for the deletion UI (single places; labels verified against
 // the concurrently landed EN/ZH strings):
@@ -131,7 +147,8 @@
 // keeps the temp root. One `RESULT {...}` JSON line carries the tested
 // source, base, build/host identity, and per-phase evidence.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { repositoryRoot } from "./e2e/boot.mjs";
@@ -169,6 +186,13 @@ if (!Number.isFinite(HEAVY_CHILD_BYTES) || HEAVY_CHILD_BYTES < 0) {
   throw new Error("PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES must be a non-negative integer");
 }
 const HEAVY_CHILD_ROWS = HEAVY_CHILD_BYTES > 0 ? Math.ceil(HEAVY_CHILD_BYTES / HEAVY_CHILD_ROW_BYTES) : 0;
+// Opt-in Task-snapshot phase (session H): when
+// PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1, a session whose settled Task
+// report lives in a pre-present snapshot sidecar is seeded before
+// launch, and an ordinary rendered deletion elsewhere must preserve
+// that sidecar exactly. Distinct from session G above: no shared
+// session, markers, or metric identifiers, so the two opt-ins compose.
+const TASK_SNAPSHOT = process.env.PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT === "1";
 const PATHS = createTaskflowWorkspace("pi-transcript-delete", KEEP);
 
 /** Confirmation-dialog wording accepted from the rendered dialog. */
@@ -230,6 +254,18 @@ const M = {
   mvFirstAssistant: "MV-FIRST-ASSISTANT: archived first reply.",
   mvTargetUser: "MV-TARGET-USER: last turn carrying two versions.",
   mvTargetAssistant: "MV-TARGET-ASSISTANT: its reply.",
+  // Session H (opt-in Task snapshot): ordinary turns around a Task whose
+  // settled report lives in the pre-present snapshot sidecar. The Task
+  // text itself is built by `taskSnapshotResult` below, not a plain row.
+  taskSnapshotKeepUser: "DEL-H-KEEP-USER: turn before the snapshot turn.",
+  taskSnapshotKeepAssistant: "DEL-H-KEEP-ASSISTANT: reply of the turn before.",
+  taskSnapshotChild: "DEL-H-CHILD: delegate narration for the snapshot turn.",
+  taskSnapshotProgress: "DEL-H-PROGRESS: delegate still working.",
+  taskSnapshotSettled: "DEL-H-SETTLED-REPORT: final delegate report for the snapshot turn.",
+  taskSnapshotTargetUser: "DEL-H-TARGET-USER: ordinary turn deleted after the snapshot turn.",
+  taskSnapshotTargetAssistant: "DEL-H-TARGET-ASSISTANT: reply of the ordinary deleted turn.",
+  taskSnapshotLaterUser: "DEL-H-LATER-USER: turn after the deleted one.",
+  taskSnapshotLaterAssistant: "DEL-H-LATER-ASSISTANT: reply of the later turn.",
 };
 
 const TASK_CALL = "del-a-task-call";
@@ -384,6 +420,23 @@ function heavyChildSessionRows() {
   );
   return rows;
 }
+
+// Session H (opt-in only, distinct from heavy session G above): an
+// ordinary keep turn, a Task delegation turn sealed by a pre-present
+// snapshot sidecar, an ordinary target turn (deleted through the
+// rendered UI), and an ordinary later turn. The Task's running launch
+// and its duplicate running-progress / completed-settled rewrites are
+// seeded over `session.appendMessage` in `seedTaskSnapshotSession` —
+// the host `snapshots::accept` path creates the sidecar only on those
+// duplicate same-id appends, exactly like the real producer. No
+// synthetic sidecar line is ever injected or written.
+const TASK_SNAPSHOT_SESSION_ID = "11111111-2222-4333-8444-555555555555";
+const TASK_SNAPSHOT_TASK_ID = "del-h-task-row";
+const TASK_SNAPSHOT_TASK_CALL = "del-h-task-call";
+const TASK_SNAPSHOT_DELEGATION = "del-h-delegation";
+const TASK_SNAPSHOT_PAD = " compact progress filler for the snapshot fixture turn line.".repeat(24);
+const DELETED_H_IDS = ["del-h-u2", "del-h-a2"];
+const DELETED_H_MARKERS = [M.taskSnapshotTargetUser, M.taskSnapshotTargetAssistant];
 
 const DELETED_C_IDS = ["del-c-u3", "del-c-a3", "del-c-a-orphan"];
 const DELETED_C_MARKERS = [M.afterLaterUser, M.afterLaterAssistant, M.afterOrphan];
@@ -1769,6 +1822,201 @@ function assertCanonical({ ids, raw }, { keepIds, dropIds, keepMarkers, dropMark
   for (const marker of dropMarkers) assert.ok(!raw.includes(marker), `${label}: canonical transcript drops marker ${JSON.stringify(marker.slice(0, 40))}`);
 }
 
+// ---------------------------------------------------------------------------
+// Session H helpers (opt-in Task snapshot). Producer-shaped seeding only:
+// a running Task launch, then duplicate same-id appends (running progress,
+// completed settled) through the public `session.appendMessage` RPC. The
+// host's snapshot accept path is what creates
+// `<sessionId>.snapshots.jsonl`; this runner never writes that file.
+// ---------------------------------------------------------------------------
+/** Identity of the snapshot sidecar file: existence, size, inode, sha256. */
+function taskSnapshotSidecarState(sessionId) {
+  const path = join(PATHS.dataDir, "sessions", `${sessionId}.snapshots.jsonl`);
+  if (!existsSync(path)) return { exists: false, path };
+  const stat = statSync(path);
+  return {
+    exists: true,
+    path,
+    size: stat.size,
+    ino: stat.ino != null ? String(stat.ino) : null,
+    sha256: createHash("sha256").update(readFileSync(path)).digest("hex"),
+  };
+}
+
+/** Effective Task text of one presented row (structured or JSON-string content). */
+function presentedTaskSnapshotText(message) {
+  const toolResult = message?.toolResult;
+  if (typeof toolResult === "string") return toolResult;
+  const structured = toolResult?.content?.[0]?.text;
+  if (typeof structured === "string") return structured;
+  if (typeof message?.content === "string") {
+    try {
+      const parsed = JSON.parse(message.content);
+      const text = parsed?.content?.[0]?.text;
+      if (typeof text === "string") return text;
+    } catch {
+      // Plain-text content: fall through to the raw string.
+    }
+    return message.content;
+  }
+  return "";
+}
+
+/** One producer-shaped Task result (JS string `content` + structured `toolResult`). */
+function taskSnapshotResult(status, text) {
+  const settled = status === "completed";
+  const details = {
+    delegationId: TASK_SNAPSHOT_DELEGATION,
+    agent: "explorer",
+    modelId: "taskflow-fixture",
+    thinkingLevel: "off",
+    status,
+    startedAt: 1_760_000_003_000,
+    turns: settled ? 3 : 1,
+    toolCalls: settled ? 4 : 1,
+    contextTokens: 10_000,
+    usage: { inputTokens: 3_000, outputTokens: 1_500, totalTokens: 4_500 },
+  };
+  if (settled) {
+    details.completedAt = 1_760_000_060_000;
+    details.result = M.taskSnapshotSettled;
+    details.handoffCheckpoint = {
+      version: 1,
+      delegateSessionId: TASK_SNAPSHOT_SESSION_ID,
+      delegationId: TASK_SNAPSHOT_DELEGATION,
+      sourceToolCallId: TASK_SNAPSHOT_TASK_CALL,
+      agentName: "explorer",
+      generation: 1,
+      throughRowId: "del-h-child-1",
+      summary: "Handoff checkpoint for the snapshot fixture delegation.",
+      originalTask: "Trace the snapshot fixture work.",
+      directives: [{ text: "continue the snapshot fixture" }],
+      installedAt: new Date(1_760_000_050_000).toISOString(),
+    };
+  }
+  return { content: [{ type: "text", text }], details };
+}
+
+/** The single Task row in launch / progress / settled shapes (same id + call). */
+function taskSnapshotRow(result, createdAtMs) {
+  return {
+    id: TASK_SNAPSHOT_TASK_ID,
+    role: "tool",
+    content: JSON.stringify(result),
+    toolName: "Task",
+    toolCallId: TASK_SNAPSHOT_TASK_CALL,
+    toolStatus: "success",
+    createdAt: new Date(createdAtMs).toISOString(),
+    isError: false,
+    status: "complete",
+    toolArgs: { agent: "explorer", description: "Trace the snapshot fixture", task: "Trace the snapshot fixture work." },
+    toolResult: result,
+    toolCompletedAt: new Date(createdAtMs + 100).toISOString(),
+    toolDurationMs: 100,
+  };
+}
+
+/**
+ * Seed session H before any Desktop launch: import the keep turn, then
+ * append the running Task launch, one child row, the running-progress and
+ * completed-settled duplicate rewrites, and the ordinary target/later
+ * turns. Returns timing evidence plus the pre-present sidecar identity.
+ * Timing fields are recorded, never asserted on — cold/warm noise must
+ * not flake the preservation assertions that share this evidence.
+ */
+async function seedTaskSnapshotSession(tree) {
+  const at = (ms) => new Date(ms).toISOString();
+  const host = new Host(tree.hostBinary, PATHS.dataDir, { quiet: true, env: { HOME: PATHS.homeDir } });
+  await host.start();
+  try {
+    const startedAt = Date.now();
+    const imported = await host.call("session.import", {
+      session: {
+        id: TASK_SNAPSHOT_SESSION_ID,
+        title: "Transcript delete task snapshot fixture",
+        messageCount: 0,
+        projectPath: PATHS.projectDir,
+        modelId: "taskflow-fixture",
+        providerId: null,
+        agentId: "agent",
+        mode: "agent",
+        thinkingLevel: "off",
+        permissionMode: "auto",
+        updatedAt: at(1_760_000_009_000),
+        createdAt: at(1_760_000_000_000),
+        scheduledRun: false,
+      },
+      messages: [
+        row("del-h-u1", "user", M.taskSnapshotKeepUser, { createdAt: at(1_760_000_001_000) }),
+        row("del-h-a1", "assistant", M.taskSnapshotKeepAssistant, { createdAt: at(1_760_000_002_000) }),
+      ],
+    });
+    assert.equal(imported?.imported, true, `session H: import refused (${JSON.stringify(imported).slice(0, 300)})`);
+    const append = (message) => host.call("session.appendMessage", { sessionId: TASK_SNAPSHOT_SESSION_ID, message }, 120_000);
+    await append(taskSnapshotRow(taskSnapshotResult(
+      "running",
+      `Delegation ${TASK_SNAPSHOT_DELEGATION} started: the explorer subagent is working in the background. Continue your own independent work, then call TaskWait with this delegationId to converge, or TaskStop to stop it.`,
+    ), 1_760_000_003_000));
+    await append(row("del-h-child-1", "assistant", M.taskSnapshotChild, {
+      createdAt: at(1_760_000_004_000),
+      parentToolCallId: TASK_SNAPSHOT_TASK_CALL,
+      agentName: "explorer",
+      usage: { inputTokens: 3_000, outputTokens: 1_500, totalTokens: 4_500, operationId: "op-del-h-1" },
+    }));
+    await append(taskSnapshotRow(taskSnapshotResult("running", `${M.taskSnapshotProgress}${TASK_SNAPSHOT_PAD}`), 1_760_000_003_000));
+    await append(taskSnapshotRow(taskSnapshotResult("completed", `${M.taskSnapshotSettled}${TASK_SNAPSHOT_PAD}`), 1_760_000_003_000));
+    await append(row("del-h-u2", "user", M.taskSnapshotTargetUser, { createdAt: at(1_760_000_007_000) }));
+    await append(row("del-h-a2", "assistant", M.taskSnapshotTargetAssistant, { createdAt: at(1_760_000_008_000) }));
+    await append(row("del-h-u3", "user", M.taskSnapshotLaterUser, { createdAt: at(1_760_000_009_000) }));
+    await append(row("del-h-a3", "assistant", M.taskSnapshotLaterAssistant, { createdAt: at(1_760_000_010_000) }));
+    const sidecar = taskSnapshotSidecarState(TASK_SNAPSHOT_SESSION_ID);
+    assert.equal(sidecar.exists, true, `session H: duplicate Task appends must create the pre-present snapshot sidecar (${sidecar.path})`);
+    const getStartedAt = Date.now();
+    const detail = await host.call("session.get", { id: TASK_SNAPSHOT_SESSION_ID }, 120_000);
+    const getMs = Date.now() - getStartedAt;
+    const messages = (detail.session ?? detail).messages ?? [];
+    const task = messages.find((message) => message.id === TASK_SNAPSHOT_TASK_ID);
+    assert.ok(task, "session H: presented transcript carries the Task row after seeding");
+    assert.equal(task.toolResult?.details?.status, "completed", "session H: effective Task status is the settled completed snapshot");
+    assert.ok(presentedTaskSnapshotText(task).includes(M.taskSnapshotSettled), "session H: effective Task text carries the settled report marker after seeding");
+    return {
+      sessionId: TASK_SNAPSHOT_SESSION_ID,
+      seedMs: Date.now() - startedAt,
+      getBeforeDeleteMs: getMs,
+      sidecarBefore: sidecar,
+      presentedIds: messages.map((message) => message.id),
+    };
+  } finally {
+    await host.stop();
+  }
+}
+
+/**
+ * Assert the settled report still presents for the session-H Task through
+ * a public `session.get` on a fresh host process (the restart read).
+ * Returns the get timing for the evidence record.
+ */
+async function assertTaskSnapshotSettledAfterRestart(tree) {
+  const host = new Host(tree.hostBinary, PATHS.dataDir, { quiet: true, env: { HOME: PATHS.homeDir } });
+  await host.start();
+  try {
+    const startedAt = Date.now();
+    const detail = await host.call("session.get", { id: TASK_SNAPSHOT_SESSION_ID }, 120_000);
+    const getMs = Date.now() - startedAt;
+    const messages = (detail.session ?? detail).messages ?? [];
+    const task = messages.find((message) => message.id === TASK_SNAPSHOT_TASK_ID);
+    assert.ok(task, "session H after restart: Task row still presented");
+    assert.equal(task.toolResult?.details?.status, "completed", "session H after restart: Task status stays completed");
+    assert.ok(presentedTaskSnapshotText(task).includes(M.taskSnapshotSettled), "session H after restart: settled report marker presents through session.get");
+    const ids = messages.map((message) => message.id);
+    for (const id of DELETED_H_IDS) assert.ok(!ids.includes(id), `session H after restart: deleted row ${id} absent`);
+    assert.ok(ids.includes(TASK_SNAPSHOT_TASK_ID) && ids.includes("del-h-u3"), "session H after restart: Task and later turn survive");
+    return { getAfterRestartMs: getMs, ids };
+  } finally {
+    await host.stop();
+  }
+}
+
 let tree = null;
 let fixture = null;
 let driver = null;
@@ -1779,6 +2027,7 @@ let sessionD = null;
 let sessionE = null;
 let sessionF = null;
 let sessionG = null;
+let sessionH = null;
 
 async function main() {
   tree = requireRunnableTree(ROOT);
@@ -1841,6 +2090,15 @@ async function main() {
       rows: heavyChildSessionRows(),
     });
   }
+  // Opt-in session H: seed the pre-present Task snapshot sidecar before
+  // launch (default run: no session H, no sidecar, unchanged behaviour).
+  // Independent of session G above, so either/both opt-ins compose.
+  if (TASK_SNAPSHOT) {
+    sessionH = await seedTaskSnapshotSession(tree);
+    runResult.phases.taskSnapshotSeed = sessionH;
+  } else {
+    runResult.phases.taskSnapshotSeed = { enabled: false, env: "PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1" };
+  }
   // Build session B's real revision family before launch; feasibility is
   // verified canonically and recorded. An infeasible seed skips only the
   // revision delete phase (unless revision was required).
@@ -1860,7 +2118,7 @@ async function main() {
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,
   );
-  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId, g: sessionG?.sessionId ?? null };
+  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId, g: sessionG?.sessionId ?? null, h: TASK_SNAPSHOT ? TASK_SNAPSHOT_SESSION_ID : null };
 
   // ---------------------------------------------------------- launch 1: delete
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -2053,6 +2311,46 @@ async function main() {
       }
     }
 
+    // Opt-in Task-snapshot phase on session H: delete one ordinary turn
+    // through the rendered path and prove the pre-present snapshot
+    // sidecar survives that unrelated deletion byte-for-byte (same file:
+    // sha256 + inode + size). An old host annihilates/materializes the
+    // sidecar here, so this is the red check for the pre-fix binary; the
+    // assertions are identical for the new host (never weakened). Runs
+    // after session G's heavy phase when both opt-ins are enabled.
+    if (TASK_SNAPSHOT) {
+      await openSession(driver, TASK_SNAPSHOT_SESSION_ID, "session H (task snapshot)");
+      await waitForMarker(driver, M.taskSnapshotTargetUser, true, "session H: ordinary target turn rendered before deletion");
+      await waitForMarker(driver, M.taskSnapshotKeepUser, true, "session H: keep turn rendered before deletion");
+      await waitForMarker(driver, M.taskSnapshotLaterUser, true, "session H: later turn rendered before deletion");
+      const sidecarBeforeDelete = taskSnapshotSidecarState(TASK_SNAPSHOT_SESSION_ID);
+      assert.equal(sidecarBeforeDelete.exists, true, "session H: snapshot sidecar is pre-present before the rendered delete");
+      assert.equal(sidecarBeforeDelete.sha256, sessionH.sidecarBefore.sha256, "session H: sidecar hash unchanged since seeding (no launch-time rewrite)");
+      const deleteStartedAt = Date.now();
+      const deleteH = await performRenderedDelete(driver, "del-h-u2", {
+        label: "session H ordinary turn delete (snapshot sidecar pre-present)",
+        menuItem: "turn",
+        expectedMenuCount: 2,
+        confirmation: "required",
+        cancelProbe: true,
+      });
+      const deleteMs = Date.now() - deleteStartedAt;
+      await waitForMarker(driver, M.taskSnapshotTargetAssistant, false, "session H: deleted ordinary reply gone from render");
+      await waitForMarker(driver, M.taskSnapshotKeepUser, true, "session H: keep turn survives deletion");
+      await waitForMarker(driver, M.taskSnapshotLaterUser, true, "session H: later turn survives deletion");
+      const sidecarAfterDelete = taskSnapshotSidecarState(TASK_SNAPSHOT_SESSION_ID);
+      runResult.phases.deleteH = {
+        ...deleteH,
+        deleteMs,
+        sidecarBeforeDelete: sidecarBeforeDelete,
+        sidecarAfterDelete,
+      };
+      assert.equal(sidecarAfterDelete.exists, true, "session H: snapshot sidecar still exists after an ordinary turn delete");
+      assert.equal(sidecarAfterDelete.sha256, sidecarBeforeDelete.sha256, "session H: ordinary delete preserves the exact pre-present sidecar bytes (sha256)");
+      assert.equal(sidecarAfterDelete.ino, sidecarBeforeDelete.ino, "session H: ordinary delete preserves the sidecar file identity (inode)");
+      assert.equal(sidecarAfterDelete.size, sidecarBeforeDelete.size, "session H: ordinary delete preserves the sidecar size");
+    }
+
     // Menu geometry/lifecycle on the long session D (same launch): real
     // openings at top/middle/bottom, narrow viewport, keyboard, Escape,
     // outside press, scroll, both entry points. Nothing is deleted here.
@@ -2159,6 +2457,23 @@ async function main() {
     );
     runResult.phases.canonical.gIds = canonicalG.ids;
   }
+  if (TASK_SNAPSHOT) {
+    const canonicalH = await canonicalTranscript(tree, TASK_SNAPSHOT_SESSION_ID);
+    assertCanonical(
+      canonicalH,
+      {
+        keepIds: ["del-h-u1", "del-h-a1", TASK_SNAPSHOT_TASK_ID, "del-h-child-1", "del-h-u3", "del-h-a3"],
+        dropIds: DELETED_H_IDS,
+        keepMarkers: [M.taskSnapshotKeepUser, M.taskSnapshotSettled, M.taskSnapshotLaterUser],
+        dropMarkers: DELETED_H_MARKERS,
+      },
+      "session H canonical (task snapshot)",
+    );
+    const sidecarAfterCanonical = taskSnapshotSidecarState(TASK_SNAPSHOT_SESSION_ID);
+    assert.equal(sidecarAfterCanonical.sha256, sessionH.sidecarBefore.sha256, "session H canonical: sidecar still exact after the rendered delete and the public get");
+    assert.equal(sidecarAfterCanonical.ino, sessionH.sidecarBefore.ino, "session H canonical: sidecar identity still exact after the rendered delete");
+    runResult.phases.canonicalH = { ids: canonicalH.ids, sidecar: sidecarAfterCanonical };
+  }
 
   // ------------------------------------------------- launch 2: reload on same profile
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -2209,9 +2524,33 @@ async function main() {
       await waitForMarker(driver, "HEAVY-LAST-USER", true, "session G after relaunch: later turn renders");
       assert.equal(await rowRendered(driver, "del-g-u-mid"), false, "session G after relaunch: heavy-cost deleted user row absent");
     }
+    if (TASK_SNAPSHOT) {
+      await openSession(driver, TASK_SNAPSHOT_SESSION_ID, "session H after relaunch");
+      await waitForMarker(driver, M.taskSnapshotLaterUser, true, "session H after relaunch: later turn renders");
+      await waitForMarker(driver, M.taskSnapshotKeepUser, true, "session H after relaunch: keep turn renders");
+      for (const marker of DELETED_H_MARKERS) {
+        const rendered = (await transcriptText(driver)).includes(marker);
+        assert.equal(rendered, false, `session H after relaunch: deleted marker stays gone ${JSON.stringify(marker.slice(0, 40))}`);
+      }
+      assert.equal(await rowRendered(driver, "del-h-u2"), false, "session H after relaunch: deleted ordinary user row absent");
+      runResult.phases.taskSnapshotAfterRelaunch = { renderedChecked: true };
+    }
     runResult.phases.afterRelaunch = { hidden: driver.hiddenEvidence.startup };
   } finally {
     await driver.stop();
+  }
+
+  if (TASK_SNAPSHOT) {
+    // Fresh host process (Desktop stopped above): the effective settled
+    // report must still present through the real public `session.get`
+    // after restart, and the exact sidecar file must still be the
+    // pre-present one.
+    const restart = await assertTaskSnapshotSettledAfterRestart(tree);
+    const sidecarFinal = taskSnapshotSidecarState(TASK_SNAPSHOT_SESSION_ID);
+    assert.equal(sidecarFinal.sha256, sessionH.sidecarBefore.sha256, "session H final: sidecar sha256 exact after restart reads");
+    assert.equal(sidecarFinal.ino, sessionH.sidecarBefore.ino, "session H final: sidecar inode exact after restart reads");
+    assert.equal(sidecarFinal.size, sessionH.sidecarBefore.size, "session H final: sidecar size exact after restart reads");
+    runResult.phases.taskSnapshotRestart = { ...restart, sidecarFinal, deleteMs: runResult.phases.deleteH?.deleteMs ?? null };
   }
 
   assert.equal(fixture.failures.length, 0, "the model fixture saw no request it could not answer");
