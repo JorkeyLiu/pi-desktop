@@ -103,13 +103,34 @@ Three isolated `e2e-transcript-delete` runs (B, A, B order) at source
 `a64f2184b` (Rust `6ea0439e7` hosts; JS unchanged across the range) all
 PASS, including real click → menu → confirm → row-gone, dialog-cancel
 preservation, revision pager `2 / 2`, and quit/relaunch persistence.
-Delete-excluding-open times (ms): B1 1727, A2 1578, B3 3913 — the B3 run
-carries a 3.613 s row-gone wait that is an outlier against every other
-stage in all three runs, and the ordering shows no consistent
-direction. These runs therefore support correctness of the rendered
-path only. **No first-delete or UI-speed improvement is claimed**; the
-harness polls at ~250 ms cadence, each side ran once per ordering slot,
-and RSS was sampled at ~1 s intervals.
+Delete-excluding-open times (ms): B1 1727, A2 1578, B3 3913. The B3 run's
+raw `rowGoneWait` stage is 3599 ms (B1 1413 ms, A2 1252 ms) — an outlier
+against every other stage in all three runs. (An earlier draft of this
+paragraph cited 3.613 s as the row-gone wait; that figure is the derived
+confirm-to-gone total, 1 ms confirmation wait + 17 ms confirm click +
+3599 ms row-gone wait = 3617 ms, not a runner field.) The ordering shows
+no consistent direction. These runs therefore support correctness of the
+rendered path only. **No first-delete or UI-speed improvement is
+claimed**; the harness polls at ~250 ms cadence, each side ran once per
+ordering slot, and RSS was sampled at ~1 s intervals.
+
+A separate two-run diagnostic at `642c1f24d` (same `6ea0439e7` host),
+using a passive page-side DOM observer, bounds how much of a long
+row-gone wait can be measurement lag. Run 1 (DOM-only observation):
+`rowGoneWait` 2606 ms, full PASS including restart verification, with
+external poll detection lagging actual DOM removal by at most 7.5 ms.
+Run 2 (additionally routed through a transparent stdio shim in front of
+the host): `rowGoneWait` 1356 ms, partitioned by shim timestamps into
+~1349 ms of host delete round-trip, ~7 ms from response to DOM removal,
+and at most 5 ms external detection lag — but the run then failed: the
+post-delete canonical `session.get` timed out after 30 s (plausibly the
+shim stalling on the >1 MB response frame; unproven), restart
+verification never ran, and the whole run is FAIL. Run 1's complete PASS
+stands; run 2's timeout may be diagnostic-shim interference and is not
+evidence about the host. Neither diagnostic run carried B3's 3599 ms
+wait, and run 2's partition must not be extrapolated to B3, which had
+no shim — its long wait remains unattributed beyond the stage timing
+itself.
 
 ## Boundaries this evidence does not change
 
