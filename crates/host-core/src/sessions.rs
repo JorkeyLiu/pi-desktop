@@ -5229,7 +5229,6 @@ pub(crate) enum CompactionSourceCapture {
     Main {
         session_id: String,
         raw_main: Vec<MessageRecord>,
-        raw_main_deduped: Vec<MessageRecord>,
         main_records: Vec<MessageRecord>,
         filed: Vec<CompactionRecord>,
     },
@@ -5237,7 +5236,6 @@ pub(crate) enum CompactionSourceCapture {
         session_id: String,
         proof_records: Vec<MessageRecord>,
         raw_full: Vec<MessageRecord>,
-        raw_proof_records: Vec<MessageRecord>,
         main_records: Vec<MessageRecord>,
         filed: Vec<CompactionRecord>,
     },
@@ -5274,19 +5272,20 @@ pub(crate) fn compaction_source_capture(
     if needs_full {
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let proof_records = preimage.live_records(db, session_id)?;
-        let raw_proof_records = deduped_raw(&preimage.records);
+        // No deduped-raw copy here: the capture runs under the state
+        // lock for coherence only. The finish half derives the raw
+        // proof slice from the held `raw_full` outside the lock, so
+        // the lock is never held across a deep copy of the line.
         Ok(Some(CompactionSourceCapture::Full {
             session_id: session_id.to_owned(),
             proof_records,
             raw_full: preimage.records,
-            raw_proof_records,
             main_records,
             filed: preimage.compactions,
         }))
     } else {
         Ok(Some(CompactionSourceCapture::Main {
             session_id: session_id.to_owned(),
-            raw_main_deduped: dedupe_records(raw_main.clone()),
             raw_main,
             main_records,
             filed,
@@ -5365,15 +5364,23 @@ pub(crate) fn compaction_source_finish(
     let (compactions, coords, main_records, source) = match capture {
         CompactionSourceCapture::Main {
             raw_main,
-            raw_main_deduped,
             main_records,
             filed,
             ..
         } => {
+            // Raw derivation (deduped durable rows before overlay)
+            // for proofs filed over a still-running Task row. Derived
+            // here, outside the state lock the capture ran under,
+            // and only when a running row is present: with none, the
+            // overlay cannot have changed the live slice, so the
+            // merged pass stays single-pass with no second digest
+            // walk and no deep copy of the line.
+            let raw_main_deduped = bounded_compaction_memo::overlay_may_change_records(&raw_main)
+                .then(|| dedupe_records(raw_main.clone()));
             let (mut compactions, source) =
                 checkpoint_proof::merged_resolve_and_capture_with_overlay(
                     &main_records,
-                    Some(&raw_main_deduped),
+                    raw_main_deduped.as_deref(),
                     &filed,
                 )?;
             reproject_compactions(&raw_main, &mut compactions);
@@ -5383,14 +5390,19 @@ pub(crate) fn compaction_source_finish(
         CompactionSourceCapture::Full {
             proof_records,
             raw_full,
-            raw_proof_records,
             main_records,
             filed,
             ..
         } => {
+            // Same conditional raw derivation over the held full
+            // raw line: derived in this finish half (outside the
+            // lock), skipped entirely when no running row means the
+            // overlay changed nothing.
+            let raw_proof_records = bounded_compaction_memo::overlay_may_change_records(&raw_full)
+                .then(|| deduped_raw(&raw_full));
             let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
                 &proof_records,
-                Some(&raw_proof_records),
+                raw_proof_records.as_deref(),
                 &filed,
             )?;
             reproject_compactions(&raw_full, &mut compactions);

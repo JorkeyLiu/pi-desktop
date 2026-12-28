@@ -124,7 +124,8 @@ struct ChainProofs {
     main: Option<PrefixDigests>,
     /// Main-scheme tail digest, captured only when the caller also needs
     /// the capture tail from the same pass (see
-    /// [`merged_resolve_and_capture`]). `None` on every other path.
+    /// [`merged_resolve_and_capture_with_overlay`]). `None` on every
+    /// other path.
     main_tail: Option<String>,
 }
 
@@ -328,6 +329,10 @@ pub(crate) fn capture_source(
 /// tail — callers pass the parent projection, so the anchor is the last
 /// parent row. Mirroring [`capture_source`] row-for-row keeps this an
 /// exact substitution on any slice, not only on parent slices.
+// Test-only single-derivation entry: production callers hold (or can
+// derive) the raw slice and use the `_with_overlay` form, so the bare
+// form would be dead outside the differential tests below.
+#[cfg(test)]
 pub(crate) fn merged_resolve_and_capture(
     records: &[MessageRecord],
     filed: &[CompactionRecord],
@@ -335,7 +340,7 @@ pub(crate) fn merged_resolve_and_capture(
     merged_resolve_and_capture_with_overlay(records, None, filed)
 }
 
-/// [`merged_resolve_and_capture`] plus the snapshot-overlay derivation of
+/// Resolve-and-capture as above, plus the snapshot-overlay derivation of
 /// the same durable rows (see [`resolve_chain_with_overlay`]): a source
 /// proof filed while a covered Task row still read `running` validates
 /// against the raw slice, judged under the same one-pass main-tail

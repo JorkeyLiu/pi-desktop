@@ -438,8 +438,19 @@ pub(crate) fn bounded_window_compactions_from_main(
     // cannot shape a main-proof answer the gate admitted, so it
     // blocks neither the computation nor retention here (the slow
     // path, which judges the raw full line, still declines both).
-    let store_gate = !super::bounded_compaction_memo::overlay_may_change_records(&main_raw);
-    let resolved = checkpoint_proof::resolve_chain(&live, &filed).ok()?;
+    let overlay_may_change = super::bounded_compaction_memo::overlay_may_change_records(&main_raw);
+    let store_gate = !overlay_may_change;
+    // A proof filed while a covered Task row still read `running`
+    // names the launch bytes, which the live slice above has since
+    // replaced with the settlement snapshot; resolving the live
+    // slice alone would drop such a checkpoint the oracle keeps.
+    // Carry the raw derivation alongside exactly as the full paths
+    // do: `main_raw` is already that derivation here (the gate
+    // proved parent ids unique, so dedupe is the identity). With no
+    // running row the overlay cannot have changed anything, so the
+    // raw pass is skipped and resolution stays single-pass.
+    let raw_records = overlay_may_change.then_some(main_raw.as_slice());
+    let resolved = checkpoint_proof::resolve_chain_with_overlay(&live, raw_records, &filed).ok()?;
     let boundary = |id: &str| live.iter().position(|record| record.id == id);
     // The page rows must be parent rows this slice can place; a page
     // bounded by child rows keeps the full-line placement oracle.

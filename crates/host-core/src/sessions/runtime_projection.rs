@@ -690,7 +690,22 @@ fn runtime_runs_detail(
         }
         slots
     };
-    let mut parent_records = read.messages;
+    // Raw derivation for proofs filed before a covered Task row
+    // settled (see `checkpoint_proof::resolve_chain_with_overlay`):
+    // the deduped durable slice before snapshot overlay, exactly as
+    // the legacy runtime read beside this path derives it. Kept
+    // only when a running row is present - with none, the overlay
+    // below cannot change any row, so the live slice alone decides
+    // and resolution stays single-pass (no extra clone, no second
+    // digest pass). The probe runs over the deduped slice itself -
+    // the exact slice the overlay below mutates - so it is exact,
+    // not a stand-in: no running row there means no row the overlay
+    // can rewrite.
+    let raw_deduped = dedupe_records(read.messages);
+    let raw_proof_records =
+        super::bounded_compaction_memo::overlay_may_change_records(&raw_deduped)
+            .then(|| raw_deduped.clone());
+    let mut parent_records = raw_deduped;
     transcripts::snapshots::overlay(data_dir, id, &mut parent_records)?;
     let parent_records = dedupe_records(parent_records);
     let mut indexed: Vec<(usize, MessageRecord)> = parent_records
@@ -894,7 +909,11 @@ fn runtime_runs_detail(
         }
         projected
     } else {
-        let validated = super::checkpoint_proof::resolve_chain(&parent_records, &read.compactions)?;
+        let validated = super::checkpoint_proof::resolve_chain_with_overlay(
+            &parent_records,
+            raw_proof_records.as_deref(),
+            &read.compactions,
+        )?;
         let mut projected = filter_validated(&read.compactions, &validated);
         for record in projected.iter_mut() {
             if let Some((position, _)) = coords.get(&record.through_message_id) {

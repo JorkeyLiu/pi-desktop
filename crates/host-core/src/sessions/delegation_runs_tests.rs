@@ -2405,3 +2405,110 @@ fn task_facts_opt(detail: &SessionDetail) -> Option<&ChildRunFacts> {
         .find(|message| message.id == TASK_MSG)
         .and_then(|message| message.child_run_facts.as_ref())
 }
+
+/// File one main-scheme checkpoint over the current parent slice,
+/// through the real append path (stamp exactly as a capture at this
+/// instant would).
+fn file_main_checkpoint(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+    through: &str,
+    cp_id: &str,
+) {
+    let (_, live, _) = checkpoint_proof::read_main(db, id).unwrap();
+    let digest = crate::transcripts::prefix_digest::prefix_digests_main(&live, &[through], false)
+        .unwrap()
+        .digest_for(through)
+        .unwrap()
+        .to_owned();
+    let record = CompactionRecord {
+        id: cp_id.into(),
+        summary: format!("summary {cp_id}"),
+        first_kept_message_id: None,
+        through_message_id: through.into(),
+        through_coord: None,
+        through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
+        tokens_before: 1,
+        usage: None,
+        retained_tail: None,
+        details: None,
+        provider_id: None,
+        model_id: None,
+        source: Some(crate::transcripts::CompactionSource {
+            through_message_id: through.into(),
+            prefix_digest: digest,
+            base_checkpoint_id: None,
+        }),
+        created_at: stamp(20),
+    };
+    append_compaction(db, id, &record).unwrap();
+}
+
+#[test]
+fn delegation_runs_startup_keeps_checkpoint_filed_over_running_launch() {
+    // Merge-combination regression twin of the bounded-page case: the
+    // delegationRuns startup path resolves the chain over the
+    // snapshot-overlaid parent slice, so a checkpoint filed over the
+    // still-running Task launch bytes must keep its raw derivation
+    // alongside, exactly as the legacy runtime read does. Settlement
+    // (a same-id snapshot append) lands after filing.
+    let (db, id) = fresh_session();
+    append(&db, &id, &user_message("root-user", 0));
+    append(&db, &id, &task_message("running", 1));
+    append(
+        &db,
+        &id,
+        &child_assistant_full(
+            "child-final",
+            "settled final",
+            CALL,
+            2,
+            ChildExtra {
+                agent_name: Some(AGENT),
+                ..ChildExtra::default()
+            },
+        ),
+    );
+    append(&db, &id, &user_message("after-task", 3));
+    // Filed while the Task row still reads `running`: the proof names
+    // the launch bytes (no snapshot installed yet).
+    file_main_checkpoint(&db, &id, "after-task", "cp-raw-launch");
+    // Settlement, TaskWait and the final parent row land afterwards.
+    append(&db, &id, &task_message("completed", 4));
+    append(&db, &id, &taskwait_message(5));
+    append(
+        &db,
+        &id,
+        &ui(
+            json!({ "id": "main-final", "role": "assistant", "content": "done", "createdAt": stamp(6) }),
+        ),
+    );
+
+    // The legacy (non-runs) runtime read keeps the checkpoint via the
+    // raw derivation beside the overlaid live slice.
+    let legacy = runtime_legacy_read(&db, &id);
+    assert_eq!(
+        legacy
+            .compactions
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-raw-launch"],
+        "legacy runtime read must keep a checkpoint filed over the running launch row"
+    );
+    // The delegationRuns startup read must serve the same chain.
+    let runtime = runtime_runs_read(&db, &id);
+    assert_eq!(
+        runtime.delegation_runs,
+        Some(true),
+        "run records must serve this read for the checkpoint assertion to be meaningful"
+    );
+    assert_eq!(
+        runtime.compactions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["cp-raw-launch"],
+        "delegationRuns startup dropped a checkpoint filed over the running launch row after settlement"
+    );
+}

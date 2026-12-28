@@ -1287,6 +1287,67 @@ fn running_parent_row_validates_fresh_and_never_retains() {
 }
 
 #[test]
+fn checkpoint_filed_over_running_launch_survives_snapshot_settlement() {
+    // Merge-combination regression: the checkpoint is filed while the
+    // covered Task parent still reads `running` (its proof names the
+    // launch bytes), and only afterwards does the accepted settlement
+    // snapshot replace that row in the live slice. The unbounded
+    // oracle keeps the checkpoint via the raw (pre-overlay)
+    // derivation; the bounded fast path must serve the same divider,
+    // not drop it for want of the raw slice.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    replace_messages(
+        &db,
+        &session.id,
+        &[
+            user("u1", "one", 0),
+            task("task1", "call-1", "del-1", 1, "running"),
+            user("u2", "two", 2),
+        ],
+    )
+    .unwrap();
+    // No snapshot installed yet: the live slice IS the raw slice, so
+    // this stamp names the running launch bytes exactly as a capture
+    // at filing time would.
+    let live = live_rows(&db, &session.id);
+    let mut cp = checkpoint("cp-raw-launch", "u2", 20);
+    cp.source = stamp_main(&live, "u2", None);
+    append_compaction(&db, &session.id, &cp).unwrap();
+
+    // Settlement lands afterwards, through the snapshot sidecar.
+    let mut snapshot_row = task("task1", "call-1", "del-1", 1, "completed");
+    snapshot_row.content = "settled via snapshot".into();
+    let snap_record = ui_to_record(&snapshot_row).0;
+    transcripts::snapshots::accept(
+        db.data_dir(),
+        &session.id,
+        &live_rows(&db, &session.id)
+            .into_iter()
+            .find(|r| r.id == "task1")
+            .unwrap(),
+        &snap_record,
+        &ts(5),
+    )
+    .unwrap();
+
+    // The oracle keeps the checkpoint via the raw derivation.
+    let full = full_detail(&db, &session.id);
+    assert_eq!(
+        file_compaction_ids(&full),
+        vec!["cp-raw-launch".to_string()],
+        "oracle must keep a checkpoint filed over the running launch row after settlement"
+    );
+    // The bounded page must serve the identical divider.
+    let bounded = assert_bounded_tail_matches_full(&db, &session.id);
+    assert_eq!(
+        file_compaction_ids(&bounded),
+        vec!["cp-raw-launch".to_string()],
+        "bounded page dropped a checkpoint filed over the running launch row after settlement"
+    );
+}
+
+#[test]
 fn stale_layout_coordinates_decline_to_oracle() {
     // A caller layout whose coordinate/stamp arrays no longer describe
     // the bytes (stale scan, half-extended cache, same-length tamper of

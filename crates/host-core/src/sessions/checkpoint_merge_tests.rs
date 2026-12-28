@@ -251,7 +251,6 @@ fn finish_main_capture_yields_merged_source_and_chain() {
     let snapshot = compaction_source_finish(CompactionSourceCapture::Main {
         session_id: "merged-finish-main".into(),
         raw_main: main_records.clone(),
-        raw_main_deduped: dedupe_records(main_records.clone()),
         main_records,
         filed,
     })
@@ -280,7 +279,6 @@ fn finish_full_capture_keeps_legacy_chain_and_main_tail_source() {
     let snapshot = compaction_source_finish(CompactionSourceCapture::Full {
         session_id: "merged-finish-full".into(),
         proof_records: proof_records.clone(),
-        raw_proof_records: deduped_raw(&proof_records),
         raw_full: proof_records,
         main_records,
         filed,
@@ -299,7 +297,6 @@ fn finish_empty_main_capture_yields_no_source() {
     let snapshot = compaction_source_finish(CompactionSourceCapture::Main {
         session_id: "merged-finish-empty".into(),
         raw_main: vec![],
-        raw_main_deduped: vec![],
         main_records: vec![],
         filed: vec![],
     })
@@ -307,4 +304,140 @@ fn finish_empty_main_capture_yields_no_source() {
     assert!(snapshot.messages.is_empty());
     assert!(snapshot.compactions.is_empty());
     assert_eq!(snapshot.source, None);
+}
+
+/// A Task parent row in the shape the snapshot overlay and the
+/// running probe both recognize: first `tool_call` block carrying
+/// `result.details.status`.
+fn task_row(id: &str, status: &str) -> MessageRecord {
+    let mut record = row(id, "task body", false);
+    record.role = "tool".into();
+    record.tool_name = Some("Task".into());
+    record.blocks = serde_json::json!([{
+        "type": "tool_call",
+        "id": "call-1",
+        "result": { "details": { "status": status } },
+    }]);
+    record
+}
+
+#[test]
+fn finish_main_without_running_row_stays_single_pass() {
+    // No running row anywhere in the held raw slice: the overlay
+    // cannot have changed the live slice, so the finish must not
+    // derive (or hash) a second raw slice. The merged main pass
+    // encodes each row exactly once, anchors + tail together.
+    let n = 32usize;
+    let records = parents(n);
+    let filed = vec![record(
+        "cp-main",
+        "m32",
+        Some(main_source(&records, "m32", None)),
+    )];
+    prefix_digest::reset_row_encode_count();
+    let snapshot = compaction_source_finish(CompactionSourceCapture::Main {
+        session_id: "merged-finish-single-pass".into(),
+        raw_main: records.clone(),
+        main_records: records,
+        filed,
+    })
+    .unwrap();
+    assert_eq!(
+        prefix_digest::take_row_encode_count(),
+        n,
+        "no-running finish must keep the one-pass merged encoding"
+    );
+    assert_eq!(snapshot.compactions.len(), 1);
+    assert_eq!(
+        snapshot
+            .source
+            .expect("source")
+            .base_checkpoint_id
+            .as_deref(),
+        Some("cp-main")
+    );
+}
+
+#[test]
+fn finish_main_keeps_checkpoint_filed_over_running_launch() {
+    // The raw slice still reads `running`; the live slice carries
+    // the settlement snapshot. A proof filed over the launch bytes
+    // validates only through the raw derivation the finish derives
+    // (outside the capture lock) from the held raw slice.
+    let raw = vec![
+        row("m1", "one", false),
+        task_row("task1", "running"),
+        row("m2", "two", false),
+    ];
+    let mut live = raw.clone();
+    live[1] = task_row("task1", "completed");
+    let filed = vec![record("cp-raw", "m2", Some(main_source(&raw, "m2", None)))];
+    let snapshot = compaction_source_finish(CompactionSourceCapture::Main {
+        session_id: "merged-finish-raw-launch".into(),
+        raw_main: raw,
+        main_records: live,
+        filed,
+    })
+    .unwrap();
+    assert_eq!(
+        snapshot
+            .compactions
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-raw"],
+        "finish dropped a checkpoint filed over the running launch row"
+    );
+    assert_eq!(
+        snapshot
+            .source
+            .expect("source")
+            .base_checkpoint_id
+            .as_deref(),
+        Some("cp-raw")
+    );
+}
+
+#[test]
+fn finish_full_keeps_checkpoint_filed_over_running_launch() {
+    // Full-arm twin: the proof slice is the full mixed line, the
+    // capture slice the parent rows; a legacy proof anchors on the
+    // mixed line, so the running row here is a parent Task row the
+    // mixed line also carries. The raw derivation is over the full
+    // held line.
+    let raw_full = vec![
+        row("m1", "one", false),
+        task_row("task1", "running"),
+        row("c1", "child one", true),
+        row("m2", "two", false),
+    ];
+    let mut proof = raw_full.clone();
+    proof[1] = task_row("task1", "completed");
+    let main_records: Vec<MessageRecord> = proof
+        .iter()
+        .filter(|r| prefix_digest::is_main_row(r))
+        .cloned()
+        .collect();
+    let filed = vec![record(
+        "cp-legacy-raw",
+        "m2",
+        Some(legacy_source(&raw_full, "m2", None)),
+    )];
+    let snapshot = compaction_source_finish(CompactionSourceCapture::Full {
+        session_id: "merged-finish-full-raw-launch".into(),
+        proof_records: proof,
+        raw_full,
+        main_records,
+        filed,
+    })
+    .unwrap();
+    assert_eq!(
+        snapshot
+            .compactions
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-legacy-raw"],
+        "full finish dropped a checkpoint filed over the running launch row"
+    );
 }
