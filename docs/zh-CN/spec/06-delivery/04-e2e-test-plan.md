@@ -10687,7 +10687,7 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 
 ## E2E-RETAINED-PROOF：scoped turn/after 拼接的聚合保留证明（03-runtime §04 §2.1/§5，ADR session-storage-delegated-histories 补充）
 
-含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用进程内聚合保留证明而不重读保留帧。证明仅覆盖摘要（精确来源戳、有序 packed ref、派生索引列），永不落盘；证明由本进程内发布重写或严格显式 scoped 准备建立（普通读取路径不播种）：严格准备在末端来源戳复验通过后、任何 commit 之前即在原始来源键下建立摘要——即使该 commit 永不发生，证明仍指向未变的原始来源；commit 成功后按重命名后键重新登记。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
+含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用聚合保留证明而不重读保留帧。证明仅覆盖摘要（精确来源戳、有序 packed ref、派生索引列）。已登记证明同时以版本化 sidecar 持久化（仅含上述来源戳与摘要，`<session_id>.retained-proof.json`，原子替换），重启后仍可复用；持久命中须通过与内存命中相同的精确来源键 + packed 摘要围栏，sidecar 缺失、损坏、版本不符或来源戳已变均为普通失配并回退严格校验。sidecar 是派生状态，永不作为消息事实。证明由发布重写或严格显式 scoped 准备建立（普通读取路径不播种）：严格准备在末端来源戳复验通过后、任何 commit 之前即在原始来源键下建立摘要——即使该 commit 永不发生，证明仍指向未变的原始来源；commit 成功后按重命名后键重新登记。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
 
 ### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames（热证明跳过保留帧）
 
@@ -10697,7 +10697,7 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 
 ### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict（冷证明与失配回退严格路径）
 
-- **冷进程：** 无活证明（新进程或缓存被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功；严格准备在末端来源戳复验通过后（commit 之前）即在原始来源键下建立证明，其成功 commit 再按重命名后键重新登记供下次删除复用。证明仅进程内：磁盘上不得出现证明形状的工件，重启回到冷路径。
+- **冷进程：** 无活证明（新进程且无有效持久 sidecar，或内存与 sidecar 均被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功；严格准备在末端来源戳复验通过后（commit 之前）即在原始来源键下建立证明，其成功 commit 再按重命名后键重新登记供下次删除复用。重启后若存活 sidecar 的来源戳与摘要仍精确匹配，则得相同零读取命中；sidecar 缺失、损坏、版本不符或来源戳已变时回到本冷严格路径。
 - **引用篡改：** 改钉保留引用的载荷哈希（或移动 pack 代）：证明失配，严格校验裁决，删除拒绝且不修改 owner 与 pack。
 - **哈希合法畸形帧：** 损坏保留帧正文并把引用哈希改钉到损坏字节：证明失配（ref 身份移动），严格形状校验恰如完整反序列化般拒绝；该行真正读取同样失败关闭。
 - **竞态源移动：** 在严格准备暂停时移动来源戳：不为移动后的源建立证明，拼接失配而重试/回退锁定路径；其后对活源的删除重新严格校验。

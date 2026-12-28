@@ -273,7 +273,7 @@ wording.
 #### Supplement: aggregate retained proof for scoped splices
 
 An ordinary explicit scoped `turn`/`after` delete may reuse an
-in-process aggregate proof over its retained packed frames instead of
+aggregate proof over its retained packed frames instead of
 re-reading them. This supplement records that decision and its accepted
 visibility boundary; the normative predicates stay in
 `docs/spec/03-runtime/04-data-storage.md` §2.1/§5.
@@ -300,10 +300,17 @@ visibility boundary; the normative predicates stay in
   pay)` in physical order, and a digest over the ordered derived index
   columns. Digests only — no frame bodies and no copies of child history
   are retained, resident size per session is constant, entry count and
-  aggregate evidence bytes hashed per lookup/store are bounded, and the
-  proof is never persisted (a cold process simply has none), never
-  trusted across a stamp change, and dropped with its session. The
-  database is a drift check, never the proof's source.
+  aggregate evidence bytes hashed per lookup/store are bounded. A
+  planted proof is also persisted as a versioned sidecar
+  (`<session_id>.retained-proof.json`, atomically replaced) holding
+  only that key and those digests, so it can survive a restart: it is
+  disposable derived state (deleting or corrupting it only costs the
+  strict pass), never a message fact, never trusted across a stamp
+  change, admitted after a restart only through the same exact-key
+  plus packed-digest fence as a memory hit — a missing, corrupt,
+  wrong-schema, or stamp/digest-mismatched sidecar is a plain miss —
+  and dropped with its session (sidecar and its publication temps).
+  The database is a drift check, never the proof's source.
 - **Hit conditions.** A lookup recomputes the source key and the ordered
   packed-ref digest from the current files and layout and compares; the
   caller revalidates stored index rows against the columns digest before
@@ -312,6 +319,10 @@ visibility boundary; the normative predicates stay in
   in-place edit that moves a stamp, or ref tamper moves the key or the
   digest; any missed, stale, oversized, or mismatched proof runs the
   original strict per-frame verification whose verdict is unchanged.
+  The identical fence governs a durable sidecar hit after a restart
+  (restored key exactly equal to the current key, stored packed digest
+  exactly the current refs' digest) before that same columns
+  revalidation applies.
 - **Accepted visibility boundary.** A frame whose body alone is corrupted
   in place at the same length with its reference and file stamp preserved
   is not detected by a proof-hit splice; the splice neither serves nor
@@ -320,7 +331,10 @@ visibility boundary; the normative predicates stay in
   splice time to that later true access for a completely unrelated
   retained sub-history — an explicit, user-accepted trade-off, not
   tamper protection, and not a claim that any other path reads zero
-  frames. True reads keep full integrity on every path.
+  frames. Persistence does not move this boundary: a same-length,
+  same-stamp body corruption is likewise detected only at the next
+  true read after a durable (post-restart) hit, never at splice time.
+  True reads keep full integrity on every path.
 - **Scope.** Only the ordinary explicit scoped `turn`/`after` paths that
   revalidate stored columns against the proof may reuse it. The tail
   splice, legacy ids-only deletes, and `revision` deletions are not
@@ -405,9 +419,11 @@ The invariants above are pinned by tests in the tree
 fork-through-a-packed-child regression with remapped ids —,
 `crates/host-core/src/rpc/runtime_projection_tests.rs`,
 `crates/host-core/src/sessions/retained_proof_tests.rs` (the aggregate
-retained proof: warm/cold hits, ref tamper, hash-valid malformed frame,
-body-only delayed detection, index-column drift, and a raced source
-move), and the runtime resume/fetch tests under
+retained proof: warm/cold hits, durable restart hits, ref tamper,
+hash-valid malformed frame, body-only delayed detection (warm and
+durable), index-column drift, packed/columns digest tamper in the
+durable sidecar, a raced source move, and sidecar/temp removal on
+session deletion), and the runtime resume/fetch tests under
 `packages/agent-runtime/src/`).
 
 Product-path evidence (base `366e3eb70`; tested source: uncommitted tree,

@@ -25748,11 +25748,18 @@ verification on the read itself; that is the accepted boundary above.
 ## E2E-RETAINED-PROOF: aggregate retained proof for scoped turn/after splices (spec 03-runtime §04 §2.1/§5, ADR session-storage-delegated-histories supplement)
 
 Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
-with retained packed child sub-histories may reuse an in-process
-aggregate retained proof instead of re-reading the retained frames. The
-proof covers digests only (exact source stamp, ordered packed refs,
-derived index columns), is never persisted, and proofs are established
-by a publishing rewrite in this process or by a strict explicit
+with retained packed child sub-histories may reuse an aggregate
+retained proof instead of re-reading the retained frames. The proof
+covers digests only (exact source stamp, ordered packed refs, derived
+index columns). A planted proof is also persisted as a versioned
+sidecar holding only those stamps and digests
+(`<session_id>.retained-proof.json`, atomically replaced), so it
+survives a restart; a durable hit is admitted only through the same
+exact-key plus packed-digest fence as a memory hit, and a missing,
+corrupt, wrong-schema, or stamp-mismatched sidecar is a plain miss to
+strict verification. The sidecar is derived state, never a message
+fact. Proofs are established by a publishing rewrite or by a strict
+explicit
 `turn`/`after` preparation (no ordinary read path seeds one): strict
 preparation establishes the digests under the original source key once
 its end-of-preparation stamp recheck passes, before any commit — even
@@ -25782,15 +25789,17 @@ wall-clock claims, and no volatile bound value is asserted here.
 
 ### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict
 
-- **Cold process:** with no live proof (fresh process or dropped cache)
-  the first scoped delete pays the strict per-frame hash+shape
-  verification (retained frames are read), succeeds identically; the
-  preparation establishes the proof under the original source key once
-  its end-of-preparation stamp recheck passes (before commit), and the
+- **Cold process:** with no live proof (fresh process without a valid
+  durable sidecar, or dropped memory and sidecar) the first scoped
+  delete pays the strict per-frame hash+shape verification (retained
+  frames are read), succeeds identically; the preparation establishes
+  the proof under the original source key once its
+  end-of-preparation stamp recheck passes (before commit), and the
   successful commit re-registers it under the post-rename key for the
-  next delete. The
-  proof is in-process only: nothing proof-shaped may appear on disk, and a restart returns
-  to the cold path.
+  next delete. After a restart, a surviving sidecar whose stamps and
+  digests still match exactly yields the same zero-read hit; a
+  missing, corrupt, wrong-schema, or stamp-mismatched sidecar returns
+  to this cold strict path.
 - **Reference tamper:** re-pin a retained ref's payload hash (or move a
   pack generation): the proof misses, strict verification decides, and
   the delete refuses without mutating the owner or the pack.

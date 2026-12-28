@@ -150,9 +150,15 @@ itself.
 
 ## Boundaries this evidence does not change
 
-- **Restart:** the proof is in-process only, never persisted; a restart
-  returns to the cold strict path (restart `session.get` above reads
-  and verifies normally on both sides).
+- **Restart (superseded):** at evidence time the proof was in-process
+  only and a restart returned to the cold strict path. It is now also
+  persisted as a versioned sidecar holding only its source stamps and
+  digests (`<session_id>.retained-proof.json`, atomically replaced): a
+  post-restart hit is admitted only through the same exact-key plus
+  packed-digest fence, and a missing, corrupt, wrong-schema, or
+  stamp/digest-mismatched sidecar returns to the cold strict path.
+  (Restart `session.get` above reads and verifies normally on both
+  sides; that observation is unchanged.)
 - **Body-only corruption visibility:** by accepted design, body-only
   corruption of an unrelated retained frame that preserves length,
   reference, and stamp is not detected at splice time on a proof hit;
