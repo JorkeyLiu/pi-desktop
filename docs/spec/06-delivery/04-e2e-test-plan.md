@@ -25694,65 +25694,72 @@ wall-clock claims, and no volatile bound value is asserted here.
   zero-child-body claim for inline children. Snapshot/child-pack version
   changes alone do not invalidate the statistics answer (owner-file
   fingerprint plus session summary).
-- **Upper layer must verify (NOT RUN here):** the recorded 11.148s baseline
-  comparison for the earlier-row read; nonzero duration/throughput values
-  against golden figures; source churn ending in exactly two projection
-  attempts, fallback, and a freed gate; the three known-identity unsupported
-  reasons mapping to explicit unsupported (legacy pager) alongside a real
-  I/O error that does not fall back; live overlap merging, close/load
-  discard, and the anchor stale path. Golden cumulative figures of
-  2.01M/1M are a measured-ratio example only — they are not a
-  fixed-fixture exact acceptance value; acceptance is equality with the
-  expected fold computed for the fixture actually used.
+- **Upper-layer verification actually completed at the final pin:**
+  the inspector's normal Electron path (one narrow read, zero legacy
+  pager gets, figures matching the expected fold) and the
+  nonzero duration/throughput figures on the window-outside sample
+  were exercised; see
+  `docs/performance/session-independence-activation-statistics-evidence.md`
+  §4. The remaining special cases — corrupt pack/checkpoint fixture,
+  delayed/out-of-order delivery with close/switch/unmount discard,
+  native/remote/older-host fallback mapping, renderer live-overlap
+  merge, anchor rewrite/delete during a delayed read, and owner churn
+  to `unstableSource` (including exactly two projection attempts and
+  a freed gate) — were **not** run as rendered Electron cases in this
+  round and remain covered only by Host unit tests in
+  `crates/host-core/src/rpc/session_statistics.rs` (NOT RUN at the
+  Electron layer). Golden cumulative figures of 2.01M/1M are a
+  measured-ratio example only — they are not a fixed-fixture exact
+  acceptance value; acceptance is equality with the expected fold
+  computed for the fixture actually used.
 - **Linked specs:** `03-runtime/06-host-rpc-protocol.md`
   (`session.getStatistics`), `03-runtime/01-ipc-protocol.md`
   (`session/statistics`), `04-ux/08-component-spec.md` (context inspector),
   `04-ux/09-interaction-patterns.md` (context checkpoint lifecycle).
 - **Coverage:** Host unit tests in `crates/host-core/src/rpc/session_statistics.rs`
-  cover the wire contract and projection; this rendered Electron scenario
-  is run by the upper layer — no runner result is claimed here.
-- **Host-boundary script (separate layer, not this scenario's PASS):**
+  cover the wire contract and projection. At tested source
+  `3883604426e1f114c235120184ef3d85eb76fbd4` the Host-boundary script
+  below passed, the normal inspector Electron path completed (see the
+  performance evidence record above), and the Electron special cases
+  listed there remain NOT RUN — no runner result is claimed for them.
+- **Host-boundary script (separate layer, not this scenario's full
+  PASS):**
   `scripts/e2e-session-statistics.mjs` drives the built Host binary over
   its real NDJSON RPC against a temporary data directory (seeded only
   via public `session.create`/`session.appendMessage`; no Desktop
-  window, Electron, provider, or network):
-
-  ```bash
-  PI_DESKTOP_HOST_BIN=target/release/pi-desktop-host-core \
-    node scripts/e2e-session-statistics.mjs
-  ```
-
-  Requires a Host binary built from the tested source
-  (`pnpm build:host`) and built shared packages (`pnpm build:js`);
-  with `PI_DESKTOP_HOST_BIN` unset the resolver in
-  `scripts/e2e/host.mjs` tries `target/debug/pi-desktop-host-core`.
-  Its checks cover the Host prefix projection only: `zero-prefix`,
-  `early-window-boundary`, `assistant-fields`, `valid-anchor`,
-  `tool-fields`, `clamp-and-child-filter`, `stale-anchors`,
-  `null-anchor`, `unknown-session`, `invalid-params`, and
-  `child-first-no-boundary`, with body markers and forbidden row keys
-  asserted absent on every answer. A PASS from this script is a
-  Host-boundary result under its printed name
-  `E2E-SESSION-STATISTICS` only — it does **not** pass this rendered
-  scenario. Still requiring Electron/upper-layer verification:
-  inspector rendering and the one-request/zero-pager count, corrupt
+  window, Electron, provider, or network). Run it with
+  `PI_DESKTOP_HOST_BIN=target/release/pi-desktop-host-core` and
+  `node scripts/e2e-session-statistics.mjs`. It requires a Host binary
+  built from the tested source (`pnpm build:host`) and built shared
+  packages (`pnpm build:js`); with `PI_DESKTOP_HOST_BIN` unset the
+  resolver in `scripts/e2e/host.mjs` tries
+  `target/debug/pi-desktop-host-core`. Its checks cover the Host
+  prefix projection only: `zero-prefix`, `early-window-boundary`,
+  `assistant-fields`, `valid-anchor`, `tool-fields`,
+  `clamp-and-child-filter`, `stale-anchors`, `null-anchor`,
+  `unknown-session`, `invalid-params`, and `child-first-no-boundary`,
+  with body markers and forbidden row keys asserted absent on every
+  answer. A PASS from this script is a Host-boundary result under its
+  printed name `E2E-SESSION-STATISTICS` only. The normal rendered path
+  is completed as above; the Electron special cases (corrupt
   pack/checkpoint fixtures, delayed/out-of-order delivery with
   close/switch/unmount discard, native/remote/older-host fallback
   mapping, renderer live-overlap merge, anchor rewrite/delete during
-  a delayed read, and owner churn to `unstableSource`. The
+  a delayed read, and owner churn to `unstableSource`) remain NOT RUN
+  at the Electron layer and are covered by Host unit tests. The
   cross-owner duplicate-id (`ambiguousMessageIdentity`),
   `legacyPackedIdentity`, and churn verdicts are not constructible
   through the script's public seeding and stay covered by Host unit
   tests in `crates/host-core/src/rpc/session_statistics.rs`.
-- **Status: NOT RUN** (documentation sync only; a Host-script PASS
-  recorded separately under `E2E-SESSION-STATISTICS` does not change
-  this scenario's status). The upper-layer run must
-  record:
-
-  ```text
-  Tested source: <actual code source at run time — commit and/or worktree diff>
-  Base: 905e30c8a7
-  E2E suites: <upper-layer runner named at run time>
-  Result: NOT RUN
-  Environment: <OS, build, and profile isolation recorded at run time>
-  ```
+- **Status: PARTIAL — Host boundary PASS and normal Electron path
+  completed; Electron special cases NOT RUN.** Recorded run:
+  Tested source `3883604426e1f114c235120184ef3d85eb76fbd4` (clean);
+  Base `905e30c8a788296af0997f7683da8851c8eae13b` for the journey
+  A/B, Host `73a5893d59a91676ce37f55dcc02ac20b0b8d12d0b9eb1644eb176e0e0f23fd3`,
+  main `1c68c3e7c6abd834b55c59486eb49412705352735d06c57268dfe4474c638e9c`;
+  E2E suites: `scripts/e2e-session-statistics.mjs` (PASS),
+  `scripts/e2e-transcript-cache.mjs` (PASS), scratch journey/statistics
+  runners (normal inspector path PASS; see the performance evidence
+  record); Result: Host and normal-path PASS, special cases NOT RUN;
+  Environment: darwin arm64, Node `v24.12.0`, isolated
+  profile/data/project copies, loopback fixture provider only.
