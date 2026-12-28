@@ -24375,18 +24375,21 @@ recorded trees.
     availability, and the single rebuild row are re-derived from durable
     state, and composer `/undo-rebuild` installs a `context_restore`
     checkpoint with no `mainHandoff` record.
-  - `percent-trigger` (P3): on the default 128,000-token window (no
-    provider window override): a 100% below-threshold control (no ask, no
-    checkpoint), then 1% set through the real settings row, saved and
-    relaunch-proven; the trigger turn's ask threshold read from its own
-    `about N of T tokens` figure must be exactly 1,280
-    (`ceil(128000 × 1 / 100)`, the FULL-window denominator — not a derived
+  - `percent-trigger` (P3): on an explicit 250,000-token window written
+    the way the production Settings UI writes it — a concrete
+    `models[]` model binding with `contextWindowSource: "user"` for the
+    fixture model (a provider-level `providers.create` `contextWindow`
+    alone does not reach the runtime denominator: with no `models[]`
+    the host synthesises the generic 128,000 binding). The seed's
+    host-persisted binding is asserted, then: a 100% below-threshold
+    control (no summary, no checkpoint; its report carries the observed
+    binding, never a self-computed threshold), then 1% set through the
+    real settings row, saved and relaunch-proven; the trigger turn's live
+    handoff activity `data-threshold-tokens` stamp must be exactly 2,500
+    (`ceil(250000 × 1 / 100)`, the FULL-window denominator — not a derived
     workable window), followed by the framed continuation and durable
-    generation 1. The host `providers.create` `contextWindow` field is
-    schema-real (`ProviderCreateInput.context_window`, camelCase wire key)
-    but deliberately unused here: a small hand-set window would sit under
-    the derived output/hard-limit clamps and would not prove the
-    full-window denominator.
+    generation 1. The script report carries only observed values
+    (persisted binding, provider-level window, activity threshold).
   - `anchored-rebuild` (P4): real `agentRebuildContext` with
     `anchorMessageId` = the tool-result row of a `Read` turn and no `mode` —
     the single no-mode manual action (the legacy script name is retained and

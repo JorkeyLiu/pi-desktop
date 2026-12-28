@@ -224,11 +224,30 @@ export async function seedSession({ hostBinary, ...paths }) {
       authKind: "none",
       defaultModelId: "taskflow-fixture",
       apiStyle: "chat_completions",
-      // Optional configured model window (host `providers.create`
-      // `contextWindow`, u32): percent-threshold scenarios pin the full
-      // window explicitly instead of riding the 128k default. Absent
-      // keeps the default exactly as before.
-      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      // Optional configured model window, written the way the
+      // production Settings UI writes it (`updateBinding` in
+      // ModelSelectionPanes): a concrete `models[]` binding for the
+      // fixture model carrying `contextWindow` plus
+      // `contextWindowSource: "user"`. The provider-level
+      // `contextWindow` field is NOT this path: with no `models[]`
+      // the host synthesises the default 128k binding the runtime
+      // actually resolves, so a provider-level pin never reaches
+      // the percent denominator. Absent keeps the default exactly
+      // as before (no `models[]`, generic 128k seed).
+      ...(contextWindow !== undefined
+        ? {
+            models: [
+              {
+                id: "taskflow-fixture",
+                contextWindow,
+                contextWindowSource: "user",
+                maxTokens: 8192,
+                thinkingLevels: [],
+                defaultThinkingLevel: null,
+              },
+            ],
+          }
+        : {}),
     });
     await host.call("settings.set", {
       language: "en",
@@ -276,7 +295,11 @@ export async function seedSession({ hostBinary, ...paths }) {
       expectedRows: rows.length,
     });
     assert.equal(verified.messageCount, rows.length, "fixture rows persisted");
-    return { sessionId, providerId: provider.id, seed, verified };
+    // Observed binding as the host persisted it (not the caller's
+    // intent): percent scenarios assert/report from this, so a seed
+    // that the runtime would not resolve cannot pass silently.
+    const modelBinding = provider.models?.find((m) => m.id === "taskflow-fixture") ?? null;
+    return { sessionId, providerId: provider.id, seed, verified, modelBinding, providerContextWindow: provider.contextWindow ?? null };
   } finally {
     await host.stop();
   }

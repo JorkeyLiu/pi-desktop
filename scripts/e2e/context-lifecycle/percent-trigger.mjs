@@ -43,20 +43,25 @@ import {
 } from "./fixture.mjs";
 
 // Percent seam: the configured window is pinned EXPLICITLY at 250,000
-// tokens through `seedSession`'s `contextWindow` option (host
-// `providers.create` `contextWindow` field) — percent divides by the
-// model's FULL configured window. Two facts together prove it at the
-// wire level:
-//   - control: 100% of 250k = 250,000 threshold over a ~20k-token
+// tokens through `seedSession`'s `contextWindow` option, written as a
+// concrete `models[]` binding with `contextWindowSource: "user"` — the
+// shape the production Settings UI persists (`updateBinding` in
+// ModelSelectionPanes). A provider-level `contextWindow` alone does
+// NOT reach the runtime denominator (with no `models[]` the host
+// synthesises the generic 128k binding) — so this mode asserts the
+// host-persisted binding the seed returns, and asserts the live
+// handoff activity's real `data-threshold-tokens` stamp equals
+// `ceil(observedWindow x percent / 100)`. Percent divides by the
+// model's FULL configured window:
+//   - control: 100% of the observed 250k binding over a ~20k-token
 //     seeded history (usage rows of 24,400) → NO isolated summary, no
-//     checkpoint, no retired-protocol exposure;
-//   - trigger: 1% of 250k = 2,500 threshold over the same filler scale
-//     the token-mode cases use → exactly one isolated summary fires and
-//     installs.
-// (The old ask message's `about N of T tokens` figure proved the exact
-// resolved threshold; the runtime-owned protocol has no ask, so the
-// exact arithmetic is owned by the runtime threshold unit tests and
-// this mode proves the configured-window pair end to end.)
+//     checkpoint, no retired-protocol exposure (no handoff activity
+//     exists to stamp a threshold, so the control reports the
+//     observed binding and the quiet wire, never a self-computed
+//     threshold);
+//   - trigger: 1% of the observed 250k binding = 2,500 (the live
+//     activity stamp, asserted below) over the same filler scale →
+//     exactly one isolated summary fires and installs.
 export async function runPercentTrigger({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-percent", keep);
   const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
@@ -97,11 +102,18 @@ export async function runPercentTrigger({ keep, modeArg }) {
   try {
     return await withServer(respond, async ({ model, baseUrl }) => {
       tree = requireRunnableTree();
-      // Both sessions ride an explicit 250k-window provider; the only
+      // Both sessions ride an explicit 250k model binding; the only
       // variable is the saved percent (100% control, then 1% trigger).
+      // Assert the binding as the host actually persisted it — a seed
+      // the runtime resolves to the generic 128k must fail here, not
+      // pass on the caller's intent.
       const control = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent control fixture", rows: controlRows, contextWindow: WINDOW });
       const trigger = await seedSession({ hostBinary: tree.hostBinary, dataDir: paths.dataDir, projectDir: paths.projectDir, modelBaseUrl: baseUrl, title: "Percent trigger fixture", rows: bigRows, contextWindow: WINDOW });
-      runResult.seeded = { control, trigger, windowOverride: WINDOW, fullWindowTokens: WINDOW };
+      for (const [label, seeded] of [["control", control], ["trigger", trigger]]) {
+        assert.equal(seeded.modelBinding?.contextWindow, WINDOW, `percent ${label}: the host-persisted model binding carries the 250k window, saw ${JSON.stringify(seeded.modelBinding)}`);
+        assert.equal(seeded.modelBinding?.contextWindowSource, "user", `percent ${label}: the host-persisted model binding is user-sourced, saw ${JSON.stringify(seeded.modelBinding)}`);
+      }
+      runResult.seeded = { control, trigger };
 
       driver = await createDesktopDriver({ tree, paths, windowKey: "CTXPC" });
       await driver.launch();
@@ -122,7 +134,7 @@ export async function runPercentTrigger({ keep, modeArg }) {
         assertNoModelHandoffExposure(controlRequests, "percent control");
         const controlDetail = await driver.sessionDetail(control.sessionId);
         assert.equal(controlDetail.compaction, undefined, "control: no checkpoint installed below threshold");
-        runResult.phases.control = { requests: controlRequests.length, summaries: 0 };
+        runResult.phases.control = { requests: controlRequests.length, summaries: 0, percent: 100, observedModelBinding: control.modelBinding, observedProviderContextWindow: control.providerContextWindow, observedThresholdTokens: null };
 
         // Trigger: 1% of the FULL configured 250,000 window = 2,500
         // tokens. Set through the row, saved, then proven adopted
@@ -146,6 +158,7 @@ export async function runPercentTrigger({ keep, modeArg }) {
         triggerSettle.catch(() => undefined);
         await waitForRequest(model, (r) => r.index >= before && isSummaryRequest(r) && r.raw.includes("PC-BIG"), "percent held summary reached the gate", before);
         const heldActivity = await waitForHandoffActivity(driver, activityIsGenerating, "percent: generating handoff activity visible while held");
+        assert.equal(heldActivity.thresholdTokens, String(Math.ceil(trigger.modelBinding.contextWindow * 1 / 100)), "percent: the held activity stamps the real resolved threshold ceil(observed 250000*1%)=2500");
         assert.equal(heldActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "percent: the held activity stamps the raw attempt limit (3)");
         assert.equal((await handoffRows(driver)).length, 0, "percent: no success row while the summary is in flight");
         percentGate.release();
@@ -153,10 +166,11 @@ export async function runPercentTrigger({ keep, modeArg }) {
         const summaryReq = await waitForRequest(model, (r) => isSummaryRequest(r), "percent isolated summary fired on the trigger turn", before);
         // The configured-window pair is the wire proof: the same ~20k
         // history that stayed silent at 100% fires exactly one isolated
-        // summary at 1% — the denominator is the full 250k window, not
-        // a derived workable window or hard limit. (Exact resolved
-        // arithmetic is owned by the runtime threshold unit tests; the
-        // retired ask figure no longer exists to read.)
+        // summary at 1% — the denominator is the full observed 250k
+        // binding window, not a derived workable window or hard limit.
+        // The exact resolved threshold is the live activity stamp
+        // asserted above (`data-threshold-tokens` = 2500), not a
+        // self-computed figure.
         const continued = await waitForRequest(model, (r) => r.index > summaryReq.index && !isSummaryRequest(r) && framedInjections(r).length === 1, "percent continuation carries the framed injection", before);
         assert.deepEqual(summaryReq.toolNames ?? [], [], "the percent summary request declares no tools");
         assert.ok(JSON.stringify(framedInjections(continued)[0]).includes(HANDOFF), "the percent continuation carries the isolated summary text");
@@ -185,7 +199,7 @@ export async function runPercentTrigger({ keep, modeArg }) {
           await assertNoLiveHandoffActivity(driver, "percent after install");
           runResult.phases.triggerVisibility = { rows: pRows, heldActivity };
         }
-        runResult.phases.trigger = { summaryIndex: summaryReq.index, percent: 1, fullWindowTokens: WINDOW, resolvedThresholdTokens: Math.ceil(WINDOW * 1 / 100), continuedIndex: continued.index, checkpointId: detail.compaction?.id ?? null };
+        runResult.phases.trigger = { summaryIndex: summaryReq.index, percent: 1, observedModelBinding: trigger.modelBinding, observedProviderContextWindow: trigger.providerContextWindow, observedThresholdTokens: Number(heldActivity.thresholdTokens), heldActivity, continuedIndex: continued.index, checkpointId: detail.compaction?.id ?? null };
         assertClean(driver, model);
         return runResult;
       } finally {
