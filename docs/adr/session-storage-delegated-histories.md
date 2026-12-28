@@ -265,7 +265,7 @@ visibility boundary; the normative predicates stay in
   hits, the strict preparation hash/shape-verifies every retained frame
   under the key captured before that verification; once the
   end-of-preparation source-stamp recheck passes, the verified digests
-  are established under that original key (`store_with_captured_key`)
+  are established under that original key (`store_digest_with_captured_key`)
   before any commit — a source that moved during the work leaves the
   recheck unequal and registers nothing. Even if that commit never
   happens, the proof still points exactly at the original unchanged

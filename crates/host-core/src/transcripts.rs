@@ -2221,7 +2221,7 @@ pub(crate) struct SpliceProof {
     /// Aggregate proof over the retained packed refs, when preparation
     /// reused a previously established proof instead of re-reading the
     /// retained frames. Commit revalidates it against the stored index
-    /// columns before the rename (see `sessions::retained_columns_proven`).
+    /// columns before the rename (see `sessions::survivor_inline_and_proof_match`).
     pub(crate) retained_proof: Option<retained_proof::RetainedProof>,
     /// Both aggregate digests over the retained packed set, folded during
     /// preparation's single pass (proof-hit digests, or the strict loop's
