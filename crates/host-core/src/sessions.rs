@@ -4330,12 +4330,13 @@ fn repair_unindexed_transcript_message(
     // `update_message` write (and its forget) entirely and let the
     // rebuild index the effective row. Rows without an overlay keep
     // the replay repair.
-    let mut stored = records[position].clone();
-    transcripts::snapshots::overlay(db.data_dir(), session_id, std::slice::from_mut(&mut stored))?;
-    let overlay_changed =
-        serde_json::to_value(&stored).ok() != serde_json::to_value(&records[position]).ok();
-    if overlay_changed {
-        records[position] = stored;
+    if transcripts::snapshots::snapshot_overlay_changed(
+        db.data_dir(),
+        session_id,
+        &records[position],
+    )? {
+        // The stored line is already correct as it stands; the index
+        // reseat below projects the effective row from the sidecar.
     } else {
         if !transcripts::update_message(db.data_dir(), session_id, record)? {
             return Ok(false);

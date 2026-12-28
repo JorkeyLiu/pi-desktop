@@ -1524,7 +1524,7 @@ fn pure_discard_lifecycle_late_append_checkpoint_edit_and_restart() {
         .live_records(&db, &session_id)
         .unwrap()
         .into_iter()
-        .filter(|r| transcripts::prefix_digest::is_main_row(r))
+        .filter(transcripts::prefix_digest::is_main_row)
         .collect();
     let source = checkpoint_proof::capture_source(&live_main, &[])
         .unwrap()
@@ -2194,52 +2194,138 @@ fn seeded_report_session(db: &Database) -> String {
     session_id
 }
 
-/// Search context is served from a raw window read; under pure discard
-/// ownership the retained launch is still `running` on disk, so the
-/// context must apply the overlay or it would serve launch-shaped rows
-/// for a settled delegation. Tool rows carry no index text
-/// (`record_index_text` is `None` for `tool`), so `ContextMessage.content`
-/// is empty for a Task row with or without the overlay — the overlay is
-/// not observable through that field. What is pinned here: the row is
-/// present in the window with its Task shape, the raw owner still holds
-/// the running launch, the sidecar is byte-unchanged by the read, and
-/// the effective session read still shows the settlement.
+/// Public search never observes a Task settlement, with or without an
+/// overlay — so `session_search::context` deliberately does not apply
+/// one. Every field it serves from a record is overlay-invariant for a
+/// Task row: an accepted snapshot is the launch row cloned with only
+/// its first changed tool-call block's `result`/`text` replaced
+/// (`snapshots::accept`), so `id`/`role`/`created_at`/`tool_name` are
+/// identical either way, and `content` comes from
+/// `record_index_text`, which is `None` for every `tool` row
+/// (`child_pack::index_text`) — a Task row's content is empty with or
+/// without the overlay. Search discovery likewise runs on the SQLite
+/// `messages.text` index, which stores no text for tool rows, so the
+/// settled report text is unsearchable by construction. This pins
+/// those observable facts through the public surfaces, and pins that
+/// neither search surface reads the sidecar at all: with a cold cache
+/// and thousands of malformed lines appended to it, a whole-sidecar
+/// scan would show up in the full-scan counter (and a malformed-line
+/// failure would surface as an error), while both searches still
+/// return their genuine hits.
 #[test]
-fn search_context_shows_effective_settlement_after_pure_discard() {
+fn search_context_and_public_search_ignore_sidecar_settlement_text() {
     let db = test_db();
     let session_id = seeded_report_session(&db);
     let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
     assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
-    // The raw owner still carries the running launch (pure discard).
+    // The raw owner still carries the running launch (pure discard);
+    // the settlement exists only as sidecar text.
     let raw = raw_owner_message(&db, &session_id, "taskr");
     assert_eq!(raw["blocks"][0]["result"]["details"]["status"], "running");
-    let sidecar_before = sidecar_fingerprint(&db, &session_id);
-
-    transcripts::snapshots::reset_cache_for_tests();
-    let context = crate::session_search::context(
+    append_message(
         &db,
         &session_id,
-        "taskr",
-        "around",
-        "settled report needle",
+        &user_message("u4", "root ask unique marker", 4),
+        None,
     )
-    .unwrap()
-    .expect("search context for the retained Task row");
-    let task_row = context
-        .messages
+    .unwrap();
+    // The index stores no text for the tool row: the settled report is
+    // not in `messages.text`, so no text search can ever match it.
+    let indexed_text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'taskr'",
+            rusqlite::params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(indexed_text.is_none(), "tool row gained index text");
+
+    // Fuzz the sidecar: thousands of malformed lines plus an invalid
+    // UTF-8 line. Reads must not care — and must not scan it at all.
+    {
+        use std::io::Write as _;
+        let mut sidecar = std::fs::OpenOptions::new()
+            .append(true)
+            .open(snapshot_sidecar_path(&db, &session_id))
+            .unwrap();
+        for index in 0..6000 {
+            sidecar
+                .write_all(format!("not json snapshot line {index}\n").as_bytes())
+                .unwrap();
+        }
+        sidecar.write_all(b"\xff\xfe invalid utf8\n").unwrap();
+    }
+    let sidecar_before = sidecar_fingerprint(&db, &session_id);
+    assert!(
+        sidecar_before.1 > 100 * 1024,
+        "fuzzed sidecar should be bulky: {}",
+        sidecar_before.1
+    );
+    transcripts::snapshots::reset_cache_for_tests();
+    let scans_before =
+        transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &session_id);
+
+    // Genuine public hit on the appended user row, through both search
+    // surfaces, with a real snippet.
+    let page = crate::session_search::search(&db, "root ask unique", 0, 30).unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].message_count, 1);
+    assert_eq!(page.hits[0].matches[0].message_id, "u4");
+    assert!(page.hits[0].matches[0].snippet.contains("root ask unique"));
+    let hits = search_messages(&db, "root ask unique", 10).unwrap();
+    assert!(hits.iter().any(|hit| hit.message_id == "u4"));
+    assert!(hits
         .iter()
-        .find(|m| m.id == "taskr")
-        .expect("task row inside the context window");
+        .find(|hit| hit.message_id == "u4")
+        .unwrap()
+        .snippet
+        .contains("root ask unique"));
+
+    // The settled report text appears in no search result, on either
+    // surface, and is never an adjacent match.
+    assert!(
+        crate::session_search::search(&db, "settled report needle", 0, 30)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert!(search_messages(&db, "settled report needle", 10)
+        .unwrap()
+        .is_empty());
+
+    // Context around the genuine hit: window order and the Task row's
+    // overlay-invariant fields, exactly as served.
+    let context =
+        crate::session_search::context(&db, &session_id, "u4", "around", "root ask unique")
+            .unwrap()
+            .expect("search context for the appended user row");
+    let window_ids: Vec<&str> = context.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(window_ids, ["u1", "taskr", "u4"]);
+    let task_row = context.messages.iter().find(|m| m.id == "taskr").unwrap();
     assert_eq!(task_row.role, "tool");
     assert_eq!(task_row.tool_name.as_deref(), Some("Task"));
-    // Tool rows expose no index text, so content stays empty regardless
-    // of overlay; the settlement itself is proven on the session read.
+    assert_eq!(task_row.created_at, ts(1));
     assert!(task_row.content.is_empty());
+    let anchor = context.messages.iter().find(|m| m.id == "u4").unwrap();
+    assert!(anchor.content.contains("root ask unique"));
+    assert!(context
+        .messages
+        .iter()
+        .all(|m| !m.content.contains("settled report needle")));
+    assert_eq!(context.previous_match_id, None);
+    assert_eq!(context.next_match_id, None);
+
+    // Neither surface scanned the sidecar, and neither rewrote it.
     assert_eq!(
-        sidecar_fingerprint(&db, &session_id),
-        sidecar_before,
-        "search context read rewrote the sidecar"
+        transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &session_id),
+        scans_before,
+        "search read the snapshot sidecar"
     );
+    assert_eq!(sidecar_fingerprint(&db, &session_id), sidecar_before);
+
+    // The settlement itself is untouched and still serves on the
+    // ordinary session read that exposes result details.
     let detail = get_session(&db, &session_id).unwrap().unwrap();
     assert_eq!(task_details(&detail, "taskr")["status"], "completed");
     assert_eq!(
@@ -2663,4 +2749,265 @@ fn tail_delete_falls_back_and_prunes_running_equivalent_retained_overlay() {
     assert_eq!(ids(&detail), vec!["u1", "task1", "child1"]);
     assert_eq!(task_details(&detail, "task1")["status"], "running");
     assert_eq!(by_id(&detail, "child1").content, "retained child body");
+}
+
+/// A settlement filed between scoped-splice preparation and commit
+/// must never be spliced over: the proof's stamp covers the sidecar,
+/// so the stale commit refuses with `Retry`, the staged discard
+/// applies nothing, and the newly filed settlement — now the sole
+/// copy of its report, the owner still holding the running launch —
+/// is the row every later read serves. Re-preparing and re-committing
+/// from the moved source then applies the discard legitimately, with
+/// the retained settlement still authoritative and the sidecar
+/// byte-identical throughout. The race is placed deterministically:
+/// preparation is paused inside the splice proof (after its stamp was
+/// captured, before it is rechecked), the settlement lands through
+/// the producer seam while it is paused, and only then is it released.
+#[test]
+fn scoped_splice_settlement_race_retries_and_retained_settlement_survives() {
+    // Race source: a running launch with no sidecar entry at all.
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    replace_messages(
+        &db,
+        &session_id,
+        &[
+            user_message("u1", "root ask", 0),
+            delegation_task_message("task1", "call-1", "del-1", 1, "running", 0, None),
+            child_message("child1", "retained child body", 2, "call-1"),
+            user_message("u2", "second ask", 3),
+            assistant_message("a2", "second answer", 4),
+            user_message("u3", "third ask", 5),
+            assistant_message("a3", "third answer", 6),
+        ],
+    )
+    .unwrap();
+    assert!(
+        sidecar_text(&db, &session_id).is_empty(),
+        "race source must start unsettled"
+    );
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    transcripts::arm_splice_prep_gate(&session_id, entered_tx, release_rx);
+    let data_dir = db.data_dir().to_path_buf();
+    let raced_id = session_id.clone();
+    let settler = std::thread::spawn(move || {
+        let _ = entered_rx.recv();
+        // The splice proof is paused mid-preparation. File the
+        // settlement through the producer seam against the live
+        // running launch (read straight from the owner by pair).
+        let owner_path = transcripts::transcript_path(&data_dir, &raced_id).unwrap();
+        let owner_text = std::fs::read_to_string(&owner_path).unwrap();
+        let launch_line = owner_text
+            .lines()
+            .find(|line| line.contains("\"id\":\"task1\"") || line.contains("\"id\": \"task1\""))
+            .expect("running launch line");
+        let tagged: Value = serde_json::from_str(launch_line).unwrap();
+        let existing: MessageRecord = serde_json::from_value(tagged).unwrap();
+        let settled_ui =
+            delegation_task_message("task1", "call-1", "del-1", 1, "completed", 7, None);
+        transcripts::snapshots::accept(
+            &data_dir,
+            &raced_id,
+            &existing,
+            &ui_to_record(&settled_ui).0,
+            "2026-10-11T00:00:30.000Z",
+        )
+        .unwrap();
+        let _ = release_tx.send(());
+    });
+    let capture = capture_scoped_splice(&db, &session_id).unwrap();
+    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture);
+    settler.join().expect("settler thread panicked");
+    // The settlement moved the sidecar under preparation: no stale
+    // proof may be committed. Either preparation itself refused the
+    // moved source, or the commit answers `Retry` — never `Applied`,
+    // never `Fallback` from a stale splice.
+    match prepared {
+        Some(Ok(prepared_splice)) => {
+            match commit_prepared_scoped_splice(&db, &session_id, prepared_splice).unwrap() {
+                PreparedCommit::Retry => {}
+                PreparedCommit::Applied(_) => {
+                    panic!("stale prepared splice applied over a raced settlement")
+                }
+                PreparedCommit::Fallback => {
+                    panic!("stale prepared splice fell back instead of retrying")
+                }
+            }
+        }
+        Some(Err(error)) => panic!("raced preparation errored instead of refusing: {error}"),
+        None => {}
+    }
+    // Nothing was discarded and nothing was folded: the full turn is
+    // still present, the owner still holds the running launch, and
+    // the raced settlement is the sole copy of its report.
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        ids(&detail),
+        ["u1", "task1", "child1", "u2", "a2", "u3", "a3"]
+    );
+    assert_eq!(task_details(&detail, "task1")["status"], "completed");
+    assert_eq!(task_details(&detail, "task1")["turns"], 7);
+    let raw = raw_owner_message(&db, &session_id, "task1");
+    assert_eq!(raw["blocks"][0]["result"]["details"]["status"], "running");
+    assert!(sidecar_text(&db, &session_id).contains("\"del-1\""));
+    let sidecar_before_retry = sidecar_fingerprint(&db, &session_id);
+
+    // Retry from the moved source: capture, prepare and commit again.
+    // The discard now applies legitimately, the retained launch and
+    // its entry stay byte-identical, and the settlement still serves.
+    let capture = capture_scoped_splice(&db, &session_id).unwrap();
+    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture)
+        .expect("retry preparation")
+        .unwrap();
+    let result = match commit_prepared_scoped_splice(&db, &session_id, prepared).unwrap() {
+        PreparedCommit::Applied(result) => result,
+        PreparedCommit::Retry => panic!("retry preparation was stale again"),
+        PreparedCommit::Fallback => panic!("retry preparation fell back instead of applying"),
+    };
+    assert_eq!(result.deleted_ids, vec!["u2".to_string(), "a2".to_string()]);
+    assert_eq!(sidecar_fingerprint(&db, &session_id), sidecar_before_retry);
+    let raw = raw_owner_message(&db, &session_id, "task1");
+    assert_eq!(raw["blocks"][0]["result"]["details"]["status"], "running");
+    transcripts::snapshots::reset_cache_for_tests();
+    let cold = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(ids(&cold), ["u1", "task1", "child1", "u3", "a3"]);
+    assert_eq!(task_details(&cold, "task1")["status"], "completed");
+    assert_eq!(task_details(&cold, "task1")["turns"], 7);
+}
+
+/// Restoring the same running-launch variant twice, end to end through
+/// the producer seam. The legitimate hazard is real and narrow: the
+/// first activation archives the live settled branch and restores the
+/// running launch through the rewrite funnel, which folds the
+/// settlement into the restored owner and prunes its entry — so the
+/// launch's only copy is now the owner line. The second activation
+/// archives that branch (settled owner row) and restores the running
+/// variant again; the funnel must produce the same settled visible
+/// row a second time, with no entry left to resurrect and no explicit
+/// edit weakened. Between the two restorations an explicit edit of
+/// the Task row wins permanently: restoring a settled copy of the
+/// branch afterwards folds nothing back over the edit.
+#[test]
+fn double_revision_restore_of_running_launch_settles_twice_without_resurrection() {
+    let db = test_db();
+    let session_id = seeded_two_task_session(&db);
+    let running_branch = vec![
+        user_message("u1", "root ask", 0),
+        delegation_task_message("task1", "call-1", "del-1", 1, "running", 0, None),
+        child_message("child-alt", "alt child body", 2, "call-1"),
+    ];
+    save_message_revision(&db, &session_id, "u1", &running_branch, false).unwrap();
+    let running_index = list_message_revisions(&db, &session_id, "u1")
+        .unwrap()
+        .iter()
+        .find(|revision| revision.message_count == 3)
+        .expect("running-launch variant")
+        .revision_index;
+    // Pure-scoped discard first, so the launch's settlement is
+    // sidecar-only when the restorations begin.
+    let discarded = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(
+        discarded.deleted_ids,
+        vec!["u2".to_string(), "a2".to_string()]
+    );
+    let before = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&before, "task1")["status"], "completed");
+
+    // Restore #1: folds the settlement into the restored owner and
+    // prunes the entry; later reads serve the settled row from the
+    // owner alone.
+    let first = activate_message_revision(&db, &session_id, "u1", running_index, &[]).unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .find(|m| m.id == "task1")
+            .unwrap()
+            .tool_result
+            .as_ref()
+            .unwrap()["details"]["status"],
+        "running",
+        "activation return carries the stored payload verbatim"
+    );
+    let after_first = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&after_first, "task1")["status"], "completed");
+    assert_eq!(task_details(&after_first, "task1")["turns"], 7);
+    let raw_first = raw_owner_message(&db, &session_id, "task1");
+    assert_eq!(
+        raw_first["blocks"][0]["result"]["details"]["status"],
+        "completed"
+    );
+    assert!(
+        !sidecar_text(&db, &session_id).contains("\"del-1\""),
+        "first restore did not prune the folded entry"
+    );
+
+    // Restore #2: the same variant again. Activation first archives
+    // the live branch — stamped as this variant — refreshing its
+    // payload with the grown (settled) live branch, then restores
+    // that refreshed payload. So the second return itself is settled,
+    // the owner carries the settlement, and no sidecar entry exists
+    // to resurrect or weaken anything.
+    let second = activate_message_revision(&db, &session_id, "u1", running_index, &[]).unwrap();
+    assert_eq!(
+        second
+            .iter()
+            .find(|m| m.id == "task1")
+            .unwrap()
+            .tool_result
+            .as_ref()
+            .unwrap()["details"]["status"],
+        "completed",
+        "second restore archives the settled live branch into its own variant first"
+    );
+    assert!(second.iter().any(|m| m.id == "child-alt"));
+    let after_second = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&after_second, "task1")["status"], "completed");
+    assert_eq!(task_details(&after_second, "task1")["turns"], 7);
+    let raw_second = raw_owner_message(&db, &session_id, "task1");
+    assert_eq!(
+        raw_second["blocks"][0]["result"]["details"]["status"],
+        "completed"
+    );
+    assert_eq!(raw_second["blocks"][0]["result"]["details"]["turns"], 7);
+    assert!(
+        !sidecar_text(&db, &session_id).contains("\"del-1\""),
+        "second restore resurrected the pruned entry"
+    );
+    transcripts::snapshots::reset_cache_for_tests();
+    let cold = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&cold, "task1")["status"], "completed");
+    assert_eq!(task_details(&cold, "task1")["turns"], 7);
+
+    // An explicit edit of the settled row now wins permanently.
+    let edited = delegation_task_message("task1", "call-1", "del-1", 1, "failed", 0, None);
+    let (edited_record, _) = ui_to_record(&edited);
+    assert!(transcripts::update_message(db.data_dir(), &session_id, &edited_record).unwrap());
+    let after_edit = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(task_details(&after_edit, "task1")["status"], "failed");
+
+    // Move away and restore the running variant once more: the live
+    // edited branch is archived, the running launch is restored, and
+    // the edit is not weakened into a resurrection — the edited row
+    // is itself the archived variant's content, and every later read
+    // shows the edit, never the old completed/7 settlement.
+    let live = list_message_revisions(&db, &session_id, "u1").unwrap();
+    let other_index = live
+        .iter()
+        .find(|revision| revision.revision_index != running_index)
+        .map(|revision| revision.revision_index);
+    if let Some(other_index) = other_index {
+        let _ = activate_message_revision(&db, &session_id, "u1", other_index, &[]).unwrap();
+    }
+    let restored = activate_message_revision(&db, &session_id, "u1", running_index, &[]).unwrap();
+    assert!(restored.iter().any(|m| m.id == "task1"));
+    transcripts::snapshots::reset_cache_for_tests();
+    let final_read = get_session(&db, &session_id).unwrap().unwrap();
+    let final_status = task_details(&final_read, "task1")["status"].clone();
+    assert_eq!(
+        final_status, "failed",
+        "explicit edit was weakened or resurrected over"
+    );
+    assert!(!sidecar_text(&db, &session_id).contains("\"del-1\""));
 }

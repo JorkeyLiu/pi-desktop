@@ -10,9 +10,28 @@
 //! accepted snapshot for the `(callId, delegationId)` pair it names.
 //!
 //! The sidecar is derived state, so it must never be the only copy of a
-//! settled report. Any rewrite therefore folds the accepted overlay of every
-//! `Task` row it keeps into the file it writes, and prunes that entry only
-//! after the new transcript is durable. A line this build cannot interpret —
+//! settled report — with one deliberate, narrow exception. An ordinary
+//! scoped discard (turn/after) is a pure discard: it copies every
+//! retained launch verbatim and neither folds its overlay into the
+//! owner nor prunes the entry, so for a retained running launch the
+//! sidecar entry is the sole copy of the settlement, by ownership
+//! design. That discard runs no rewrite at all, so nothing can be lost
+//! on that path; loss could only arise if a later rewrite dropped the
+//! overlay without folding it first, which is exactly what the rule
+//! below forbids. Any rewrite therefore folds the accepted overlay of
+//! every `Task` row it keeps into the file it writes — decided against
+//! the launch row it replaces, so an explicitly edited row keeps the
+//! caller's content and its entry is dropped instead of resurrecting
+//! over the edit — and prunes that entry only after the new transcript
+//! is durable. Recovery for the sole-copy window is therefore not a
+//! sidecar rescue: it is the rewrite funnel itself. The next rewrite
+//! that keeps the launch folds the entry into the owner before
+//! pruning it; a rewrite that drops the launch keeps the entry
+//! untouched for a revision copy that brings the same call back; an
+//! explicit edit forgets exactly its key. Until one of those happens,
+//! the transcript still names the launch and every ordinary read
+//! re-applies the entry, so the settlement stays visible. A line this
+//! build cannot interpret —
 //! a torn tail, another session, or a newer `schema` — is copied back verbatim
 //! instead of deleted, so a newer build still finds its data.
 //! Superseded schema-1 lines for a key are dead bytes once a newer accepted
@@ -125,6 +144,33 @@ pub(crate) fn overlay(
                 }
             }
         }
+    })
+}
+
+/// Whether the live overlay would change `record`: its exact pair is
+/// running and carries an accepted snapshot that is not already
+/// equivalent to the row. A settled row or a non-Task row never counts
+/// (the overlay skips both), and an equivalent snapshot changes
+/// nothing. This is the one-row form of [`overlay`]'s comparison,
+/// answered from the cache by pair lookup and one equivalence walk of
+/// the row at hand — no clone of the row, no serialization of either
+/// side for the comparison.
+pub(crate) fn snapshot_overlay_changed(
+    data_dir: &Path,
+    session_id: &str,
+    record: &MessageRecord,
+) -> Result<bool> {
+    if record_status(record) != Some("running") {
+        return Ok(false);
+    }
+    let Some(key) = record_key(record) else {
+        return Ok(false);
+    };
+    with_cache(data_dir, session_id, |cache| {
+        cache
+            .by_key
+            .get(&key)
+            .is_some_and(|snapshot| !snapshot_equivalent(record, snapshot))
     })
 }
 

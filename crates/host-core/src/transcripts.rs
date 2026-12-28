@@ -2584,13 +2584,13 @@ pub(crate) fn prepare_splice_discard(
                 None => false,
             };
             if changed {
-                // Tail keeps the pre-existing fold behavior: a changed
-                // retained overlay is never preserved by this splice,
-                // so preparation falls back and the full rewrite folds
-                // and prunes it. Pure-discard preservation is scoped
-                // turn/after only (`SpliceOverlayPolicy::Preserve`).
-                if overlay_policy == SpliceOverlayPolicy::Fold
-                    || layout.child_ref(index).is_some()
+                // No `Fold` disjunct here: `Fold` callers already
+                // returned `Ok(None)` at the gate above, so this loop
+                // only ever runs under `Preserve`. A changed retained
+                // overlay is preserved only when it is inline,
+                // producer-shaped, and exactly the row the rewrite
+                // plan would fold.
+                if layout.child_ref(index).is_some()
                     || !plan_matches_overlay
                     || !snapshot_fold_safe(original, folded)
                 {
