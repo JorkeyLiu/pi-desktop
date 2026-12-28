@@ -597,6 +597,7 @@ fn proof_store_with_stale_captured_key_never_plants() {
         transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta)),
         columns_digest_value,
         &captured,
+        true,
     );
     assert!(
         transcripts::retained_proof::lookup(
@@ -1252,4 +1253,182 @@ fn durable_body_only_corruption_after_memory_clear_keeps_delayed_detection() {
         get_session(&db, &session_id).is_err(),
         "corrupted retained body was served after the durable-proof delete"
     );
+}
+
+#[test]
+fn off_lock_prep_store_does_not_publish_durable_sidecar() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    let (owner, _bytes, _pack) = owner_and_pack(&db, &session_id);
+    let meta = child1_ref(&owner).meta_index();
+    // Cold state: neither memory nor durable proof survives.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    assert!(!sidecar.exists(), "forget left the durable sidecar behind");
+
+    let captured =
+        transcripts::retained_proof::capture_key(db.data_dir(), &session_id).expect("capturable");
+    let columns_digest_value = {
+        use sha2::Digest as _;
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        transcripts::retained_proof::update_columns_digest(
+            &mut hasher,
+            &meta.id,
+            &transcripts::child_pack::IndexColumns {
+                role: "assistant".into(),
+                tool_name: None,
+                is_error: false,
+                text: Some("retained child body".into()),
+                created_at_ms: 0,
+                streaming: 0,
+            },
+        );
+        hasher.finalize().into()
+    };
+    let packed = transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta));
+
+    // Off-lock preparation semantics: the proof is kept in memory but
+    // must not reach disk, so a commit that never lands cannot leave
+    // a durable proof behind for a splice that did not happen.
+    transcripts::retained_proof::store_digest_with_captured_key(
+        db.data_dir(),
+        &session_id,
+        std::slice::from_ref(&meta),
+        packed,
+        columns_digest_value,
+        &captured,
+        false,
+    );
+    assert!(
+        !sidecar.exists(),
+        "off-lock prep store published the durable sidecar"
+    );
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_some(),
+        "memory-only prep proof was not kept in memory"
+    );
+    // A restart (memory cleared) must miss: nothing was published.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_none(),
+        "memory-only prep proof survived a restart without durable publication"
+    );
+
+    // Locked-commit semantics (same still-valid captured key, source
+    // unchanged): durable publication happens only now.
+    transcripts::retained_proof::store_digest_with_captured_key(
+        db.data_dir(),
+        &session_id,
+        std::slice::from_ref(&meta),
+        packed,
+        columns_digest_value,
+        &captured,
+        true,
+    );
+    assert!(sidecar.exists(), "locked-commit store did not publish");
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_some(),
+        "durably published proof did not survive a restart"
+    );
+}
+
+#[test]
+fn oversize_and_non_utf8_durable_sidecar_fall_back_to_strict() {
+    // Oversize: one byte past the durable bound must be refused
+    // unread (bounded read), never loaded whole.
+    {
+        let db = test_db();
+        let session_id = seeded(&db);
+        let sidecar = durable_sidecar(&db, &session_id);
+        let mut oversize = vec![b' '; 1024 * 1024];
+        oversize.push(b' ');
+        std::fs::write(&sidecar, &oversize).unwrap();
+        transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+        transcripts::read_stats::reset();
+        let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+        assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+        assert_eq!(
+            transcripts::read_stats::pack_frames_read(),
+            1,
+            "oversize durable sidecar was honoured instead of strict verification"
+        );
+        assert_eq!(
+            detail_ids(&db, &session_id),
+            vec!["u1", "task1", "child1", "u3", "a3"]
+        );
+    }
+    // Non-UTF-8: a bounded read must reject the bytes as a miss, not
+    // lossy-convert them into a parseable shape.
+    {
+        let db = test_db();
+        let session_id = seeded(&db);
+        let sidecar = durable_sidecar(&db, &session_id);
+        std::fs::write(&sidecar, [0xffu8, 0xfe, 0x00, 0x7b]).unwrap();
+        transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+        transcripts::read_stats::reset();
+        let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+        assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+        assert_eq!(
+            transcripts::read_stats::pack_frames_read(),
+            1,
+            "non-UTF-8 durable sidecar was honoured instead of strict verification"
+        );
+        assert_eq!(
+            detail_ids(&db, &session_id),
+            vec!["u1", "task1", "child1", "u3", "a3"]
+        );
+    }
+}
+
+#[test]
+fn non_regular_durable_sidecar_and_source_stamp_are_refused() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    // A directory where the sidecar belongs is non-regular: the
+    // bounded loader must miss (strict path decides), never read it.
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "directory sidecar replaced the strict verification"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // Source stamps likewise require a regular file: with the owner
+    // replaced by a directory no proof key can be captured at all.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let parked = owner_path.with_extension("parked-for-stamp-test");
+    std::fs::rename(&owner_path, &parked).unwrap();
+    std::fs::create_dir(&owner_path).unwrap();
+    assert!(
+        transcripts::retained_proof::capture_key(db.data_dir(), &session_id).is_none(),
+        "a directory owner produced a usable proof source stamp"
+    );
+    std::fs::remove_dir(&owner_path).unwrap();
+    std::fs::rename(&parked, &owner_path).unwrap();
 }

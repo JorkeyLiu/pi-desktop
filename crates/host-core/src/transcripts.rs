@@ -3003,10 +3003,13 @@ pub(crate) fn prepare_splice_discard(
     // The source still matches the stamp captured before every read in
     // this preparation, and the strict pass above verified the retained
     // frames under the key captured before it ran. Plant the aggregate
-    // proof now — and only now, only under that captured key (the store
-    // re-captures and refuses on any inequality or failure). `verify_key`
-    // is `Some` only on the explicit scoped turn/after path; tail and
-    // revision preparations plant nothing.
+    // proof in memory now — and only now, only under that captured key
+    // (the store re-captures and refuses on any inequality or failure).
+    // This preparation holds no lock and its commit may still refuse,
+    // so durable publication is deferred: `commit_splice_discard`
+    // publishes the sidecar only after its locked rename succeeds.
+    // `verify_key` is `Some` only on the explicit scoped
+    // turn/after path; tail and revision preparations plant nothing.
     use sha2::Digest as _;
     let strict_digests = if fold_digests && retained_proof_hit.is_none() {
         Some(retained_proof::RetainedProof {
@@ -3024,6 +3027,7 @@ pub(crate) fn prepare_splice_discard(
             digests.packed_digest,
             digests.columns_digest,
             captured,
+            false,
         );
     }
     let stamp = expected_stamp;
@@ -3084,6 +3088,7 @@ pub(crate) fn commit_splice_discard(
                     digests.packed_digest,
                     digests.columns_digest,
                     &captured,
+                    true,
                 );
             }
         }

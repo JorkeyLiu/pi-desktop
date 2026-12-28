@@ -11,9 +11,10 @@
 //! * an explicit scoped turn/after splice preparation that ran the
 //!   strict per-frame hash+shape verification
 //!   ([`super::child_pack::PackReader::verify_retained_frame_with_columns`]),
-//!   planted only after that preparation's end-stamp recheck still
-//!   matches under a key captured before the verification, and
-//!   re-registered by such a splice's commit under the post-rename key.
+//!   planted in memory only after that preparation's end-stamp recheck
+//!   still matches under a key captured before the verification, and
+//!   durably published only by such a splice's successful locked
+//!   commit (or the rewrite funnel) under the post-rename key.
 //!
 //! There is no whole-history-read seeding: ordinary reads never plant
 //! a proof. Tail, legacy, and revision splices never use or plant one;
@@ -71,7 +72,7 @@
 
 use std::{
     collections::HashSet,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -130,7 +131,7 @@ type FileStamp = (u64, SystemTime, FileIdentity);
 /// is never planted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProofKey {
-    data_dir: String,
+    data_dir: PathBuf,
     session_id: String,
     owner: FileStamp,
     packs: Vec<(u64, FileStamp)>,
@@ -312,6 +313,70 @@ fn decode_digest(text: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
+/// Open a regular file for reading, refusing a final-component symlink
+/// at open time where the platform exposes it: Unix `O_NOFOLLOW`, and
+/// on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (via `custom_flags`, no new
+/// dependency) so a symlink/reparse point is opened as the link itself
+/// and the handle-metadata check in [`read_bounded_regular`] rejects
+/// it. The caller checks `symlink_metadata` immediately before this
+/// open; a link swapped in between therefore cannot redirect the read.
+fn open_regular_no_follow(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): open the reparse
+        // point itself instead of following it; the handle metadata
+        // check then rejects symlink/junction targets. Opening a
+        // regular file with this flag is a no-op for reads.
+        options.custom_flags(0x0020_0000);
+    }
+    options.open(path).ok()
+}
+
+/// Read at most `max_bytes` from a regular file, or `None` for any
+/// deviation: symlink or non-regular path (checked on the path before
+/// open and re-checked on the opened handle), a file longer than the
+/// bound before or during the read, or any IO failure. The read is
+/// capped at `max_bytes + 1` through the handle so a file that grows
+/// after its metadata check is still refused rather than loaded
+/// unbounded.
+fn read_bounded_regular(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut file = open_regular_no_follow(path)?;
+    let handle_metadata = file.metadata().ok()?;
+    if handle_metadata.file_type().is_symlink()
+        || !handle_metadata.is_file()
+        || handle_metadata.len() > max_bytes
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// [`read_bounded_regular`] plus UTF-8 validation: a non-UTF-8 sidecar
+/// is a plain miss, never a lossy conversion.
+fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_bounded_regular(path, max_bytes)?).ok()
+}
+
 /// Persist a proof that has already passed every planting fence in
 /// the `store_*` callers. Best-effort derived state: any failure
 /// (unrepresentable stamp, IO error) leaves the memory entry in place
@@ -327,13 +392,14 @@ fn persist_durable(key: &ProofKey, packed_digest: [u8; 32], columns_digest: [u8;
     if raw.len() as u64 > MAX_DURABLE_BYTES {
         return;
     }
-    let Some(path) = durable_path(Path::new(&key.data_dir), &key.session_id) else {
+    let Some(path) = durable_path(&key.data_dir, &key.session_id) else {
         return;
     };
     // Re-planting identical evidence (e.g. a splice commit re-registering
     // the same packs+digests after only the owner moved) must not rewrite
     // the sidecar: identical bytes already on disk are the same proof.
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == raw) {
+    if read_bounded_regular_string(&path, MAX_DURABLE_BYTES).is_some_and(|existing| existing == raw)
+    {
         return;
     }
     let persisted = (|| -> std::io::Result<()> {
@@ -390,11 +456,7 @@ fn load_durable(
     packed_digest: [u8; 32],
 ) -> Option<RetainedProof> {
     let path = durable_path(data_dir, session_id)?;
-    let metadata = std::fs::metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DURABLE_BYTES {
-        return None;
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = read_bounded_regular_string(&path, MAX_DURABLE_BYTES)?;
     let file: DurableProofFile = serde_json::from_str(&raw).ok()?;
     if file.schema != DURABLE_SCHEMA
         || file.session_id != session_id
@@ -431,7 +493,14 @@ fn load_durable(
 }
 
 fn stamp_one(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::metadata(path).ok()?;
+    // A proof key may stamp only a regular file: a symlink or a
+    // non-regular path (directory, device, ...) is never a usable
+    // source stamp, and `symlink_metadata` does not follow the link
+    // into a stamp taken from its target.
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
     let identity = layout::file_identity(path, &metadata);
     if !identity.is_available() {
         return None;
@@ -457,7 +526,7 @@ fn proof_key(data_dir: &Path, session_id: &str) -> Option<ProofKey> {
         packs.push((gen, stamp_one(&path)?));
     }
     Some(ProofKey {
-        data_dir: data_dir.to_string_lossy().into_owned(),
+        data_dir: data_dir.to_path_buf(),
         session_id: session_id.to_string(),
         owner,
         packs,
@@ -670,6 +739,15 @@ fn insert_entry(key: ProofKey, packed_digest: [u8; 32], columns_digest: [u8; 32]
 /// happen to be at store time. `metas` is used only for the evidence
 /// bound; both digests arrive precomputed so no frame text is hashed
 /// a second time here.
+///
+/// Durable publication is the caller's explicit choice:
+/// `publish_durable` must be `true` only from a path already holding
+/// the session write lock after the publication it vouches for has
+/// succeeded (the splice commit's post-rename re-registration). The
+/// off-lock splice preparation passes `false`: it keeps the proof in
+/// memory only, so a preparation whose commit never happens (a stale
+/// commit, a DB-guard refusal, a crash between prep and commit) can
+/// never publish a durable sidecar for a splice that did not land.
 pub(crate) fn store_digest_with_captured_key(
     data_dir: &Path,
     session_id: &str,
@@ -677,6 +755,7 @@ pub(crate) fn store_digest_with_captured_key(
     packed_digest: [u8; 32],
     columns_digest_value: [u8; 32],
     captured: &ProofKey,
+    publish_durable: bool,
 ) {
     if !within_evidence_bound(metas) {
         return;
@@ -685,7 +764,9 @@ pub(crate) fn store_digest_with_captured_key(
         return;
     }
     insert_entry(captured.clone(), packed_digest, columns_digest_value);
-    persist_durable(captured, packed_digest, columns_digest_value);
+    if publish_durable {
+        persist_durable(captured, packed_digest, columns_digest_value);
+    }
 }
 
 /// Register a proof from digests already established for exactly `metas`:
@@ -712,11 +793,10 @@ pub(crate) fn store_with_digests(
 }
 
 fn clear_memory(data_dir: &Path, session_id: &str) {
-    let data_dir = data_dir.to_string_lossy();
     if let Ok(mut state) = proof_state().lock() {
-        state
-            .entries
-            .retain(|entry| entry.key.session_id != session_id || entry.key.data_dir != data_dir);
+        state.entries.retain(|entry| {
+            entry.key.session_id != session_id || entry.key.data_dir.as_path() != data_dir
+        });
     }
 }
 
