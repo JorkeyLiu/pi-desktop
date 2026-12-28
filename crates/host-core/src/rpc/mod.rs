@@ -633,13 +633,14 @@ fn inject_read_result_line_counts(
 }
 
 fn reject_child_payload_marked(messages: &[UiMessage]) -> Result<(), JsonRpcError> {
-    if messages
-        .iter()
-        .any(|message| message.child_payload_summary.is_some() || message.child_run_facts.is_some())
-    {
+    if messages.iter().any(|message| {
+        message.child_payload_summary.is_some()
+            || message.child_run_facts.is_some()
+            || message.chain_description.is_some()
+    }) {
         return Err(rpc_err(
             1002,
-            "messages carrying childPayloadSummary or childRunFacts are display projections and cannot be saved",
+            "messages carrying childPayloadSummary, childRunFacts or chainDescription are display projections and cannot be saved",
             "INVALID_PARAMS",
         ));
     }
@@ -11638,6 +11639,68 @@ mod tests {
             baseline_bytes,
             "rejected saves left the transcript untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn forged_chain_description_only_write_is_rejected() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app_state = AppState::open(data_dir.path()).unwrap();
+        app_state.handshook = true;
+        let session = sessions::create_session(
+            &app_state.db,
+            Some("Forged title".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ui = |value: Value| -> sessions::UiMessage { serde_json::from_value(value).unwrap() };
+        let root = ui(json!({
+            "id": "root-user", "role": "user", "content": "root",
+            "createdAt": "2026-10-11T00:00:00.000Z"
+        }));
+        sessions::append_message(&app_state.db, &session.id, &root, None).unwrap();
+        let state = Arc::new(Mutex::new(app_state));
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // A lone `chainDescription` marker (no child payload/facts) is a
+        // forged display projection and must be fenced by the same guard.
+        let forged = json!({
+            "sessionId": session.id,
+            "message": {
+                "id": "forged-task", "role": "tool", "content": "",
+                "createdAt": "2026-10-11T00:00:01.000Z",
+                "toolName": "Task", "toolCallId": "call-9",
+                "toolArgs": {"description": "Forged title"},
+                "toolResult": {"details": {"delegationId": "del-9"}},
+                "chainDescription": "Forged title"
+            }
+        });
+        let rejected = handle_request(state.clone(), "session.appendMessage", forged, tx.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejected.data.unwrap()["errorCode"],
+            json!("INVALID_PARAMS"),
+            "a chainDescription-only forged row is rejected"
+        );
+
+        let after = handle_request(
+            state.clone(),
+            "session.get",
+            json!({"id": session.id}),
+            tx.clone(),
+        )
+        .await
+        .unwrap();
+        let messages = after["session"]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "rejected save left the transcript untouched"
+        );
+        assert_eq!(messages[0]["id"], json!("root-user"));
     }
 
     #[tokio::test]

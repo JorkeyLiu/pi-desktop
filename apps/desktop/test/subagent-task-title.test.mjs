@@ -20,6 +20,18 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const { delegateTaskTitle, subagentTaskTitle, subagentTaskTitles } =
   await import("../src/lib/subagent-title.ts");
 const { subagentWorkPanelTab } = await import("../src/lib/work-panel-tabs.ts");
+const { subagentTranscriptIndex } = await import("../src/lib/subagent-index.ts");
+const { resolveTaskSteerTarget } = await import(
+  "../src/lib/task-steer-presentation.ts"
+);
+const { waitDeliveredSummary } = await import("../src/lib/subagent-topology.ts");
+const {
+  getSessionMessageSnapshot,
+  registerSessionMessageReplacement,
+} = await import("../src/lib/session-transcript-updates.ts");
+const { upsertLiveSessionMessage } = await import(
+  "../src/lib/session-transcript.ts"
+);
 
 const CREATED_AT = "2026-10-18T00:00:00.000Z";
 
@@ -31,7 +43,14 @@ const CREATED_AT = "2026-10-18T00:00:00.000Z";
 function taskCall(
   id,
   callId,
-  { description, resume, delegationId = "d1", status = "completed", agent = "manifestor" } = {},
+  {
+    description,
+    resume,
+    delegationId = "d1",
+    status = "completed",
+    agent = "manifestor",
+    chainDescription,
+  } = {},
 ) {
   return {
     id,
@@ -47,6 +66,7 @@ function taskCall(
       ...(description === undefined ? {} : { description }),
       ...(resume === undefined ? {} : { resume }),
     },
+    ...(chainDescription === undefined ? {} : { chainDescription }),
     toolResult: {
       details: {
         delegationId,
@@ -414,6 +434,192 @@ test("without a transcript surface a lone card still falls back to its own calls
     ]);
     assert.match(titled, />Fix the cache stampede</);
     assert.doesNotMatch(titled, /Continue the cache work/);
+  } finally {
+    await vite.close();
+  }
+});
+
+test("a bounded cross-page chainDescription titles the retained resume, normalized", () => {
+  // The root call is off-page: only the retained resume stands in the window,
+  // carrying the host's chain title fact and its own continuation description.
+  const retained = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+    chainDescription: "  Fix the cache\n   stampede  ",
+  });
+  const messages = [retained];
+
+  // Per-ID lookup and the batch map are the canonical resolution: both read
+  // the host fact instead of the continuation's own description, and the
+  // fact is normalized exactly like a local description.
+  assert.equal(subagentTaskTitle(messages, "d2"), "Fix the cache stampede");
+  assert.equal(subagentTaskTitle(messages, "call-2"), "Fix the cache stampede");
+  const titles = subagentTaskTitles(messages);
+  assert.equal(titles.get("d2"), "Fix the cache stampede");
+  assert.equal(titles.get("d2"), subagentTaskTitle(messages, "d2"));
+  // The dock reads the per-ID lookup; steer and delivered read the batch map.
+  assert.equal(subagentTranscriptIndex(messages).title("d2"), "Fix the cache stampede");
+  // Reading the fact never rewrites the call: its own args keep the
+  // continuation description the model actually sent.
+  assert.equal(retained.toolArgs.description, "Continue the cache work");
+  assert.equal(
+    resolveTaskSteerTarget(
+      { toolArgs: { delegationId: "d2", message: "nudge" } },
+      titles,
+    ),
+    "Fix the cache stampede",
+  );
+  assert.equal(
+    waitDeliveredSummary(
+      [{ delegationId: "d2", agentName: "inspector" }],
+      titles,
+    ),
+    "Fix the cache stampede",
+  );
+});
+
+test("without a chainDescription an older host keeps the local derivation", () => {
+  const retained = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+  });
+  const messages = [retained];
+  assert.equal(subagentTaskTitle(messages, "d2"), "Continue the cache work");
+  assert.equal(subagentTaskTitles(messages).get("d2"), "Continue the cache work");
+
+  // A whitespace-only fact names nothing: the local derivation still answers.
+  const blank = taskCall("t3", "call-3", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d3",
+    status: "running",
+    chainDescription: "   ",
+  });
+  assert.equal(subagentTaskTitle([blank], "d3"), "Continue the cache work");
+  assert.equal(subagentTaskTitles([blank]).get("d3"), "Continue the cache work");
+});
+
+test("expanding the page to include the root keeps one chain title", () => {
+  const root = taskCall("t1", "call-1", {
+    description: "Fix the cache stampede",
+    delegationId: "d1",
+  });
+  const retained = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+    chainDescription: "Fix the cache stampede",
+  });
+  // Bounded page first, then the expanded page: same answer either way, and
+  // the root's own description never loses to a continuation's.
+  assert.equal(subagentTaskTitle([retained], "d2"), "Fix the cache stampede");
+  const expanded = [root, retained];
+  assert.equal(subagentTaskTitle(expanded, "d1"), "Fix the cache stampede");
+  assert.equal(subagentTaskTitle(expanded, "d2"), "Fix the cache stampede");
+  const titles = subagentTaskTitles(expanded);
+  assert.equal(titles.get("d1"), "Fix the cache stampede");
+  assert.equal(titles.get("d2"), "Fix the cache stampede");
+});
+
+test("a rejected resume's chainDescription never reveals a title", () => {
+  const original = taskCall("t1", "call-1", {
+    description: "Research the cache",
+    delegationId: "d1",
+  });
+  const rejected = {
+    ...taskCall("t2", "call-2", {
+      description: "Rejected continuation",
+      resume: "d1",
+      delegationId: "d-rejected",
+      status: "error",
+      chainDescription: "Hidden rejected title",
+    }),
+    toolStatus: "error",
+    status: "error",
+    error: { code: "RESUME_REJECTED", message: "still running" },
+    toolResult: { error: { code: "RESUME_REJECTED", message: "still running" } },
+  };
+  const messages = [original, rejected];
+  // The accepted chain keeps its own title; the rejected attempt's stamped
+  // fact is not a segment of any chain and names nothing.
+  assert.equal(subagentTaskTitle(messages, "d1"), "Research the cache");
+  assert.equal(subagentTaskTitles(messages).get("d1"), "Research the cache");
+  assert.equal(subagentTaskTitle(messages, "call-2"), "");
+  assert.equal(subagentTaskTitles(messages).get("call-2"), undefined);
+  assert.doesNotMatch(
+    [...subagentTaskTitles(messages).values()].join(" "),
+    /Hidden rejected title|Rejected continuation/,
+  );
+});
+
+test("a chainDescription-only replacement is not inert for the cached index", () => {
+  const retained = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+  });
+  const messages = [retained];
+  getSessionMessageSnapshot(messages);
+  const held = subagentTranscriptIndex(messages);
+  assert.equal(held.title("d2"), "Continue the cache work");
+
+  const stamped = {
+    ...retained,
+    chainDescription: "Fix the cache stampede",
+  };
+  const next = [stamped];
+  const registered = registerSessionMessageReplacement(messages, next, 0);
+  const index = subagentTranscriptIndex(registered);
+  assert.notEqual(index, held);
+  assert.equal(index.title("d2"), "Fix the cache stampede");
+  assert.equal(index.titles.get("d2"), "Fix the cache stampede");
+  // The held index keeps answering for its own revision.
+  assert.equal(held.title("d2"), "Continue the cache work");
+});
+
+test("a live rebuild without the fact keeps the stamped chain title", () => {
+  const stamped = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+    chainDescription: "Fix the cache stampede",
+  });
+  const rebuilt = taskCall("t2", "call-2", {
+    description: "Continue the cache work",
+    resume: "d1",
+    delegationId: "d2",
+    status: "running",
+  });
+  const next = upsertLiveSessionMessage([stamped], rebuilt);
+  assert.equal(next[0].chainDescription, "Fix the cache stampede");
+  assert.equal(subagentTaskTitle(next, "d2"), "Fix the cache stampede");
+  assert.equal(subagentTaskTitles(next).get("d2"), "Fix the cache stampede");
+});
+
+test("a card on a bounded page prints the host chain title", async () => {
+  const { vite, render, card } = await setup();
+  try {
+    const retained = taskCall("t2", "call-2", {
+      description: "Continue the cache work",
+      resume: "d1",
+      delegationId: "d2",
+      agent: "inspector",
+      status: "running",
+      chainDescription: "Fix the cache stampede",
+    });
+    // Representative user path: bounded latest page with the root off-page.
+    // The transcript provider resolves over the page, the card prints the
+    // chain title, and the tab it opens carries the printed string.
+    const html = render(card(retained), [retained]);
+    assert.match(html, /subagent-task-title" title="Fix the cache stampede">Fix the cache stampede<\/span>/);
+    assert.doesNotMatch(html, /Continue the cache work/);
   } finally {
     await vite.close();
   }

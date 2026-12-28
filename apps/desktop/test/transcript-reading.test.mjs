@@ -6,7 +6,7 @@ register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { createTranscriptReadingRuntime } = await import(
   "../src/stores/runtime/transcript-reading-runtime.ts"
 );
-const { transcriptViewMessages, transcriptViewFromSession } = await import("../src/lib/transcript-reading.ts");
+const { extendTranscriptView, transcriptViewMessages, transcriptViewFromSession } = await import("../src/lib/transcript-reading.ts");
 const { getSessionMessageSnapshot } = await import("../src/lib/session-transcript-updates.ts");
 const { mergeLiveSessionMessages, upsertLiveSessionMessage, projectMessageEnd, removeLiveSessionMessage } = await import("../src/lib/session-transcript.ts");
 const { buildTranscriptEntries } = await import("../src/lib/assistant-turns.ts");
@@ -795,4 +795,90 @@ test("extending a page preserves the announcement coordinate of a duplicate whos
   );
   assert.equal(r.view().messages.find((row) => row.id === "dup").content, "view copy", "last copy content wins");
   assert.equal(r.view().messages.find((row) => row.id === "dup").announceOrder, 30);
+});
+
+test("an overlapping unstamped page keeps the stamped chain title through 'after' extension", () => {
+  const taskRow = (content, extra = {}) => ({
+    id: "t2",
+    role: "tool",
+    content,
+    createdAt: "2026-09-13T00:00:00Z",
+    toolName: "Task",
+    toolCallId: "call-2",
+    ...extra,
+  });
+  const view = {
+    messages: [
+      taskRow("stamped copy", { chainDescription: "Fix the cache stampede" }),
+      message("tail"),
+    ],
+    messageStart: 0,
+    messageEnd: 2,
+    hasMoreBefore: true,
+    hasMoreAfter: true,
+    focus: null,
+    loading: null,
+  };
+  const session = {
+    id: "s",
+    messages: [taskRow("page copy"), message("newer")],
+    messageStart: 1,
+    messageEnd: 3,
+    hasMoreBefore: true,
+    hasMoreAfter: true,
+  };
+  const extended = extendTranscriptView(view, session, "after");
+  const row = extended.messages.find((row) => row.id === "t2");
+  // Keep-last keeps the page copy's content, but the display-only host fact
+  // from the view's same-id, same-call copy survives the merge, exactly as
+  // in dedupeSessionMessages.
+  assert.equal(row.content, "page copy");
+  assert.equal(row.chainDescription, "Fix the cache stampede");
+
+  // The fact never crosses to a different call under the same message id.
+  const alien = extendTranscriptView(
+    view,
+    { ...session, messages: [taskRow("page copy", { toolCallId: "call-9" }), message("newer")] },
+    "after",
+  );
+  assert.equal(
+    alien.messages.find((row) => row.id === "t2").chainDescription,
+    undefined,
+  );
+});
+
+test("the symmetric 'before' extension preserves the fact from the earlier page", () => {
+  const taskRow = (content, extra = {}) => ({
+    id: "t2",
+    role: "tool",
+    content,
+    createdAt: "2026-09-13T00:00:00Z",
+    toolName: "Task",
+    toolCallId: "call-2",
+    ...extra,
+  });
+  const view = {
+    messages: [taskRow("view copy"), message("tail")],
+    messageStart: 2,
+    messageEnd: 4,
+    hasMoreBefore: true,
+    hasMoreAfter: true,
+    focus: null,
+    loading: null,
+  };
+  const session = {
+    id: "s",
+    messages: [
+      message("older"),
+      taskRow("stamped page copy", { chainDescription: "Fix the cache stampede" }),
+    ],
+    messageStart: 0,
+    messageEnd: 2,
+    hasMoreBefore: false,
+    hasMoreAfter: true,
+  };
+  const extended = extendTranscriptView(view, session, "before");
+  const row = extended.messages.find((row) => row.id === "t2");
+  assert.equal(row.content, "view copy");
+  assert.equal(row.chainDescription, "Fix the cache stampede");
 });

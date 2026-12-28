@@ -1,7 +1,12 @@
 import type { SessionDetail, SessionHistoryScope, UiMessage } from "@pi-desktop/shared";
 import { preserveAnnounceOrder, sortMessagesByAnnouncementOrder } from "@pi-desktop/shared";
 import { mergePageWindow, type PageWindow, type PageWindowPage } from "./page-window";
-import { dedupeSessionMessages, mergeLiveSessionMessages, upsertLiveSessionMessage } from "./session-transcript";
+import {
+  dedupeSessionMessages,
+  mergeLiveSessionMessages,
+  preserveChainDescription,
+  upsertLiveSessionMessage,
+} from "./session-transcript";
 import {
   getSessionMessageSnapshot,
   registerSessionMessageReplacement,
@@ -171,7 +176,10 @@ export function transcriptViewMessages(live: UiMessage[], view?: TranscriptView)
  * Dedupe by id keeping the last copy's content at the first copy's position,
  * but preserve an announcement coordinate from any copy: if the kept copy is
  * unstamped while an earlier copy was stamped, the whole window would fall
- * back to physical order. Mirrors `upsertLiveSessionMessage`.
+ * back to physical order. Mirrors `upsertLiveSessionMessage`. The same
+ * same-id/same-call carry (`preserveChainDescription`) keeps a bounded
+ * page's host chain-title fact when an overlapping later page copy arrives
+ * without it — in the 'after' direction that newer copy is the kept one.
  */
 function dedupePreservingCoordinates(messages: UiMessage[]): UiMessage[] {
   const positions = new Map<string, number>();
@@ -182,7 +190,10 @@ function dedupePreservingCoordinates(messages: UiMessage[]): UiMessage[] {
       positions.set(message.id, next.length);
       next.push(message);
     } else {
-      next[previous] = preserveAnnounceOrder(message, next[previous]);
+      next[previous] = preserveChainDescription(
+        preserveAnnounceOrder(message, next[previous]),
+        next[previous],
+      );
     }
   }
   return next.length === messages.length ? messages : next;

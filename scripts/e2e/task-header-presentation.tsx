@@ -47,16 +47,19 @@ function envelope(details: Record<string, unknown>) {
 const TITLE = "修复分页窗口合并";
 const LONG_TITLE =
   "修复分页窗口合并——保留向前与向后加载行为并补充边界测试，长标题必须省略号截断对齐验证";
-const AGENT = "manifestor";
+const AGENT_ID = "nexus";
+const AGENT_NAME = "Architecture Lead";
 const GUIDANCE = "请复用现有分页窗口模型，保留向前与向后加载行为，并补充边界测试。";
 
-function taskSeed(callId: string, delegationId: string, agent: string, description?: string) {
+function taskSeed(callId: string, delegationId: string, agentId: string, description?: string) {
   return message(`task-${callId}`, {
     toolName: "Task",
     toolCallId: `call-${callId}`,
     toolStatus: "success",
-    toolArgs: { agent, ...(description ? { description } : {}) },
-    toolResult: envelope({ delegationId, status: "completed" }),
+    toolArgs: { agent: agentId, ...(description ? { description } : {}) },
+    // The recorded execution name rides the Task result (`delegationSummary`
+    // emits `agent: record.agentName`); it is not the requested agent id.
+    toolResult: envelope({ delegationId, agent: AGENT_NAME, status: "completed" }),
   });
 }
 
@@ -95,11 +98,11 @@ function steerRow(key: string, delegationId: string, text: string, extra: Partia
   });
 }
 
-const seedA = taskSeed("seed-a", "dlg-a", AGENT, TITLE);
-const seedLong = taskSeed("seed-long", "dlg-long", AGENT, LONG_TITLE);
+const seedA = taskSeed("seed-a", "dlg-a", AGENT_ID, TITLE);
+const seedLong = taskSeed("seed-long", "dlg-long", AGENT_ID, LONG_TITLE);
 
 const rows: Array<{ key: string; row: UiMessage; titles: UiMessage[] }> = [
-  { key: "wait", row: deliveredWait("wait", "dlg-a", AGENT), titles: [seedA] },
+  { key: "wait", row: deliveredWait("wait", "dlg-a", AGENT_NAME), titles: [seedA] },
   { key: "steer", row: steerRow("steer", "dlg-a", GUIDANCE), titles: [seedA] },
   { key: "steerLong", row: steerRow("steer-long", "dlg-long", GUIDANCE), titles: [seedLong] },
   {
@@ -141,7 +144,7 @@ const rows: Array<{ key: string; row: UiMessage; titles: UiMessage[] }> = [
         details: {
           status: "wakeup",
           wakeReason: "time",
-          delegations: [{ delegationId: "dlg-a", agent: AGENT, status: "running" }],
+          delegations: [{ delegationId: "dlg-a", agent: AGENT_NAME, status: "running" }],
         },
       },
     }),
@@ -161,7 +164,8 @@ const rows: Array<{ key: string; row: UiMessage; titles: UiMessage[] }> = [
  * has already mounted, and watch the cached row pick the target up.
  */
 const TAB_TITLE = "Inspect cache deeply";
-const TAB_AGENT = "inspector";
+const TAB_AGENT_ID = "inspector";
+const TAB_AGENT_NAME = "Code Inspector";
 const TAB_GUIDANCE = "Please also cover the stale-key boundary case.";
 
 function tabRootTask() {
@@ -181,8 +185,8 @@ function tabNestedTask() {
     toolStatus: "success",
     parentToolCallId: "call-tab-root",
     agentName: "nexus",
-    toolArgs: { agent: TAB_AGENT, description: TAB_TITLE, task: TAB_TITLE },
-    toolResult: envelope({ delegationId: "dlg-tab-nested", agent: TAB_AGENT, status: "completed" }),
+    toolArgs: { agent: TAB_AGENT_ID, description: TAB_TITLE, task: TAB_TITLE },
+    toolResult: envelope({ delegationId: "dlg-tab-nested", agent: TAB_AGENT_NAME, status: "completed" }),
   });
 }
 
@@ -334,7 +338,14 @@ globalThis.taskHeaderProbe = async (mode = "wide") => {
     !/<span class="tool-row-agent"(?! is-)/.test(headHtml("steer")),
     headHtml("steer").slice(0, 600),
   );
-  check("steer agent reads as plain summary text", summary("steer") === AGENT, summary("steer"));
+  check("steer agent reads as plain summary text", summary("steer") === AGENT_NAME, summary("steer"));
+  check(
+    "wait and steer heads name the recorded display name, never the agent id",
+    summary("wait") === AGENT_NAME &&
+      !headHtml("steer").includes(AGENT_ID) &&
+      !headHtml("wait").includes(AGENT_ID),
+    { wait: summary("wait"), steer: summary("steer") },
+  );
   const steerTile = tile("steer");
   check("steer head tiles the target task", steerTile?.textContent === TITLE, steerTile?.textContent);
   check(
@@ -513,7 +524,7 @@ globalThis.taskHeaderProbe = async (mode = "wide") => {
   check(
     "tab delivered steer tiles the nested target",
     deliveredHead?.querySelector(".tool-row-lifecycle > .tool-row-agent.is-delivered")?.textContent === TAB_TITLE &&
-      deliveredHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT &&
+      deliveredHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT_NAME &&
       !(deliveredHead?.textContent?.includes(TAB_GUIDANCE) ?? true) &&
       !(deliveredHead?.outerHTML.includes("dlg-tab-nested") ?? true),
     deliveredHead?.textContent,
@@ -558,7 +569,8 @@ globalThis.taskHeaderProbe = async (mode = "wide") => {
   check(
     "tab steer picks up late target metadata through its cached row",
     lateHead?.querySelector(".tool-row-lifecycle > .tool-row-agent.is-delivered")?.textContent === TAB_TITLE &&
-      lateHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT &&
+      lateHead?.querySelector(".tool-row-header > .tool-row-summary")?.textContent === TAB_AGENT_NAME &&
+      !(lateHead?.textContent?.includes(TAB_AGENT_ID) ?? true) &&
       !(lateHead?.textContent?.includes(TAB_GUIDANCE) ?? true),
     lateHead?.textContent,
   );

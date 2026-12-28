@@ -1,6 +1,7 @@
 import type { UiMessage } from "@pi-desktop/shared";
 import { delegationChainMaps, isAcceptedSubagentCall } from "./assistant-turns";
 import { isDelegationStartTool } from "./tool-display";
+import { toolResultPayload } from "./tool-presentation";
 
 /**
  * What one `Task` call says about itself: the short description it was
@@ -27,6 +28,23 @@ export function delegateTaskTitle(call: UiMessage): string {
   if (typeof description !== "string") return "";
   return description.replace(/\s+/g, " ").trim();
 }
+/**
+ * The host's bounded-latest cross-page chain title fact on one `Task` row,
+ * normalized exactly like a local description (whitespace collapsed, trimmed).
+ *
+ * Read-only display projection: the host stamps it only on retained accepted
+ * `Task` rows of a bounded latest read whose root may sit off-page, and it is
+ * never persisted or sent back. Absent (older hosts, every other read shape)
+ * or blank reads as no fact — the caller's own derivation answers instead.
+ * This helper only reads the field; the index decides which rows may speak
+ * through it (accepted calls only), so a stamped rejected row reveals nothing.
+ */
+export function delegateChainDescription(call: UiMessage): string {
+  const fact = call.chainDescription;
+  if (typeof fact !== "string") return "";
+  return fact.replace(/\s+/g, " ").trim();
+}
+
 /** Whether a row is a `Task` dispatch carrying the call id chains are built from. */
 export function isTaskCallRow(message: UiMessage): boolean {
   return message.role === "tool" &&
@@ -40,6 +58,57 @@ export function delegateTaskAgent(call: UiMessage): string {
   if (!args || typeof args !== "object" || Array.isArray(args)) return "";
   const agent = (args as { agent?: unknown }).agent;
   return typeof agent === "string" ? agent : "";
+}
+
+function trimmedAgentName(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * The display name the `Task` result itself recorded for the run that
+ * executed (`details.agent`), distinct from the requested `agent` id in the
+ * call arguments.
+ */
+export function delegateResultAgentName(call: UiMessage): string {
+  const payload = toolResultPayload(call);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return "";
+  }
+  return trimmedAgentName((payload as { agent?: unknown }).agent);
+}
+
+/**
+ * The concrete recorded name one `Task` call carries, without the requested
+ * fallback: the executed name its child rows ran under when the caller
+ * folded one in, then the projected child-run facts on a read that omitted
+ * those rows, then the name its own result recorded.
+ */
+export function delegateConcreteAgentName(
+  call: UiMessage,
+  executedName?: string,
+): string {
+  return (
+    trimmedAgentName(executedName) ||
+    trimmedAgentName(call.childRunFacts?.firstAgentName) ||
+    delegateResultAgentName(call)
+  );
+}
+
+/**
+ * The one recorded-name fallback rule every surface reads a delegation's
+ * agent through: a concrete executed/projected/result name always beats the
+ * requested `agent` id, which is only the last resort when the recorded
+ * history carries no better name. Nothing here consults the current agent
+ * directory, so recorded history keeps the name it ran under.
+ */
+export function delegateRecordedAgentName(
+  call: UiMessage,
+  executedName?: string,
+): string {
+  return (
+    delegateConcreteAgentName(call, executedName) ||
+    trimmedAgentName(delegateTaskAgent(call))
+  );
 }
 
 /** The `resume` argument a `Task(resume …)` call sends, unread if absent. */

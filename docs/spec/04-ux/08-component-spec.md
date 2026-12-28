@@ -3559,11 +3559,16 @@ Every `Task` call that starts a delegation is presented as the child's own card,
 not as a compact tool row — one card per call, so a lone delegation reads the
 same as a fan-out (D265). A child is named by the task it was given: the card's
 headline is the call's short `description`, with the child's own status and
-runtime at the right of that title. The role that ran the delegate — taken from
-the rows it produced or, before any arrived, from the call's own `agent`
-argument — reads on the line under the title, in the place the step count used
-to occupy. A card therefore states no model id, no reasoning level and no step
-count; the child's own runtime is stated once, in its transcript tab.
+runtime at the right of that title. The recorded name under the title follows
+one historical fallback on every surface (card, dock row, transcript header,
+and `TaskSteer` badge): the name the child's own rows actually ran under
+(first executed child name), then the projected facts name
+(`childRunFacts.firstAgentName`), then the name the `Task` result itself
+recorded (`details.agent`), and only then the requested `agent` id exactly as
+dispatched. Recorded history is never renamed from the current agent
+directory. The role line reads on the line under the title, in the place the
+step count used to occupy. A card therefore states no model id, no reasoning
+level and no step count; the child's own runtime is stated once, in its transcript tab.
 
 While the model is still writing a `Task` call's arguments, the card is not the
 child's card yet: neither the localized unnamed label nor a half-written
@@ -3594,7 +3599,21 @@ earliest `Task` call of the resume chain that carries one, so a later
 sends a description of its own. The description is never repeated as a second
 card line. A delegate whose log carries no description — an older session — is
 named by its role, then by the localized unnamed label; the `task` brief is
-never a title.
+never a title. Titles, recorded names, chain keys, and metrics resolve over
+evidence equivalent to the full canonical index — never a locally
+`Task`-filtered copy — so a handleless legacy error resume that still
+produced child rows counts as an executed segment in the title/metrics
+providers exactly as it does in the index, while a rejected resume with no
+child rows extends nothing on either path; no `Task`-only pre-filter may
+filter that child-parent evidence away before the chain is judged. One
+chain keeps one recorded name across full and projected reads (the earliest
+concrete evidence in the chain, requested id only as fallback), so its
+grouping never changes between read shapes. On a bounded page, a retained
+accepted `Task` row's normalized host `chainDescription` fact titles its
+chain ahead of the page-local derivation (whose root may be off-page);
+blank facts and stamps on rejected or duplicate-id rows reveal nothing,
+and absence — an older host or another read shape — keeps the page-local
+derivation exactly as before.
 
 One card stands for the dispatch the main chat started, not for each run of the
 chain. A continuation the user types in that delegation's own tab is recorded as
@@ -3657,8 +3676,10 @@ never summarizes from its own arguments:
 
 - **Its summary is the roster it reports on**, by agent name, read from
   `details.delegations[]` (`TaskWait`/`TaskList`) or `details.stopped[]`
-  (`TaskStop`). A repeated agent is counted (`explorer ×2`) rather than listed
-  twice, and a subagent count chip sits beside the label.
+  (`TaskStop`). That lifetime roster snapshot is read verbatim as recorded;
+  the historical recorded-name fallback above never rewrites a roster row.
+  A repeated agent is counted (`explorer ×2`) rather than listed twice, and
+  a subagent count chip sits beside the label.
  - **A `TaskWait` that delivered results is the exception** (D268): it keeps all
    four slots — fixed identity, full roster summary, subagent chip, delivered
    outcome — and only the third changes. The subagent count chip is replaced by
@@ -3934,9 +3955,19 @@ coexist as independent tabs. The tab renders the delegation as a conversation:
   lifecycle row is never presented as a card.
 - A delegate's terminal Task snapshot updates its card, its elapsed time and its
   open transcript immediately, even while siblings or the parent remain active. A
-  completed delegate is green and stops spinning. Terminal Task state takes
-  precedence over older lifecycle snapshots that still say `running`; the same
-  outcome survives transcript reload.
+  completed delegate is green and stops spinning. Outcome precedence is per
+  dispatch id, never per chain: an explicit recorded terminal `Task` or
+  lifecycle status for that id always wins — over older lifecycle snapshots
+  that still say `running` and over a stale executing frame that still names
+  the id — then known executing-set membership, then the turn/snapshot
+  inference. A present-but-empty executing set (`[]`) is known: it demotes a
+  stale `running` snapshot to `aborted` (no stop handle, no ticking clock)
+  and empties the dock, while an absent set (`undefined`) is unknown and
+  preserves the snapshot/turn-inference fallback exactly. Resolution never
+  crosses a resume chain: a settled historical segment keeps its outcome
+  while the chain's latest segment runs, and the dock keys the chain by
+  that latest segment without listing the settled predecessor as a running
+  row. The same outcome survives transcript reload.
 - A nested `Task` card keeps its direct parent's placement through every
   refresh: progress updates, the terminal `Task` snapshot, session switch,
   transcript reload and restart rebuild all place it under the immediate

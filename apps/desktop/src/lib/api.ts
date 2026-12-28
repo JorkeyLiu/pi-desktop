@@ -747,6 +747,27 @@ export function validateSettingsWrite(settings: AppSettings): AppSettings {
 const AGENT_UNDO_CONTEXT_REBUILD = "pi-desktop/agent/undoContextRebuild";
 
 
+/**
+ * The wire copy of transcript rows for a durable write: only the read-only
+ * host `chainDescription` title fact is removed, because the host rejects
+ * rows carrying it — the fact is derived at read time and the durable row
+ * underneath is complete history. `childRunFacts` / `childPayloadSummary`
+ * markers are deliberately left untouched: those rows are partial data and
+ * must keep failing at the host instead of being laundered into full rows.
+ * Rows without the fact keep their identity; the input is never mutated.
+ */
+function withoutChainDescription(messages: readonly UiMessage[]): UiMessage[] {
+  if (!messages.some((message) => message.chainDescription !== undefined)) {
+    return messages as UiMessage[];
+  }
+  return messages.map((message) => {
+    if (message.chainDescription === undefined) return message;
+    const copy = { ...message };
+    delete copy.chainDescription;
+    return copy;
+  });
+}
+
 export const api = {
   getVersion: () => invoke<AppVersionInfo>(IPC.invoke.appGetVersion),
   health: () => invoke<HostHealth>(IPC.invoke.appHealth),
@@ -1203,7 +1224,10 @@ export const api = {
       id,
     ),
   replaceSessionMessages: (sessionId: string, messages: UiMessage[]) =>
-    invoke(IPC.invoke.sessionReplaceMessages, { sessionId, messages }),
+    invoke(IPC.invoke.sessionReplaceMessages, {
+      sessionId,
+      messages: withoutChainDescription(messages),
+    }),
   deleteSessionTailFrom: (sessionId: string, anchorMessageId: string) =>
     invoke<SessionDeleteTailFromResult>(IPC.invoke.sessionDeleteTailFrom, {
       sessionId,
@@ -1234,7 +1258,10 @@ export const api = {
     messages: UiMessage[];
     makeActive?: boolean;
   }) =>
-    invoke<{ revision: MessageRevisionSummary }>(IPC.invoke.sessionSaveRevision, input),
+    invoke<{ revision: MessageRevisionSummary }>(IPC.invoke.sessionSaveRevision, {
+      ...input,
+      messages: withoutChainDescription(input.messages),
+    }),
   listSessionRevisions: (sessionId: string, rootUserId: string) =>
     invoke<{ revisions: MessageRevisionSummary[] }>(IPC.invoke.sessionListRevisions, {
       sessionId,
@@ -1246,7 +1273,10 @@ export const api = {
     revisionIndex: number;
     prefix: UiMessage[];
   }) =>
-    invoke<{ messages: UiMessage[] }>(IPC.invoke.sessionActivateRevision, input),
+    invoke<{ messages: UiMessage[] }>(IPC.invoke.sessionActivateRevision, {
+      ...input,
+      prefix: withoutChainDescription(input.prefix),
+    }),
   steer: (req: AgentSteerRequest) =>
     invoke<AgentPromptResponse>(IPC.invoke.agentSteer, req),
   prompt: (req: AgentPromptRequest) =>

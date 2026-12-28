@@ -22,6 +22,7 @@ import {
   registerSessionMessageRewrite,
   snapshotHasProjectedChildRows,
 } from "./session-transcript-updates";
+import { delegateChainDescription } from "./subagent-task-call";
 
 type OptimisticFileReference = {
   path: string;
@@ -253,7 +254,7 @@ export function dedupeSessionMessages(messages: UiMessage[]): UiMessage[] {
       continue;
     }
     if (!next) next = messages.slice(0, index);
-    next[previous] = message;
+    next[previous] = preserveChainDescription(message, next[previous]);
   }
   return next ? registerSessionMessageRewrite(messages, next) : messages;
 }
@@ -271,6 +272,21 @@ export function preserveChildRunFacts(next: UiMessage, previous: UiMessage): UiM
   if (previous.id !== next.id || previous.toolCallId !== next.toolCallId) return next;
   if (!isChildRunFactsMessage(previous)) return next;
   return { ...next, childRunFacts: previous.childRunFacts };
+}
+
+/**
+ * Carry a retained `Task` row's host `chainDescription` across a same-id,
+ * same-call reconstruction that arrived without it (live rebuilds, cache
+ * merges), like `preserveChildRunFacts`: the fact is display-only, read by
+ * the title index and never written back — identity and call id must both
+ * match, a non-empty fact on `next` always wins, and a blank previous fact
+ * carries nothing. A fresh read that stamps a different title replaces it.
+ */
+export function preserveChainDescription(next: UiMessage, previous: UiMessage): UiMessage {
+  if (delegateChainDescription(next)) return next;
+  if (previous.id !== next.id || previous.toolCallId !== next.toolCallId) return next;
+  if (!previous.toolCallId || !delegateChainDescription(previous)) return next;
+  return { ...next, chainDescription: previous.chainDescription };
 }
 /**
  * Apply one live event message to a renderer-owned session snapshot without
@@ -295,10 +311,10 @@ export function upsertLiveSessionMessage(
   }
   if (normalized[index] === message) return normalized;
   const next = normalized.slice();
-  next[index] = preserveChildRunFacts(preservePlanHistory(
+  next[index] = preserveChainDescription(preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(message, normalized[index]),
     normalized[index],
-  ), normalized[index]);
+  ), normalized[index]), normalized[index]);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -323,13 +339,13 @@ export function applyPreparingTool(
   }
   if (!isUnexecutedTool(existing)) return normalized;
   const next = normalized.slice();
-  next[index] = preserveChildRunFacts(preservePlanHistory(
+  next[index] = preserveChainDescription(preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(
       { ...existing, ...prepared, createdAt: existing.createdAt || prepared.createdAt },
       existing,
     ),
     existing,
-  ), existing);
+  ), existing), existing);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -356,7 +372,7 @@ export function completeLiveToolMessage(
     const next = messages.slice();
     for (const index of indices) {
       const message = messages[index];
-      next[index] = preserveChildRunFacts(preserveAnnounceOrder(
+      next[index] = preserveChainDescription(preserveChildRunFacts(preserveAnnounceOrder(
         {
           ...message,
           ...completed,
@@ -365,7 +381,7 @@ export function completeLiveToolMessage(
           createdAt: message.createdAt || completed.createdAt,
         },
         message,
-      ), message);
+      ), message), message);
     }
     return registerSessionMessageReplacements(messages, next, indices);
   }
@@ -400,7 +416,7 @@ export function beginLiveToolExecution(
     return upsertLiveSessionMessage(normalized, executed);
   }
   const next = normalized.slice();
-  next[index] = preserveChildRunFacts(preservePlanHistory(
+  next[index] = preserveChainDescription(preserveChildRunFacts(preservePlanHistory(
     preserveAnnounceOrder(
       {
         ...existing,
@@ -413,7 +429,7 @@ export function beginLiveToolExecution(
       existing,
     ),
     existing,
-  ), existing);
+  ), existing), existing);
   return registerSessionMessageReplacement(normalized, next, index);
 }
 
@@ -627,7 +643,15 @@ export function mergeLiveSessionMessages(
       !isProjectedChildMessage(live) &&
       (isInFlightMessage(live) || isProjectedChildMessage(durableMessage));
     const mergedRow = preservePlanHistory(preferLive ? live : durableMessage, live);
-    push(live ? preserveChildRunFacts(preserveChildRunFacts(mergedRow, durableMessage), live) : mergedRow);
+    push(live
+      ? preserveChainDescription(
+          preserveChainDescription(
+            preserveChildRunFacts(preserveChildRunFacts(mergedRow, durableMessage), live),
+            durableMessage,
+          ),
+          live,
+        )
+      : mergedRow);
     // Live-only rows between two durable ids belong in the overlap. Trailing
     // rows after the last shared id wait until the durable page is complete
     // so a not-yet-cached user echo stays ahead of the streaming tail.

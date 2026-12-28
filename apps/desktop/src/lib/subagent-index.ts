@@ -23,6 +23,8 @@ import {
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { isAcceptedSubagentCall } from "./assistant-turns";
 import {
+  delegateChainDescription,
+  delegateConcreteAgentName,
   delegateTaskAgent,
   delegateTaskTitle,
   resumeArgOf,
@@ -68,6 +70,13 @@ import { createSubagentIndexSnapshotStore } from "./subagent-index-snapshot";
  * - a resume that names nothing resolvable still records its edge, so the
  *   dangling name is a chain member — malformed history stays readable exactly
  *   as before, and a cycle terminates;
+ * - a bounded latest page may carry the host's `chainDescription` fact on a
+ *   retained accepted `Task` row: normalized, it titles its chain ahead of
+ *   the page-local derivation (whose root may be off-page), in the per-ID
+ *   lookup and the batch map alike; absent — older hosts, other read shapes —
+ *   the page-local derivation answers exactly as before. Only accepted calls
+ *   with a unique call id may speak through the fact, so a stamped rejected
+ *   or duplicate row reveals nothing;
  * - the earliest description titles the chain, a counter accumulates only over
  *   the segments that reported it, occupancy is the last reported figure with
  *   its own provenance, and spend folds through the shared operation ledger.
@@ -99,6 +108,13 @@ type ReachableFacts = {
   latestCall: CallRow | null;
   /** The earliest description among the calls reachable from here. */
   titleEntry: { order: number; title: string } | null;
+  /**
+   * The earliest host `chainDescription` fact among the accepted calls
+   * reachable from here, when any retained call carries one. It is the
+   * host's full-history chain title, so it outranks the page-local
+   * `titleEntry` (whose earliest row may be a continuation, not the root).
+   */
+  chainTitleEntry: { order: number; title: string } | null;
 };
 
 const EMPTY_CHAIN: ReadonlySet<string> = new Set();
@@ -117,8 +133,11 @@ export type SubagentTranscriptIndex = {
   metrics: (delegationId: string) => SubagentMetrics | null;
   /** Every `Task` call's title, keyed by the identity its row is keyed by. */
   titles: ReadonlyMap<string, string>;
-  /** Every delegation's requested agent, keyed by the same identity as `titles`. */
+  /** Every delegation's recorded agent name, keyed by the same identity as `titles`. */
   agents: ReadonlyMap<string, string>;
+
+  /** First executed child agent name per parent call id, for recorded identity. */
+  executedAgentByCallId: ReadonlyMap<string, string>;
   /** Every identity's chain key: the call id its component starts at. */
   chainKeys: ReadonlyMap<string, string>;
   /**
@@ -193,6 +212,8 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const firstTitle = new Map<string, { order: number; title: string }>();
   /** Latest lifecycle roster entry per delegation id, in session order. */
   const lifecycle = new Map<string, SubagentMetrics>();
+  /** First executed child agent name per parent call id, in session order. */
+  const executedAgentByCallId = new Map<string, string>();
   /** Latest valid child assistant report per parent call id. */
   const childUsage = new Map<string, { occupancy: number; usage: MessageUsage }>();
   /** Latest valid child usage frozen onto each projected `Task` row, per call. */
@@ -206,7 +227,13 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   for (let order = 0; order < messages.length; order += 1) {
     const message = messages[order];
     const callId = message.toolCallId;
-    if (message.parentToolCallId) childParents.add(message.parentToolCallId);
+    if (message.parentToolCallId) {
+      childParents.add(message.parentToolCallId);
+      const executedName = message.agentName?.trim();
+      if (executedName && !executedAgentByCallId.has(message.parentToolCallId)) {
+        executedAgentByCallId.set(message.parentToolCallId, executedName);
+      }
+    }
     if (isChildRunFactsMessage(message) && message.childRunFacts!.hasRunFacts && callId) {
       childParents.add(callId);
     }
@@ -262,6 +289,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const userOriginRows = new Set<string>();
   const userOriginMessages: UiMessage[] = [];
   const taskRowsByDelegationId = new Map<string, UiMessage[]>();
+  let hasChainDescriptionFact = false;
   for (const row of delegationCalls) {
     // `delegationIdForMessage` falls back to the call id when the row carries
     // no handle yet; only a payload id identifies a delegation row for the
@@ -272,9 +300,40 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
       if (rows) rows.push(row.message);
       else taskRowsByDelegationId.set(payload.delegationId, [row.message]);
     }
+    if (delegateChainDescription(row.message)) hasChainDescriptionFact = true;
     if (isUserOriginTaskMarker({ toolArgs: row.message.toolArgs })) {
       userOriginRows.add(row.message.id);
       userOriginMessages.push(row.message);
+    }
+  }
+
+  // Host chain-title facts, keyed by call id, from accepted calls only: a
+  // call id shared by another row in the page (accepted or not) cannot be
+  // attributed by the page alone, mirroring the host's seed qualification,
+  // and a rejected row's stamp never enters — it is not a chain segment.
+  // The fact is read, never written back onto any row.
+  const chainDescriptionByCallId = new Map<string, { order: number; title: string }>();
+  // Fast path: a page with no fact at all (every ordinary read) builds no
+  // stamp map and probes none below — the local derivation answers alone.
+  if (hasChainDescriptionFact) {
+    const rowsByCallId = new Map<string, number>();
+    for (const message of messages) {
+      if (message.toolCallId) {
+        rowsByCallId.set(message.toolCallId, (rowsByCallId.get(message.toolCallId) ?? 0) + 1);
+      }
+    }
+    const acceptedByCallId = new Map<string, number>();
+    for (const row of delegationCalls) {
+      acceptedByCallId.set(row.callId, (acceptedByCallId.get(row.callId) ?? 0) + 1);
+    }
+    for (const row of delegationCalls) {
+      if (acceptedByCallId.get(row.callId) !== 1 || rowsByCallId.get(row.callId) !== 1) {
+        continue;
+      }
+      const title = delegateChainDescription(row.message);
+      if (title && !chainDescriptionByCallId.has(row.callId)) {
+        chainDescriptionByCallId.set(row.callId, { order: row.order, title });
+      }
     }
   }
 
@@ -388,7 +447,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   // earliest description, then successors' aggregates folded in post-order
   // over the condensation DAG.
   const reachableFacts: ReachableFacts[] = sccMembers.map(() => ({
-    latestCall: null, titleEntry: null,
+    latestCall: null, titleEntry: null, chainTitleEntry: null,
   }));
   sccMembers.forEach((members, id) => {
     const facts = reachableFacts[id];
@@ -397,6 +456,12 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
       if (row && (!facts.latestCall || row.order > facts.latestCall.order)) facts.latestCall = row;
       const named = firstTitle.get(node);
       if (named && (!facts.titleEntry || named.order < facts.titleEntry.order)) facts.titleEntry = named;
+      const stamped = chainDescriptionByCallId.size
+        ? chainDescriptionByCallId.get(node)
+        : undefined;
+      if (stamped && (!facts.chainTitleEntry || stamped.order < facts.chainTitleEntry.order)) {
+        facts.chainTitleEntry = stamped;
+      }
     }
   });
   const sccSuccessors: number[][] = sccMembers.map((members, id) => {
@@ -436,6 +501,12 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
           if (succFacts.titleEntry && (!facts.titleEntry || succFacts.titleEntry.order < facts.titleEntry.order)) {
             facts.titleEntry = succFacts.titleEntry;
           }
+          if (
+            succFacts.chainTitleEntry &&
+            (!facts.chainTitleEntry || succFacts.chainTitleEntry.order < facts.chainTitleEntry.order)
+          ) {
+            facts.chainTitleEntry = succFacts.chainTitleEntry;
+          }
         }
         foldedScc.add(frame.id);
       }
@@ -448,14 +519,21 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     if (!seeds) return null;
     let latestCall: CallRow | null = null;
     let titleEntry: { order: number; title: string } | null = null;
+    let chainTitleEntry: { order: number; title: string } | null = null;
     for (const seed of seeds) {
       const id = sccOfNode.get(seed);
       if (id === undefined) continue;
       const facts = reachableFacts[id];
       if (facts.latestCall && (!latestCall || facts.latestCall.order > latestCall.order)) latestCall = facts.latestCall;
       if (facts.titleEntry && (!titleEntry || facts.titleEntry.order < titleEntry.order)) titleEntry = facts.titleEntry;
+      if (
+        facts.chainTitleEntry &&
+        (!chainTitleEntry || facts.chainTitleEntry.order < chainTitleEntry.order)
+      ) {
+        chainTitleEntry = facts.chainTitleEntry;
+      }
     }
-    return { latestCall, titleEntry };
+    return { latestCall, titleEntry, chainTitleEntry };
   };
 
   /** Folded figures per alias, as before. */
@@ -625,10 +703,19 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
   const title = (delegationId: string): string => {
     const target = delegationId.trim();
     if (!target) return "";
-    return factsForAlias(target)?.titleEntry?.title ?? "";
+    const facts = factsForAlias(target);
+    // The host fact, when a reachable accepted call carries one, is the
+    // full-history chain title; the page-local earliest description is the
+    // fallback for older hosts and reads that carry no fact.
+    return facts?.chainTitleEntry?.title ?? facts?.titleEntry?.title ?? "";
   };
 
-  const { titles, chainKeys, agents } = batchMaps(delegationCalls, resumeLink);
+  const { titles, chainKeys, agents } = batchMaps(
+    delegationCalls,
+    resumeLink,
+    executedAgentByCallId,
+    chainDescriptionByCallId,
+  );
 
   // One fold per chain, published under every call id the chain holds, so a card
   // of any segment reads the figures of the work it belongs to.
@@ -656,6 +743,7 @@ function build(messages: readonly UiMessage[]): SubagentTranscriptIndex {
     metrics: metricsOf,
     titles,
     agents,
+    executedAgentByCallId,
     chainKeys,
     metricsByCallId,
     userOriginRows,
@@ -705,6 +793,8 @@ function collectRosterMetrics(
 function batchMaps(
   calls: readonly CallRow[],
   resumeLink: ReadonlyMap<string, string>,
+  executedAgentByCallId: ReadonlyMap<string, string>,
+  chainDescriptionByCallId: ReadonlyMap<string, { order: number; title: string }>,
 ): {
   titles: ReadonlyMap<string, string>;
   agents: ReadonlyMap<string, string>;
@@ -765,27 +855,55 @@ function batchMaps(
     return root;
   };
   // Session order decides: the chain's first description is its title, and a
-  // continuation's own description never replaces it. The requested agent
-  // follows the same rule: the chain's earliest named role is the delegation.
+  // continuation's own description never replaces it. The recorded agent
+  // name follows the same earliest rule, with the single fallback of
+  // `delegateConcreteAgentName`: the chain's earliest concrete name (an
+  // executed child name, projected facts, or the result's recorded name)
+  // is the delegation's name however late in the chain it appears, and the
+  // earliest requested id is only the fallback when no segment recorded a
+  // concrete name. One chain therefore keeps one recorded name across the
+  // full and projected reads, and its grouping never changes.
   const titleByRoot = new Map<string, string>();
-  const agentByRoot = new Map<string, string>();
+  // The host fact titles the whole local root group ahead of its page-local
+  // earliest description, exactly as the per-ID lookup resolves it: first
+  // stamped call in session order wins, and calls arrive in session order.
+  const chainTitleByRoot = new Map<string, string>();
+  const concreteAgentByRoot = new Map<string, string>();
+  const requestedAgentByRoot = new Map<string, string>();
   for (const call of calls) {
     const root = rootOf(call.callId);
     if (!titleByRoot.has(root)) {
       const dispatchTitle = delegateTaskTitle(call.message);
       if (dispatchTitle) titleByRoot.set(root, dispatchTitle);
     }
-    if (!agentByRoot.has(root)) {
-      const dispatchAgent = delegateTaskAgent(call.message);
-      if (dispatchAgent) agentByRoot.set(root, dispatchAgent);
+    if (!chainTitleByRoot.has(root) && chainDescriptionByCallId.size) {
+      const stamped = chainDescriptionByCallId.get(call.callId)?.title;
+      if (stamped) chainTitleByRoot.set(root, stamped);
+    }
+    if (!concreteAgentByRoot.has(root)) {
+      const concrete = delegateConcreteAgentName(
+        call.message,
+        executedAgentByCallId.get(call.callId),
+      );
+      if (concrete) concreteAgentByRoot.set(root, concrete);
+    }
+    if (!requestedAgentByRoot.has(root)) {
+      const dispatchAgent = delegateTaskAgent(call.message).trim();
+      if (dispatchAgent) requestedAgentByRoot.set(root, dispatchAgent);
     }
   }
   for (const call of calls) {
     const key = rootOf(call.callId);
     chainKeys.set(call.callId, key);
     if (!chainKeys.has(call.delegationId)) chainKeys.set(call.delegationId, key);
-    titles.set(call.delegationId, titleByRoot.get(key) ?? "");
-    agents.set(call.delegationId, agentByRoot.get(key) ?? "");
+    titles.set(
+      call.delegationId,
+      chainTitleByRoot.get(key) ?? titleByRoot.get(key) ?? "",
+    );
+    agents.set(
+      call.delegationId,
+      concreteAgentByRoot.get(key) ?? requestedAgentByRoot.get(key) ?? "",
+    );
   }
   return { titles, agents, chainKeys };
 }

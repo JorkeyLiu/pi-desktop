@@ -14,6 +14,7 @@ use crate::transcripts::{
 
 mod bounded_checkpoint;
 mod bounded_compaction_memo;
+pub(crate) mod chain_titles;
 pub(crate) mod checkpoint_proof;
 pub(crate) mod child_facts;
 mod delete_options;
@@ -473,6 +474,14 @@ pub struct UiMessage {
     /// every ordinary read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_run_facts: Option<ChildRunFacts>,
+    /// Bounded-latest cross-page chain title fact: the earliest non-empty
+    /// normalized `description` over the retained `Task` call's directed
+    /// resume-reachable chain (see `chain_titles`). Read-only projection,
+    /// never persisted — `ui_to_record` ignores it and the RPC writers
+    /// reject rows carrying it. Absent on every non-bounded-latest read
+    /// and whenever no unambiguous chain title is derivable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_description: Option<String>,
 }
 
 /// Presence facts for a redacted child row, captured from the row's
@@ -1122,6 +1131,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         }
     } else {
         let content = blocks
@@ -1179,6 +1189,7 @@ pub(crate) fn record_to_ui(record: MessageRecord) -> UiMessage {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         }
     }
 }
@@ -2643,6 +2654,19 @@ pub fn get_session_with_options(
                     page_span(&records),
                     &read.compactions,
                 )?;
+                // Bounded-latest cross-page chain titles are derived
+                // here, on this closure's layout and the page's own
+                // overlaid records (see `chain_titles`); every other
+                // shape stays unstamped. Derivation never fails the
+                // read and never triggers layout recovery of its own.
+                let chain_titles = if options.message_before.is_none()
+                    && options.message_around.is_none()
+                    && !options.announce_order
+                {
+                    chain_titles::derive_page_chain_titles(db.data_dir(), id, layout, &records)
+                } else {
+                    HashMap::new()
+                };
                 Ok(Some((
                     coords,
                     records,
@@ -2651,28 +2675,46 @@ pub fn get_session_with_options(
                     Some(start > 0),
                     Some(before as i64),
                     Some(before < total),
+                    chain_titles,
                 )))
             },
         )?)
     } else {
         None
     };
-    let (coords, records, compactions, message_start, has_more_before, message_end, has_more_after) =
-        match bounded {
-            Some(Some(window)) => window,
-            Some(None) => return Ok(None),
-            None => {
-                // The uncapped read is the same preimage the rewrite paths take;
-                // both project it identically, so neither can drift from the
-                // other's definition of a live record.
-                let preimage = TranscriptPreimage::read(db, id)?;
-                let coords = first_position_map(&preimage.records);
-                let records = preimage.live_records(db, id)?;
-                let compactions =
-                    project_compactions(&records, &preimage.records, &preimage.compactions)?;
-                (coords, records, compactions, None, None, None, None)
-            }
-        };
+    let (
+        coords,
+        records,
+        compactions,
+        message_start,
+        has_more_before,
+        message_end,
+        has_more_after,
+        chain_titles,
+    ) = match bounded {
+        Some(Some(window)) => window,
+        Some(None) => return Ok(None),
+        None => {
+            // The uncapped read is the same preimage the rewrite paths take;
+            // both project it identically, so neither can drift from the
+            // other's definition of a live record.
+            let preimage = TranscriptPreimage::read(db, id)?;
+            let coords = first_position_map(&preimage.records);
+            let records = preimage.live_records(db, id)?;
+            let compactions =
+                project_compactions(&records, &preimage.records, &preimage.compactions)?;
+            (
+                coords,
+                records,
+                compactions,
+                None,
+                None,
+                None,
+                None,
+                HashMap::new(),
+            )
+        }
+    };
     // Content comes from the transcript file; SQLite only indexes it. A
     // renderer window may additionally request a display cap so a single
     // pasted or tool-produced multi-megabyte message never crosses the UI IPC
@@ -2697,6 +2739,9 @@ pub fn get_session_with_options(
         None => records.into_iter().map(record_to_ui).collect(),
     };
     fill_canonical_positions(&mut messages, &coords);
+    // Titles were derived inside the bounded closure on its layout
+    // (empty for every non-latest shape); stamping is a pure map apply.
+    chain_titles::apply_chain_titles(&mut messages, &chain_titles);
     let parent_call_id = options.message_around.as_deref().and_then(|target| {
         messages
             .iter()
@@ -2964,6 +3009,9 @@ struct ScopedReadParts {
     /// span — the legacy fold's attach evidence for record-served calls
     /// whose packed children were omitted by layout parentage.
     delegation_packed_attach_calls: std::collections::HashSet<String>,
+    /// Cross-page chain titles derived on this read's captured layout
+    /// for a bounded MAIN latest page (empty for every other shape).
+    chain_titles: HashMap<String, String>,
 }
 
 /// Verified run records serving one opted-in MAIN display read: the
@@ -3556,6 +3604,21 @@ fn scoped_read_parts(
             .values()
             .any(|record| records.iter().any(|row| row.id == record.task_message_id))
     });
+    // Bounded MAIN latest only: derive cross-page chain titles on
+    // this same captured layout and the page's surviving records, so
+    // the titles share the page's epoch (and its snapshot overlay)
+    // instead of opening a second one after capture. Derivation
+    // never fails the read and never triggers layout recovery.
+    let chain_titles = if matches!(scope, HistoryScope::Main)
+        && limit.is_some()
+        && options.message_before.is_none()
+        && options.message_around.is_none()
+        && !options.announce_order
+    {
+        chain_titles::derive_page_chain_titles(data_dir, id, layout, &records)
+    } else {
+        HashMap::new()
+    };
     Ok(Some(ScopedReadParts {
         coords,
         records,
@@ -3575,6 +3638,7 @@ fn scoped_read_parts(
         delegation_run_records: delegation_runs_served.then_some(run_records).flatten(),
         delegation_runs: delegation_runs_served,
         delegation_packed_attach_calls,
+        chain_titles,
     }))
 }
 
@@ -3674,6 +3738,12 @@ pub fn get_session_scoped_captured(
             }
         }
     }
+    // Bounded MAIN latest page: cross-page chain titles were derived
+    // inside `scoped_read_parts` on the captured layout (see
+    // `chain_titles`), independent of any child-facts opt-in; here
+    // they are a pure map apply. Canonical, around, before-cursored,
+    // and announce-order shapes carry an empty map.
+    chain_titles::apply_chain_titles(&mut messages, &parts.chain_titles);
     let mut history_context = records_to_messages(parts.context, &options);
     fill_canonical_positions(&mut history_context, &parts.coords);
     let navigation_parent = match parts.navigation_call {
@@ -10677,6 +10747,7 @@ mod tests {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         }
     }
 
@@ -13308,6 +13379,7 @@ mod tests {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         };
         append_message(&db, &session.id, &tool, None).unwrap();
         // Host recovery may replay the Electron persistence outbox; a message
@@ -14524,6 +14596,7 @@ mod tests {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 
@@ -14806,6 +14879,7 @@ mod tests {
             canonical_position: None,
             child_payload_summary: None,
             child_run_facts: None,
+            chain_description: None,
         };
         append_message(&db, &session.id, &assistant, None).unwrap();
 

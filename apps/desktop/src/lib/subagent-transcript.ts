@@ -4,7 +4,7 @@ import { subagentOutcome, type SubagentOutcome } from "./subagent-topology";
 import { isUserOriginTaskMarker } from "./subagent-actions";
 import { isDelegationStartTool } from "./tool-display";
 import { subagentChainCallIds } from "./subagent-chain";
-import { delegateTaskAgent } from "./subagent-task-call";
+import { delegateConcreteAgentName, delegateTaskAgent } from "./subagent-task-call";
 
 /**
  * One user/assistant exchange of a delegate session.
@@ -120,7 +120,14 @@ export function buildSubagentTranscript(
     .filter((call) => chain.has(call.toolCallId as string))
     .map(requestedAgentName)
     .find(Boolean);
-  const agentName = runAgentName || requestedName;
+  // The same recorded-name fallback as every other surface: the name the
+  // child's own rows carried, then a chain call's concrete recorded name
+  // (projected facts or its result), then the earliest requested id.
+  const concreteName = calls
+    .filter((call) => chain.has(call.toolCallId as string))
+    .map((call) => delegateConcreteAgentName(call))
+    .find(Boolean);
+  const agentName = runAgentName || concreteName || requestedName;
   const turns: SubagentTranscriptTurn[] = [];
   for (const call of calls) {
     const callId = call.toolCallId as string;

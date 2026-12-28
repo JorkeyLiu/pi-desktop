@@ -747,3 +747,40 @@ test("replacing an empty child assistant row with content under an unsettled res
   }
   console.log("SUBAGENT_SOURCE_REUSE child-content replacement cases (a)-(e) done");
 });
+
+test("a first named child append rebuilds for recorded identity; later named appends reuse", () => {
+  const { stats, rows } = baseTranscript(200);
+  api.getSessionMessageSnapshot(rows);
+  const held = api.subagentTranscriptIndex(rows);
+  // The settled call recorded only its requested id so far.
+  assert.equal(held.agents.get("d1"), "explorer");
+
+  // The first child row carrying the executed name is late identity
+  // evidence under a settled parent: it must rebuild, never reuse stale.
+  const named = countedRow(
+    assistant("c-named", "Child working under its executed name.", {
+      parentToolCallId: "call-1",
+      agentName: "Executed Display",
+    }),
+    stats,
+  );
+  const withName = api.registerSessionMessageAppend(rows, [...rows, named]);
+  const renamed = api.subagentTranscriptIndex(withName);
+  assert.notEqual(renamed, held, "first executed-name evidence must publish a new index");
+  assert.equal(renamed.agents.get("d1"), "Executed Display");
+  assert.deepEqual(indexFacts(renamed), oracleFacts(withName));
+
+  // A later named child row under the same call cannot move the recorded
+  // first name, so the revision reuses the renamed index object.
+  const later = countedRow(
+    assistant("c-later", "Child still working.", {
+      parentToolCallId: "call-1",
+      agentName: "Executed Display",
+    }),
+    stats,
+  );
+  const withLater = api.registerSessionMessageAppend(withName, [...withName, later]);
+  const reused = api.subagentTranscriptIndex(withLater);
+  assert.equal(reused, renamed, "a later named append under a named call stays inert");
+  assert.deepEqual(indexFacts(reused), oracleFacts(withLater));
+});

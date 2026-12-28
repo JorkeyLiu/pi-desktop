@@ -422,3 +422,129 @@ fn an_in_place_settlement_from_an_older_build_wins_over_the_sidecar() {
     );
     assert_eq!(current.blocks[0]["text"], "done");
 }
+
+fn bounded_one(
+    data_dir: &Path,
+    record: &MessageRecord,
+    max_snapshot_bytes: u64,
+) -> (MessageRecord, BoundedOverlayOutcome) {
+    let mut copy = record.clone();
+    let outcome =
+        overlay_bounded_resident(data_dir, "s1", std::slice::from_mut(&mut copy), max_snapshot_bytes)
+            .unwrap();
+    (copy, outcome)
+}
+
+#[test]
+fn bounded_resident_overlay_applies_under_budget_and_refuses_over_without_clone() {
+    let _cache = ScopedTestCache::install();
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let progress = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "child turn 1",
+        None,
+    );
+    assert_accept(dir.path(), &base, &progress);
+    // Warm the resident entry the way an ordinary page overlay does.
+    let _ = overlay_one(dir.path(), &base);
+
+    let clones_before = overlay_snapshot_clones_for_tests();
+    let (observed, outcome) = bounded_one(dir.path(), &base, 1024 * 1024);
+    assert_eq!(outcome, BoundedOverlayOutcome::Applied);
+    assert_eq!(observed.blocks[0]["text"], "child turn 1");
+    assert_eq!(
+        overlay_snapshot_clones_for_tests() - clones_before,
+        1,
+        "the under-budget bounded overlay clones the one snapshot"
+    );
+
+    let clones_before = overlay_snapshot_clones_for_tests();
+    let (observed, outcome) = bounded_one(dir.path(), &base, 1);
+    assert_eq!(outcome, BoundedOverlayOutcome::OverBudget);
+    assert_eq!(
+        observed.blocks[0]["text"], "started",
+        "an over-budget bounded overlay leaves the record untouched"
+    );
+    assert_eq!(
+        overlay_snapshot_clones_for_tests() - clones_before,
+        0,
+        "the span budget refuses before any snapshot body is cloned"
+    );
+}
+
+#[test]
+fn bounded_resident_overlay_refuses_evicted_and_stale_without_scan() {
+    let _cache = ScopedTestCache::install();
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    let progress = task_record(
+        "m-task",
+        "call-1",
+        "delegate-1",
+        "running",
+        "child turn 1",
+        None,
+    );
+    assert_accept(dir.path(), &base, &progress);
+    let _ = overlay_one(dir.path(), &base);
+
+    // Evicted/reset between the page overlay and the bounded call: a
+    // fresh scoped store has no resident entry for this sidecar.
+    {
+        let _evicted = ScopedTestCache::install();
+        let clones_before = overlay_snapshot_clones_for_tests();
+        let (observed, outcome) = bounded_one(dir.path(), &base, 1024 * 1024);
+        assert_eq!(outcome, BoundedOverlayOutcome::ResidentUnavailable);
+        assert_eq!(observed.blocks[0]["text"], "started");
+        assert_eq!(overlay_snapshot_clones_for_tests() - clones_before, 0);
+        assert_eq!(
+            snapshot_cache_full_scans_for_tests(dir.path(), "s1"),
+            0,
+            "the bounded path must not cold-load or rescan the sidecar"
+        );
+    }
+
+    // Stale: the sidecar grew past the resident parsed length without
+    // a refresh (an unparsed unterminated append nobody parsed yet;
+    // unterminated so even a background cache refresh cannot advance
+    // the parsed length past it and mask the staleness).
+    {
+        use std::io::Write;
+        let path = snapshot_path(dir.path(), "s1").unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"unparsed-append").unwrap();
+        drop(file);
+    }
+    let clones_before = overlay_snapshot_clones_for_tests();
+    let scans_before = snapshot_cache_full_scans_for_tests(dir.path(), "s1");
+    let (observed, outcome) = bounded_one(dir.path(), &base, 1024 * 1024);
+    assert_eq!(outcome, BoundedOverlayOutcome::ResidentUnavailable);
+    assert_eq!(observed.blocks[0]["text"], "started");
+    assert_eq!(overlay_snapshot_clones_for_tests() - clones_before, 0);
+    assert_eq!(
+        snapshot_cache_full_scans_for_tests(dir.path(), "s1") - scans_before,
+        0,
+        "a stale resident entry refuses without a refresh scan"
+    );
+}
+
+#[test]
+fn bounded_resident_overlay_without_sidecar_applies_nothing() {
+    let _cache = ScopedTestCache::install();
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    assert!(!snapshot_path(dir.path(), "s1").unwrap().exists());
+    let clones_before = overlay_snapshot_clones_for_tests();
+    let (observed, outcome) = bounded_one(dir.path(), &base, 0);
+    assert_eq!(
+        outcome,
+        BoundedOverlayOutcome::Applied,
+        "no sidecar means provably no snapshot: decidable with no cache entry"
+    );
+    assert_eq!(observed.blocks[0]["text"], "started");
+    assert_eq!(overlay_snapshot_clones_for_tests() - clones_before, 0);
+}

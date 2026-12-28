@@ -274,6 +274,7 @@ fn parse_message(
         canonical_position: None,
         child_payload_summary: None,
         child_run_facts: None,
+        chain_description: None,
     })
 }
 

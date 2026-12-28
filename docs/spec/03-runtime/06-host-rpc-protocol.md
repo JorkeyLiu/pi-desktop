@@ -474,7 +474,37 @@ to later refresh and inference; the vendor picker does not collect them.
   cursors and compaction records are identical to the non-opted-in page.
   `childRunFacts` is a display-only fence: the RPC writers reject any row
   carrying it (including a forged marker on an ordinary row), and
-  `ui_to_record` never persists it. Internally the Host plans
+  `ui_to_record` never persists it. On the same bounded latest `main`
+  shape (and the legacy bounded-latest window), a retained eligible
+  `Task` row may also carry an optional earliest-chain-title fact
+  (`chainDescription`): the earliest non-empty normalized `description`
+  over that call's directed resume-reachable chain, derived host-side
+  from layout metadata plus targeted reads of only the candidate `Task`
+  rows — off-page roots included, never a whole-history fetch and never
+  unrelated child bodies. It is independent of `projectChildFacts` (no
+  new RPC flag), derived inside the page read's own layout closure on
+  that closure's borrowed layout and the page's surviving
+  snapshot-overlaid records — never a fresh layout recovery — reusing
+  retained page rows so only extra candidates cost IO. Extra candidates
+  are capped before any frame is read at 64 rows and 256 KiB (owner
+  frame spans first, then snapshot spans checked from resident cache
+  metadata before any clone, via the resident-only bounded snapshot
+  overlay); over-budget, evicted/stale-resident, or otherwise
+  undecidable evidence omits the page's facts instead of unbounded IO
+  (a missing sidecar still derives). It is a read-only display
+  projection: `ui_to_record` never persists it and the RPC write guard
+  (`reject_child_payload_marked`) rejects any incoming row carrying it,
+  forged included — while the renderer API strips only
+  `chainDescription` on its durable rewrite paths (replace messages,
+  save/activate revision), never mutating its input and leaving
+  `childRunFacts`/`childPayloadSummary` rows to fail at the host. Absent
+  on every other read shape (canonical, around, before-cursored,
+  announce-order, unbounded) and whenever no unambiguous title is
+  derivable (ambiguous, duplicated, or undecidable chains stay
+  unstamped). Absence is backward-compatible: the renderer's
+  page-local/full-read derivation stands as fallback, and a derivation
+  failure serves the page unstamped rather than failing a read that
+  otherwise served. Internally the Host plans
   packed-child omissions before pack deserialization on this eligible
   path (one shared `child_facts` policy for the legacy
   materialize-first fold and the pre-pack path, folded together in page

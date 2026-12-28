@@ -3934,3 +3934,1301 @@ fn child_facts_content_limit_and_toolcall_block_differential() {
         );
     }
 }
+
+// ---- Bounded cross-page chain title facts (chainDescription) ----
+
+fn ct_ts(n: usize) -> String {
+    format!("2026-10-11T01:{:02}:{:02}.000Z", (n / 60) % 60, n % 60)
+}
+
+/// One canonical Task row for chain-title fixtures. `del` is the structured
+/// delegation id in the result details; `args` is the raw toolArgs value.
+fn chain_task(
+    id: &str,
+    call_id: &str,
+    del: Option<&str>,
+    args: Value,
+    tool_status: Option<&str>,
+    parent: Option<&str>,
+    ts: usize,
+) -> UiMessage {
+    let mut details = json!({"status": "completed", "result": "ok"});
+    if let Some(del) = del {
+        details["delegationId"] = json!(del);
+    }
+    let mut value = json!({
+        "id": id, "role": "tool", "content": "", "createdAt": ct_ts(ts),
+        "toolName": "Task", "toolCallId": call_id,
+        "toolArgs": args,
+        "toolResult": {"details": details},
+    });
+    if let Some(status) = tool_status {
+        value["toolStatus"] = json!(status);
+    }
+    if let Some(parent) = parent {
+        value["parentToolCallId"] = json!(parent);
+    }
+    ui(value)
+}
+
+fn chain_child(id: &str, parent_call: &str, ts: usize) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "assistant", "content": "child answer",
+        "createdAt": ct_ts(ts), "parentToolCallId": parent_call,
+        "agentName": "worker",
+    }))
+}
+
+/// A `chain_task` under an alias tool name the layout scan does not
+/// index (it probes the exact `Task` name only).
+#[allow(clippy::too_many_arguments)]
+fn chain_task_tool(
+    id: &str,
+    call_id: &str,
+    del: Option<&str>,
+    args: Value,
+    tool_status: Option<&str>,
+    parent: Option<&str>,
+    ts: usize,
+    tool_name: &str,
+) -> UiMessage {
+    let mut message = chain_task(id, call_id, del, args, tool_status, parent, ts);
+    message.tool_name = Some(tool_name.to_string());
+    message
+}
+
+/// A Task row whose structured result is a verbatim envelope (no
+/// `details` wrapper unless the fixture puts one there).
+fn chain_task_envelope(
+    id: &str,
+    call_id: &str,
+    args: Value,
+    tool_status: Option<&str>,
+    ts: usize,
+    tool_result: Value,
+) -> UiMessage {
+    let mut value = json!({
+        "id": id, "role": "tool", "content": "", "createdAt": ct_ts(ts),
+        "toolName": "Task", "toolCallId": call_id,
+        "toolArgs": args,
+        "toolResult": tool_result,
+    });
+    if let Some(status) = tool_status {
+        value["toolStatus"] = json!(status);
+    }
+    ui(value)
+}
+
+fn write_chain_fixture(db: &crate::db::test_support::TestDb, messages: Vec<UiMessage>) -> String {
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    let records: Vec<MessageRecord> = messages.iter().map(|m| ui_to_record(m).0).collect();
+    transcripts::write_transcript_with_compactions(
+        db.data_dir(),
+        &session.id,
+        &session.created_at,
+        &records,
+        &[],
+    )
+    .unwrap();
+    session.id
+}
+
+fn filler_users(start: usize, count: usize, prefix: &str) -> Vec<UiMessage> {
+    (0..count)
+        .map(|i| user_message(&format!("{prefix}-{i}"), "filler", &ct_ts(start + i)))
+        .collect()
+}
+
+#[test]
+fn chain_title_scoped_main_latest100_crosses_page_and_captured_path() {
+    let db = test_db();
+    let mut messages = vec![
+        user_message("root-user", "root", &ct_ts(0)),
+        chain_task(
+            "task-1-msg",
+            "call-1",
+            Some("del-1"),
+            json!({"description": "  Root\t title\n  here  ", "agent": "worker"}),
+            None,
+            None,
+            1,
+        ),
+        chain_child("child-1", "call-1", 2),
+    ];
+    messages.extend(filler_users(3, 120, "filler"));
+    messages.push(chain_task(
+        "task-2-msg",
+        "call-2",
+        Some("del-1"),
+        json!({"description": "", "resume": "del-1"}),
+        None,
+        None,
+        200,
+    ));
+    messages.push(chain_child("child-2", "call-2", 201));
+    messages.push(chain_task(
+        "task-3-msg",
+        "call-3",
+        Some("del-1"),
+        json!({"description": 42, "resume": "del-1"}),
+        None,
+        None,
+        202,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(203)));
+    let id = write_chain_fixture(&db, messages);
+
+    // Bounded latest MAIN page (limit 100): the root Task is outside the
+    // page, both resumes inside it still carry the root's normalized title.
+    // No projectChildFacts opt-in is sent, so the title fact must not
+    // depend on it.
+    let page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        page.messages.iter().all(|m| m.id != "task-1-msg"),
+        "root Task must be outside the latest-100 page"
+    );
+    assert_eq!(
+        find_task(&page, "task-2-msg").chain_description.as_deref(),
+        Some("Root title here")
+    );
+    assert_eq!(
+        find_task(&page, "task-3-msg").chain_description.as_deref(),
+        Some("Root title here")
+    );
+
+    // Hand-derived full-read oracle: earliest non-empty normalized
+    // description among the chain's calls in the unbounded read.
+    let full = get_session_scoped(&db, &id, SessionReadOptions::default(), HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    let oracle = full
+        .messages
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.tool_call_id.as_deref(),
+                Some("call-1" | "call-2" | "call-3")
+            )
+        })
+        .filter_map(|m| m.tool_args.as_ref()?.get("description")?.as_str())
+        .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|d| !d.is_empty());
+    assert_eq!(oracle.as_deref(), Some("Root title here"));
+    assert_eq!(
+        find_task(&page, "task-2-msg").chain_description,
+        oracle,
+        "bounded fact must equal the full-read oracle title"
+    );
+    // Unbounded reads stay unstamped (bounded-latest gate).
+    assert_eq!(find_task(&full, "task-2-msg").chain_description, None);
+
+    // The off-lock captured production path stamps identically.
+    let summary = session_summary(&db, &id).unwrap().unwrap();
+    let captured = get_session_scoped_captured(
+        db.data_dir(),
+        &id,
+        summary,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        find_task(&captured, "task-3-msg")
+            .chain_description
+            .as_deref(),
+        Some("Root title here")
+    );
+
+    // With projectChildFacts, a row with no folded child facts (task-3 has
+    // no child) still carries the chain title.
+    let facts_page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            project_child_facts: true,
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        find_task(&facts_page, "task-3-msg")
+            .chain_description
+            .as_deref(),
+        Some("Root title here")
+    );
+
+    // Older pages and announce-ordered reads stay unstamped.
+    for options in [
+        SessionReadOptions {
+            message_limit: Some(100),
+            message_before: Some(10),
+            ..SessionReadOptions::default()
+        },
+        SessionReadOptions {
+            message_limit: Some(100),
+            announce_order: true,
+            ..SessionReadOptions::default()
+        },
+    ] {
+        let older = get_session_scoped(&db, &id, options, HistoryScope::Main)
+            .unwrap()
+            .unwrap();
+        assert!(
+            older.messages.iter().all(|m| m.chain_description.is_none()),
+            "non-latest shapes must carry no chainDescription"
+        );
+    }
+}
+
+#[test]
+fn chain_title_edge_cases_scoped_main() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    let push = |m: UiMessage, messages: &mut Vec<UiMessage>| messages.push(m);
+    // A: rejected resume (error, no distinct delegation id, no child
+    // evidence) neither stamps nor extends the chain; the later accepted
+    // resume takes the root title.
+    push(
+        chain_task(
+            "a1",
+            "call-a1",
+            Some("del-a"),
+            json!({"description": "Alpha title"}),
+            None,
+            None,
+            1,
+        ),
+        &mut messages,
+    );
+    push(chain_child("a1-child", "call-a1", 2), &mut messages);
+    push(
+        chain_task(
+            "a2",
+            "call-a2",
+            None,
+            json!({"description": "Rejected title", "resume": "del-a"}),
+            Some("error"),
+            None,
+            3,
+        ),
+        &mut messages,
+    );
+    push(
+        chain_task(
+            "a3",
+            "call-a3",
+            Some("del-a"),
+            json!({"description": "", "resume": "del-a"}),
+            Some("success"),
+            None,
+            4,
+        ),
+        &mut messages,
+    );
+    push(chain_child("a3-child", "call-a3", 5), &mut messages);
+    // B: created-then-failed with a distinct delegation id stays accepted.
+    push(
+        chain_task(
+            "b1",
+            "call-b1",
+            Some("del-b"),
+            json!({"description": "Beta failed"}),
+            Some("error"),
+            None,
+            6,
+        ),
+        &mut messages,
+    );
+    // C: non-string root description is skipped; JS whitespace (FEFF,
+    // NBSP) normalization applies to the resume's description.
+    push(
+        chain_task(
+            "c1",
+            "call-c1",
+            Some("del-c"),
+            json!({"description": 7}),
+            None,
+            None,
+            7,
+        ),
+        &mut messages,
+    );
+    push(
+        chain_task(
+            "c2",
+            "call-c2",
+            Some("del-c"),
+            json!({"description": "\u{FEFF}  Delta\u{00A0}wave \n", "resume": "del-c"}),
+            None,
+            None,
+            8,
+        ),
+        &mut messages,
+    );
+    // D: legacy rows with no delegation id: child evidence accepts the
+    // failed root, and a bare call-id resume inherits its title.
+    push(
+        chain_task(
+            "d1",
+            "call-d1",
+            None,
+            json!({"description": "Legacy title"}),
+            Some("error"),
+            None,
+            9,
+        ),
+        &mut messages,
+    );
+    push(chain_child("d1-child", "call-d1", 10), &mut messages);
+    push(
+        chain_task(
+            "d2",
+            "call-d2",
+            None,
+            json!({"description": "", "resume": "call-d1"}),
+            Some("success"),
+            None,
+            11,
+        ),
+        &mut messages,
+    );
+    // E: nested Tasks keep independent chains.
+    push(
+        chain_task(
+            "e1",
+            "call-e1",
+            Some("del-e"),
+            json!({"description": "Parent title"}),
+            None,
+            None,
+            12,
+        ),
+        &mut messages,
+    );
+    push(
+        chain_task(
+            "e2",
+            "call-e2",
+            Some("del-e2"),
+            json!({"description": "Nested title"}),
+            None,
+            Some("call-e1"),
+            13,
+        ),
+        &mut messages,
+    );
+    push(chain_child("e2-child", "call-e2", 14), &mut messages);
+    push(
+        chain_task(
+            "e3",
+            "call-e3",
+            Some("del-e2"),
+            json!({"description": "", "resume": "del-e2"}),
+            None,
+            Some("call-e1"),
+            15,
+        ),
+        &mut messages,
+    );
+    // F: duplicate call ids are ambiguous and stay unstamped.
+    push(
+        chain_task(
+            "f1",
+            "call-dup",
+            Some("del-f1"),
+            json!({"description": "Dup one"}),
+            None,
+            None,
+            16,
+        ),
+        &mut messages,
+    );
+    push(
+        chain_task(
+            "f2",
+            "call-dup",
+            Some("del-f2"),
+            json!({"description": "Dup two"}),
+            None,
+            None,
+            17,
+        ),
+        &mut messages,
+    );
+    // G: a running call with no delegation id yet is accepted.
+    push(
+        chain_task(
+            "g1",
+            "call-g1",
+            None,
+            json!({"description": "Running title"}),
+            Some("running"),
+            None,
+            18,
+        ),
+        &mut messages,
+    );
+    // H: non-object toolArgs carry no description.
+    push(
+        chain_task(
+            "h1",
+            "call-h1",
+            Some("del-h"),
+            json!("not-an-object"),
+            None,
+            None,
+            19,
+        ),
+        &mut messages,
+    );
+    push(
+        chain_task(
+            "h2",
+            "call-h2",
+            Some("del-h"),
+            json!({"description": "Hotel title", "resume": "del-h"}),
+            None,
+            None,
+            20,
+        ),
+        &mut messages,
+    );
+    messages.push(user_message("tail", "tail", &ct_ts(21)));
+    let id = write_chain_fixture(&db, messages);
+
+    let page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = |mid: &str| find_task(&page, mid).chain_description.clone();
+    assert_eq!(stamp("a1").as_deref(), Some("Alpha title"));
+    assert_eq!(
+        stamp("a2"),
+        None,
+        "rejected resume neither stamps nor extends"
+    );
+    assert_eq!(stamp("a3").as_deref(), Some("Alpha title"));
+    assert_eq!(stamp("b1").as_deref(), Some("Beta failed"));
+    // Title is per alias: c1 answers to del-c, whose earliest described
+    // reachable row is c2, so c1 inherits "Delta wave" even though its own
+    // description is non-string.
+    assert_eq!(stamp("c1").as_deref(), Some("Delta wave"));
+    assert_eq!(stamp("c2").as_deref(), Some("Delta wave"));
+    assert_eq!(stamp("d1").as_deref(), Some("Legacy title"));
+    assert_eq!(stamp("d2").as_deref(), Some("Legacy title"));
+    assert_eq!(stamp("e1").as_deref(), Some("Parent title"));
+    assert_eq!(stamp("e2").as_deref(), Some("Nested title"));
+    assert_eq!(stamp("e3").as_deref(), Some("Nested title"));
+    assert_eq!(stamp("f1"), None, "duplicate call id stays unstamped");
+    assert_eq!(stamp("f2"), None, "duplicate call id stays unstamped");
+    assert_eq!(stamp("g1").as_deref(), Some("Running title"));
+    // h1's own toolArgs are non-object (no description of its own), but it
+    // answers to del-h, so it inherits h2's alias title.
+    assert_eq!(stamp("h1").as_deref(), Some("Hotel title"));
+    assert_eq!(stamp("h2").as_deref(), Some("Hotel title"));
+}
+
+#[test]
+fn chain_title_legacy_bounded_latest_without_scope() {
+    let db = test_db();
+    let mut messages = vec![
+        user_message("root", "root", &ct_ts(0)),
+        chain_task(
+            "l1",
+            "call-l1",
+            Some("del-l"),
+            json!({"description": "Legacy root"}),
+            None,
+            None,
+            1,
+        ),
+        chain_child("l1-child", "call-l1", 2),
+    ];
+    messages.extend(filler_users(3, 120, "lfiller"));
+    messages.push(chain_task(
+        "l2",
+        "call-l2",
+        Some("del-l"),
+        json!({"description": "", "resume": "del-l"}),
+        None,
+        None,
+        200,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(201)));
+    let id = write_chain_fixture(&db, messages);
+
+    let latest = get_session_with_options(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        find_task(&latest, "l2").chain_description.as_deref(),
+        Some("Legacy root")
+    );
+
+    // An older bounded window and the unbounded read stay unstamped.
+    let older = get_session_with_options(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            message_before: Some(10),
+            ..SessionReadOptions::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(older.messages.iter().all(|m| m.chain_description.is_none()));
+    let full = get_session_with_options(&db, &id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(find_task(&full, "l2").chain_description, None);
+
+    // The announce-order bounded shape carries no fact either (same gate
+    // as the scoped MAIN read).
+    let announced = get_session_with_options(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            announce_order: true,
+            ..SessionReadOptions::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        announced
+            .messages
+            .iter()
+            .all(|m| m.chain_description.is_none()),
+        "announce-order legacy shape carries no chainDescription"
+    );
+}
+
+#[test]
+fn chain_title_bounded_read_skips_unrelated_task_and_child_bodies() {
+    let db = test_db();
+    let mut messages = vec![user_message("root", "root", &ct_ts(0))];
+    // 200 unrelated Task rows, each with a child body, before the page.
+    for i in 0..200usize {
+        let call = format!("call-u{i}");
+        messages.push(chain_task(
+            &format!("u{i}"),
+            &call,
+            Some(&format!("del-u{i}")),
+            json!({"description": "Unrelated title"}),
+            None,
+            None,
+            i % 50,
+        ));
+        messages.push(chain_child(&format!("u{i}-child"), &call, (i + 1) % 50));
+    }
+    messages.push(chain_task(
+        "r1",
+        "call-r",
+        Some("del-r"),
+        json!({"description": "Bounded root"}),
+        None,
+        None,
+        55,
+    ));
+    messages.push(chain_child("r1-child", "call-r", 56));
+    messages.extend(filler_users(57, 120, "bfiller"));
+    messages.push(chain_task(
+        "r2",
+        "call-r2",
+        Some("del-r"),
+        json!({"description": "", "resume": "del-r"}),
+        None,
+        None,
+        58,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(59)));
+    let id = write_chain_fixture(&db, messages);
+
+    let options = SessionReadOptions {
+        message_limit: Some(100),
+        ..SessionReadOptions::default()
+    };
+    // Warm the layout, then measure only the bounded read's line parses.
+    let _warm = get_session_scoped(&db, &id, options.clone(), HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    transcripts::read_stats::reset();
+    let page = get_session_scoped(&db, &id, options, HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        find_task(&page, "r2").chain_description.as_deref(),
+        Some("Bounded root")
+    );
+    let lines = transcripts::read_stats::lines_parsed();
+    assert!(
+        lines < 150,
+        "bounded read parsed {lines} message lines; unrelated Task/child bodies must stay untouched"
+    );
+    assert_eq!(transcripts::read_stats::pack_record_deserializes(), 0);
+}
+
+#[test]
+fn chain_title_payload_envelope_semantics() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    // E1: envelope text blocks make the payload the text itself, so the
+    // envelope `delegationId` is not a handle; an error row with no
+    // distinct id and no child evidence is rejected and unstamped.
+    messages.push(chain_task_envelope(
+        "e1",
+        "call-e1",
+        json!({"description": "Envelope text"}),
+        Some("error"),
+        1,
+        json!({"delegationId": "del-env", "content": [{"type": "text", "text": "failed"}]}),
+    ));
+    // E2: an empty text block still yields a (empty-string) text payload,
+    // so the envelope handle is likewise not honored.
+    messages.push(chain_task_envelope(
+        "e2",
+        "call-e2",
+        json!({"description": "Empty text"}),
+        Some("error"),
+        2,
+        json!({"delegationId": "del-empty", "content": [{"type": "text", "text": ""}]}),
+    ));
+    // E3: `details: null` falls through to the text payload; rejected.
+    messages.push(chain_task_envelope(
+        "e3",
+        "call-e3",
+        json!({"description": "Null details"}),
+        Some("error"),
+        3,
+        json!({"delegationId": "del-null", "details": null, "content": [{"type": "text", "text": "nope"}]}),
+    ));
+    // E4: no text blocks at all — the payload is the envelope itself, so
+    // its handle is honored and the error row is accepted as distinct.
+    messages.push(chain_task_envelope(
+        "e4",
+        "call-e4",
+        json!({"description": "Honored envelope"}),
+        Some("error"),
+        4,
+        json!({"delegationId": "del-honored", "content": [{"type": "image", "data": "x"}]}),
+    ));
+    // E5: a present details object wins over envelope text.
+    messages.push(chain_task_envelope(
+        "e5",
+        "call-e5",
+        json!({"description": "Details wins"}),
+        Some("error"),
+        5,
+        json!({"delegationId": "del-env5", "details": {"delegationId": "del-det5"}, "content": [{"type": "text", "text": "hi"}]}),
+    ));
+    // B: B2 is accepted through its envelope handle and that handle is
+    // its effective alias for its own title query, so B2 joins the
+    // `del-b` seed union and inherits B root. (Resume *target* mapping
+    // stays details-only; the W chain in the unindexed test pins that.)
+    messages.push(chain_task(
+        "b1",
+        "call-b1",
+        Some("del-b"),
+        json!({"description": "B root"}),
+        None,
+        None,
+        6,
+    ));
+    messages.push(chain_task_envelope(
+        "b2",
+        "call-b2",
+        json!({"description": "B own"}),
+        Some("error"),
+        7,
+        json!({"delegationId": "del-b", "content": [{"type": "image", "data": "x"}]}),
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(8)));
+    let id = write_chain_fixture(&db, messages);
+    let page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = |mid: &str| find_task(&page, mid).chain_description.clone();
+    assert_eq!(stamp("e1"), None, "envelope text payload carries no handle");
+    assert_eq!(stamp("e2"), None, "empty text payload carries no handle");
+    assert_eq!(
+        stamp("e3"),
+        None,
+        "details:null falls through to text payload"
+    );
+    assert_eq!(stamp("e4").as_deref(), Some("Honored envelope"));
+    assert_eq!(stamp("e5").as_deref(), Some("Details wins"));
+    assert_eq!(stamp("b1").as_deref(), Some("B root"));
+    assert_eq!(
+        stamp("b2").as_deref(),
+        Some("B root"),
+        "envelope handle is the effective alias"
+    );
+}
+
+#[test]
+fn chain_title_unindexed_intermediate_omits_downstream() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    // X: root -> functions.Task (unindexed intermediate) -> retained Task.
+    // The intermediate is invisible to the layout, so the retained row's
+    // resume cannot resolve; it must omit rather than assert its own title.
+    messages.push(chain_task(
+        "x1",
+        "call-x1",
+        Some("del-x1"),
+        json!({"description": "Root X"}),
+        None,
+        None,
+        1,
+    ));
+    messages.push(chain_task_tool(
+        "x2",
+        "call-x2",
+        Some("del-x2"),
+        json!({"description": "Mid X", "resume": "del-x1"}),
+        None,
+        None,
+        2,
+        "functions.Task",
+    ));
+    messages.push(chain_task(
+        "x3",
+        "call-x3",
+        Some("del-x3"),
+        json!({"description": "Later X", "resume": "del-x2"}),
+        None,
+        None,
+        3,
+    ));
+    // Y: same shape through the `subagent` alias, resumed by bare call id.
+    messages.push(chain_task(
+        "y1",
+        "call-y1",
+        Some("del-y1"),
+        json!({"description": "Root Y"}),
+        None,
+        None,
+        4,
+    ));
+    messages.push(chain_task_tool(
+        "y2",
+        "call-y2",
+        Some("del-y2"),
+        json!({"description": "Mid Y", "resume": "del-y1"}),
+        None,
+        None,
+        5,
+        "subagent",
+    ));
+    messages.push(chain_task(
+        "y3",
+        "call-y3",
+        Some("del-y3"),
+        json!({"description": "Later Y", "resume": "call-y2"}),
+        None,
+        None,
+        6,
+    ));
+    // Z: a resume naming a delegation that does not exist at all.
+    messages.push(chain_task(
+        "z1",
+        "call-z1",
+        Some("del-z1"),
+        json!({"description": "Root Z"}),
+        None,
+        None,
+        7,
+    ));
+    messages.push(chain_task(
+        "z2",
+        "call-z2",
+        Some("del-z2"),
+        json!({"description": "Later Z", "resume": "del-ghost"}),
+        None,
+        None,
+        8,
+    ));
+    // W: the root's handle exists only as an envelope id (no details),
+    // so the resume target map (details-only) cannot resolve it; the
+    // downstream row omits even though the root itself stamps.
+    messages.push(chain_task_envelope(
+        "w1",
+        "call-w1",
+        json!({"description": "Root W"}),
+        Some("error"),
+        65,
+        json!({"delegationId": "del-w", "content": [{"type": "image", "data": "x"}]}),
+    ));
+    messages.push(chain_task(
+        "w2",
+        "call-w2",
+        Some("del-w2"),
+        json!({"description": "Later W", "resume": "del-w"}),
+        None,
+        None,
+        66,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(67)));
+    let id = write_chain_fixture(&db, messages);
+    let page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = |mid: &str| find_task(&page, mid).chain_description.clone();
+    assert_eq!(stamp("w1").as_deref(), Some("Root W"));
+    assert_eq!(
+        stamp("w2"),
+        None,
+        "envelope-only handle cannot resolve a resume"
+    );
+    assert_eq!(stamp("x1").as_deref(), Some("Root X"));
+    assert_eq!(stamp("x2"), None, "unindexed intermediate carries no fact");
+    assert_eq!(stamp("x3"), None, "unresolvable resume omits downstream");
+    assert_eq!(stamp("y1").as_deref(), Some("Root Y"));
+    assert_eq!(stamp("y2"), None, "unindexed intermediate carries no fact");
+    assert_eq!(
+        stamp("y3"),
+        None,
+        "unresolvable bare resume omits downstream"
+    );
+    assert_eq!(stamp("z1").as_deref(), Some("Root Z"));
+    assert_eq!(
+        stamp("z2"),
+        None,
+        "missing resume evidence omits downstream"
+    );
+}
+
+#[test]
+fn chain_title_undecidable_childof_taints_displaced_next() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    // P -> N1 is the kept childOf link. A later duplicate-call entry
+    // (P -> dup) is undecidable from candidate reads; removing the link
+    // must taint the displaced N1 as well, or N1 would stamp its own
+    // title over a reachability set that no longer includes P.
+    messages.push(chain_task(
+        "p1",
+        "call-p1",
+        Some("del-p"),
+        json!({"description": "Prior title"}),
+        None,
+        None,
+        1,
+    ));
+    messages.push(chain_task(
+        "n0",
+        "call-n0",
+        Some("del-n0"),
+        json!({"description": "First next", "resume": "del-p"}),
+        None,
+        None,
+        15,
+    ));
+    messages.push(chain_task(
+        "n1",
+        "call-n1",
+        Some("del-n1"),
+        json!({"description": "Next title", "resume": "del-p"}),
+        None,
+        None,
+        2,
+    ));
+    messages.push(chain_task(
+        "n2a",
+        "call-n2",
+        Some("del-n2"),
+        json!({"description": "Dup next", "resume": "del-p"}),
+        None,
+        None,
+        3,
+    ));
+    messages.push(chain_task(
+        "n2b",
+        "call-n2",
+        Some("del-n2"),
+        json!({"description": "Dup next two", "resume": "del-p"}),
+        None,
+        None,
+        4,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(5)));
+    let id = write_chain_fixture(&db, messages);
+    let page = get_session_scoped(
+        &db,
+        &id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap();
+    let stamp = |mid: &str| find_task(&page, mid).chain_description.clone();
+    assert_eq!(stamp("p1"), None, "undecidable link taints the prior");
+    assert_eq!(stamp("n0"), None);
+    assert_eq!(
+        stamp("n1"),
+        None,
+        "undecidable link taints the displaced next"
+    );
+    assert_eq!(stamp("n2a"), None);
+    assert_eq!(stamp("n2b"), None);
+}
+
+#[test]
+fn chain_title_budget_omits_huge_related_alias_component() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    messages.push(chain_task(
+        "br",
+        "call-br",
+        Some("del-br"),
+        json!({"description": "Budget root"}),
+        None,
+        None,
+        1,
+    ));
+    // 80 related resumes sharing the root's delegation id: one giant
+    // alias component reachable from the single retained resume.
+    for i in 0..80usize {
+        messages.push(chain_task(
+            &format!("br{i}"),
+            &format!("call-br{i}"),
+            Some("del-br"),
+            json!({"description": "", "resume": "del-br"}),
+            None,
+            None,
+            2 + i,
+        ));
+    }
+    messages.extend(filler_users(200, 120, "bfiller"));
+    messages.push(chain_task(
+        "br-last",
+        "call-br-last",
+        Some("del-br"),
+        json!({"description": "", "resume": "del-br"}),
+        None,
+        None,
+        400,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(401)));
+    let id = write_chain_fixture(&db, messages);
+    let options = SessionReadOptions {
+        message_limit: Some(100),
+        ..SessionReadOptions::default()
+    };
+    let _warm = get_session_scoped(&db, &id, options.clone(), HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    transcripts::read_stats::reset();
+    let page = get_session_scoped(&db, &id, options, HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        find_task(&page, "br-last").chain_description,
+        None,
+        "an over-budget alias component omits the fact instead of unbounded targeted IO"
+    );
+    let lines = transcripts::read_stats::lines_parsed();
+    assert!(
+        lines < 150,
+        "budget-capped read parsed {lines} lines; the component must not be read"
+    );
+}
+
+#[test]
+fn chain_title_budget_omits_oversized_candidate_payload() {
+    let db = test_db();
+    let mut messages: Vec<UiMessage> = vec![user_message("root", "root", &ct_ts(0))];
+    // One extra candidate row whose line span alone busts the byte
+    // budget; the cap must trip on layout spans before any targeted IO.
+    messages.push(chain_task(
+        "pr",
+        "call-pr",
+        Some("del-pr"),
+        json!({"description": "x".repeat(300_000)}),
+        None,
+        None,
+        1,
+    ));
+    messages.extend(filler_users(2, 120, "pfiller"));
+    messages.push(chain_task(
+        "pr-last",
+        "call-pr-last",
+        Some("del-pr"),
+        json!({"description": "", "resume": "del-pr"}),
+        None,
+        None,
+        200,
+    ));
+    messages.push(user_message("tail", "tail", &ct_ts(201)));
+    let id = write_chain_fixture(&db, messages);
+    let options = SessionReadOptions {
+        message_limit: Some(100),
+        ..SessionReadOptions::default()
+    };
+    let _warm = get_session_scoped(&db, &id, options.clone(), HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    transcripts::read_stats::reset();
+    let page = get_session_scoped(&db, &id, options, HistoryScope::Main)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        find_task(&page, "pr-last").chain_description,
+        None,
+        "an over-budget candidate payload omits the fact"
+    );
+    let lines = transcripts::read_stats::lines_parsed();
+    assert!(
+        lines < 150,
+        "byte-capped read parsed {lines} lines; the oversized row must not be targeted-read"
+    );
+}
+
+/// A still-`running` launch row: the only shape a snapshot can overlay.
+fn chain_running_task(id: &str, call_id: &str, del: &str, args: Value, ts: usize) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "tool", "content": "", "createdAt": ct_ts(ts),
+        "toolName": "Task", "toolCallId": call_id, "toolArgs": args,
+        "toolResult": {"details": {
+            "delegationId": del, "status": "running", "result": "started",
+        }},
+    }))
+}
+
+/// File an accepted snapshot for one written launch row through the
+/// production `accept` path, carrying `payload` as its result/text. The
+/// launch row's args (the title evidence) are preserved by `accept`.
+fn chain_file_snapshot(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+    launch_id: &str,
+    payload: &str,
+) {
+    let live = TranscriptPreimage::read(db, id)
+        .unwrap()
+        .live_records(db, id)
+        .unwrap();
+    let launch = live.iter().find(|r| r.id == launch_id).unwrap().clone();
+    let mut snapshot = launch.clone();
+    let block = snapshot
+        .blocks
+        .as_array_mut()
+        .and_then(|blocks| blocks.iter_mut().find(|b| b["type"] == "tool_call"))
+        .unwrap();
+    block["result"]["details"]["status"] = json!("completed");
+    block["result"]["text"] = json!(payload);
+    block["text"] = json!(payload);
+    transcripts::snapshots::accept(db.data_dir(), id, &launch, &snapshot, &ct_ts(900)).unwrap();
+}
+
+fn chain_snapshot_fixture(
+    db: &crate::db::test_support::TestDb,
+    roots: Vec<UiMessage>,
+    root_payloads: &[&str],
+) -> String {
+    let mut messages = vec![user_message("snap-root-user", "root", &ct_ts(0))];
+    messages.extend(roots);
+    messages.extend(filler_users(10, 120, "snapfiller"));
+    messages.push(chain_task(
+        "snap-seed",
+        "call-snap-seed",
+        Some("del-snap"),
+        json!({"description": "", "resume": "del-snap"}),
+        None,
+        None,
+        500,
+    ));
+    messages.push(user_message("snap-tail", "tail", &ct_ts(501)));
+    let id = write_chain_fixture(db, messages);
+    let launch_ids: Vec<String> = root_payloads
+        .iter()
+        .zip(["snap-root-a", "snap-root-b"])
+        .map(|(payload, launch_id)| {
+            chain_file_snapshot(db, &id, launch_id, payload);
+            launch_id.to_string()
+        })
+        .collect();
+    assert_eq!(launch_ids.len(), root_payloads.len());
+    id
+}
+
+fn chain_snapshot_page(
+    db: &crate::db::test_support::TestDb,
+    id: &str,
+) -> crate::sessions::SessionDetail {
+    get_session_scoped(
+        db,
+        id,
+        SessionReadOptions {
+            message_limit: Some(100),
+            ..SessionReadOptions::default()
+        },
+        HistoryScope::Main,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn chain_title_huge_snapshot_offpage_candidate_omits_without_title_clone() {
+    let db = test_db();
+    let payload = "x".repeat(2 * 1024 * 1024);
+    let id = chain_snapshot_fixture(
+        &db,
+        vec![chain_running_task(
+            "snap-root-a",
+            "call-snap-root-a",
+            "del-snap",
+            json!({"description": "Snapshot root title"}),
+            1,
+        )],
+        &[&payload],
+    );
+    // Warm layout + snapshot cache through the page read itself, then
+    // measure only the title-attributable work of the next read. The
+    // retained seed has no snapshot, so the page overlay clones none.
+    let _warm = chain_snapshot_page(&db, &id);
+    transcripts::read_stats::reset();
+    let clones_before = transcripts::snapshots::overlay_snapshot_clones_for_tests();
+    let scans_before = transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &id);
+    let page = chain_snapshot_page(&db, &id);
+    assert_eq!(
+        find_task(&page, "snap-seed").chain_description,
+        None,
+        "a multi-MiB snapshot for an off-page candidate must omit the optional fact"
+    );
+    let clones = transcripts::snapshots::overlay_snapshot_clones_for_tests() - clones_before;
+    assert_eq!(
+        clones, 0,
+        "optional title work must not clone the oversized snapshot body before the budget check"
+    );
+    let scans =
+        transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &id) - scans_before;
+    assert_eq!(scans, 0, "optional title work must not rescan the sidecar");
+    let lines = transcripts::read_stats::lines_parsed();
+    assert!(lines < 150, "budget-capped read parsed {lines} lines");
+}
+
+#[test]
+fn chain_title_small_snapshot_offpage_candidate_still_stamps() {
+    let db = test_db();
+    let id = chain_snapshot_fixture(
+        &db,
+        vec![chain_running_task(
+            "snap-root-a",
+            "call-snap-root-a",
+            "del-snap",
+            json!({"description": "Snapshot root title"}),
+            1,
+        )],
+        &["settled small report"],
+    );
+    let _warm = chain_snapshot_page(&db, &id);
+    let clones_before = transcripts::snapshots::overlay_snapshot_clones_for_tests();
+    let page = chain_snapshot_page(&db, &id);
+    assert_eq!(
+        find_task(&page, "snap-seed").chain_description.as_deref(),
+        Some("Snapshot root title"),
+        "a warm resident snapshot under budget still supplies the title"
+    );
+    let clones = transcripts::snapshots::overlay_snapshot_clones_for_tests() - clones_before;
+    assert_eq!(
+        clones, 1,
+        "exactly the one bounded extra-candidate snapshot is cloned"
+    );
+}
+
+#[test]
+fn chain_title_cumulative_snapshot_spans_over_budget_omit_without_clones() {
+    let db = test_db();
+    // Each snapshot line is ~160 KiB (payload duplicated in result and
+    // text): individually under the 256 KiB budget, cumulatively over.
+    let payload_a = "a".repeat(80_000);
+    let payload_b = "b".repeat(80_000);
+    let id = chain_snapshot_fixture(
+        &db,
+        vec![
+            chain_running_task(
+                "snap-root-a",
+                "call-snap-root-a",
+                "del-snap",
+                json!({"description": "Cumulative root A"}),
+                1,
+            ),
+            chain_running_task(
+                "snap-root-b",
+                "call-snap-root-b",
+                "del-snap",
+                json!({"description": "Cumulative root B"}),
+                2,
+            ),
+        ],
+        &[&payload_a, &payload_b],
+    );
+    let _warm = chain_snapshot_page(&db, &id);
+    let clones_before = transcripts::snapshots::overlay_snapshot_clones_for_tests();
+    let page = chain_snapshot_page(&db, &id);
+    assert_eq!(
+        find_task(&page, "snap-seed").chain_description,
+        None,
+        "cumulative snapshot spans over the remaining budget omit the fact"
+    );
+    let clones = transcripts::snapshots::overlay_snapshot_clones_for_tests() - clones_before;
+    assert_eq!(
+        clones, 0,
+        "no candidate snapshot may be cloned once the cumulative span budget is exceeded"
+    );
+}

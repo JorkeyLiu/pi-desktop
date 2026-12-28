@@ -13,6 +13,7 @@ import {
 import {
   collectDelegationStatuses,
   collectDelegationTimings,
+  collectExplicitTerminalOutcomes,
   delegationIsCreating,
   isDelegationActivityItem,
   subagentOutcome,
@@ -25,6 +26,7 @@ import {
   resolveDelegationOutcome,
 } from "../../../lib/subagent-execution-view";
 import { subagentMetricsEqual } from "../../../lib/subagent-metrics-values";
+import { delegateRecordedAgentName } from "../../../lib/subagent-task-call";
 
 /**
  * One child agent that is still running somewhere in the open session.
@@ -98,16 +100,46 @@ export type DockSubagentMetrics = {
   usage?: MessageUsage;
 };
 
+/**
+ * Lifecycle-derived facts keyed by the canonical transcript index
+ * object. Published indexes are immutable — reuse returns the same
+ * index object and any relevant change (including an appended
+ * lifecycle row) publishes a new one with a new `lifecycleRows` array —
+ * so keying by index identity is safe across incremental updates: a
+ * lifecycle transition arrives with a new index and rebuilds here,
+ * while streamed tokens over the same index reuse one derivation
+ * instead of re-scanning lifecycle rows per token. The WeakMap lets
+ * superseded indexes (and their facts) be collected with the entry.
+ */
+const lifecycleFactsByIndex = new WeakMap<
+  SubagentTranscriptIndex,
+  {
+    explicit: ReadonlyMap<string, SubagentOutcome>;
+    items: AssistantActivityItem[];
+  }
+>();
+
+function lifecycleFacts(index: SubagentTranscriptIndex): {
+  explicit: ReadonlyMap<string, SubagentOutcome>;
+  items: AssistantActivityItem[];
+} {
+  let facts = lifecycleFactsByIndex.get(index);
+  if (!facts) {
+    const items: AssistantActivityItem[] = (index.lifecycleRows ?? []).map(
+      (message) => ({ kind: "tool" as const, message }),
+    );
+    facts = { explicit: collectExplicitTerminalOutcomes(items), items };
+    lifecycleFactsByIndex.set(index, facts);
+  }
+  return facts;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
 }
 
-function stringField(record: Record<string, unknown> | null, key: string): string {
-  const value = record?.[key];
-  return typeof value === "string" ? value.trim() : "";
-}
 
 function timestamp(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
@@ -202,25 +234,47 @@ export function collectDockSubagents({
   type Candidate = DockSubagent & { outcome: string };
   const candidates = new Map<string, Candidate>();
   const byDelegation = new Map<string, Candidate>();
+  // Explicit recorded terminals from lifecycle rows come from the
+  // index-keyed cache above (derived once per canonical index, not per
+  // streaming token). The candidate's own Task payload outranks
+  // lifecycle facts, mirroring the topology collection.
+  const explicitTerminalFor = (
+    message: UiMessage,
+    delegationId: string,
+  ): SubagentOutcome | undefined => {
+    const own = collectExplicitTerminalOutcomes([
+      { kind: "tool" as const, message },
+    ]).get(delegationId);
+    return own ?? lifecycleFacts(index).explicit.get(delegationId);
+  };
   const consider = (message: UiMessage, statuses: ReadonlyMap<string, SubagentOutcome>, timings: ReadonlyMap<string, SubagentTiming>) => {
     const payload = asRecord(toolResultPayload(message));
     const delegationId = typeof payload?.delegationId === "string" ? payload.delegationId.trim() : "";
     if (delegationId && index.latestDelegationId(delegationId) !== delegationId) return;
-    // One derived execution view (see subagent-execution-view): a known
-    // executing set demotes a stale persisted `running` marker and forces
-    // `running` for a delegation the runtime names, whatever its snapshot
-    // or parent turn says. The demoted row stays a candidate so it can be
-    // retained as a true-outcome ancestor of a still-running descendant;
-    // with no active descendant it drops out below. Unknown authority
-    // (undefined) preserves the snapshot reconstruction exactly.
+    // One derived execution view (see subagent-execution-view), one
+    // precedence rule: an explicit recorded terminal status for this
+    // dispatch id (its own Task payload, else a lifecycle row) outranks
+    // executing membership; a known executing set then demotes a stale
+    // persisted `running` marker and forces `running` for a delegation
+    // the runtime names, including one whose snapshot only reads
+    // settled by inference. The demoted row stays a candidate so it can
+    // be retained as a true-outcome ancestor of a still-running
+    // descendant; with no active descendant it drops out below. Unknown
+    // authority (undefined) preserves the snapshot reconstruction.
     const outcome = resolveDelegationOutcome(
       subagentOutcome(message, statuses),
       delegationId,
       executingDelegationIds,
+      delegationId ? explicitTerminalFor(message, delegationId) : undefined,
     );
     const key = delegationId ? `delegation:${delegationId}` : `call:${message.toolCallId || message.id}`;
     if (candidates.has(key)) return;
-    const role = stringField(payload, "agent") || stringField(asRecord(message.toolArgs), "agent");
+    const role =
+      (delegationId ? index.agents.get(delegationId) : undefined) ||
+      delegateRecordedAgentName(
+        message,
+        message.toolCallId ? index.executedAgentByCallId?.get(message.toolCallId) : undefined,
+      );
     const timing = delegationId ? timings.get(delegationId) : undefined;
     const startedAt = timing?.startedAt ?? timestamp(payload?.startedAt) ?? callStartedAt(message);
     const completedAt = timing?.completedAt ?? timestamp(payload?.completedAt);
@@ -331,11 +385,8 @@ export function collectDockSubagents({
     // `resolveAncestor` below grows `missing` with each synthesized row's
     // own parent, and the loop re-derives that one row from its own
     // payload instead of another pass.
-    const lifecycleItems: AssistantActivityItem[] = (index.lifecycleRows ?? []).map((message) => ({
-      kind: "tool" as const,
-      message,
-    }));
-    const ancestorStatuses = (ids: ReadonlySet<string>) => {
+    const lifecycleItems = lifecycleFacts(index).items;
+    const ancestorItems = (ids: ReadonlySet<string>): AssistantActivityItem[] => {
       const items = lifecycleItems.filter((item) => {
         const payload = asRecord(toolResultPayload(item.message));
         const lists = [payload?.delegations, payload?.stopped];
@@ -353,28 +404,16 @@ export function collectDockSubagents({
           items.push({ kind: "tool" as const, message });
         }
       }
-      return collectDelegationStatuses(items, { turnLive: false });
+      return items;
     };
-    const ancestorTimings = (ids: ReadonlySet<string>) => {
-      const items = lifecycleItems.filter((item) => {
-        const payload = asRecord(toolResultPayload(item.message));
-        const lists = [payload?.delegations, payload?.stopped];
-        return lists.some(
-          (list) =>
-            Array.isArray(list) &&
-            list.some((entry) => {
-              const id = asRecord(entry)?.delegationId;
-              return typeof id === "string" && ids.has(id);
-            }),
-        );
-      });
-      for (const id of ids) {
-        for (const message of index.taskRowsByDelegationId?.get(id) ?? []) {
-          items.push({ kind: "tool" as const, message });
-        }
-      }
-      return collectDelegationTimings(items);
-    };
+    const ancestorStatuses = (
+      ids: ReadonlySet<string>,
+      items?: AssistantActivityItem[],
+    ) => collectDelegationStatuses(items ?? ancestorItems(ids), { turnLive: false });
+    const ancestorTimings = (
+      ids: ReadonlySet<string>,
+      items?: AssistantActivityItem[],
+    ) => collectDelegationTimings(items ?? ancestorItems(ids));
     // The ancestor's own latest row, from the index's per-delegation list:
     // the old walk kept the last matching tool row in session order, which
     // is this list's tail when its rows are all the accepted segments.
@@ -398,10 +437,18 @@ export function collectDockSubagents({
         const parentMessage = latestAncestorMessage(parentId);
         if (!parentMessage) continue;
         const parentPayload = asRecord(toolResultPayload(parentMessage));
+        // Same precedence as every other surface: the ancestor's own
+        // explicit recorded terminal (Task payload outranking lifecycle,
+        // both in `ancestorItems`) wins over a transiently naming
+        // authority; a merely reconstructed outcome does not.
+        // One related-items derivation serves statuses, explicit
+        // provenance and timings for this ancestor.
+        const parentItems = ancestorItems(new Set([parentId]));
         const parentOutcome = resolveDelegationOutcome(
-          subagentOutcome(parentMessage, ancestorStatuses(new Set([parentId]))),
+          subagentOutcome(parentMessage, ancestorStatuses(new Set([parentId]), parentItems)),
           parentId,
           executingDelegationIds,
+          collectExplicitTerminalOutcomes(parentItems).get(parentId),
         );
         const parentRaw =
           typeof parentPayload?.parentDelegationId === "string"
@@ -411,18 +458,26 @@ export function collectDockSubagents({
           parentRaw && parentRaw !== parentId
             ? index.latestDelegationId(parentRaw)
             : "";
-        const timing = ancestorTimings(new Set([parentId])).get(parentId);
+        const timing = ancestorTimings(new Set([parentId]), parentItems).get(parentId);
         const synthesized: Candidate = {
           key: `delegation:${parentId}`,
           delegationId: parentId,
           title:
             index.title(parentId) ||
-            stringField(parentPayload, "agent") ||
-            stringField(asRecord(parentMessage.toolArgs), "agent"),
+            delegateRecordedAgentName(
+              parentMessage,
+              parentMessage.toolCallId
+                ? index.executedAgentByCallId?.get(parentMessage.toolCallId)
+                : undefined,
+            ),
           role:
-            index.agents.get(parentId) ??
-            stringField(parentPayload, "agent") ??
-            "",
+            index.agents.get(parentId) ||
+            delegateRecordedAgentName(
+              parentMessage,
+              parentMessage.toolCallId
+                ? index.executedAgentByCallId?.get(parentMessage.toolCallId)
+                : undefined,
+            ),
           creating: false,
           ...(grandParentId && grandParentId !== parentId
             ? { parentDelegationId: grandParentId }

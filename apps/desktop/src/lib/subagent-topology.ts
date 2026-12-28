@@ -8,6 +8,10 @@ import {
 } from "./tool-display";
 import { toolResultPayload } from "./tool-presentation";
 import { isUserOriginTaskMarker } from "./subagent-actions";
+import {
+  resolveDelegationOutcome,
+  type ExecutingDelegationAuthority,
+} from "./subagent-execution-view";
 
 export type DelegationActivityItem = Extract<
   AssistantActivityItem,
@@ -69,6 +73,7 @@ function ingestLifecycleStatuses(
   statuses: Map<string, SubagentOutcome>,
   entries: unknown,
   fromStopped: boolean,
+  terminalIds?: Set<string>,
 ): void {
   if (!Array.isArray(entries)) return;
   for (const entry of entries) {
@@ -79,7 +84,10 @@ function ingestLifecycleStatuses(
       : asDelegationStatus(record?.status);
     // Later rows win: a delegation reported running by an early TaskList is
     // settled by the TaskWait/TaskStop that follows it.
-    if (typeof id === "string" && id && status) statuses.set(id, status);
+    if (typeof id === "string" && id && status) {
+      statuses.set(id, status);
+      if (terminalIds && status !== "running") terminalIds.add(id);
+    }
   }
 }
 
@@ -178,6 +186,69 @@ export function delegationTimingBounds(
 }
 
 /**
+ * Snapshot statuses plus the explicit-terminal provenance for the same
+ * items: ids whose recorded Task payload or lifecycle entry settled
+ * (non-`running`), mapped to that recorded outcome. A `TaskStop` entry
+ * still reading `running` records `stopped`. Reconstructed outcomes
+ * (the dead-turn `aborted` below) are never explicit — that distinction
+ * is what lets a naming authority still run a merely inferred id while
+ * an explicitly settled one keeps its outcome.
+ */
+function collectSnapshotStatuses(
+  items: readonly AssistantActivityItem[],
+): {
+  statuses: Map<string, SubagentOutcome>;
+  explicitTerminal: ReadonlyMap<string, SubagentOutcome>;
+} {
+  const statuses = new Map<string, SubagentOutcome>();
+  const terminalIds = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "tool") continue;
+    // Read the row before the guard narrows `item` away: every tool item is a
+    // potential delegation node, so excluding them leaves TS with `never`.
+    const { message } = item;
+    if (isDelegationActivityItem(item)) continue;
+    const payload = asRecord(toolResultPayload(message));
+    if (!payload) continue;
+    ingestLifecycleStatuses(statuses, payload.delegations, false, terminalIds);
+    ingestLifecycleStatuses(statuses, payload.stopped, true, terminalIds);
+  }
+  // The runtime refreshes Task itself as soon as its delegate settles. This
+  // terminal snapshot outranks an older TaskList/TaskWait running snapshot,
+  // even though those lifecycle rows appear later in transcript order.
+  for (const item of items) {
+    if (!isDelegationActivityItem(item)) continue;
+    const payload = asRecord(toolResultPayload(item.message));
+    const status = asDelegationStatus(payload?.status);
+    const id = payload?.delegationId;
+    if (typeof id === "string" && id && status && status !== "running") {
+      statuses.set(id, status);
+      terminalIds.add(id);
+    }
+  }
+  const explicitTerminal = new Map<string, SubagentOutcome>();
+  for (const id of terminalIds) {
+    const status = statuses.get(id);
+    if (status && status !== "running") explicitTerminal.set(id, status);
+  }
+  return { statuses, explicitTerminal };
+}
+
+/**
+ * Explicit recorded terminal outcomes per delegation id from these items
+ * (Task payloads first, lifecycle rows as recorded), with no turn
+ * reconstruction and no authority applied. Surfaces that resolve one
+ * delegation at a time (Dock rows, the transcript-tab header) pass the
+ * entry for their id to `resolveDelegationOutcome` so the same
+ * precedence rule decides there as in `collectDelegationStatuses`.
+ */
+export function collectExplicitTerminalOutcomes(
+  items: readonly AssistantActivityItem[],
+): ReadonlyMap<string, SubagentOutcome> {
+  return collectSnapshotStatuses(items).explicitTerminal;
+}
+
+/**
  * Latest status per delegation id, from Task snapshots and lifecycle results.
  *
  * `Task` returns the moment the delegate starts (ADR 0089), so its own result
@@ -197,35 +268,26 @@ export function delegationTimingBounds(
  * is recoverable and never rewritten here; only a still-`running`/missing
  * status becomes `aborted`. A `TaskStop` snapshot that still says `running` is
  * `stopped`.
+ *
+ * Resolution then follows the one precedence rule (see
+ * `resolveDelegationOutcome`): an explicit recorded terminal status for a
+ * dispatch id always keeps its outcome; otherwise a known executing
+ * authority (`executingDelegationIds` present, even empty) decides —
+ * named ids run even when only inferred settled, unnamed `running`
+ * snapshots demote to `aborted`. An absent authority preserves the
+ * snapshot reconstruction exactly. Resolution is per dispatch id, never
+ * per resume chain. Provisional rows with no delegation id — and
+ * preparing rows — are never resolved: there is no dispatch id for the
+ * authority to name yet.
  */
 export function collectDelegationStatuses(
   items: readonly AssistantActivityItem[],
-  options?: { turnLive?: boolean },
+  options?: {
+    turnLive?: boolean;
+    executingDelegationIds?: ExecutingDelegationAuthority;
+  },
 ): ReadonlyMap<string, SubagentOutcome> {
-  const statuses = new Map<string, SubagentOutcome>();
-  for (const item of items) {
-    if (item.kind !== "tool") continue;
-    // Read the row before the guard narrows `item` away: every tool item is a
-    // potential delegation node, so excluding them leaves TS with `never`.
-    const { message } = item;
-    if (isDelegationActivityItem(item)) continue;
-    const payload = asRecord(toolResultPayload(message));
-    if (!payload) continue;
-    ingestLifecycleStatuses(statuses, payload.delegations, false);
-    ingestLifecycleStatuses(statuses, payload.stopped, true);
-  }
-  // The runtime refreshes Task itself as soon as its delegate settles. This
-  // terminal snapshot outranks an older TaskList/TaskWait running snapshot,
-  // even though those lifecycle rows appear later in transcript order.
-  for (const item of items) {
-    if (!isDelegationActivityItem(item)) continue;
-    const payload = asRecord(toolResultPayload(item.message));
-    const status = asDelegationStatus(payload?.status);
-    const id = payload?.delegationId;
-    if (typeof id === "string" && id && status && status !== "running") {
-      statuses.set(id, status);
-    }
-  }
+  const { statuses, explicitTerminal } = collectSnapshotStatuses(items);
   if (options?.turnLive === false) {
     for (const item of items) {
       if (item.kind !== "tool" || !isDelegationActivityItem(item)) continue;
@@ -238,6 +300,30 @@ export function collectDelegationStatuses(
       if (isUserOriginTaskMarker({ toolArgs: item.message.toolArgs })) continue;
       const current = statuses.get(id);
       if (!current || current === "running") statuses.set(id, "aborted");
+    }
+  }
+  const authority = options?.executingDelegationIds;
+  if (authority !== undefined) {
+    // Resolve every snapshot the collection already carries (lifecycle and
+    // reconstructed entries included) through the central rule; the
+    // explicit-terminal provenance distinguishes a recorded `aborted`
+    // from a reconstructed one.
+    for (const [id, status] of statuses) {
+      statuses.set(id, resolveDelegationOutcome(status, id, authority, explicitTerminal.get(id)));
+    }
+    // A visible Task whose only snapshot is its own `running` payload has no
+    // map entry for the resolution above to demote or promote, while its
+    // card still falls back to that payload — insert the resolved outcome
+    // for exactly those dispatch ids. Terminal payloads already carry an
+    // entry; provisional/preparing rows carry no resolvable dispatch id.
+    for (const item of items) {
+      if (item.kind !== "tool" || !isDelegationActivityItem(item)) continue;
+      if (item.message.toolStatus === "preparing") continue;
+      const payload = asRecord(toolResultPayload(item.message));
+      const id = payload?.delegationId;
+      if (typeof id !== "string" || !id || statuses.has(id)) continue;
+      if (asDelegationStatus(payload?.status) !== "running") continue;
+      statuses.set(id, resolveDelegationOutcome("running", id, authority, explicitTerminal.get(id)));
     }
   }
   return statuses;

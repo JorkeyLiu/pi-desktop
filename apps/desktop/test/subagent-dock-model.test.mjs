@@ -1034,3 +1034,36 @@ test("reuseDockSubagentRows freshens on every field change and shares the metric
     await server.close();
   }
 });
+
+test("dock rows prefer the recorded result display name over the requested id, ancestors included", async () => {
+  const { server, dock } = await setup();
+  try {
+    // Both the running leaf and its settled ancestor recorded a display name
+    // in their results distinct from the requested `args.agent` id. The
+    // dock's role — on the active row and on the synthesized ancestor — is
+    // the recorded name, never the requested id.
+    const withResultName = (row, resultAgent) => ({
+      ...row,
+      toolResult: { details: { ...row.toolResult.details, agent: resultAgent } },
+    });
+    const rows = dock([
+      user("u1"),
+      assistant("a1", "Delegating coordination."),
+      withResultName(
+        task("t1", "call-nexus", { delegationId: "d-nexus", agent: "nexus-id", description: "Coordinate the audit", status: "completed" }),
+        "Nexus Display",
+      ),
+      assistant("a2", "Nexus delegated a leaf."),
+      withResultName(
+        task("t2", "call-leaf", { delegationId: "d-leaf", agent: "explorer-id", description: "Scan the cache module", parentDelegationId: "d-nexus" }),
+        "Explorer Display",
+      ),
+    ]);
+    const byId = new Map(rows.map((row) => [row.delegationId, row]));
+    assert.equal(byId.get("d-leaf")?.role, "Explorer Display");
+    assert.equal(byId.get("d-nexus")?.kind, "ancestor");
+    assert.equal(byId.get("d-nexus")?.role, "Nexus Display");
+  } finally {
+    await server.close();
+  }
+});

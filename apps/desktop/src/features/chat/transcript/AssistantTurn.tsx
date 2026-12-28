@@ -26,7 +26,14 @@ import {
 import {
   collectDelegationStatuses,
   collectDelegationTimings,
+  isDelegationActivityItem,
 } from "../../../lib/subagent-topology";
+import { toolResultPayload } from "../../../lib/tool-presentation";
+import {
+  executingAuthorityDelta,
+  sameExecutingAuthority,
+  type ExecutingDelegationAuthority,
+} from "../../../lib/subagent-execution-view";
 import {
   resolveThinkingDisplayMode,
   shouldGroupTurnProcess,
@@ -67,13 +74,47 @@ type AssistantTurnProps = {
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
   isRunning?: boolean;
+  executingAuthority?: ExecutingDelegationAuthority;
 };
+
+/**
+ * Whether an authority change can move any card in this entry. Only
+ * called when the authorities are value-unequal, so the scan runs at
+ * most on genuine membership-change frames: it reads delegation ids
+ * off `Task` rows only and stops at the first affected id, letting
+ * unaffected turns keep their memoized statuses instead of
+ * re-deriving on every authority frame. An unknown side makes every
+ * delegation id affected without a per-id decision.
+ */
+function executingAuthorityAffectsEntry(
+  previous: ExecutingDelegationAuthority,
+  next: ExecutingDelegationAuthority,
+  entry: TranscriptEntry,
+): boolean {
+  const delta = executingAuthorityDelta(previous, next);
+  if (delta !== undefined && delta.size === 0) return false;
+  if (entry.kind !== "assistant-turn") return false;
+  for (const part of entry.parts) {
+    if (part.kind !== "activity") continue;
+    for (const item of part.items) {
+      if (item.kind !== "tool" || !isDelegationActivityItem(item)) continue;
+      const payload = toolResultPayload(item.message);
+      const id = payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as { delegationId?: unknown }).delegationId
+        : undefined;
+      if (typeof id !== "string" || !id) continue;
+      if (delta === undefined || delta.has(id)) return true;
+    }
+  }
+  return false;
+}
 
 function assistantTurnPropsEqual(
   previous: AssistantTurnProps,
   next: AssistantTurnProps,
 ) {
   if (previous.isActive !== next.isActive || previous.delegationsLive !== next.delegationsLive || previous.runtimeActivity !== next.runtimeActivity || previous.isRunning !== next.isRunning) return false;
+  if (!sameExecutingAuthority(previous.executingAuthority, next.executingAuthority) && executingAuthorityAffectsEntry(previous.executingAuthority, next.executingAuthority, next.entry)) return false;
   if (previous.entry === next.entry) return true;
   if (
     previous.entry.id !== next.entry.id ||
@@ -151,6 +192,7 @@ export function TranscriptEntryView({
   delegationsLive,
   runtimeActivity,
   sessionId,
+  executingAuthority,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
@@ -158,6 +200,7 @@ export function TranscriptEntryView({
   delegationsLive?: boolean;
   runtimeActivity?: AgentActivity;
   sessionId?: string;
+  executingAuthority?: ExecutingDelegationAuthority;
 }) {
   if (entry.kind === "assistant-turn") {
     return (
@@ -167,6 +210,7 @@ export function TranscriptEntryView({
         delegationsLive={delegationsLive}
         runtimeActivity={runtimeActivity}
         isRunning={isRunning}
+        executingAuthority={executingAuthority}
       />
     );
   }
@@ -228,6 +272,7 @@ type TranscriptHistoryProps = {
   isRunning: boolean;
   liveDelegations?: ReadonlyMap<string, true>;
   sessionId?: string;
+  executingAuthority?: ExecutingDelegationAuthority;
 };
 
 /**
@@ -240,6 +285,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
   isRunning,
   liveDelegations,
   sessionId,
+  executingAuthority,
 }: TranscriptHistoryProps) {
   return (
     <>
@@ -250,6 +296,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
           isRunning={isRunning}
           isActive={false}
           sessionId={sessionId}
+          executingAuthority={executingAuthority}
           delegationsLive={entry.kind === "assistant-turn" && liveDelegations?.has(entry.id)}
         />
       ))}
@@ -260,6 +307,7 @@ export const TranscriptHistory = memo(function TranscriptHistory({
     previous.isRunning !== next.isRunning ||
     previous.liveDelegations !== next.liveDelegations ||
     previous.sessionId !== next.sessionId ||
+    !sameExecutingAuthority(previous.executingAuthority, next.executingAuthority) ||
     previous.entries.length !== next.entries.length
   ) {
     return false;
@@ -281,12 +329,14 @@ export const TranscriptTail = memo(function TranscriptTail({
   isActive,
   runtimeActivity,
   sessionId,
+  executingAuthority,
 }: {
   entry: TranscriptEntry;
   isRunning: boolean;
   isActive: boolean;
   runtimeActivity?: AgentActivity;
   sessionId?: string;
+  executingAuthority?: ExecutingDelegationAuthority;
 }) {
   return (
     <TranscriptEntryView
@@ -295,6 +345,7 @@ export const TranscriptTail = memo(function TranscriptTail({
       isActive={isActive}
       runtimeActivity={runtimeActivity}
       sessionId={sessionId}
+      executingAuthority={executingAuthority}
     />
   );
 }, (previous, next) =>
@@ -302,7 +353,9 @@ export const TranscriptTail = memo(function TranscriptTail({
   previous.isActive === next.isActive &&
   previous.runtimeActivity === next.runtimeActivity &&
   previous.sessionId === next.sessionId &&
-  transcriptEntryEqual(previous.entry, next.entry)
+  transcriptEntryEqual(previous.entry, next.entry) &&
+  (sameExecutingAuthority(previous.executingAuthority, next.executingAuthority) ||
+    !executingAuthorityAffectsEntry(previous.executingAuthority, next.executingAuthority, next.entry))
 );
 
 export const AssistantTurn = memo(function AssistantTurn({
@@ -311,6 +364,7 @@ export const AssistantTurn = memo(function AssistantTurn({
   delegationsLive,
   runtimeActivity,
   isRunning,
+  executingAuthority,
 }: AssistantTurnProps) {
   const { t } = useTranslation();
   const openSelectedTextMenu = useTranscriptMenu();
@@ -375,8 +429,8 @@ export const AssistantTurn = memo(function AssistantTurn({
   // or text and never on a Task's attached child transcript identity.
   const delegationItems = useMemo(() => tools.map((message) => ({ kind: "tool" as const, message })), [tools]);
   const rawDelegationStatuses = useMemo(
-    () => collectDelegationStatuses(delegationItems, { turnLive: isActive || delegationsLive === true }),
-    [delegationItems, isActive, delegationsLive],
+    () => collectDelegationStatuses(delegationItems, { turnLive: isActive || delegationsLive === true, executingDelegationIds: executingAuthority }),
+    [delegationItems, isActive, delegationsLive, executingAuthority],
   );
   const rawDelegationTimings = useMemo(
     () => collectDelegationTimings(delegationItems),

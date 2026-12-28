@@ -318,8 +318,11 @@ export function buildRecoveredDelegations(
     }
 
     // Report evidence 1: the exact batch text a `TaskWait` result delivered.
-    // Only settled entries count; a running snapshot's `report` is a
-    // heartbeat line.
+    // A running snapshot's `report` is a heartbeat line, not a delivered
+    // report, so it is never evidence here: it must neither supply this
+    // delegation's report nor win first over a later settled (or legacy
+    // status-less) batch for the same id. The first non-running batch
+    // still wins, so repeated settled reads keep the batch first delivered.
     if (row.role === "tool" && row.toolName === "TaskWait") {
       const details = detailsOf(row);
       const batches = Array.isArray(details?.delegations)
@@ -329,12 +332,11 @@ export function buildRecoveredDelegations(
         if (!isRecord(batch)) continue;
         const delegationId = stringValue(batch, "delegationId");
         const report = typeof batch.report === "string" ? batch.report : undefined;
+        const status = stringValue(batch, "status") ?? "";
         if (!delegationId || report === undefined) continue;
+        if (status === "running") continue;
         if (delivered.has(delegationId)) continue;
-        delivered.set(delegationId, {
-          report,
-          status: stringValue(batch, "status") ?? "",
-        });
+        delivered.set(delegationId, { report, status });
       }
     }
 

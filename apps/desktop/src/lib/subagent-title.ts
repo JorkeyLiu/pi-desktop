@@ -48,13 +48,15 @@ export function subagentTaskTitles(
 }
 
 /**
- * The requested agent of every `Task` call in `messages`, keyed by the
+ * The recorded agent name of every `Task` call in `messages`, keyed by the
  * delegation identity a transcript row is keyed by.
  *
  * A steer row names no agent itself — the runtime only sends `delegationId`
- * and `message` — so it reads the target's recorded role here, resolved with
+ * and `message` — so it reads the target's recorded name here, resolved with
  * the same chain-earliest rule as the titles: one chain is one delegation,
- * whatever its continuations asked for.
+ * whatever its continuations asked for. The name itself follows the single
+ * fallback in `subagent-task-call` (executed, projected facts, result, then
+ * the requested id), never the current agent directory.
  */
 export function subagentTaskAgents(
   messages: readonly UiMessage[],

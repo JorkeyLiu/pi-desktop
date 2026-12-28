@@ -31,6 +31,10 @@ import { SlotSessionProvider } from "../../../plugins/renderer-slots/use-slots";
 import { SubagentTitleProvider } from "../../../lib/subagent-title-provider";
 import { SubagentChainMetricsProvider } from "../../../lib/subagent-metrics-provider";
 import { SubagentChainKeyProvider } from "../../../lib/subagent-chain-provider";
+import {
+  executingAuthorityFromIds,
+  reuseExecutingAuthority,
+} from "../../../lib/subagent-execution-view";
 
 type ChatTranscriptProps = {
   sessionId: string | undefined;
@@ -104,6 +108,22 @@ function TranscriptBody({
   const agentActivity = useAppStore((state) =>
     sessionId ? state.agentStatuses[sessionId]?.activity : undefined,
   );
+  // The pane's own session authority (never the globally active session's):
+  // present-but-empty is known, absent is unknown. One subscription here,
+  // value-reused so an unchanged set does not re-derive every turn.
+  const executingDelegationIds = useAppStore((state) =>
+    sessionId ? state.agentStatuses[sessionId]?.executingDelegationIds : undefined,
+  );
+  const rawExecutingAuthority = useMemo(
+    () => executingAuthorityFromIds(executingDelegationIds),
+    [executingDelegationIds],
+  );
+  const executingAuthorityRef = useRef(rawExecutingAuthority);
+  const executingAuthority = reuseExecutingAuthority(
+    executingAuthorityRef.current,
+    rawExecutingAuthority,
+  );
+  executingAuthorityRef.current = executingAuthority;
   const compactions = useAppStore((state) =>
     sessionId ? state.sessionCompactions[sessionId] : undefined,
   );
@@ -265,7 +285,7 @@ function TranscriptBody({
             // view, which is exactly the jitter this avoids.
             <div className="transcript-hydration-spacer" aria-hidden />
           ) : null}
-          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} sessionId={sessionId} />
+          <TranscriptHistory entries={historyEntries} isRunning={isRunning} liveDelegations={liveDelegations} sessionId={sessionId} executingAuthority={executingAuthority} />
           {tailEntry ? (
             <TranscriptTail
               entry={tailEntry}
@@ -273,6 +293,7 @@ function TranscriptBody({
               isActive={transcriptRunning && tailEntry.kind === "assistant-turn"}
               runtimeActivity={specializedActivity}
               sessionId={sessionId}
+              executingAuthority={executingAuthority}
             />
           ) : null}
           {/* Live/terminal main handoff attempts: outside the running lane so

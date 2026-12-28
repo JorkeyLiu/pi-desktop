@@ -16872,7 +16872,13 @@ This test plan spec is accepted when:
   `TaskWait` with an explicit recovered id returns that entry's full stored
   report verbatim — the `TaskWait` batch text the parent received before the
   restart, or the delegate's own final assistant row when it settled without a
-  wait — and `details.recoveredDelegationIds` names the ids answered from
+  wait. A `running` `TaskWait` batch entry persisted in that history is a
+  heartbeat, not a delivered report: it never supplies the recovered report,
+  never wins over a later settled or legacy status-less batch for the same
+  id, and never suppresses the delegate's own final row; running-only
+  history still reads `interrupted` from its `Task` row with no report (or
+  the final row as fallback when one exists).
+  `details.recoveredDelegationIds` names the ids answered from
   history; nothing is executed, no provider request is made, and the unknown id
   still answers as unknown. A mixed call answers both kinds in one result but
   reports only the live batch. Step 4 leaves the transcript unchanged: recovered
@@ -16896,7 +16902,12 @@ This test plan spec is accepted when:
   host/rendered evidence — `node scripts/e2e-scoped-history-real-host.mjs` exits
   0 with an empty defect list: `TaskWait` on the recovered id returned the stored
   report matching the batch the parent received before the restart, the chain
-  read `completed` after relaunch, and no phantom run started.
+  read `completed` after relaunch, and no phantom run started. The
+  running-heartbeat cases are covered by the running-`TaskWait` snapshot
+  tests in `packages/agent-runtime/src/delegation-recovery.test.ts` and
+  the `delegation-heartbeat` fixture in
+  `scripts/e2e-scoped-history-real-host.mjs` (a running progress snapshot
+  never wins over the later completed batch).
 
 #### E2E-SUBAGENT-context-overflow-compacts-before-failing
 
@@ -17069,7 +17080,11 @@ This test plan spec is accepted when:
   when the persisted `TaskStop` snapshot still says `running`. The delegation
   card matches that stopped outcome and is not labelled working after
   the turn ends. A repeated
-  definition is counted (`explorer ×2`) rather than listed twice. The expanded
+  definition is counted (`explorer ×2`) rather than listed twice; that
+  lifetime roster snapshot reads verbatim as recorded, and the historical
+  recorded-name fallback (actual child name, projected facts name, result
+  name, then requested id) never rewrites it — the fallback governs the
+  card, dock, header, and steer identity instead. The expanded
   body shows the joined reports as a notice followed by one named row per
   subagent with status, runtime and turns, and contains no pretty-printed
   `delegations[]` JSON. A lifecycle row is never presented as a card, and the
@@ -25647,6 +25662,54 @@ plus the binding tests
 `child_facts_stamped_frame_reads_as_plain_record`. Planning does no
 pack IO, and every omitted frame gets its SHA-256 + id + hint-bind
 verification on the read itself; that is the accepted boundary above.
+
+## E2E-DELEGATION-READ-MODEL: chain titles, status convergence, recorded identity
+
+### E2E-DELEGATION-READ-MODEL-chain-title
+
+- **Setup:** a bounded latest `main` page (`historyScope: { kind: "main" }`,
+  positive `messageLimit`, no `messageBefore`/`messageAround`/
+  `announceOrder`) whose retained `Task(resume …)` rows resume a root
+  `Task` outside the page; synthetic host fixtures, no running user app.
+- **Assert:** each retained eligible resume row carries the optional
+  earliest-chain-title fact — the root's normalized `description` — derived
+  without fetching whole history (layout metadata plus targeted candidate
+  `Task` reads only, no unrelated child bodies), inside the page read's
+  own layout closure with no new layout recovery, and capped before any
+  frame is read at 64 extra candidate rows / 256 KiB (owner spans, then
+  resident-metadata snapshot spans checked pre-clone). Non-latest shapes
+  and ambiguous/duplicated/undecidable or over-budget chains carry no
+  fact; absence falls back to the renderer's own derivation and never
+  fails a read that otherwise served. The fact is display-only: the host
+  write guard rejects incoming rows carrying it and it is never
+  persisted, while the renderer API strips only `chainDescription` on
+  durable rewrites. Covered by `chain_title_*` tests (cross-page,
+  budget, snapshot-span, payload-envelope) in
+  `crates/host-core/src/sessions/history_scope_tests.rs`, the forged-row
+  write-guard test in `crates/host-core/src/rpc/mod.rs`, the
+  durable-rewrite boundary test in
+  `apps/desktop/test/abort-smart-stop-restore.test.mjs`, and the
+  `chainDescription` cases in `apps/desktop/test/subagent-task-title.test.mjs`.
+
+### E2E-DELEGATION-READ-MODEL-status-and-identity
+
+- **Setup:** one visible model-issued `Task` dispatch (never a hidden
+  user-origin marker) with a recorded display name distinct from its
+  requested agent id, driven through known-empty, known-executing, and
+  unknown (`undefined`) executing authorities, plus a settled historical
+  segment whose chain's newest segment is running.
+- **Assert:** card and dock converge per dispatch id — explicit terminal
+  `Task`/lifecycle status wins over a stale executing frame; otherwise a
+  present set (including `[]`, which demotes stale `running`) outranks
+  turn inference, while `undefined` preserves the snapshot fallback; the
+  settled segment is never resurrected and the dock lists only the
+  chain's latest segment. Card, dock, transcript header, and steer read
+  the recorded identity fallback actual child > projected facts > result
+  name > requested id (never the current directory), and title/metrics
+  providers match the full canonical index even for a handleless legacy
+  resume that produced child rows. Covered by
+  `apps/desktop/test/subagent-status-convergence.test.mjs` and
+  `apps/desktop/test/subagent-identity-chain.test.mjs`.
 
 ## E2E-RETAINED-PROOF: aggregate retained proof for scoped turn/after splices (spec 03-runtime §04 §2.1/§5, ADR session-storage-delegated-histories supplement)
 
