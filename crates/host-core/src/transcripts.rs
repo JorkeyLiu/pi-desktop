@@ -2204,6 +2204,22 @@ pub(crate) fn splice_prep_test_hook(session_id: &str) {
 #[cfg(not(test))]
 pub(crate) fn splice_prep_test_hook(_session_id: &str) {}
 
+/// How a prepared splice treats an accepted overlay over a retained
+/// Task row. Pure-discard preservation is approved only for the
+/// explicit scoped turn/after deletions; every other caller (tail
+/// deletion) keeps the pre-existing fold behavior, so a changed
+/// retained overlay falls back to the full rewrite there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpliceOverlayPolicy {
+    /// Scoped turn/after: copy the retained launch verbatim and keep
+    /// its sidecar entry as the sole settlement authority.
+    Preserve,
+    /// Tail (and any legacy caller): a changed retained overlay is not
+    /// preservable here — preparation falls back (`Ok(None)`) so the
+    /// full rewrite folds and prunes exactly as before.
+    Fold,
+}
+
 /// Owned proof of one prepared splice: the exact source stamp the
 /// preparation validated, the physical id sequence it saw, the discarded
 /// ids in physical order, and the staged replacement owner file (retained
@@ -2239,12 +2255,6 @@ pub(crate) struct SpliceProof {
     /// against the proof or the strict columns before committing); tail
     /// and legacy splices never re-register.
     pub(crate) allow_reregister: bool,
-    /// Sidecar keys to keep when the commit prunes entries the folded
-    /// retained Task rows made obsolete (`snapshots::plan_rewrite`'s retain
-    /// set over the retained Task rows). `None` when no retained Task row
-    /// decided any entry — the sidecar is then left exactly as found, so
-    /// entries naming only discarded launches survive untouched.
-    pub(crate) snapshot_retain: Option<std::collections::HashSet<String>>,
     staged_tmp: PathBuf,
 }
 
@@ -2296,12 +2306,14 @@ pub(crate) fn read_compactions_with_layout(
     Ok(out)
 }
 
-/// Whether folding accepted snapshot `effective` over launch row `original`
-/// stays inside the producer shape `snapshots::accept` writes: every field
+/// Whether accepted snapshot `effective` over launch row `original` stays
+/// inside the producer shape `snapshots::accept` writes: every field
 /// except the first changed tool-call block's `result`/`text` is identical,
 /// so light projections, index columns, and announcement/anchor stamps are
-/// unmoved. Anything else is an overlay shape this splice does not prove
-/// and the caller falls back to the full rewrite.
+/// unmoved. The pure-discard splice proves this shape wherever the overlay
+/// changes a Task row (the retained launch and its entry stay untouched,
+/// so the effective row the caller's guards judged must be this shape);
+/// anything else falls back to the full rewrite.
 fn snapshot_fold_safe(original: &MessageRecord, effective: &MessageRecord) -> bool {
     if original.id != effective.id
         || original.role != effective.role
@@ -2385,12 +2397,22 @@ fn snapshot_fold_safe(original: &MessageRecord, effective: &MessageRecord) -> bo
 ///   move), and restamping the retained chain reproduces every filed
 ///   coordinate byte-for-byte, so the verbatim compaction lines equal
 ///   what the rewrite funnel would write;
-/// * an accepted snapshot overlay over a Task row is either producer-shaped
-///   (see `snapshot_fold_safe`): a retained inline launch row is folded in
-///   place exactly as the rewrite funnel writes it, a discarded launch
-///   keeps its sidecar entry, and any other shape — a changed packed
-///   retained row, a non-producer overlay, or a rewrite plan that would
-///   fold a different row than the overlay — falls back.
+/// * an accepted snapshot overlay over a Task row is producer-shaped
+///   (see `snapshot_fold_safe`) wherever it changes the row, and the
+///   rewrite plan's replacement for a retained row equals the live
+///   overlay (a plan that would fold a different row, or a differing
+///   stale snapshot over a settled row, falls back exactly as before).
+///   Under [`SpliceOverlayPolicy::Preserve`] (explicit scoped
+///   turn/after only) the splice is a pure discard: retained launches
+///   and every sidecar entry keep their exact bytes and the overlay
+///   stays the settlement authority. Under
+///   [`SpliceOverlayPolicy::Fold`] (tail) preparation falls back on
+///   the whole relevant sidecar+Task path (past the empty-sidecar,
+///   no-Task, and overlay-irrelevant shortcuts), preserving the
+///   pre-existing fold-and-prune-on-rewrite behavior exactly —
+///   including pruning unchanged decided keys.
+///   overlay likewise falls back to the full rewrite, which folds and
+///   prunes as before.
 ///
 /// The staged owner temp is written and synced here; the caller commits
 /// it with [`commit_splice_discard`] only after re-running its own
@@ -2400,6 +2422,7 @@ pub(crate) fn prepare_splice_discard(
     session_id: &str,
     discarded_ids: &std::collections::HashSet<String>,
     allow_retained_proof: bool,
+    overlay_policy: SpliceOverlayPolicy,
 ) -> Result<Option<SpliceProof>> {
     use std::collections::{HashMap, HashSet};
 
@@ -2442,21 +2465,25 @@ pub(crate) fn prepare_splice_discard(
         .map(|task| task.message_index)
         .collect();
 
-    // Accepted Task snapshots over this source, decided before staging
-    // so a retained inline launch row can be folded into the staged owner
-    // exactly as the rewrite funnel writes it. Only producer-shaped
-    // overlays fold (`snapshot_fold_safe`); a changed packed retained row,
-    // a non-producer overlay on any Task row (retained fields feed the
-    // caller's light plan and guards), or a `plan_rewrite` verdict that
-    // would fold a different row than the overlay makes the splice
-    // ineligible and the caller runs the full rewrite. The source stamp
-    // rechecked at the end of preparation (and again at commit) covers
-    // the sidecar moving under this read. `snapshot_retain` carries the
-    // rewrite plan's keep-set over the retained Task rows only, so a
-    // discarded launch's entry — which a resurrected revision copy may
-    // still need — is retained by construction.
-    let mut folded_task_lines: HashMap<usize, MessageRecord> = HashMap::new();
-    let mut snapshot_retain: Option<HashSet<String>> = None;
+    // Pure discard (scoped turn/after only, `SpliceOverlayPolicy::Preserve`):
+    // a retained inline running launch is copied verbatim and its
+    // exact-pair sidecar entry stays the sole authority for its
+    // settlement — the splice neither folds the overlay into the staged
+    // owner nor prunes the entry, so the sidecar keeps its exact bytes
+    // and identity. (Folding here duplicated every live report into the
+    // owner and charged a full sidecar rewrite to prune the redundant
+    // copy on every ordinary delete.) The splice still proves the
+    // overlay is producer-shaped (`snapshot_fold_safe`) wherever it
+    // changes a Task row and that the rewrite plan agrees with the live
+    // overlay: retained fields feed the caller's light plan and guards,
+    // and a changed packed retained row stays ineligible — either way
+    // the caller falls back to the full rewrite, which folds and prunes
+    // exactly as before. Tail callers pass `SpliceOverlayPolicy::Fold`,
+    // under which any changed retained overlay falls back here. The
+    // source stamp rechecked at the end of preparation (and again at
+    // commit) covers the sidecar moving under this read. A discarded
+    // launch's entry is retained by construction, as before: no sidecar
+    // write happens at all.
     let sidecar_nonempty = snapshots::snapshot_path(data_dir, session_id)
         .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
         .unwrap_or(false);
@@ -2489,6 +2516,19 @@ pub(crate) fn prepare_splice_discard(
         false
     };
     if sidecar_nonempty && !task_indices.is_empty() && !overlay_irrelevant {
+        // `Fold` (tail) preserves the pre-existing splice semantics
+        // wholesale: the old splice planned over the retained rows and
+        // pruned every key the plan decided — including unchanged rows
+        // already snapshot-equivalent to their entry, which a
+        // changed-only check would leave as stale authority. This
+        // commit path never prunes, so on the relevant sidecar+Task
+        // path (past the empty-sidecar, no-Task, and overlay-irrelevant
+        // shortcuts above) `Fold` always falls back to the full
+        // rewrite, which folds and prunes exactly as before.
+        // `Preserve` (scoped turn/after) keeps its fast path below.
+        if overlay_policy == SpliceOverlayPolicy::Fold {
+            return Ok(None);
+        }
         let mut indices: Vec<usize> = task_indices.iter().copied().collect();
         indices.sort_unstable();
         let read =
@@ -2504,6 +2544,13 @@ pub(crate) fn prepare_splice_discard(
         if snapshots::overlay(data_dir, session_id, &mut effective).is_err() {
             return Ok(None);
         }
+        // Restored plan gate: the rewrite plan over the retained Task
+        // rows must agree with the live overlay row-for-row (its
+        // replacement, when it has one, equals the overlaid row). The
+        // plan is consulted for validation only here — eligible pure
+        // discards neither fold its replacements into the staged owner
+        // nor prune against its retain set. Any divergence or plan
+        // error falls back exactly as before.
         let retained_records: Vec<MessageRecord> = read
             .messages
             .iter()
@@ -2519,7 +2566,8 @@ pub(crate) fn prepare_splice_discard(
             let original = &read.messages[position];
             let folded = &effective[position];
             let changed = serde_json::to_value(folded).ok() != serde_json::to_value(original).ok();
-            if discarded_ids.contains(&original.id) {
+            let discarded = discarded_ids.contains(&original.id);
+            if discarded {
                 if changed && !snapshot_fold_safe(original, folded) {
                     return Ok(None);
                 }
@@ -2536,21 +2584,35 @@ pub(crate) fn prepare_splice_discard(
                 None => false,
             };
             if changed {
-                if layout.child_ref(index).is_some()
+                // Tail keeps the pre-existing fold behavior: a changed
+                // retained overlay is never preserved by this splice,
+                // so preparation falls back and the full rewrite folds
+                // and prunes it. Pure-discard preservation is scoped
+                // turn/after only (`SpliceOverlayPolicy::Preserve`).
+                if overlay_policy == SpliceOverlayPolicy::Fold
+                    || layout.child_ref(index).is_some()
                     || !plan_matches_overlay
                     || !snapshot_fold_safe(original, folded)
                 {
                     return Ok(None);
                 }
-                folded_task_lines.insert(index, folded.clone());
-            } else if plan_replacement.is_some() && !plan_matches_overlay {
-                // The rewrite plan would fold a snapshot the live overlay
-                // does not apply (a stale entry over a settled row): not a
-                // shape this splice reproduces.
+            } else if plan_replacement.is_some() {
+                // The rewrite plan would fold a snapshot the live
+                // overlay does not apply (a stale entry over a settled
+                // row): not a shape this splice reproduces. The
+                // stale-snapshot check below covers the same shape
+                // when no plan replacement exists.
+                if !plan_matches_overlay {
+                    return Ok(None);
+                }
+            }
+            if !changed
+                && snapshots::stale_snapshot_over_settled(data_dir, session_id, original)
+                    .unwrap_or(true)
+            {
                 return Ok(None);
             }
         }
-        snapshot_retain = plan.map(|plan| plan.retain);
     }
 
     let file = File::open(&path)?;
@@ -2615,12 +2677,7 @@ pub(crate) fn prepare_splice_discard(
                     discarded
                 };
                 if !discarded {
-                    if let Some(replacement) = folded_task_lines.get(&index) {
-                        writer.write_all(tagged("message", replacement)?.as_bytes())?;
-                        writer.write_all(b"\n")?;
-                    } else {
-                        writer.write_all(line.as_bytes())?;
-                    }
+                    writer.write_all(line.as_bytes())?;
                 }
             } else if compaction_at.contains(&offset) {
                 let record: CompactionRecord = serde_json::from_str(trimmed)
@@ -2850,7 +2907,6 @@ pub(crate) fn prepare_splice_discard(
         retained_proof: retained_proof_hit,
         retained_metas,
         allow_reregister: allow_retained_proof,
-        snapshot_retain,
         staged_tmp: tmp,
     }))
 }
@@ -2899,18 +2955,11 @@ pub(crate) fn commit_splice_discard(
             }
         }
     }
-    // The staged owner now holds every folded retained overlay, so the
-    // entries those rows decided are obsolete — pruned only after the
-    // swap, exactly as the rewrite funnel does. Failure here is a
-    // warning: the file above is already authoritative, and a stale
-    // entry can no longer change a settled row (a still-running folded
-    // row re-overlays to the same snapshot). Entries the retain set
-    // keeps (discarded launches, undecidable keys) stay untouched.
-    if let Some(retain) = &proof.snapshot_retain {
-        if let Err(error) = snapshots::prune_after_rewrite(data_dir, session_id, retain) {
-            tracing::warn!(%error, "failed to prune delegation snapshot sidecar after splice");
-        }
-    }
+    // Pure discard: no sidecar write at all. Retained launches keep their
+    // exact-pair entries as the sole settlement authority, discarded
+    // launches keep theirs for a resurrected revision copy, and every
+    // other key is untouched — the sidecar keeps its exact bytes and
+    // file identity across an ordinary scoped splice.
     Ok(SpliceOutcome::Applied)
 }
 

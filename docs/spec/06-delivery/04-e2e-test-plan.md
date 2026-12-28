@@ -25417,11 +25417,18 @@ wall-clock claims, and no volatile bound value is asserted here.
   hit): revision deletions are never widened by the proof, with or
   without a sidecar.
 - **Nonempty sidecar:** a producer-shaped overlay over a retained inline
-  `Task` launch folds in place under a `"turn"` splice with zero
-  retained packed-frame reads and its decided sidecar entry pruned after
-  the publish; garbage/foreign-session sidecar lines accept no overlay
-  and do not force frame reads; a packed retained `Task` row never takes
-  the overlay-irrelevant shortcut.
+  `Task` launch is preserved in place under a `"turn"` splice with zero
+  retained packed-frame reads — the retained inline raw launch bytes and
+  the existing accepted exact-`(callId, delegationId)` sidecar entry are
+  both unchanged after the publish (no fold into the owner, no
+  opportunistic prune, so the settled report is neither duplicated nor
+  rewritten), and an effective read still returns the settled report
+  from the preserved overlay; garbage/foreign-session sidecar lines
+  accept no overlay and do not force frame reads; a packed retained
+  `Task` row never takes the overlay-irrelevant shortcut. The declined
+  case still materializes through the full rewrite funnel, which folds
+  the effective kept snapshot into the owner and prunes its decided
+  entry.
 - **Delete-options menu:** `session.deleteMessageOptions` over packed
   rows skips frames only for rows proven non-`Task` by every source
   (ref, layout task index, and indexed role/tool name all agree); packed

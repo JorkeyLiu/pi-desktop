@@ -184,10 +184,12 @@ existing full rewrite/reseat path, mutation-free:
   other splice path keeps the per-frame acceptance above unchanged;
 - stored index rows match that projection for every survivor (drifted
   columns fall back to the reseat that repairs them);
-- no snapshot overlay changes a retained `Task` launch row, no retained
-  compaction anchors into the discarded range, source-bearing
-  compactions anchoring after the cut stay ineligible, and compaction
-  restamp identity is byte-for-byte. Historical rebuild chains —
+- no snapshot overlay changes a retained `Task` launch row, except the
+  proven-safe preservation case below on the ordinary explicit scoped
+  `turn`/`after` pure-discard path (every other splice path keeps this
+  refusal), no retained compaction anchors into the discarded range,
+  source-bearing compactions anchoring after the cut stay ineligible, and
+  compaction restamp identity is byte-for-byte. Historical rebuild chains —
   producer-shaped source-bearing records plus source-less legacy no-ops —
   are preserved verbatim when their anchors survive; eligibility is a
   property of the chain, never a count threshold.
@@ -208,12 +210,32 @@ A nonempty Task snapshot sidecar does not by itself make a `turn`/`after`
 splice ineligible — snapshot semantics are never bypassed, they are
 decided by the splice proof itself (this supersedes the earlier blanket
 exclusion recorded here): a producer-shaped overlay over a retained
-inline `Task` row folds in place and its decided entry is pruned after
-the publish, a discarded launch keeps its sidecar entry, and inline
+inline `Task` row is proven safe to preserve in place — this pure
+discard leaves the retained inline raw launch bytes and the existing
+accepted exact-`(callId, delegationId)` overlay unchanged, with no fold
+into the owner and no opportunistic sidecar prune, so the settled report
+is neither duplicated into the launch row nor rewritten merely because
+unrelated rows were discarded; effective readers apply the preserved
+overlay, and a late accepted snapshot, a checkpoint capture, or a
+restart keeps following the same effective-row semantics. This ownership
+split is deliberate: the sidecar entry stays the authority for the
+settled report until a path that actually rewrites the row folds it in,
+at which point the owner becomes the authority and the decided entry is
+pruned. A discarded launch keeps its sidecar entry, and inline
 `Task` rows proven to have no accepted overlay entry need no Task-row
 read — packed `Task` rows never take that shortcut, because their
 `(callId, delegationId)` pair has no derivation independent of the owner
-ref. Any other overlay shape declines the proof. Survivor-empty
+ref. Any other overlay shape declines the proof. Full, legacy, and
+fallback rewrites still fold the effective kept snapshots into the owner
+and prune the decided entries; a required single-message edit still
+forgets its entry; dropped-launch entries survive under the existing
+revision semantics; and session removal still expunges the sidecar.
+Above the 32 MiB append-fold ceiling a safe ordinary discard no longer
+promises reclamation of the decided entry — full rewrite, mandatory
+forget, and session deletion remain the reclamation paths. No sidecar or
+transcript format, cache, public API, or migration changes: all
+source-stamp, exact-pair, producer-shape, packed/non-producer, index,
+and retained-proof gates stay exactly as they were. Survivor-empty
 `revision` splices keep the blanket sidecar exclusion. For the declined
 `turn`/`after` case the expensive full
 materialize/repack runs off-lock under the store flush admission instead:

@@ -306,7 +306,12 @@ pub fn context(
         start,
         Some(end - start),
     )?;
-    let messages = sessions::dedupe_records(read.messages)
+    // The window is raw on disk: a retained running launch's settlement
+    // lives only in its sidecar entry (pure-discard ownership), so the
+    // context must serve the effective row like every session read.
+    let mut window = sessions::dedupe_records(read.messages);
+    crate::transcripts::snapshots::overlay(db.data_dir(), session_id, &mut window)?;
+    let messages = window
         .into_iter()
         .map(|record| {
             let text = sessions::record_index_text(&record).unwrap_or_default();

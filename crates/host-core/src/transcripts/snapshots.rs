@@ -128,6 +128,31 @@ pub(crate) fn overlay(
     })
 }
 
+/// Whether a settled (non-running) row still carries a differing accepted
+/// snapshot for its exact pair. The live overlay skips settled rows, but
+/// a full rewrite's plan folds a snapshot that matches the launch row —
+/// so a splice that copies the row verbatim must fall back for exactly
+/// this shape rather than diverge from the rewrite. An error means the
+/// caller must treat the snapshot as present (fall back).
+pub(crate) fn stale_snapshot_over_settled(
+    data_dir: &Path,
+    session_id: &str,
+    record: &MessageRecord,
+) -> Result<bool> {
+    if record_status(record) == Some("running") {
+        return Ok(false);
+    }
+    let Some(key) = record_key(record) else {
+        return Ok(false);
+    };
+    with_cache(data_dir, session_id, |cache| {
+        cache
+            .by_key
+            .get(&key)
+            .is_some_and(|snapshot| !snapshot_equivalent(record, snapshot))
+    })
+}
+
 /// Whether the accepted overlay cache holds an entry for each exact
 /// `(callId, delegationId)` pair, in candidate order.
 ///

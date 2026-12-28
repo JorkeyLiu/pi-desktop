@@ -4320,10 +4320,28 @@ fn repair_unindexed_transcript_message(
     let Some(position) = records.iter().position(|existing| existing.id == record.id) else {
         return Ok(false);
     };
-    if !transcripts::update_message(db.data_dir(), session_id, record)? {
-        return Ok(false);
+    // The replay record is stale evidence beside a Task row whose
+    // settlement may live only in its sidecar entry (pure-discard
+    // ownership): rewriting the raw launch through `update_message`
+    // writes the caller row and then forgets that entry, losing the
+    // settlement. When the stored row already carries an accepted
+    // overlay, the transcript line is already correct as it stands —
+    // the repair only owes the index reseat below, so skip the
+    // `update_message` write (and its forget) entirely and let the
+    // rebuild index the effective row. Rows without an overlay keep
+    // the replay repair.
+    let mut stored = records[position].clone();
+    transcripts::snapshots::overlay(db.data_dir(), session_id, std::slice::from_mut(&mut stored))?;
+    let overlay_changed =
+        serde_json::to_value(&stored).ok() != serde_json::to_value(&records[position]).ok();
+    if overlay_changed {
+        records[position] = stored;
+    } else {
+        if !transcripts::update_message(db.data_dir(), session_id, record)? {
+            return Ok(false);
+        }
+        records[position] = record.clone();
     }
-    records[position] = record.clone();
     rebuild_session_message_index(db, session_id, &records)?;
     tracing::warn!(
         %session_id,
@@ -5969,8 +5987,8 @@ struct SpliceScopedPlan {
 /// the light delete-options projection uses). Only the survivor-empty
 /// revision splice still falls back on a non-empty sidecar; turn/after
 /// splices let the splice proof decide overlay safety (see
-/// `prepare_splice_discard`), whose producer-shape fold keeps every
-/// field the light plan and guards read unchanged.
+/// `prepare_splice_discard`), whose producer-shape preservation keeps
+/// every field the light plan and guards read unchanged.
 fn splice_sidecar_nonempty(data_dir: &std::path::Path, session_id: &str) -> bool {
     let path = match transcripts::transcript_path(data_dir, session_id) {
         Ok(path) => path.with_extension("snapshots.jsonl"),
@@ -6217,11 +6235,12 @@ fn try_splice_scoped_plan(
 
     session_summary(db, session_id).ok()?.as_ref()?;
     // Turn/after splices with a nonempty snapshot sidecar are decided by
-    // the splice proof itself: it folds only producer-shaped overlays over
-    // retained inline Task rows, retains discarded launches' entries, and
-    // returns no proof (full rewrite) on any other overlay shape. The
-    // survivor-empty revision splice keeps the blanket exclusion — its
-    // materialization stays on the locked full path when a sidecar exists.
+    // the splice proof itself: it pure-discards producer-shaped overlays
+    // over retained inline Task rows (launch lines and sidecar entries
+    // stay byte-identical), and returns no proof (full rewrite) on any
+    // other overlay shape. The survivor-empty revision splice keeps the
+    // blanket exclusion — its materialization stays on the locked full
+    // path when a sidecar exists.
     if scope == "revision" && splice_sidecar_nonempty(db.data_dir(), session_id) {
         return None;
     }
@@ -6865,8 +6884,16 @@ pub(crate) fn prepare_tail_splice(
         )));
     }
     let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
-    let proof =
-        transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, false).ok()??;
+    // Tail keeps the pre-existing fold behavior: never preserve a
+    // changed retained overlay here (see `SpliceOverlayPolicy`).
+    let proof = transcripts::prepare_splice_discard(
+        data_dir,
+        session_id,
+        &discard_set,
+        false,
+        transcripts::SpliceOverlayPolicy::Fold,
+    )
+    .ok()??;
     // The splice proof must describe the fenced source and discard
     // exactly the physical suffix from the anchor — a subset discard
     // (an append raced the fence) is doubt, not a tail cut.
@@ -7011,7 +7038,7 @@ pub(crate) fn prepare_scoped_splice(
     if scope != "turn" && scope != "after" {
         return None;
     }
-    // No blanket sidecar exclusion here: the splice proof folds only
+    // No blanket sidecar exclusion here: the splice proof pure-discards
     // producer-shaped overlays over retained inline Task rows (and
     // returns no proof otherwise), and the proof's stamp — which covers
     // the sidecar — is rechecked at commit. A sidecar that moves between
@@ -7045,8 +7072,15 @@ pub(crate) fn prepare_scoped_splice(
         return None;
     }
     let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
-    let proof =
-        transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, true).ok()??;
+    // Explicit scoped turn/after only: preserve the retained overlay.
+    let proof = transcripts::prepare_splice_discard(
+        data_dir,
+        session_id,
+        &discard_set,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .ok()??;
     // The proof must describe the fenced, light-streamed source exactly.
     if proof.stamp != fence || proof.physical_ids != physical_ids {
         return None;
@@ -7604,12 +7638,21 @@ pub fn delete_messages_scoped(
             // Only explicit turn/after scopes may reuse or plant the
             // aggregate retained proof. Revision splices (including the
             // survivor-empty case) always strict-verify retained frames.
+            // The same scopes are the only ones approved to preserve a
+            // changed retained overlay; revision splices keep the
+            // pre-existing fold-on-rewrite behavior (`Fold`).
             let proof_eligible = scope_str == "turn" || scope_str == "after";
+            let overlay_policy = if proof_eligible {
+                transcripts::SpliceOverlayPolicy::Preserve
+            } else {
+                transcripts::SpliceOverlayPolicy::Fold
+            };
             if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
                 db.data_dir(),
                 session_id,
                 &discard_set,
                 proof_eligible,
+                overlay_policy,
             ) {
                 // Drifted survivor columns refuse the splice exactly as
                 // they refuse the fast path: nothing has been renamed
@@ -8144,9 +8187,15 @@ pub fn delete_tail_from(
     let mut spliced = false;
     if !has_revisions {
         let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
-        if let Ok(Some(proof)) =
-            transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, false)
-        {
+        // Tail keeps the pre-existing fold behavior (`Fold`): a changed
+        // retained overlay falls back to the full rewrite below.
+        if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+            data_dir,
+            session_id,
+            &discard_set,
+            false,
+            transcripts::SpliceOverlayPolicy::Fold,
+        ) {
             if matches!(
                 transcripts::commit_splice_discard(data_dir, session_id, &proof),
                 Ok(transcripts::SpliceOutcome::Applied)
