@@ -7601,9 +7601,16 @@ pub fn delete_messages_scoped(
             }
             let discard_set: std::collections::HashSet<String> =
                 plan.discarded_ids.iter().cloned().collect();
-            if let Ok(Some(proof)) =
-                transcripts::prepare_splice_discard(db.data_dir(), session_id, &discard_set, true)
-            {
+            // Only explicit turn/after scopes may reuse or plant the
+            // aggregate retained proof. Revision splices (including the
+            // survivor-empty case) always strict-verify retained frames.
+            let proof_eligible = scope_str == "turn" || scope_str == "after";
+            if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+                db.data_dir(),
+                session_id,
+                &discard_set,
+                proof_eligible,
+            ) {
                 // Drifted survivor columns refuse the splice exactly as
                 // they refuse the fast path: nothing has been renamed
                 // yet, so the full reseat below repairs the index.

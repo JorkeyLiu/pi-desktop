@@ -645,3 +645,62 @@ fn raced_source_move_during_strict_verify_plants_no_proof() {
     assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
     assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
 }
+
+#[test]
+fn revision_delete_never_uses_or_plants_the_retained_proof() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Make u2 a single-variant revision family: its only variant is the
+    // live branch, so the revision plan is splice-eligible (no stored
+    // survivor variant to materialize) with packed child1 as a survivor.
+    let mut live_root = user_message("u2", "second ask", 3);
+    live_root.revision_root_id = Some("u2".to_string());
+    live_root.revision_count = Some(1);
+    live_root.active_revision = Some(1);
+    let live_branch = vec![
+        live_root.clone(),
+        assistant_message("a2", "second answer", 4),
+    ];
+    save_message_revision(&db, &session_id, "u2", &live_branch, true).unwrap();
+    // The stored live row must carry the family stamp for the plan's
+    // current-revision resolution; reseat it through the funnel (which
+    // also re-seeds the proof over the unchanged retained child).
+    let mut rows = retained_fixture();
+    rows[3] = live_root;
+    replace_messages(&db, &session_id, &rows).unwrap();
+
+    let (_, pack_before, _) = owner_and_pack(&db, &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("revision"), Some(1)).unwrap();
+    // A revision discard runs from the anchor to the end of the
+    // transcript, so u3/a3 go with the u2 family.
+    assert_eq!(result.deleted_ids, vec!["u2", "a2", "u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        pack_before.len(),
+        "revision deletion must strict-verify retained packed frames, never reuse the proof"
+    );
+
+    // The revision preparation/commit must not have planted a proof
+    // either: after forgetting the funnel-seeded proof and appending a
+    // fresh turn, a following scoped turn delete still pays the strict
+    // verification of the retained child frame.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    append_message(&db, &session_id, &user_message("u4", "fourth ask", 7), None).unwrap();
+    append_message(
+        &db,
+        &session_id,
+        &assistant_message("a4", "fourth answer", 8),
+        None,
+    )
+    .unwrap();
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u4", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u4", "a4"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        pack_before.len(),
+        "revision preparation planted a retained proof"
+    );
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}

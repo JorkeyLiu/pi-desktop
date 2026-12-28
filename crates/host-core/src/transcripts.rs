@@ -1822,8 +1822,10 @@ fn write_transcript_with_compactions_guarded(
         .enumerate()
         .any(|(index, record)| child_pack::is_child_record(effective_of(&overlays, index, record)));
     let mut proven_metas: Vec<child_pack::ChildRefMeta> = Vec::new();
-    let mut proven_columns: std::collections::HashMap<String, child_pack::IndexColumns> =
-        std::collections::HashMap::new();
+    // Fold each packed row's columns into the aggregate digest as its
+    // frame is written: no per-row columns (and no second copy of any
+    // row text) outlives the loop.
+    let mut proven_columns_hasher = retained_proof::columns_digest_hasher();
     {
         let mut pack_writer = BufWriter::new(child_pack::create_new_file(&pack_tmp)?);
         let mut pack_off: u64 = 0;
@@ -1860,9 +1862,12 @@ fn write_transcript_with_compactions_guarded(
                 writer.write_all(tagged("child_ref", &reference)?.as_bytes())?;
                 // This frame was serialized from `effective` by this write
                 // itself: its columns are proven without any later read.
-                proven_columns.insert(
-                    reference.id.clone(),
-                    crate::sessions::index_columns_of(effective),
+                // Fold them into the digest now, in physical order — the
+                // same encoding the stored-row drift check recomputes.
+                retained_proof::update_columns_digest(
+                    &mut proven_columns_hasher,
+                    &reference.id,
+                    &crate::sessions::index_columns_of(effective),
                 );
                 proven_metas.push(reference.meta_index());
             } else {
@@ -1894,7 +1899,16 @@ fn write_transcript_with_compactions_guarded(
     // Every packed frame in the published file was written from its record
     // above, so its aggregate proof is established now — a later scoped
     // splice may reuse it instead of re-reading the retained bodies.
-    retained_proof::store(data_dir, session_id, &proven_metas, &proven_columns);
+    if has_children {
+        use sha2::Digest as _;
+        let proven_columns_digest = proven_columns_hasher.finalize().into();
+        retained_proof::store_with_digests(
+            data_dir,
+            session_id,
+            &proven_metas,
+            proven_columns_digest,
+        );
+    }
     // The rewritten rows now hold every accepted overlay, so their sidecar
     // entries are obsolete. Pruning only after the swap keeps the ordering
     // safe: if the swap failed, the old transcript and its sidecar are both
@@ -2661,7 +2675,11 @@ pub(crate) fn prepare_splice_discard(
         // Captured BEFORE the strict verification this key will vouch
         // for. The proof is planted only after the end-of-preparation
         // stamp recheck below still matches, and only under this key.
-        verify_key = retained_proof::capture_key(data_dir, session_id);
+        // Only an explicit scoped turn/after preparation may plant:
+        // tail and revision preparations never plant provenance.
+        if allow_retained_proof {
+            verify_key = retained_proof::capture_key(data_dir, session_id);
+        }
         let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
         for meta in &retained_metas {
             match pack_reader.verify_retained_frame_with_columns(meta, &meta.id) {
@@ -2770,7 +2788,9 @@ pub(crate) fn prepare_splice_discard(
     // this preparation, and the strict pass above verified the retained
     // frames under the key captured before it ran. Plant the aggregate
     // proof now — and only now, only under that captured key (the store
-    // re-captures and refuses on any inequality or failure).
+    // re-captures and refuses on any inequality or failure). `verify_key`
+    // is `Some` only on the explicit scoped turn/after path; tail and
+    // revision preparations plant nothing.
     if let Some(captured) = &verify_key {
         retained_proof::store_with_captured_key(
             data_dir,

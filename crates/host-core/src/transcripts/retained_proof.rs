@@ -1,5 +1,5 @@
 //! Bounded aggregate proof for retained packed-child frames, letting a
-//! scoped turn/after (or tail) splice skip re-reading frames that an
+//! scoped turn/after splice skip re-reading frames that an
 //! independent, complete verification already proved.
 //!
 //! A proof is created only at moments where every packed frame was fully
@@ -8,9 +8,16 @@
 //! * the rewrite funnel ([`super::write_transcript_with_compactions`]),
 //!   where each frame body is serialized from the record being published
 //!   and its index columns are projected from that same record; and
-//! * a splice preparation that ran the strict per-frame hash+shape
-//!   verification ([`super::child_pack::PackReader::verify_retained_frame_with_columns`]),
-//!   after which the verified columns are registered here.
+//! * an explicit scoped turn/after splice preparation that ran the
+//!   strict per-frame hash+shape verification
+//!   ([`super::child_pack::PackReader::verify_retained_frame_with_columns`]),
+//!   planted only after that preparation's end-stamp recheck still
+//!   matches under a key captured before the verification, and
+//!   re-registered by such a splice's commit under the post-rename key.
+//!
+//! There is no whole-history-read seeding: ordinary reads never plant
+//! a proof. Tail, legacy, and revision splices never use or plant one;
+//! they always run the strict per-frame verification in preparation.
 //!
 //! The proof itself is one bounded aggregate per session: a key pinning
 //! the exact source files (owner identity/length/mtime plus every pack
@@ -311,25 +318,6 @@ fn insert_entry(key: ProofKey, packed_digest: [u8; 32], columns_digest: [u8; 32]
     });
 }
 
-/// Register a proof from columns that were just independently derived for
-/// exactly `metas` (freshly written records, or frames the strict
-/// verification just hash/shape-verified). A columns map that does not
-/// cover every meta registers nothing.
-pub(crate) fn store(
-    data_dir: &Path,
-    session_id: &str,
-    metas: &[ChildRefMeta],
-    columns: &HashMap<String, IndexColumns>,
-) {
-    if !within_evidence_bound(metas) {
-        return;
-    }
-    let Some(columns_digest) = columns_digest(metas, columns) else {
-        return;
-    };
-    store_with_digests(data_dir, session_id, metas, columns_digest);
-}
-
 /// Register a proof from columns derived for exactly `metas`, but ONLY
 /// under a key the caller captured before deriving them and that still
 /// matches the source now. A moved source (or a failed re-capture)
@@ -378,9 +366,12 @@ pub(crate) fn store_digest_with_captured_key(
     );
 }
 
-/// Register a proof from digests already established for exactly `metas`
-/// (the splice-commit path, where the retained set and its columns are
-/// unchanged by the rename and only the file-stamp key moves).
+/// Register a proof from digests already established for exactly `metas`:
+/// the rewrite funnel (each packed row's columns folded into the digest
+/// as its frame was written, under the write lock on just-published
+/// files) and the splice-commit path (where the retained set and its
+/// columns are unchanged by the rename and only the file-stamp key
+/// moves; that caller re-verifies its captured key at insert).
 pub(crate) fn store_with_digests(
     data_dir: &Path,
     session_id: &str,
