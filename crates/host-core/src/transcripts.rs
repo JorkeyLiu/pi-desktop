@@ -1960,8 +1960,8 @@ fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
 
 /// Test-only one-shot swap failure, keyed to a destination file-name
 /// fragment so parallel tests never consume another test's injection
-/// (the staged splice's destination is a per-session temp path whose
-/// file name carries the session id). Arming makes the next matching
+/// (the splice commit's destination is the live per-session path,
+/// whose file name carries the session id). Arming makes the next matching
 /// `swap_into_place` fail before any rename, leaving its source temp
 /// exactly where the caller staged it.
 #[cfg(test)]
@@ -2469,11 +2469,13 @@ fn snapshot_fold_safe(original: &MessageRecord, effective: &MessageRecord) -> bo
 /// * referenced pack intervals tile every generation on disk exactly
 ///   (no orphan/superseded bytes), so retaining the generations leaks
 ///   nothing and drops nothing live;
-/// * no retained compaction anchors into the discarded range, none
+/// * no surviving compaction anchors into the discarded range, none
 ///   with a source proof anchors after it (its prefix digest would
 ///   move), and restamping the retained chain reproduces every filed
 ///   coordinate byte-for-byte, so the verbatim compaction lines equal
-///   what the rewrite funnel would write;
+///   what the rewrite funnel would write; a checkpoint whose anchor
+///   has not been streamed before its line (forward or dangling)
+///   cannot be proven either way in one pass and falls back;
 /// * an accepted snapshot overlay over a Task row is producer-shaped
 ///   (see `snapshot_fold_safe`) wherever it changes the row, and the
 ///   rewrite plan's replacement for a retained row equals the live
@@ -2532,10 +2534,18 @@ pub(crate) fn prepare_splice_discard(
     let compaction_at: HashSet<u64> = layout.compaction_offsets.iter().copied().collect();
 
     let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
-    let mut seen: HashSet<String> = HashSet::new();
+    // Id -> physical index for rows streamed so far; doubles as the
+    // duplicate-id set. Compaction retirement during staging
+    // consults only this already-read prefix (see the staging loop).
+    let mut seen_index: HashMap<String, usize> = HashMap::new();
     let mut retained_metas: Vec<child_pack::ChildRefMeta> = Vec::new();
     let mut discarded_physical: Vec<usize> = Vec::new();
     let mut compactions: Vec<CompactionRecord> = Vec::new();
+    // Retirement is decided during the staging pass below, from the
+    // streamed prefix only; records it retires are never written to
+    // the staged owner, and every later record is retired with them.
+    let mut retired_compactions: HashSet<String> = HashSet::new();
+    let mut coverage_poisoned = false;
     let task_indices: HashSet<usize> = layout
         .task_calls()
         .iter()
@@ -2733,9 +2743,10 @@ pub(crate) fn prepare_splice_discard(
                     } else {
                         anyhow::bail!("unindexed message line kind");
                     };
-                    if !seen.insert(id.clone()) {
+                    if seen_index.contains_key(&id) {
                         anyhow::bail!("duplicate physical id");
                     }
+                    seen_index.insert(id.clone(), physical_ids.len());
                     physical_ids.push(id.clone());
                     let discarded = discarded_ids.contains(&id);
                     if discarded {
@@ -2759,8 +2770,68 @@ pub(crate) fn prepare_splice_discard(
             } else if compaction_at.contains(&offset) {
                 let record: CompactionRecord = serde_json::from_str(trimmed)
                     .context("decode compaction during splice preparation")?;
+                // One-pass retirement, decided from the streamed
+                // prefix: an anchor naming a discarded id retires the
+                // record outright (`discarded_ids` is known upfront,
+                // before or after its range); otherwise coverage and
+                // the sourced-after-discard check need only anchor
+                // positions already streamed — a checkpoint filed
+                // before the discard range has every streamed anchor
+                // before it by file order, and no native field proves
+                // a later payload start, so coverage reaching the
+                // range retires the record (the rewrite path applies
+                // the identical rule). An anchor not yet streamed may
+                // sit later in the file (forward legacy) or not exist
+                // (dangling): this pass cannot prove either, so it
+                // bails to the full-rewrite fallback instead of
+                // guessing. The first retired record poisons every
+                // later one (each embeds the active tail).
+                let anchors: [Option<&str>; 4] = [
+                    Some(record.through_message_id.as_str()),
+                    record.first_kept_message_id.as_deref(),
+                    record.logical_through_message_id.as_deref(),
+                    record
+                        .source
+                        .as_ref()
+                        .map(|source| source.through_message_id.as_str()),
+                ];
+                let mut retire = coverage_poisoned;
+                if !retire
+                    && anchors
+                        .iter()
+                        .flatten()
+                        .any(|id| discarded_ids.contains(*id))
+                {
+                    retire = true;
+                }
+                if !retire {
+                    let first_discarded = discarded_physical.first().copied();
+                    let mut coverage_end: Option<usize> = None;
+                    for anchor in anchors.iter().flatten() {
+                        let Some(&anchor_index) = seen_index.get(*anchor) else {
+                            anyhow::bail!(
+                                "compaction anchor not yet streamed during splice preparation"
+                            );
+                        };
+                        coverage_end =
+                            Some(coverage_end.map_or(anchor_index, |end| end.max(anchor_index)));
+                    }
+                    retire = coverage_end
+                        .is_some_and(|end| first_discarded.is_some_and(|first| end >= first))
+                        || (record.source.is_some()
+                            && seen_index
+                                .get(record.through_message_id.as_str())
+                                .is_some_and(|&anchor_physical| {
+                                    first_discarded.is_some_and(|first| anchor_physical > first)
+                                }));
+                }
+                if retire {
+                    coverage_poisoned = true;
+                    retired_compactions.insert(record.id.clone());
+                } else {
+                    writer.write_all(line.as_bytes())?;
+                }
                 compactions.push(record);
-                writer.write_all(line.as_bytes())?;
             } else {
                 anyhow::bail!("unaccounted transcript line");
             }
@@ -2857,8 +2928,8 @@ pub(crate) fn prepare_splice_discard(
         // end-of-preparation stamp recheck below: a source that moved
         // during this strict pass must never be planted under a fresh key.
     }
-    // Compaction predicates against the discarded range.
-    let first_discarded = discarded_physical[0];
+    // Restamp facts for the surviving checkpoints, against the
+    // discarded range known complete now.
     let first_index_of: HashMap<&str, usize> = physical_ids
         .iter()
         .enumerate()
@@ -2894,78 +2965,18 @@ pub(crate) fn prepare_splice_discard(
             ),
         ))
     };
-    // Records the splice cannot copy verbatim are retired from the
-    // staged owner instead of refusing the splice: the first record
-    // that names a discarded row, whose coverage reaches the discard
-    // (see the coverage note below), or whose sourced anchor sits
-    // after it poisons itself and every later record (each embeds
-    // the active tail), and the staged file is rewritten without
-    // their lines. Survivors keep the exact stamp checks below. This
-    // keeps the fast path for ordinary turn deletes on rebuilt
-    // histories instead of forcing a full staging repack.
-    let mut retired_compactions: HashSet<String> = HashSet::new();
-    let mut coverage_poisoned = false;
+    // Exact restamp identity for every surviving checkpoint: the
+    // rewrite funnel reproduces exactly the filed coordinates, so
+    // copying the surviving lines verbatim during staging (above) is
+    // exact. Retirement itself was already decided during staging —
+    // the first record that names a discarded row or whose coverage
+    // reaches the discard poisons itself and every later record —
+    // so retired records skip this check exactly as they skipped
+    // the staged write.
     for record in &compactions {
-        if coverage_poisoned {
-            retired_compactions.insert(record.id.clone());
+        if retired_compactions.contains(&record.id) {
             continue;
         }
-        let references_discarded = [
-            Some(record.through_message_id.as_str()),
-            record.first_kept_message_id.as_deref(),
-            record.logical_through_message_id.as_deref(),
-            record
-                .source
-                .as_ref()
-                .map(|s| s.through_message_id.as_str()),
-        ]
-        .iter()
-        .flatten()
-        .any(|id| discarded_ids.contains(*id));
-        if references_discarded {
-            coverage_poisoned = true;
-            retired_compactions.insert(record.id.clone());
-            continue;
-        }
-        // Coverage: a checkpoint whose payload ends at or after the
-        // discarded range may embed the discarded rows in its summary
-        // or retained tail even when none of its anchors names them
-        // (an anchored/source-less rebuild filed at a surviving later
-        // boundary, its tail carrying the discarded turn). No native
-        // field proves a later payload start, so coverage reaching
-        // the range retires the record — and, by poisoning, every
-        // later record — from the staged owner instead of refusing
-        // the splice; the rewrite path applies the identical rule
-        // (`sessions::compactions_surviving_rewrite`).
-        let coverage_end = [
-            Some(record.through_message_id.as_str()),
-            record.first_kept_message_id.as_deref(),
-            record.logical_through_message_id.as_deref(),
-            record
-                .source
-                .as_ref()
-                .map(|source| source.through_message_id.as_str()),
-        ]
-        .iter()
-        .flatten()
-        .filter_map(|id| first_index_of.get(*id))
-        .max();
-        if coverage_end.is_some_and(|end| *end >= first_discarded) {
-            coverage_poisoned = true;
-            retired_compactions.insert(record.id.clone());
-            continue;
-        }
-        let sourced_after_discard = record.source.is_some()
-            && first_index_of
-                .get(record.through_message_id.as_str())
-                .is_some_and(|&anchor_physical| anchor_physical > first_discarded);
-        if sourced_after_discard {
-            coverage_poisoned = true;
-            retired_compactions.insert(record.id.clone());
-            continue;
-        }
-        // Restamp identity: the rewrite funnel reproduces exactly the
-        // filed coordinates, so copying the lines verbatim is exact.
         let expected_through =
             stamp_of(&record.through_message_id).map(|(c, p)| (Some(c), Some(p)));
         let filed_through = (record.through_coord, record.through_position);
@@ -2981,62 +2992,6 @@ pub(crate) fn prepare_splice_discard(
         let want_through = expected_through.unwrap_or((None, None));
         let want_logical = expected_logical.unwrap_or((None, None));
         if filed_through != want_through || filed_logical != want_logical {
-            let _ = fs::remove_file(&tmp);
-            return Ok(None);
-        }
-    }
-    // Retired records were copied into the staged owner during the
-    // staging pass above (their coverage is only decidable once every
-    // physical id is known). Rewrite the staged owner without their
-    // lines: every other line — header, retained rows, surviving
-    // checkpoint lines — is copied byte-for-byte, so pack refs, stamps
-    // and snapshots are untouched. Any failure here refuses the
-    // splice into the fallback rewrite with nothing mutated.
-    if !retired_compactions.is_empty() {
-        let staged = (|| -> Result<()> {
-            let kept_tmp = child_pack::unique_tmp_path(&path.with_extension("jsonl.tmp"));
-            let copied = (|| -> Result<()> {
-                let read_file = File::open(&tmp)?;
-                let mut staged_reader = BufReader::new(read_file);
-                let mut writer = BufWriter::new(child_pack::create_new_file(&kept_tmp)?);
-                let mut staged_line = String::new();
-                loop {
-                    staged_line.clear();
-                    if staged_reader.read_line(&mut staged_line)? == 0 {
-                        break;
-                    }
-                    if !staged_line.ends_with('\n') {
-                        anyhow::bail!("torn final line in staged splice owner");
-                    }
-                    let trimmed = staged_line.trim_end();
-                    if sniff_line_kind(trimmed) == Some("compaction") {
-                        let record: CompactionRecord = serde_json::from_str(trimmed)
-                            .context("decode compaction in staged splice owner")?;
-                        if retired_compactions.contains(&record.id) {
-                            continue;
-                        }
-                    }
-                    writer.write_all(staged_line.as_bytes())?;
-                }
-                writer.flush()?;
-                writer.get_ref().sync_data()?;
-                Ok(())
-            })();
-            if copied.is_err() {
-                let _ = fs::remove_file(&kept_tmp);
-                return copied;
-            }
-            if let Err(error) = swap_into_place(&kept_tmp, &tmp) {
-                // The staged splice failed: this call's own kept temp
-                // is dead weight, so remove it. `tmp` (the staged
-                // owner) is removed by the outer refusal below, and
-                // the live transcript is never touched here.
-                let _ = fs::remove_file(&kept_tmp);
-                return Err(error);
-            }
-            Ok(())
-        })();
-        if staged.is_err() {
             let _ = fs::remove_file(&tmp);
             return Ok(None);
         }
@@ -4568,6 +4523,124 @@ mod tests {
             stored.message.created_at, second.message.created_at,
             "a checkpoint decided earlier must not land on top of a later one"
         );
+    }
+    #[test]
+    fn splice_retires_interspersed_checkpoint_and_dependents_in_one_pass() {
+        let dir = tempdir().unwrap();
+        let ts = "2026-07-26T00:00:00.000Z";
+        let append_msg = |id: &str| {
+            append_message(dir.path(), "s1", ts, &record(id, id)).unwrap();
+        };
+        let checkpoint = |id: &str,
+                          through: &str,
+                          coord: Option<i64>,
+                          position: Option<CanonicalPosition>|
+         -> CompactionRecord {
+            CompactionRecord {
+                id: id.into(),
+                summary: format!("summary {id}"),
+                first_kept_message_id: Some(through.into()),
+                through_message_id: through.into(),
+                through_coord: coord,
+                through_position: position,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 100,
+                usage: None,
+                retained_tail: None,
+                details: None,
+                provider_id: None,
+                model_id: None,
+                source: None,
+                created_at: ts.into(),
+            }
+        };
+        append_msg("m1");
+        append_msg("m2");
+        // Filed before the discard range; the exact restamp a retained
+        // all-legacy chain reproduces for m2 (retained coord 2).
+        append_compaction(
+            dir.path(),
+            "s1",
+            ts,
+            &checkpoint(
+                "cp-prior",
+                "m2",
+                Some(2),
+                Some(CanonicalPosition {
+                    anchor: 2,
+                    local: 0,
+                }),
+            ),
+        )
+        .unwrap();
+        append_msg("u3");
+        append_msg("a3");
+        append_msg("m4");
+        // Interspersed before the final messages: coverage ends at m4,
+        // at/after the discarded u3/a3 range, though no anchor names them.
+        append_compaction(
+            dir.path(),
+            "s1",
+            ts,
+            &checkpoint("cp-cover", "m4", None, None),
+        )
+        .unwrap();
+        // Dependent: its own coverage ends at m2, before the discard, but
+        // it embeds the covered checkpoint's active tail and must fall
+        // with it by poisoning.
+        append_compaction(
+            dir.path(),
+            "s1",
+            ts,
+            &checkpoint("cp-dependent", "m2", None, None),
+        )
+        .unwrap();
+        append_msg("m5");
+        append_msg("m6");
+        let path = transcript_path(dir.path(), "s1").unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let discarded: std::collections::HashSet<String> =
+            ["u3".to_string(), "a3".to_string()].into_iter().collect();
+        let proof = prepare_splice_discard(
+            dir.path(),
+            "s1",
+            &discarded,
+            false,
+            SpliceOverlayPolicy::Preserve,
+        )
+        .unwrap()
+        .expect("one-pass splice applies with a covering checkpoint");
+        let staged = fs::read_to_string(&proof.staged_tmp).unwrap();
+        // Every earlier byte survives verbatim: the staged owner is the
+        // original minus exactly the discarded rows and the retired
+        // checkpoint lines, in original order.
+        let expected: String = original
+            .lines()
+            .filter(|line| {
+                !line.contains("\"u3\"")
+                    && !line.contains("\"a3\"")
+                    && !line.contains("cp-cover")
+                    && !line.contains("cp-dependent")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(staged, expected);
+        assert!(staged.contains("cp-prior"));
+        assert!(matches!(
+            commit_splice_discard(dir.path(), "s1", &proof).unwrap(),
+            SpliceOutcome::Applied
+        ));
+        drop(proof);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        let leftovers: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new(), "no staged temp survives");
     }
 }
 
