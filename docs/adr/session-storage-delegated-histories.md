@@ -256,19 +256,22 @@ re-reading them. This supplement records that decision and its accepted
 visibility boundary; the normative predicates stay in
 `docs/spec/03-runtime/04-data-storage.md` §2.1/§5.
 
-- **Creation.** A fresh proof is produced only by the rewrite funnel
+- **Creation.** A proof is established either by the rewrite funnel
   publishing the transcript, where each frame was serialized from the
   record being published and its index columns projected from that same
-  record. No read path seeds a proof: a whole-history read verifies the
-  frames it resolves for itself and registers nothing. When no proof hits
-  on an ordinary explicit `turn`/`after` cut, the strict preparation
-  hash/shape-verifies every retained frame; the key is captured before
-  that verification, and the verified digests are registered only under
-  that captured key when an immediate re-capture still equals it — a
-  source that moved during the work registers nothing. After the splice
-  commit succeeds, the same digests are re-registered under the
-  post-rename source key (again only when the re-capture at registration
-  still matches), so a later delete can reuse them.
+  record, or by a strict explicit `turn`/`after` splice preparation. No
+  ordinary read path seeds a proof: a whole-history read verifies the
+  frames it resolves for itself and registers nothing. When no proof
+  hits, the strict preparation hash/shape-verifies every retained frame
+  under the key captured before that verification; once the
+  end-of-preparation source-stamp recheck passes, the verified digests
+  are established under that original key (`store_with_captured_key`)
+  before any commit — a source that moved during the work leaves the
+  recheck unequal and registers nothing. Even if that commit never
+  happens, the proof still points exactly at the original unchanged
+  source. A successful commit then re-registers the same digests under
+  the post-rename source key (again only when the re-capture at
+  registration still matches), so a later delete can reuse them.
 - **Evidence.** One bounded aggregate per session: the exact source key
   (owner identity/length/mtime plus every pack generation stamp), a
   digest over the ordered packed-ref identities `(id, gen, off, len,

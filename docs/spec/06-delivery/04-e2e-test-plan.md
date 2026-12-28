@@ -25329,10 +25329,14 @@ Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
 with retained packed child sub-histories may reuse an in-process
 aggregate retained proof instead of re-reading the retained frames. The
 proof covers digests only (exact source stamp, ordered packed refs,
-derived index columns), is never persisted, and fresh proofs are produced
-only by a publishing rewrite in this process (no read path seeds one);
-a strict ordinary explicit `turn`/`after` preparation verifies the
-retained frames and a successful commit re-registers the digests. Host-level Rust tests
+derived index columns), is never persisted, and proofs are established
+by a publishing rewrite in this process or by a strict explicit
+`turn`/`after` preparation (no ordinary read path seeds one): strict
+preparation establishes the digests under the original source key once
+its end-of-preparation stamp recheck passes, before any commit — even
+if that commit never happens the proof still points at the original
+unchanged source — and a successful commit re-registers them under the
+post-rename key. Host-level Rust tests
 in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
 behavior below with test-only read counters (`pack_bytes_read` /
 `pack_frames_read`); frame counts are reported as counts, never as
@@ -25342,8 +25346,9 @@ wall-clock claims, and no volatile bound value is asserted here.
 
 - **Setup:** a transcript whose first turn carries a packed child
   sub-history, followed by further ordinary turns; the proof is warm
-  (produced by a publishing rewrite in this process, or re-registered
-  after an earlier successful scoped splice commit).
+  (produced by a publishing rewrite in this process, or established by
+  an earlier strict scoped preparation and re-registered at its
+  successful commit).
 - **Act:** explicit scoped `"turn"` delete of a later turn, and (on a
   fresh copy of the fixture) explicit scoped `"after"`.
 - **Assert:** the delete succeeds with the exact scoped answer; zero
@@ -25357,8 +25362,11 @@ wall-clock claims, and no volatile bound value is asserted here.
 
 - **Cold process:** with no live proof (fresh process or dropped cache)
   the first scoped delete pays the strict per-frame hash+shape
-  verification (retained frames are read), succeeds identically, and
-  its successful commit re-registers the proof the next delete reuses. The
+  verification (retained frames are read), succeeds identically; the
+  preparation establishes the proof under the original source key once
+  its end-of-preparation stamp recheck passes (before commit), and the
+  successful commit re-registers it under the post-rename key for the
+  next delete. The
   proof is in-process only: nothing proof-shaped may appear on disk, and a restart returns
   to the cold path.
 - **Reference tamper:** re-pin a retained ref's payload hash (or move a
