@@ -33,6 +33,11 @@
  * settings validators cannot drift apart.
  */
 
+import {
+  sanitizeDelegationHandoffActivityTiming,
+  type DelegationHandoffActivityTiming,
+} from "./handoff-activity.js";
+
 /** `context-tokens` is an occupancy estimate, so the floor stays coarse. */
 export const MIN_MAIN_HANDOFF_TOKENS = 1_000;
 export const MAX_MAIN_HANDOFF_TOKENS = 1_000_000;
@@ -258,13 +263,24 @@ export type MainHandoffCheckpointDetails = {
   version: 1;
   /** 1-based count of installed main handoffs in this session. */
   generation: number;
+  /**
+   * Lightweight generation timing of the send that produced this install,
+   * with the frozen trigger evidence it actually ran under — the same
+   * optional shape a delegate checkpoint persists as `handoffActivity`.
+   * Display metadata only: absent on records written before it existed,
+   * and a corrupt value never invalidates the identity above.
+   */
+  handoffActivity?: DelegationHandoffActivityTiming;
 };
 
 /**
  * Read the durable handoff record from a checkpoint's `details`, or
  * `undefined` for any checkpoint that is not a main self-handoff install.
- * Returns identity only (`version` + `generation`); a legacy record's
- * `text`, when present, is accepted and deliberately not returned.
+ * Returns the identity (`version` + `generation`) plus, when valid, the
+ * salvaged optional `handoffActivity` display record; a legacy record's
+ * `text`, when present, is accepted and deliberately not returned. A
+ * corrupt `handoffActivity` degrades to identity-only and never rejects
+ * the record.
  * Structural validation only: `details` comes back from the host as opaque
  * JSON, and a malformed value must never seed a generation count.
  */
@@ -296,8 +312,15 @@ export function mainHandoffCheckpointDetails(
   ) {
     return undefined;
   }
+  // `handoffActivity` is display metadata, never identity or restore
+  // authority: it is salvaged per-field and a corrupt record degrades to
+  // identity-only (never returned as-is, never rejecting the record).
+  const handoffActivity = sanitizeDelegationHandoffActivityTiming(
+    candidate.handoffActivity,
+  );
   return {
     version: 1,
     generation: candidate.generation,
+    ...(handoffActivity ? { handoffActivity } : {}),
   };
 }

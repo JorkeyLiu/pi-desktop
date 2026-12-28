@@ -282,6 +282,7 @@ import {
 import {
   createRuntimeHandoffRunner,
   type RuntimeHandoffInstallResult,
+  type RuntimeHandoffTriggerEvidence,
   type RuntimeHandoffRunner,
   } from "./runtime-handoff.js";
 import { withCompactionRequestHeaders } from "./compaction-request.js";
@@ -8205,8 +8206,13 @@ export class DesktopAgentRuntime {
         threshold,
         model: `${this.provider.id}/${this.model.id}`,
       }),
-      install: async ({ payload, generation }) =>
-        this.installMainHandoffNow(payload, generation, installCapture),
+      install: async ({ payload, generation, startedAt, attempts, maxAttempts, triggerEvidence }) =>
+        this.installMainHandoffNow(payload, generation, installCapture, {
+          startedAt,
+          attempts,
+          maxAttempts,
+          ...(triggerEvidence ? { triggerEvidence } : {}),
+        }),
     });
     return outcome.kind === "installed";
   }
@@ -8231,6 +8237,12 @@ export class DesktopAgentRuntime {
     payload: MainHandoffPayload,
     generation: number,
     capture: CompactionCapture,
+    activity?: {
+      startedAt: number;
+      attempts: number;
+      maxAttempts: number;
+      triggerEvidence?: RuntimeHandoffTriggerEvidence;
+    },
   ): Promise<RuntimeHandoffInstallResult> {
     // Manual priority and steering priority at install time are belt
     // guards behind the attempt's freshness probe: an operation queued,
@@ -8252,6 +8264,7 @@ export class DesktopAgentRuntime {
       {
         generation,
         injectionText,
+        ...(activity ? { activity } : {}),
       },
       capture,
     );

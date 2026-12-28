@@ -66,9 +66,35 @@ describe("main-agent runtime-owned handoff", () => {
       // the retained tail is the body's sole authority.
       mainHandoff: { version: 1, generation: 1 },
     });
-    expect(
-      (checkpoints[0]!.details as { mainHandoff?: unknown }).mainHandoff,
-    ).toEqual({ version: 1, generation: 1 });
+    const mainHandoffDetails = (
+      checkpoints[0]!.details as {
+        mainHandoff?: {
+          version: number;
+          generation: number;
+          handoffActivity?: {
+            startedAt: number;
+            endedAt: number;
+            attempts: number;
+            maxAttempts: number;
+            thresholdTokens?: number;
+            estimatedContextTokens?: number;
+            latestMeasuredContextTokens?: number;
+          };
+        };
+      }
+    ).mainHandoff;
+    expect(mainHandoffDetails?.version).toBe(1);
+    expect(mainHandoffDetails?.generation).toBe(1);
+    expect(mainHandoffDetails?.handoffActivity).toMatchObject({
+      attempts: 1,
+      maxAttempts: 3,
+      thresholdTokens: 1_000,
+    });
+    expect(mainHandoffDetails!.handoffActivity!.endedAt).toBeGreaterThanOrEqual(
+      mainHandoffDetails!.handoffActivity!.startedAt,
+    );
+    expect(typeof mainHandoffDetails!.handoffActivity!.estimatedContextTokens).toBe("number");
+    expect(JSON.stringify(mainHandoffDetails)).not.toContain("HANDOFF PROSE ONE");
     // The summary body lives only in the retained tail: no raw row (and
     // specifically no user row) carries it.
     expect(
@@ -166,6 +192,33 @@ describe("main-agent runtime-owned handoff", () => {
     await fitted.runtime.prompt("continue please", "u-fit", "turn-fit");
     expect(fitted.summaryRequests).toHaveLength(1);
     expect(handoffCheckpoints(fitted)).toHaveLength(1);
+    // Durable activity: the percent trigger is persisted RESOLVED to
+    // tokens (25% of tokens*4 == tokens, never the stored 25), and the
+    // estimate/anchor match the live frames' frozen snapshot.
+    const fittedDetails = (
+      handoffCheckpoints(fitted)[0]!.details as {
+        mainHandoff?: {
+          handoffActivity?: {
+            thresholdTokens?: number;
+            estimatedContextTokens?: number;
+            latestMeasuredContextTokens?: number;
+          };
+        };
+      }
+    ).mainHandoff?.handoffActivity;
+    expect(fittedDetails?.thresholdTokens).toBe(tokens);
+    const fittedLive = handoffActivity(fitted)[0]!.status;
+    expect(fittedDetails?.estimatedContextTokens).toBe(
+      fittedLive.estimatedContextTokens,
+    );
+    expect("latestMeasuredContextTokens" in (fittedDetails ?? {})).toBe(
+      "latestMeasuredContextTokens" in fittedLive,
+    );
+    if (fittedDetails?.latestMeasuredContextTokens !== undefined) {
+      expect(fittedDetails.latestMeasuredContextTokens).toBe(
+        fittedLive.latestMeasuredContextTokens,
+      );
+    }
     await fitted.runtime.dispose();
   });
 

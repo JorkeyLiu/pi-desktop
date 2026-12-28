@@ -2621,7 +2621,10 @@ recorded `contextUsage` estimate actually records a reduction — that
 reduction as a whole percent (§8.4a's rule: an older or metric-less
 checkpoint states no figure, never an invented one; the percent is the
 checkpoint's own before/after estimate, never a provider figure).
-Expanding the row is the only moment the summary is fetched, through
+Expanding the row first states the mark's recorded metadata —
+generation timing (`handoffActivity` duration and sends used) and the
+other recorded figures — only for fields actually present, and is the
+only moment the summary is fetched, through
 `pi-desktop/session/get-handoff-summary` with the mark's exact identity
 (`checkpointId`, `generation`, `throughMessageId`); the fetched text
 renders through the dedicated restricted-Markdown body (sanitized, no
@@ -2644,10 +2647,16 @@ rebuild line it replaced, and a later manual rebuild supersedes it by
 the ordinary §8.4a active-line rule. While the attempt that will install
 it is running, the turn instead draws the live handoff activity node from
 the `handoff_activity` event — labelled with its generation, attempt and
-limit, elapsed from its real start — which settles to its one terminal
-frame (installed / failed / cancelled / stale / disposed) and then leaves
-the installed checkpoint row (or nothing, when nothing installed) as the
-standing evidence.
+limit, elapsed from its real start (the live clock must advance while
+the attempt is held) — which settles to its one terminal frame
+(`completed` / `failed` / `cancelled` / stale / disposed). A
+`completed` frame never draws as a footer: the installed checkpoint
+row is its permanent trace. A `failed`/`cancelled` frame draws as a
+temporary result, visible once per operation for
+`HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS` (10s) from its end, then
+expires; closed-run freshness state keeps a later run (including a
+resumed delegate segment) from resurrecting an earlier run's stale
+success or terminal.
 When the frame carries the optional trigger snapshot, the activity node
 adds a second, precisely labelled line under its first: the resolved
 token threshold that fired the attempt, the estimated next-request

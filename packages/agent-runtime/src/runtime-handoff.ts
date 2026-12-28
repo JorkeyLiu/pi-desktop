@@ -112,6 +112,7 @@ import {
   type SubagentHandoffWaitReason,
 } from "./subagent-handoff.js";
 import type {
+  DelegationHandoffActivityTiming,
   HandoffActivityDisposition,
   HandoffActivityOwner,
   HandoffActivityStatus,
@@ -163,6 +164,20 @@ export type RuntimeHandoffOutcome =
       error: string;
     };
 
+/**
+ * The frozen trigger evidence one operation actually ran under: the
+ * resolved token threshold (token triggers only; a percent trigger
+ * arrives already resolved), the occupancy estimate the decision and
+ * hard-limit guard used, and the snapshot's raw latest-measured anchor
+ * when present. Each field is independently omittable and already
+ * sanitised to the shared snapshot floors; owners persist it verbatim
+ * into the durable timing record (`DelegationHandoffActivityTiming`).
+ */
+export type RuntimeHandoffTriggerEvidence = Pick<
+  DelegationHandoffActivityTiming,
+  "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
+>;
+
 export type RuntimeHandoffInstallContext = {
   /**
    * Real generation timing of the send that produced this payload, for
@@ -177,6 +192,12 @@ export type RuntimeHandoffInstallContext = {
   generation: number;
   /** Occupancy measured at the decision boundary, when measurable. */
   contextTokens?: number;
+  /**
+   * Trigger evidence frozen once before the first send and identical
+   * across every retry of this operation (see
+   * `RuntimeHandoffTriggerEvidence`). Absent when no field measured.
+   */
+  triggerEvidence?: RuntimeHandoffTriggerEvidence;
 };
 
 /**
@@ -394,9 +415,9 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     const preparedRequest = prepareHandoffSummaryRequest(input.messages, input.delegationSnapshot);
     const summaryTokens = preparedRequest.estimatedTokens;
     const fingerprintTokens = snapshot.contextTokens ?? summaryTokens;
-    // Frozen trigger evidence for the activity frames (main only, so
-    // delegate frames stay byte-identical to before): the resolved token
-    // threshold, the occupancy the decision/guard actually used
+    // Frozen trigger evidence for the activity frames and the durable
+    // install record: the resolved token threshold, the occupancy the
+    // decision/guard actually used
     // (`guardTokens`), and the snapshot's raw latest-measured anchor when
     // present. Snapshot/settings are object references an owner could
     // mutate mid-loop, so the sanitised numbers are captured ONCE here,
@@ -431,23 +452,22 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
       snapshot.latestMeasuredContextTokens,
       1,
     );
-    const mainTriggerEvidence: Pick<
-      HandoffActivityStatus,
-      "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
-    > =
-      (input.owner ?? "main") === "main"
-        ? {
-            ...(frozenThresholdTokens !== undefined
-              ? { thresholdTokens: frozenThresholdTokens }
-              : {}),
-            ...(frozenEstimatedContextTokens !== undefined
-              ? { estimatedContextTokens: frozenEstimatedContextTokens }
-              : {}),
-            ...(frozenLatestMeasuredContextTokens !== undefined
-              ? { latestMeasuredContextTokens: frozenLatestMeasuredContextTokens }
-              : {}),
-          }
-        : {};
+    const triggerEvidence: RuntimeHandoffTriggerEvidence = {
+      ...(frozenThresholdTokens !== undefined
+        ? { thresholdTokens: frozenThresholdTokens }
+        : {}),
+      ...(frozenEstimatedContextTokens !== undefined
+        ? { estimatedContextTokens: frozenEstimatedContextTokens }
+        : {}),
+      ...(frozenLatestMeasuredContextTokens !== undefined
+        ? { latestMeasuredContextTokens: frozenLatestMeasuredContextTokens }
+        : {}),
+    };
+    // The same frozen evidence rides every operating and terminal frame
+    // for BOTH owners (main and delegate live frames share one wire)
+    // and the durable install record below, so live, history, and the
+    // persisted timing record never disagree about the send that ran.
+    // Fields are present only when an actual source measured them.
 
     const fingerprint = fingerprintOf(input, fingerprintTokens);
     if (lastFailureFingerprint !== undefined && lastFailureFingerprint === fingerprint) {
@@ -527,7 +547,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
         startedAt: activityStartedAt,
         continued: false,
-        ...mainTriggerEvidence,
+        ...triggerEvidence,
       });
     };
     const emitTerminal = (
@@ -550,7 +570,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         disposition,
         endedAt: nowFn(),
         ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
-        ...mainTriggerEvidence,
+        ...triggerEvidence,
       });
     };
     // Settlement for an abort-discard exit after at least one send. The
@@ -705,6 +725,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         ...(snapshot.contextTokens !== undefined
           ? { contextTokens: snapshot.contextTokens }
           : {}),
+        ...(Object.keys(triggerEvidence).length > 0 ? { triggerEvidence } : {}),
       });
     } catch (error) {
       recordInvalidSelfHandoffSubmission(state, "revoke-request");

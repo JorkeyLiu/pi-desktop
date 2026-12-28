@@ -381,7 +381,7 @@ test("model-authored markup in a handoff stays text", async () => {
  */
 test("the checkpoint title is centred, the disclosure opens by click and Space, and the section head copies the handoff", async (t) => {
   const repoRoot = join(root, "..", "..");
-  const electronBinary = join(
+  const electronBinary = process.env.PI_ELECTRON_BINARY?.trim() || join(
     root,
     "node_modules",
     "electron",

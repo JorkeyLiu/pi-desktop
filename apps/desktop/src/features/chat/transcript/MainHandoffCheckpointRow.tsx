@@ -8,15 +8,12 @@ import type {
 import { IconChevronRight } from "../../../components/icons";
 import { api } from "../../../lib/api";
 import {
-  contextRebuildMetric,
-  contextRebuildSavingsPercent,
-} from "../../../lib/context-rebuild";
-import {
   isExactHandoffSummary,
   mainHandoffOf,
+  mainHandoffMetadata,
 } from "../../../lib/handoff-visibility";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
-import { HandoffSummaryBody } from "./HandoffSummaryBody";
+import { HandoffMetadataList, HandoffSummaryBody } from "./HandoffSummaryBody";
 import { disclosureKey, useAutomaticDisclosure } from "./disclosure";
 
 export type HandoffSummaryLoader = (
@@ -174,12 +171,10 @@ export function MainHandoffCheckpointRow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, identityKey]);
 
-  const metric = contextRebuildMetric(mark);
-  const savings = metric ? contextRebuildSavingsPercent(metric) : undefined;
-  const title =
-    savings === undefined
-      ? t("chat.mainHandoffRow", { generation })
-      : t("chat.mainHandoffRowSavings", { generation, percent: savings });
+  // The collapsed title states only which handoff this is. Everything the
+  // generation measured (duration, attempts, usage, savings, trigger
+  // snapshot) is expanded-only metadata below.
+  const title = t("chat.mainHandoffRow", { generation });
 
   return (
     <div
@@ -213,6 +208,7 @@ export function MainHandoffCheckpointRow({
           ref={bodyRef}
           {...bodyEvents}
         >
+          <HandoffMetadataList metadata={mainHandoffMetadata(mark)} />
           {state.kind === "loaded" ? (
             <HandoffSummaryBody text={state.text} />
           ) : state.kind === "loading" ? (

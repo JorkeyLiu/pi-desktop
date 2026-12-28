@@ -314,6 +314,20 @@ describe("delegation handoff checkpoint records", () => {
     ).toBe(123);
   });
 
+  it("restores a checkpoint whose optional handoffActivity is corrupt", () => {
+    expect(
+      isDelegationHandoffCheckpoint({
+        ...valid,
+        handoffActivity: { startedAt: "nope", thresholdTokens: -1 },
+      }),
+    ).toBe(true);
+    expect(
+      latestDelegationHandoffCheckpoint([
+        { ...valid, handoffActivity: { attempts: 0 } },
+      ])?.generation,
+    ).toBe(valid.generation);
+  });
+
   it("keeps directive identity in toolCallId so repeated text stays distinct", () => {
     const withIdentity = {
       ...valid,

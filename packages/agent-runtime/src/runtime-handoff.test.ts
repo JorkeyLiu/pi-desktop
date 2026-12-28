@@ -1544,7 +1544,7 @@ describe("handoff activity reporting", () => {
   });
 
 
-  it("keeps delegate frames free of trigger evidence (delegate behavior unchanged)", async () => {
+  it("emits the same frozen trigger evidence on delegate frames as on main", async () => {
     const { statuses, onActivity } = collector();
     const runner = createRuntimeHandoffRunner();
     const { models } = scriptedModels([assistant("body")]);
@@ -1558,10 +1558,83 @@ describe("handoff activity reporting", () => {
     );
     expect(outcome.kind).toBe("installed");
     for (const s of statuses) {
+      expect(s.thresholdTokens).toBe(100);
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s.latestMeasuredContextTokens).toBe(140);
+    }
+  });
+
+  it("omits unknown delegate evidence: non-token trigger and no anchor in the snapshot", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        onActivity,
+        settings: { kind: "tool-calls", value: 2 },
+        // Real delegate tool-calls snapshots carry no contextTokens and
+        // no latest-measured anchor; the guard-only full measure is the
+        // estimate source actually used. Nothing is invented for the rest.
+        snapshot: { segmentElapsedMs: 0, toolCalls: 5, turns: 1 },
+        measuredContextTokens: 150,
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(statuses.length).toBeGreaterThan(1);
+    for (const s of statuses) {
       expect(s).not.toHaveProperty("thresholdTokens");
-      expect(s).not.toHaveProperty("estimatedContextTokens");
+      expect(s.estimatedContextTokens).toBe(150);
       expect(s).not.toHaveProperty("latestMeasuredContextTokens");
     }
+  });
+
+  it("hands frozen trigger evidence to a delegate install, frozen across retries", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant(""), assistant("body")]);
+    const snapshot = { contextTokens: 150, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 };
+    const cfg = { kind: "context-tokens" as const, value: 100 };
+    let seen: { triggerEvidence?: unknown; attempts?: number; startedAt?: number } | undefined;
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        settings: cfg,
+        snapshot,
+        retryDelayMs: () => 0,
+        onActivity: (s) => {
+          onActivity(s);
+          // Owner mutates its live refs mid-operation: the frozen evidence
+          // captured before the first send must not move.
+          if (s.phase === "retrying") {
+            snapshot.contextTokens = 999;
+            snapshot.latestMeasuredContextTokens = 888;
+            cfg.value = 555;
+          }
+        },
+        install: async (ctx) => {
+          seen = ctx as typeof seen;
+          return true;
+        },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(seen?.attempts).toBe(2);
+    expect(seen?.triggerEvidence).toEqual({
+      thresholdTokens: 100,
+      estimatedContextTokens: 150,
+      latestMeasuredContextTokens: 140,
+    });
+    // Live delegate frames carry the same frozen evidence across every
+    // retry and the terminal — identical to the durable install record.
+    for (const s of statuses) {
+      expect(s.thresholdTokens).toBe(100);
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s.latestMeasuredContextTokens).toBe(140);
+    }
+    expect(JSON.stringify(seen?.triggerEvidence)).not.toContain("body");
   });
 
   it("omits thresholdTokens for a non-token main trigger but keeps estimate and anchor", async () => {

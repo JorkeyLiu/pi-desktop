@@ -473,6 +473,32 @@ describe("contextCompactionMark main handoff identity", () => {
     expect(JSON.stringify(mark)).not.toContain("legacy body must not project");
   });
 
+  it("projects a valid handoffActivity and salvages identity from a corrupt one", () => {
+    const activity = {
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_001_500,
+      attempts: 1,
+      maxAttempts: 3,
+      thresholdTokens: 80_000,
+      estimatedContextTokens: 90_000,
+    };
+    expect(
+      contextCompactionMark(
+        record({ details: { ...mainHandoff, mainHandoff: { version: 1, generation: 3, handoffActivity: activity } } }),
+      ).mainHandoff,
+    ).toEqual({ version: 1, generation: 3, handoffActivity: activity });
+    expect(
+      contextCompactionMark(
+        record({
+          details: {
+            ...mainHandoff,
+            mainHandoff: { version: 1, generation: 3, handoffActivity: { ...activity, attempts: 99 } },
+          },
+        }),
+      ).mainHandoff,
+    ).toEqual({ version: 1, generation: 3 });
+  });
+
   it("never labels an ordinary rebuild, undo, or malformed identity as a handoff", () => {
     for (const details of [
       { strategy: "task_flow", rebuildMode: "message_flow" },

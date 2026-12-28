@@ -24375,6 +24375,40 @@ recorded trees.
     main-session `Task` row `handoffCheckpoint` accessible, count 1,
     generation 1. Command: `node scripts/e2e-context-lifecycle.mjs
     delegate-self-handoff` (final 8/8 record above).
+  - `delegate-resumed-chain`: the mandatory production resumed-chain
+    user path over loopback MOCK model — T1 delegate checkpoints
+    (gen-1 isolated summary, `tool-calls=1`) and completes; the parent
+    then issues `Task(resume=<T1 delegation id>)` (T2), which completes
+    with the final report delivered through `TaskWait`. The REAL
+    subagent panel is opened and asserted in rendered UI: no handoff
+    success row after the final (T2) report (DOM order via
+    `compareDocumentPosition`), the T1 historical anchor (durable
+    `delegationId` + `throughRowId`, generation 1) has exactly ONE
+    expandable/copyable summary (real toggle click + clipboard recorder
+    copy), and no live generating/retrying handoff activity remains in
+    panel or main scope. The same assertions repeat after panel
+    close/reopen and after quit+relaunch on the same data/profile
+    (restart/reopen recovery). Default launch stays hidden; the bounded
+    `--visible` flag on this mode alone opts into a normal visible
+    isolated Electron window (temp profile via `e2eEnv`, explicit reason
+    in `scripts/e2e/context-lifecycle/delegate-resumed-chain.mjs`) and
+    saves panel screenshots as image-report evidence
+    (`PI_RESUMED_CHAIN_ARTIFACT_DIR`, else `$PI_SCRATCH_DIR/handoff-ui-resumed-chain`).
+    Command (hidden): `node scripts/e2e-context-lifecycle.mjs delegate-resumed-chain`;
+    visible: `node scripts/e2e-context-lifecycle.mjs delegate-resumed-chain --visible`.
+    Scoped reads and `throughRowId` identity validation are asserted by
+    durable identity, never weakened; the durable checkpoint sources
+    (`sessionDetail` Task-row paths) are recorded in the run evidence.
+    Terminal-result rendering is asserted in `summary-failures` at the
+    immediate gate for both owners: an accurate `failed` (HTTP
+    exhaustion, main scope) or `cancelled` (abort, main scope; panel
+    Stop, child scope) terminal becomes visible exactly once per
+    operation (unique `operationId`s), survives its turn end, and
+    draws no success row; its 10s temporary-visibility TTL exit is
+    proven by the mounted UI test, not a long E2E wait. A `completed`
+    attempt's only trace is its durable checkpoint row (shared title
+    metadata) — never a stale success footer after a later run's
+    final report.
   - `restart-immediate` (P2): after the MAIN handoff installs — and
     nothing else, no manual rebuild — quit and relaunch. Asserts the
     durable checkpoint (`details.strategy` `task_flow`,

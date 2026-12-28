@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createDesktopDriver, unwrapAgentStatus } from "./taskflow-harness.mjs";
+import { e2eEnv } from "./visibility.mjs";
 
 const LIVE = { sessionId: "s1", isRunning: true, pendingToolConfirmations: 0 };
 
@@ -107,4 +108,24 @@ test("driver agentStatusOrNull: failed invoke yields explicit null, valid yields
 test("driver agentStatusOrNull: malformed envelope propagates the contract assertion (not null)", async () => {
   const driver = await driverReturning([{ status: { sessionId: "s1", isRunning: "yes" } }]);
   await assert.rejects(driver.agentStatusOrNull("s1"), /isRunning must be a boolean/);
+});
+
+// --- Bounded explicit visible opt-in (default hidden preserved) ---
+test("visible opt-in requires a non-empty reason; blank/missing reasons fail closed", async () => {
+  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: { reason: " " } }), /visible opt-in.*reason/i);
+  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: {} }), /visible opt-in.*reason/i);
+  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: "yes" }), /visible opt-in.*reason/i);
+});
+
+test("e2eEnv: inherited PI_E2E_SHOW is stripped by default and set only by explicit visible", () => {
+  const inherited = { PATH: "/bin", PI_E2E_SHOW: "1" };
+  assert.equal(e2eEnv(inherited).PI_E2E_SHOW, undefined, "default stays hidden even when the shell exports PI_E2E_SHOW");
+  assert.equal(e2eEnv(inherited, { visible: { reason: "native window assertion" } }).PI_E2E_SHOW, "1");
+  assert.throws(() => e2eEnv(inherited, { visible: { reason: "" } }), /must state/);
+});
+
+test("default driver carries no visible reason (hidden preserved)", async () => {
+  const driver = await driverReturning([RUNNING]);
+  assert.equal(driver.visibleReason, null);
+  assert.equal(typeof driver.assertVisibleWindow, "function");
 });

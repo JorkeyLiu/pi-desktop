@@ -32,9 +32,12 @@ import {
 } from "@pi-desktop/shared";
 import { createFrameBatcher } from "../../lib/frame-batcher";
 import {
+  isHandoffActivityRunClosed,
   parseHandoffActivityStatus,
   pruneHandoffActivities,
+  recordClosedHandoffRuns,
   reduceHandoffActivity,
+  terminalTaskSettlementParent,
 } from "../../lib/handoff-visibility";
 import {
   clearSessionAsks,
@@ -356,23 +359,40 @@ export function createEventsSlice({
       // per operation under its envelope identity. Lifecycle pruning is
       // scoped to the envelope's own run (its parentToolCallId for a
       // delegate, the main owner otherwise): a delegate's turn/agent
-      // events never wipe a concurrent main or sibling attempt, a run's
-      // start clears only its own scope, and its end drops only scoped
-      // non-terminals so the terminal outcome stays displayed until that
-      // same scope next starts. No residue crosses sessions (keyed by
+      // events never close a concurrent main or sibling attempt, a run's
+      // start closes only its own scope, and its end closes only scoped
+      // live attempts so a failed/cancelled outcome stays briefly visible
+      // (completed never renders). Delegate lifecycle events are not
+      // forwarded, so a delegate run closes at its terminal Task
+      // settlement `message_end` (see that case below). Closed operations
+      // remain as bounded tombstones, and ended runs as bounded closed-run
+      // records, so late or duplicate frames — including ones landing in a
+      // later resume run of the same chain — do not resurrect them while
+      // those records are retained; the finite caps eventually forget
+      // ancient records by design. No residue crosses sessions (keyed by
       // session) or runs of another scope.
       if (event.type === "handoff_activity") {
         const status = parseHandoffActivityStatus(event.status);
         if (status) {
+          const stored = {
+            status,
+            ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
+            ...(envelope.parentToolCallId
+              ? { parentToolCallId: envelope.parentToolCallId }
+              : {}),
+            ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+          };
           set((state) => {
-            const next = reduceHandoffActivity(state.handoffActivities[envelope.sessionId], {
-              status,
-              ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
-              ...(envelope.parentToolCallId
-                ? { parentToolCallId: envelope.parentToolCallId }
-                : {}),
-              ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
-            });
+            const closedRuns = state.handoffClosedRuns?.[envelope.sessionId];
+            // Freshness reject: a frame from an already-ended run (first-ever
+            // operation or tombstone-evicted) does not revive activity while
+            // its closed-run record is retained.
+            if (isHandoffActivityRunClosed(closedRuns, stored)) return state;
+            const next = reduceHandoffActivity(
+              state.handoffActivities[envelope.sessionId],
+              stored,
+              { now: Date.now(), closedRuns },
+            );
             return next === state.handoffActivities[envelope.sessionId]
               ? state
               : {
@@ -392,25 +412,49 @@ export function createEventsSlice({
         const mode =
           event.type === "agent_end" || event.type === "error" ? "end" : "start";
         set((state) => {
-          const current = state.handoffActivities[envelope.sessionId];
-          if (!current) return state;
-          const next = pruneHandoffActivities(
-            current,
-            {
-              ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
-              ...(envelope.parentToolCallId
-                ? { parentToolCallId: envelope.parentToolCallId }
-                : {}),
-              ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
-            },
+          const scope = {
+            owner: (envelope.parentToolCallId || envelope.agentName
+              ? "delegate"
+              : "main") as "delegate" | "main",
+            ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
+            ...(envelope.parentToolCallId
+              ? { parentToolCallId: envelope.parentToolCallId }
+              : {}),
+            ...(envelope.agentName ? { agentName: envelope.agentName } : {}),
+          };
+          const now = Date.now();
+          // Record the closed-run transition even when no activity record
+          // exists yet: that is exactly the case a late first frame needs.
+          const nextClosedRuns = recordClosedHandoffRuns(
+            state.handoffClosedRuns?.[envelope.sessionId],
+            scope,
             mode,
+            now,
           );
-          if (next === current) return state;
+          const current = state.handoffActivities[envelope.sessionId];
+          const next = current
+            ? pruneHandoffActivities(current, scope, mode, now)
+            : current;
+          const closedRunsChanged =
+            nextClosedRuns !== state.handoffClosedRuns?.[envelope.sessionId];
+          if (next === current && !closedRunsChanged) return state;
           return {
-            handoffActivities: {
-              ...state.handoffActivities,
-              [envelope.sessionId]: next ?? {},
-            },
+            ...(next !== current
+              ? {
+                  handoffActivities: {
+                    ...state.handoffActivities,
+                    [envelope.sessionId]: next ?? {},
+                  },
+                }
+              : {}),
+            ...(closedRunsChanged
+              ? {
+                  handoffClosedRuns: {
+                    ...(state.handoffClosedRuns ?? {}),
+                    [envelope.sessionId]: nextClosedRuns ?? {},
+                  },
+                }
+              : {}),
           };
         });
       }
@@ -778,6 +822,56 @@ export function createEventsSlice({
             // prepared will execute.
             return { messages: clearLivePreparedTools(next, toolPreparationScope(envelope)) };
           });
+          // A delegate's lifecycle events are never forwarded, so its run
+          // closes here: the terminal Task settlement snapshot. The scope
+          // parent is the settled row's own tool call — never the envelope
+          // parent, which names the upstream delegator for this frame —
+          // and the turn is the envelope turn (the Task call's parent
+          // turn, the same identity delegate handoff frames carry).
+          // Running progress snapshots settle the same row with a
+          // non-terminal status and close nothing. Pruning at `end` keeps
+          // a fresh failed/cancelled delegate outcome briefly visible.
+          const settlementParent = terminalTaskSettlementParent(event.message);
+          if (settlementParent) {
+            const runScope = {
+              ...(envelope.turnId ? { turnId: envelope.turnId } : {}),
+              parentToolCallId: settlementParent,
+            };
+            set((state) => {
+              const now = Date.now();
+              const nextClosedRuns = recordClosedHandoffRuns(
+                state.handoffClosedRuns?.[envelope.sessionId],
+                { owner: "delegate", ...runScope },
+                "end",
+                now,
+              );
+              const current = state.handoffActivities[envelope.sessionId];
+              const next = current
+                ? pruneHandoffActivities(current, runScope, "end", now)
+                : current;
+              const closedRunsChanged =
+                nextClosedRuns !== state.handoffClosedRuns?.[envelope.sessionId];
+              if (next === current && !closedRunsChanged) return state;
+              return {
+                ...(next !== current
+                  ? {
+                      handoffActivities: {
+                        ...state.handoffActivities,
+                        [envelope.sessionId]: next ?? {},
+                      },
+                    }
+                  : {}),
+                ...(closedRunsChanged
+                  ? {
+                      handoffClosedRuns: {
+                        ...(state.handoffClosedRuns ?? {}),
+                        [envelope.sessionId]: nextClosedRuns ?? {},
+                      },
+                    }
+                  : {}),
+              };
+            });
+          }
           break;
         }
         case "tool_prepare":

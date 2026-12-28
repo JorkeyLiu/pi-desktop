@@ -72,6 +72,7 @@ import { repositoryRoot } from "./e2e/boot.mjs";
 import { captureProvenance, requireRunnableTree } from "./e2e/taskflow-harness.mjs";
 import { runDelegateRunning } from "./e2e/context-lifecycle/delegate-running.mjs";
 import { runDelegateSelfHandoff } from "./e2e/context-lifecycle/delegate-self-handoff.mjs";
+import { RESUMED_CHAIN_VISIBLE_REASON, runDelegateResumedChain } from "./e2e/context-lifecycle/delegate-resumed-chain.mjs";
 import { runRestartImmediate } from "./e2e/context-lifecycle/restart-immediate.mjs";
 import { runPercentTrigger } from "./e2e/context-lifecycle/percent-trigger.mjs";
 import { runSummaryFailures } from "./e2e/context-lifecycle/summary-failures.mjs";
@@ -84,10 +85,19 @@ const SCENARIO = "E2E-CONTEXT-LIFECYCLE";
 const root = repositoryRoot();
 const keep = process.env.PI_CONTEXT_LIFECYCLE_KEEP === "1";
 const modeArg = process.argv[2] ?? "delegate-running";
+// Bounded explicit visible opt-in: only the resumed-chain scenario may
+// show a real window, and only when the --visible flag is passed explicitly
+// (default stays hidden; inherited PI_E2E_SHOW is stripped by e2eEnv).
+const visibleFlag = process.argv.includes("--visible");
+const visible = visibleFlag ? { reason: RESUMED_CHAIN_VISIBLE_REASON } : null;
+if (visibleFlag && modeArg !== "delegate-resumed-chain") {
+  throw new Error("--visible is bounded to delegate-resumed-chain only (got mode " + JSON.stringify(modeArg) + ")");
+}
 
 const runners = {
   "delegate-running": runDelegateRunning,
   "delegate-self-handoff": runDelegateSelfHandoff,
+  "delegate-resumed-chain": runDelegateResumedChain,
   "summary-failures": runSummaryFailures,
   "restart-immediate": runRestartImmediate,
   "percent-trigger": runPercentTrigger,
@@ -100,7 +110,7 @@ if (!(modeArg in runners)) {
   throw new Error(`unknown context-lifecycle mode ${JSON.stringify(modeArg)}; expected one of ${Object.keys(runners).join(", ")}`);
 }
 
-runners[modeArg]({ keep, modeArg })
+runners[modeArg]({ keep, modeArg, visible })
   .then((evidence) => {
     const tree = requireRunnableTree();
     console.log(`RESULT ${JSON.stringify({ ...captureProvenance({ scenario: SCENARIO, root, tree, paths: { dataDir: "", profileDir: "", projectDir: "" } }), mode: modeArg, status: "PASS", evidence })}`);

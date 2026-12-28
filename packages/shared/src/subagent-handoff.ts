@@ -366,8 +366,10 @@ export function isDelegationHandoffCheckpoint(
   }
   // `handoffActivity` is intentionally NOT judged here: it is display
   // metadata, never restore authority, so a malformed timing record must
-  // not invalidate an otherwise restorable checkpoint. Readers validate
-  // it with `isDelegationHandoffActivityTiming` before showing it.
+  // not invalidate an otherwise restorable checkpoint. Display readers
+  // salvage it per-field with `sanitizeDelegationHandoffActivityTiming`
+  // before showing it; `isDelegationHandoffActivityTiming` is the strict
+  // guard for producers/writers.
   return directives.every(isDelegationHandoffDirective);
 }
 

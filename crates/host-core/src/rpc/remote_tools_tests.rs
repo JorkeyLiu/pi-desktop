@@ -1017,6 +1017,64 @@ async fn session_get_handoff_summary_rejects_non_handoff_and_malformed_tails() {
 }
 
 #[tokio::test]
+async fn session_get_handoff_summary_ignores_durable_activity_metadata() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+
+    // A record carrying the durable handoffActivity timing (with frozen
+    // trigger evidence) still validates by identity alone.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-activity", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(1, "ACTIVITY BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 1, "handoffActivity": {"startedAt": 1700000000000_i64, "endedAt": 1700000001500_i64, "attempts": 2, "maxAttempts": 3, "thresholdTokens": 100000, "estimatedContextTokens": 120000, "latestMeasuredContextTokens": 110000}}},
+            "createdAt": "2026-09-18T00:00:01Z"
+        }),
+    )
+    .await;
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-activity",
+            "generation": 1, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("ACTIVITY BODY"));
+
+    // Corrupt optional activity metadata never invalidates the identity
+    // either — it is display data, mirroring the TS parser.
+    append_checkpoint_full(
+        &state,
+        &tx,
+        &id,
+        json!({
+            "id": "c-activity-corrupt", "summary": "s", "throughMessageId": "u2", "tokensBefore": 1,
+            "retainedTail": framed_handoff(2, "CORRUPT ACTIVITY BODY"),
+            "details": {"strategy": "task_flow", "rebuildMode": "message_flow", "mainHandoff": {"version": 1, "generation": 2, "handoffActivity": {"startedAt": "nope", "thresholdTokens": -1}}},
+            "createdAt": "2026-09-18T00:00:02Z"
+        }),
+    )
+    .await;
+    let got = get_handoff_summary(
+        &state,
+        &tx,
+        json!({
+            "sessionId": id, "checkpointId": "c-activity-corrupt",
+            "generation": 2, "throughMessageId": "u2"
+        }),
+    )
+    .await;
+    assert_eq!(got["text"], json!("CORRUPT ACTIVITY BODY"));
+}
+
+#[tokio::test]
 async fn session_get_handoff_summary_survives_restore_but_not_stale_source() {
     let (_dir, state, tx, _rx) = fixture();
     let (_path, id) = create(&state, &tx).await;
