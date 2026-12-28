@@ -6,7 +6,12 @@ import {
 } from "@earendil-works/pi-ai/utils/estimate";
 import { LocalRequestError } from "@earendil-works/pi-ai/utils/local-request-error";
 import { validateHostedSearchMessages } from "@earendil-works/pi-ai/utils/hosted-search";
-import type { Api, Message, Model } from "@earendil-works/pi-ai";
+import {
+  getCurrentSystemMessage,
+  type Api,
+  type Message,
+  type Model,
+} from "@earendil-works/pi-ai";
 
 /** Keep character caps aligned with pi-ai 1.1.0's text-token estimator. */
 export const ESTIMATED_TEXT_CHARS_PER_TOKEN = 3.5;
@@ -64,6 +69,88 @@ export function estimateTokens(
   }
 }
 
+
+/**
+ * Whether the target model accepts system messages mid-conversation. Only a
+ * model carrying compat can prove it; a window-only model without compat
+ * stays on the folded path — the preparation most providers use and the one
+ * where retained journal rows must not be charged additively. The read is
+ * structural (full `Model` or a compat-carrying partial), resolved here in
+ * one place so no caller gate can silently drop a carried compat.
+ */
+export type MidConvoCompatCarrier = {
+  compat?: { supportsMidConvoSystemMessages?: boolean } & Record<string, unknown>;
+};
+
+function supportsMidConvoSystem(
+  model?: Model<Api> | MidConvoCompatCarrier,
+): boolean {
+  if (!model?.compat || !("supportsMidConvoSystemMessages" in model.compat)) return false;
+  return Reflect.get(model.compat, "supportsMidConvoSystemMessages") === true;
+}
+
+/**
+ * Whether an assistant row was produced by the target model itself, by its
+ * (api, provider, model) identity triple. Identity equality is the ONLY
+ * switch fact the journal proves: it establishes that the anchor's usage
+ * was measured under the same model — and therefore the same preparation —
+ * as the next request. A different triple proves the previous compat is
+ * UNKNOWN (never guess folded/mid from an api string); that case is handled
+ * by the conservative floor in `estimateContextTokens`, not by inventing
+ * the old model's semantics.
+ */
+function isSameModelIdentity(
+  message: AgentMessage,
+  model?: Model<Api>,
+): boolean {
+  if (!model || message.role !== "assistant") return false;
+  const row = message as unknown as {
+    api?: unknown;
+    provider?: unknown;
+    model?: unknown;
+  };
+  return (
+    row.api === model.api &&
+    row.provider === model.provider &&
+    row.model === model.id
+  );
+}
+
+/**
+ * What the prefix (rows up to and including the anchor) costs as the CURRENT
+ * model will send it: every non-system row priced, plus the system journal
+ * under the current protocol (folded once, or every delta mid-conversation).
+ * This is a serialized lower bound computed from the retained journal — the
+ * floor a foreign anchor's usage is raised to, never a replacement for it.
+ */
+function prefixCostUnderCurrentProtocol(
+  prefix: readonly AgentMessage[],
+  model?: Model<Api> | MidConvoCompatCarrier,
+): number {
+  let tokens = 0;
+  if (supportsMidConvoSystem(model)) {
+    for (const message of prefix) tokens += estimateTokens(message, model as Model<Api>);
+    return tokens;
+  }
+  tokens += foldedSystemTokens(prefix);
+  for (const message of prefix) {
+    if (message.role === "system") continue;
+    tokens += estimateTokens(message, model as Model<Api>);
+  }
+  return tokens;
+}
+
+/**
+ * Tokens one folded leading system message carries: pi-ai's own estimator
+ * over the replayed current system message (content map, patched sections,
+ * resolved tool declarations), exactly what a folded request sends.
+ */
+function foldedSystemTokens(messages: readonly unknown[]): number {
+  const folded = getCurrentSystemMessage(messages as Parameters<typeof getCurrentSystemMessage>[0]);
+  if (!folded) return 0;
+  return estimateProviderMessageTokens(folded as unknown as Message);
+}
+
 /** Preserve the provider-usage anchor, estimating only messages after it. */
 export function estimateContextTokens(
   messages: AgentMessage[],
@@ -84,17 +171,60 @@ export function estimateContextTokens(
   validateHostedSearchMessages(providerMessages);
   const usageInfo = getLastAssistantUsageInfo(providerMessages);
   if (!usageInfo) {
-    const tokens = messages.reduce((sum, message) => sum + estimateTokens(message, model), 0);
+    // No anchor: charge what the next request actually sends. Folded, that
+    // is the non-system rows plus the one replayed leading system message;
+    // mid-conversation, every row as before.
+    if (supportsMidConvoSystem(model)) {
+      const tokens = messages.reduce((sum, message) => sum + estimateTokens(message, model), 0);
+      return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+    }
+    let tokens = foldedSystemTokens(messages);
+    for (const message of messages) {
+      if (message.role === "system") continue;
+      tokens += estimateTokens(message, model);
+    }
     return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
   }
   const lastUsageIndex = providerMessageIndices[usageInfo.index]!;
   const usageTokens = calculateContextTokens(usageInfo.usage);
   let trailingTokens = 0;
   for (let index = lastUsageIndex + 1; index < messages.length; index++) {
-    trailingTokens += estimateTokens(messages[index]!, model);
+    const message = messages[index]!;
+    // Folded: post-anchor system rows are not sent individually. Their
+    // effect is the folded current system minus the folded system already
+    // inside the anchored usage, charged once below. When no system row
+    // existed at the anchor, that baseline is unknown and the whole
+    // current folded prompt is charged once instead of manufacturing it.
+    if (!supportsMidConvoSystem(model) && message.role === "system") continue;
+    trailingTokens += estimateTokens(message, model);
+  }
+  if (!supportsMidConvoSystem(model)) {
+    const prefix = messages.slice(0, lastUsageIndex + 1);
+    const currentSystem = foldedSystemTokens(messages);
+    const baselineSystem = prefix.some((message) => message.role === "system")
+      ? foldedSystemTokens(prefix)
+      : 0;
+    trailingTokens += Math.max(0, currentSystem - baselineSystem);
+  }
+  let tokens = usageTokens + trailingTokens;
+  // Cross-model switch: when the anchor row's identity triple differs from
+  // the current model, its usage measured the prefix under an UNKNOWN
+  // preparation (the triple does not prove the old compat). The usage is
+  // never discarded, but it is floored at what the prefix costs as the
+  // CURRENT model will send it: a folded-era anchor under a now-mid model
+  // would otherwise undercount every prefix delta the next request really
+  // sends. The reverse (mid-era anchor, folded now) keeps the full usage —
+  // conservative by at most the dropped-intermediate deltas — until the
+  // next anchor under the current model resets it. Same-triple anchors
+  // keep today's exact arithmetic untouched.
+  const anchorMessage = messages[lastUsageIndex];
+  if (model && anchorMessage && !isSameModelIdentity(anchorMessage, model)) {
+    const prefix = messages.slice(0, lastUsageIndex + 1);
+    const floor = prefixCostUnderCurrentProtocol(prefix, model) + trailingTokens;
+    tokens = Math.max(tokens, floor);
   }
   return {
-    tokens: usageTokens + trailingTokens,
+    tokens,
     usageTokens,
     trailingTokens,
     lastUsageIndex,

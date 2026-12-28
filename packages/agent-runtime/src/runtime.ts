@@ -964,6 +964,25 @@ function pathInstructionScope(path: string): string {
 }
 
 /**
+ * The single owner of one delegate's path-scoped instruction chain.
+ *
+ * A delegate starts from the project BASE chain — never the current nested
+ * chain of whichever agent spawned it — and a resolved path replaces only
+ * this owner's chain, visible on the child's next request. Generations make
+ * stale resolutions inert: each claim takes the next generation, and a
+ * result may apply only while its generation is still current and the owner
+ * is alive. Disposal (settlement or cancellation) kills any in-flight claim.
+ */
+type DelegateInstructionOwner = {
+  /** The chain currently promised to the child; starts as the BASE chain. */
+  instructions: ProjectInstructions | undefined;
+  generation: number;
+  disposed: boolean;
+  /** Recompose the child's system prompt from `instructions`, if given. */
+  apply: ((instructions: ProjectInstructions | undefined) => void) | undefined;
+};
+
+/**
  * Appended for one automatic re-run after a turn that produced nothing the
  * user can see. Two shapes were observed: a wholly empty response, and a
  * finished conclusion written into reasoning while the visible text stayed
@@ -1921,6 +1940,13 @@ export class DesktopAgentRuntime {
     string,
     Promise<PathInstructionResolution>
   >();
+  /**
+   * Per-delegate path-instruction owners, keyed by delegation id. Each entry
+   * is the single owner of one child's instruction chain: it starts from the
+   * project BASE chain, is replaced only by that child's own resolved paths,
+   * and dies with the delegation. It never touches the root's chain.
+   */
+  private delegateInstructionOwners = new Map<string, DelegateInstructionOwner>();
   /* Timing anchors (D137). `requestStartedAt` marks the moment the agent is
    * free to issue the next provider request — turn start, or the last tool
    * result coming back — so `providerWaitMs` below is the model's own latency
@@ -3977,7 +4003,7 @@ export class DesktopAgentRuntime {
                 this.workspaceRoot ?? this.projectPath ?? this.scratchDir,
               )
           : undefined;
-        await this.loadPathInstructions(toolName, params);
+        await this.loadPathInstructionsForCall(toolName, params, toolCallId);
         const isBash = toolName === "Bash";
         const timeoutMs = isBash ? commandTimeoutMs(params) : undefined;
         let progress = "";
@@ -4164,7 +4190,7 @@ export class DesktopAgentRuntime {
           failureKey !== undefined &&
           typeof result.errorCode === "string" &&
           RECOVERABLE_MUTATION_ERROR_CODES.has(result.errorCode)
-            ? `${failureKey} ${result.errorCode}`
+            ? `${failureKey}\u0000${result.errorCode}`
             : undefined;
         const grantedRecoveryGrace =
           graceKey !== undefined && !this.mutationRecoveryGraces.has(graceKey);
@@ -4197,7 +4223,7 @@ export class DesktopAgentRuntime {
           if (succeededKey !== undefined) {
             this.mutationFailureCounts.delete(succeededKey);
             for (const key of this.mutationRecoveryGraces) {
-              if (key.startsWith(`${succeededKey} `)) {
+              if (key.startsWith(`${succeededKey}\u0000`)) {
                 this.mutationRecoveryGraces.delete(key);
               }
             }
@@ -4958,7 +4984,10 @@ export class DesktopAgentRuntime {
    * collaboration rules are deliberately left out — a delegate has no user to
    * talk to, and its report format is set by `composeSubagentSystemPrompt`.
    */
-  private subagentGuidance(definition: AgentDefinition): string[] {
+  private subagentGuidance(
+    definition: AgentDefinition,
+    instructions: ProjectInstructions | undefined = this.baseProjectInstructions,
+  ): string[] {
     const tools = new Set(
       resolveAgentToolNames(definition, [...this.toolCatalog.keys()]),
     );
@@ -4985,7 +5014,9 @@ export class DesktopAgentRuntime {
       const skillsPrompt = pluginSkillsPrompt(this.pluginSkills);
       if (skillsPrompt) blocks.push(skillsPrompt);
     }
-    const projectPrompt = projectInstructionsPrompt(this.projectInstructions);
+    // Every delegate starts from the project BASE chain — never the root's
+    // (or a parent delegate's) current path-scoped chain.
+    const projectPrompt = projectInstructionsPrompt(instructions);
     if (projectPrompt) blocks.push(projectPrompt);
     return blocks;
   }
@@ -5771,6 +5802,18 @@ export class DesktopAgentRuntime {
           resumedContext?.directiveRecords,
         );
         let subagentRun: SubagentRun;
+        // This child's singular instruction owner: starts from the project
+        // BASE chain, replaced only by this child's own resolved paths, and
+        // disposed at settlement. Declared beside the run so the apply binding
+        // after construction can reach it. `apply` is bound below.
+        const instructionOwner: DelegateInstructionOwner = {
+          instructions: this.baseProjectInstructions,
+          generation: 0,
+          disposed: false,
+          apply: undefined,
+        };
+        this.delegateInstructionOwners.set(delegationId, instructionOwner);
+        let toolNamesForRun: string[] = [];
         try {
           // Direct parent only (ADR 0353): a nested leaf reads its owning
           // delegating subagent's visible text, frozen at this spawn — the
@@ -5815,6 +5858,7 @@ export class DesktopAgentRuntime {
           ];
           const toolIdentity = createSubagentToolIdentity();
           record.toolIdentity = toolIdentity;
+          toolNamesForRun = toolsForRun.map((tool) => tool.name);
           const scopedTools = scopeDelegateTools(
             toolsForRun,
             delegationId,
@@ -5861,7 +5905,7 @@ export class DesktopAgentRuntime {
             },
             systemPrompt: composeSubagentSystemPrompt({
               definition,
-              guidance: this.subagentGuidance(definition),
+              guidance: this.subagentGuidance(definition, instructionOwner.instructions),
               toolNames: toolsForRun.map((tool) => tool.name),
               canDelegateNow: childDelegates,
               ownerAgentId: callerRecord?.agentId ?? logicalParentRecord?.agentId ?? this.agentId,
@@ -5946,6 +5990,22 @@ export class DesktopAgentRuntime {
           // Retained on the record: live progress reads and child steering
           // reach the loop through this handle, never through a second agent.
           record.run = subagentRun;
+          // Bind the child's instruction owner to its own run: a resolved
+          // path recomposes only this child's prompt, from the BASE guidance
+          // framing with the owner's current chain swapped in.
+          if (typeof subagentRun.updateSystemPrompt === "function") {
+            instructionOwner.apply = (instructions) => {
+            subagentRun.updateSystemPrompt(
+              composeSubagentSystemPrompt({
+                definition,
+                guidance: this.subagentGuidance(definition, instructions),
+                toolNames: toolNamesForRun,
+                canDelegateNow: childDelegates,
+                ownerAgentId: callerRecord?.agentId ?? logicalParentRecord?.agentId ?? this.agentId,
+              }),
+            );
+          };
+          }
           // The live run's own control (every real run constructs one);
           // mirrored here only so the wait host can reach the caller's
           // instance. Disposed at settlement. Test doubles without one
@@ -6097,6 +6157,14 @@ export class DesktopAgentRuntime {
     // replaced/dropped result never accepted stays pending for its owner
     // (explicit re-read or a later run on the chain), exactly once.
     this.runDeliveryReceipts.delete(record.delegationId);
+    // The child's instruction owner dies with the run: any resolution still
+    // in flight becomes inert instead of applying to a settled prompt.
+    const instructionOwner = this.delegateInstructionOwners.get(record.delegationId);
+    if (instructionOwner) {
+      instructionOwner.disposed = true;
+      instructionOwner.apply = undefined;
+      this.delegateInstructionOwners.delete(record.delegationId);
+    }
     // The run's steering control dies with it: a late wake aimed at the
     // settled run is a no-op and cannot fire into a successor run.
     record.runControl?.dispose();
@@ -6999,18 +7067,52 @@ export class DesktopAgentRuntime {
     }
   }
 
-  private async loadPathInstructions(
+  /**
+   * Route one tool call's path-scoped instructions to the agent that owns the
+   * call. The root agent keeps its existing behavior; a delegate's call —
+   * identified by the mutation Owner its scoped wrapper recorded for this
+   * execution id — resolves against and replaces only that delegate's own
+   * instruction owner, so a child can never rewrite the root's or a sibling's
+   * system prompt.
+   */
+  private async loadPathInstructionsForCall(
     toolName: string,
     params: unknown,
+    toolCallId: string,
   ): Promise<void> {
+    const ownerId = this.mutationOwners.get(toolCallId);
+    const owner = ownerId
+      ? this.delegateInstructionOwners.get(ownerId)
+      : undefined;
+    if (!owner) {
+      await this.loadPathInstructions(toolName, params);
+      return;
+    }
     if (this.remoteWorkspace || !PATH_SCOPED_INSTRUCTION_TOOLS.has(toolName)) {
-      return undefined;
+      return;
     }
     const path = isRecord(params) && typeof params.path === "string"
       ? params.path.trim()
       : "";
-    if (!path) return undefined;
+    if (!path) return;
+    const generation = ++owner.generation;
+    const resolved = await this.resolvePathInstructions(path);
+    // Stale/cancel guard: a newer claim on this owner, settlement, or
+    // cancellation while the resolution was in flight makes it inert. The
+    // tool call itself still proceeds with the prompt the child already had.
+    if (owner.disposed || owner.generation !== generation) return;
+    owner.instructions = resolved.fallback
+      ? this.baseProjectInstructions
+      : resolved.instructions;
+    owner.apply?.(owner.instructions);
+  }
 
+  /**
+   * The shared read-only per-directory resolution cache. The promise is
+   * cached, never the application: each agent applies the resolved chain to
+   * its own prompt under its own generation guard.
+   */
+  private resolvePathInstructions(path: string): Promise<PathInstructionResolution> {
     const key = `${this.projectPath ?? ""}\u0000${pathInstructionScope(path)}`;
     let resolution = this.pathInstructionClaims.get(key);
     if (!resolution) {
@@ -7033,7 +7135,22 @@ export class DesktopAgentRuntime {
         }));
       this.pathInstructionClaims.set(key, resolution);
     }
-    const resolved = await resolution;
+    return resolution;
+  }
+
+  private async loadPathInstructions(
+    toolName: string,
+    params: unknown,
+  ): Promise<void> {
+    if (this.remoteWorkspace || !PATH_SCOPED_INSTRUCTION_TOOLS.has(toolName)) {
+      return undefined;
+    }
+    const path = isRecord(params) && typeof params.path === "string"
+      ? params.path.trim()
+      : "";
+    if (!path) return undefined;
+
+    const resolved = await this.resolvePathInstructions(path);
     // Rules are scoped to the file currently being accessed. Rebuild the
     // complete chain so sibling-directory rules never leak into one another
     // and edits to an existing instruction file take effect immediately.
@@ -7562,17 +7679,31 @@ export class DesktopAgentRuntime {
     const calibratedMessageTokens = this.contextCalibration.correct(
       estimateContextTokens(messages, this.model),
     );
+    // The request floor must price the system journal the way THIS model's
+    // preparation sends it: folded once, or every delta mid-conversation.
+    // When the transcript carries system rows, the estimator reads them
+    // raw (its folded/mid branches own that semantics, compat-resolved
+    // centrally); only a transcript without any system row falls back to
+    // the live prompt string + declared tools as the once-only overhead.
+    const hasSystemRow = messages.some((message) => message.role === "system");
     const requestTokens = estimateOutputCapInputTokens(
-      {
-        messages: messages.filter(
-          (message): message is Extract<AgentMessage, { content: unknown }> =>
-            message.role !== "system" && "content" in message,
-        ),
-        ...(typeof this.agent.state.systemPrompt === "string"
-          ? { systemPrompt: this.agent.state.systemPrompt }
-          : {}),
-        tools: this.declaredTools(),
-      },
+      hasSystemRow
+        ? {
+            messages: messages.filter(
+              (message): message is Extract<AgentMessage, { content: unknown }> =>
+                "content" in message,
+            ),
+          }
+        : {
+            messages: messages.filter(
+              (message): message is Extract<AgentMessage, { content: unknown }> =>
+                message.role !== "system" && "content" in message,
+            ),
+            ...(typeof this.agent.state.systemPrompt === "string"
+              ? { systemPrompt: this.agent.state.systemPrompt }
+              : {}),
+            tools: this.declaredTools(),
+          },
       this.model,
     );
     return {
@@ -7933,8 +8064,23 @@ export class DesktopAgentRuntime {
     );
     if (threshold === null) return false;
     const budget = this.contextBudget(messages);
+    // Trigger evidence anchor (narrow seam): the latest real provider
+    // usage participating in this decision's estimate, read once here.
+    // `budget.tokens` already consumed the same estimator inside
+    // `contextBudget`; this second read only surfaces its raw anchor
+    // (`usageTokens` when a last-usage anchor exists), never widening
+    // `ContextBudget`. Absent when there is no anchor. The value is
+    // frozen into the snapshot; the runner freezes it again per operation.
+    const triggerEstimate = estimateContextTokens(messages, this.model);
+    const latestMeasuredContextTokens =
+      triggerEstimate.lastUsageIndex !== null && triggerEstimate.usageTokens > 0
+        ? triggerEstimate.usageTokens
+        : undefined;
     const snapshot: SubagentHandoffSnapshot = {
       contextTokens: budget.tokens,
+      ...(latestMeasuredContextTokens !== undefined
+        ? { latestMeasuredContextTokens }
+        : {}),
       segmentElapsedMs: Math.max(
         0,
         Date.now() - this.mainHandoffState.segmentStartedAt,

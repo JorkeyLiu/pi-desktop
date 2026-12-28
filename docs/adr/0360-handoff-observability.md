@@ -76,6 +76,21 @@ accepted `SubagentHandoff` calls still draw theirs.
   limit (the existing bounded budget — at most 3 sends per boundary,
   ADR 0357), and `startedAt`, the epoch-ms origin of the first send
   (elapsed is always derived from it, never a fabricated percentage).
+  Main-owned frames additionally carry three optional, independently
+  omittable numeric trigger-evidence fields, frozen once per operation
+  and identical on its generating, retrying, and terminal frames:
+  `thresholdTokens` (the actual resolved token threshold — a percent
+  trigger reported in resolved tokens, never the stored percent),
+  `estimatedContextTokens` (the decision occupancy the trigger decision
+  and hard-limit guard actually used), and `latestMeasuredContextTokens`
+  (the raw latest real provider usage participating in that estimate,
+  absent when there is no anchor; a component readout consumers must not
+  sum or reconcile against the other two). Delegate frames carry none of
+  these fields and are unchanged; older producers omit some or all and
+  older consumers ignore them. This is an additive narrowing of "only
+  values the runner genuinely holds" to values the runner genuinely
+  holds at the decision boundary — no threshold, retry, body, or
+  persisted-format change (see "Nothing else moves").
   Boundaries that never send — below threshold, budgets spent, stale
   before send — emit nothing. The event is observability only — it adds
   no agent loop, no completion percentage, and no change to

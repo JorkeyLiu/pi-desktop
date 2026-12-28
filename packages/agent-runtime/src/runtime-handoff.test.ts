@@ -1271,6 +1271,9 @@ describe("handoff activity reporting", () => {
     disposition?: string;
     endedAt?: number;
     errorCode?: string;
+    thresholdTokens?: number;
+    estimatedContextTokens?: number;
+    latestMeasuredContextTokens?: number;
   };
 
   function collector() {
@@ -1341,6 +1344,245 @@ describe("handoff activity reporting", () => {
     ]);
     expect(new Set(statuses.map((s) => s.operationId)).size).toBe(1);
     expect(statuses[0]?.startedAt).toBe(statuses[1]?.startedAt);
+  });
+
+  // Trigger evidence (main only): frozen once per operation, identical on
+  // generating/retrying/terminal even if the owner mutates the snapshot
+  // object mid-loop; each field independently omittable.
+  it("freezes main trigger evidence identically across generating, retrying, and completed", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([
+      errorReply("503: service temporarily unavailable"),
+      assistant("recovered"),
+    ]);
+    const snapshot = {
+      contextTokens: 150,
+      latestMeasuredContextTokens: 140,
+      segmentElapsedMs: 0,
+      toolCalls: 0,
+      turns: 0,
+    };
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        retryDelayMs: () => {
+          // Mid-loop owner mutation must not leak into later frames.
+          snapshot.contextTokens = 999;
+          snapshot.latestMeasuredContextTokens = 1;
+          return 0;
+        },
+        snapshot,
+        settings: settings(100),
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "retrying", "completed"]);
+    for (const s of statuses) {
+      expect(s.thresholdTokens).toBe(100);
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s.latestMeasuredContextTokens).toBe(140);
+    }
+  });
+
+  it("carries identical main trigger evidence on a failed terminal", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([
+      errorReply("503: service temporarily unavailable"),
+      errorReply("503: service temporarily unavailable"),
+      errorReply("503: service temporarily unavailable"),
+    ]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        retryDelayMs: () => 0,
+        snapshot: { contextTokens: 150, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+      }),
+    );
+    expect(outcome.kind).toBe("failed");
+    expect(statuses.length).toBeGreaterThan(1);
+    for (const s of statuses) {
+      expect(s).toMatchObject({ thresholdTokens: 100, estimatedContextTokens: 150, latestMeasuredContextTokens: 140 });
+    }
+  });
+
+  it("carries identical main trigger evidence on a cancelled terminal", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        snapshot: { contextTokens: 150, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+        install: async () => ({ installed: false, reason: "cancelled" as const }),
+      }),
+    );
+    expect(outcome).toEqual({ kind: "aborted", reason: "cancelled" });
+    expect(statuses.map((s) => s.phase)).toEqual(["generating", "cancelled"]);
+    for (const s of statuses) {
+      expect(s).toMatchObject({ thresholdTokens: 100, estimatedContextTokens: 150, latestMeasuredContextTokens: 140 });
+    }
+  });
+
+  it("omits the anchor when the snapshot carries none (no-anchor main)", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(baseInput({ models, owner: "main", onActivity }));
+    expect(outcome.kind).toBe("installed");
+    for (const s of statuses) {
+      expect(s.thresholdTokens).toBe(100);
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s).not.toHaveProperty("latestMeasuredContextTokens");
+    }
+  });
+
+  it("omits invalid evidence values instead of emitting them (invalid anchor/threshold)", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        snapshot: { contextTokens: 150, latestMeasuredContextTokens: Number.NaN, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    for (const s of statuses) {
+      expect(s).not.toHaveProperty("latestMeasuredContextTokens");
+      expect(Number.isFinite(s.estimatedContextTokens)).toBe(true);
+    }
+    expect(JSON.stringify(statuses)).not.toContain("null");
+  });
+  // Safe-integer sanitiser contract (shared `isValidHandoffTriggerSnapshot`
+  // requires safe integers): unsafe values are omitted per-field, never
+  // emitted; fractional values keep the existing round-then-emit
+  // semantics when the rounded result is a safe integer at/above floor.
+  it("omits unsafe (>MAX_SAFE_INTEGER) threshold/estimate/anchor instead of emitting contract-invalid frames", async () => {
+    const MAX = Number.MAX_SAFE_INTEGER;
+    const cases = [
+      {
+        // Unsafe threshold only: the decision crosses at the same unsafe
+        // occupancy (the estimate is omitted too); the anchor stays emitted.
+        input: {
+          settings: settings(MAX + 1),
+          snapshot: { contextTokens: MAX + 1, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+          hardLimit: MAX * 4,
+          summaryInputLimit: MAX * 4,
+        },
+        absent: "thresholdTokens",
+      },
+      {
+        // Unsafe estimate only: guard passes (< hardLimit), threshold/anchor emitted.
+        input: {
+          settings: settings(100),
+          snapshot: { contextTokens: MAX + 1, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+          hardLimit: MAX * 4,
+          summaryInputLimit: MAX * 4,
+        },
+        absent: "estimatedContextTokens",
+      },
+      {
+        // Unsafe anchor only: threshold/estimate emitted.
+        input: {
+          settings: settings(100),
+          snapshot: { contextTokens: 150, latestMeasuredContextTokens: MAX + 1, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+        },
+        absent: "latestMeasuredContextTokens",
+      },
+    ];
+    for (const c of cases) {
+      const { statuses, onActivity } = collector();
+      const runner = createRuntimeHandoffRunner();
+      const { models } = scriptedModels([assistant("body")]);
+      const outcome = await runner.attemptHandoff(
+        baseInput({ models, owner: "main", onActivity, ...c.input }),
+      );
+      expect(outcome.kind).toBe("installed");
+      expect(statuses.length).toBeGreaterThan(0);
+      for (const s of statuses) {
+        expect(s).not.toHaveProperty(c.absent);
+        for (const key of ["thresholdTokens", "estimatedContextTokens", "latestMeasuredContextTokens"] as const) {
+          const v = s[key];
+          if (v !== undefined) expect(Number.isSafeInteger(v)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("rounds fractional trigger values (existing semantics) when the rounded value is a safe integer", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        settings: settings(100.4),
+        snapshot: { contextTokens: 150.4, latestMeasuredContextTokens: 140.6, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    for (const s of statuses) {
+      expect(s.thresholdTokens).toBe(100);
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s.latestMeasuredContextTokens).toBe(141);
+      expect(Number.isSafeInteger(s.thresholdTokens)).toBe(true);
+      expect(Number.isSafeInteger(s.estimatedContextTokens)).toBe(true);
+      expect(Number.isSafeInteger(s.latestMeasuredContextTokens)).toBe(true);
+    }
+  });
+
+
+  it("keeps delegate frames free of trigger evidence (delegate behavior unchanged)", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "delegate",
+        onActivity,
+        snapshot: { contextTokens: 150, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 0, turns: 0 },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    for (const s of statuses) {
+      expect(s).not.toHaveProperty("thresholdTokens");
+      expect(s).not.toHaveProperty("estimatedContextTokens");
+      expect(s).not.toHaveProperty("latestMeasuredContextTokens");
+    }
+  });
+
+  it("omits thresholdTokens for a non-token main trigger but keeps estimate and anchor", async () => {
+    const { statuses, onActivity } = collector();
+    const runner = createRuntimeHandoffRunner();
+    const { models } = scriptedModels([assistant("body")]);
+    const outcome = await runner.attemptHandoff(
+      baseInput({
+        models,
+        owner: "main",
+        onActivity,
+        settings: { kind: "tool-calls", value: 2 },
+        snapshot: { contextTokens: 150, latestMeasuredContextTokens: 140, segmentElapsedMs: 0, toolCalls: 5, turns: 1 },
+      }),
+    );
+    expect(outcome.kind).toBe("installed");
+    for (const s of statuses) {
+      expect(s).not.toHaveProperty("thresholdTokens");
+      expect(s.estimatedContextTokens).toBe(150);
+      expect(s.latestMeasuredContextTokens).toBe(140);
+    }
   });
 
   it("reports a terminal failed phase with the short reason code and no continuation", async () => {

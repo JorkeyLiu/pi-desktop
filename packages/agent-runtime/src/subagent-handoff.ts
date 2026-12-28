@@ -172,6 +172,13 @@ export function createSubagentHandoffState(now: number): SubagentHandoffState {
 export type SubagentHandoffSnapshot = {
   /** Occupancy the next request would carry, in tokens. */
   contextTokens?: number;
+  /**
+   * Latest real provider usage participating in `contextTokens`, when the
+   * owner measured one (the raw anchor). A component readout, not a
+   * subtotal `contextTokens` reconciles against; omit when there is no
+   * anchor. Main-only evidence seam: delegate snapshots omit it.
+   */
+  latestMeasuredContextTokens?: number;
   /** Elapsed milliseconds since the current segment started. */
   segmentElapsedMs: number;
   /** Tool calls in the current segment. */

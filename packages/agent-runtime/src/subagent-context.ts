@@ -105,16 +105,21 @@ export type DelegateTurnUpdate =
   | { kind: "overflow"; tokens: number; hardLimit: number };
 
 /**
- * Rebuild a delegate's message list as its leading system prompt followed by a
+ * Rebuild a delegate's message list as its system rows followed by a
  * replacement set.
  *
  * A delegate has exactly one context operation available to it — swap the rows
  * it already sent for a shorter account of them — and two different producers
  * perform it: the protection pass (ADR 0299) replaces the history with a
  * provider summary, and a self-handoff replaces it with the dispatch header
- * plus the delegate's own handoff. Both preserve the same invariant: the
- * leading system row survives verbatim and in place, every replacement row is
- * appended after it, and nothing of the old history is spliced back in.
+ * plus the delegate's own handoff. Both preserve the same invariant: every
+ * system row the run already carries survives verbatim and in place — the
+ * initial prompt plus any later system deltas (a path-scoped rule refresh
+ * lands as an appended system row, and dropping it here would silently
+ * revert the run to its first prompt) — every non-system replacement row is
+ * appended after them, and nothing of the old history is spliced back in.
+ * System rows inside the replacement itself are producers restating the
+ * prompt, never new state, so they are dropped.
  *
  * Returns a new array the loop can own; the message objects themselves are
  * shared, because neither producer mutates a row it installs.
@@ -123,11 +128,8 @@ export function replaceContextMessages(input: {
   messages: readonly AgentMessage[];
   replacement: readonly AgentMessage[];
 }): AgentMessage[] {
-  const systemMessage = input.messages.find(
-    (message) => message.role === "system",
-  );
   return [
-    ...(systemMessage ? [systemMessage] : []),
+    ...input.messages.filter((message) => message.role === "system"),
     ...input.replacement.filter((message) => message.role !== "system"),
   ];
 }
@@ -307,7 +309,18 @@ function outputCapReplayTarget(
   model: ContextBudgetModelInput,
 ): OutputCapReplayTarget | undefined {
   if (!("api" in model)) return undefined;
-  return { api: model.api, provider: model.provider, id: model.id };
+  // Carry the full model's compat flag so the output-cap estimator charges
+  // system rows the way this model's provider preparation actually sends
+  // them (folded once vs mid-conversation per delta).
+  return {
+    api: model.api,
+    provider: model.provider,
+    id: model.id,
+    supportsMidConvoSystemMessages:
+      "compat" in model
+      && (model.compat as { supportsMidConvoSystemMessages?: unknown } | undefined)
+        ?.supportsMidConvoSystemMessages === true,
+  };
 }
 
 function delegateContextBudgetFor(
@@ -395,11 +408,15 @@ async function compactDelegateContext(
   const previousSummary = isCompactionSummary(head) ? head.summary : undefined;
   const compactable =
     previousSummary === undefined ? input.messages : input.messages.slice(1);
-  const prepared = prepareCompaction(delegateMessageEntries(compactable), {
-    enabled: true,
-    reserveTokens: budget.requestHeadroom,
-    keepRecentTokens: budget.keepRecentTokens,
-  } satisfies CompactionSettings);
+  const prepared = prepareCompaction(
+    delegateMessageEntries(compactable),
+    {
+      enabled: true,
+      reserveTokens: budget.requestHeadroom,
+      keepRecentTokens: budget.keepRecentTokens,
+    } satisfies CompactionSettings,
+    input.model,
+  );
   if (!prepared.ok || !prepared.value) return undefined;
   const messagesToSummarize = [
     ...prepared.value.messagesToSummarize,

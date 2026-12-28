@@ -1,4 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { estimateContextTokens, estimateTokens } from "./pi-runtime-estimates.js";
 import {
   createBranchSummaryMessage,
@@ -155,6 +156,14 @@ function collectFileOperations(
 export function prepareCompaction(
   pathEntries: Entry[],
   settings: CompactionSettings,
+  /**
+   * Optional target model, used only to price `tokensBefore` under the
+   * protocol the next request will actually use. Absent keeps the
+   * model-less folded estimate; `tokensBefore` is reporting/classification
+   * data, never a trigger or clamp input, so no caller is forced to thread
+   * a model through just for it.
+   */
+  model?: Model<Api>,
 ): Result<CompactionPreparation | undefined> {
   try {
     if (pathEntries.length === 0 || pathEntries.at(-1)?.type === "compaction") {
@@ -224,7 +233,7 @@ export function prepareCompaction(
         turnPrefixMessages,
         retainedTail,
         isSplitTurn: cutPoint.isSplitTurn,
-        tokensBefore: estimateContextTokens(contextMessages).tokens,
+        tokensBefore: estimateContextTokens(contextMessages, model).tokens,
         ...(previousSummary !== undefined ? { previousSummary } : {}),
         fileOps,
         settings,

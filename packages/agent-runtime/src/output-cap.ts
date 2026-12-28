@@ -24,7 +24,7 @@
  * passes none and keeps the conservative block-protocol estimate.
  */
 
-import type { Api } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type Api } from "@earendil-works/pi-ai";
 import {
   hostedSearchReplayProjection,
   type HostedSearchReplayOptions,
@@ -65,7 +65,36 @@ export type OutputCapReplayTarget = {
   api?: Api;
   provider?: string;
   id?: string;
+  /** Mid-conversation system compat as pi-ai types it; absent/false folds. */
+  supportsMidConvoSystemMessages?: boolean;
+  /**
+   * The same compat nested, as a full pi-ai `Model` carries it
+   * (`model.compat`). Either placement counts; see
+   * `supportsMidConvoSystemMessagesOf`.
+   */
+  compat?: { supportsMidConvoSystemMessages?: boolean } & Record<
+    string,
+    unknown
+  >;
 };
+
+/**
+ * Resolve the mid-conversation compat flag from either placement a caller
+ * may hold: a hand-built replay target sets it top-level, a full pi-ai
+ * `Model` nests it under `compat`. Only an explicit `true` proves the
+ * provider sends system rows in place; anything else folds, matching the
+ * preparation `resolveTranscript` defaults to. This one resolver is the
+ * only place the flag is read, so every consumer target shape (full model
+ * passed straight to the clamp, a window-only summary, a replay target)
+ * charges system rows the way its provider actually sends them.
+ */
+function supportsMidConvoSystemMessagesOf(
+  target: OutputCapReplayTarget | undefined,
+): boolean {
+  if (!target) return false;
+  if (target.supportsMidConvoSystemMessages === true) return true;
+  return target.compat?.supportsMidConvoSystemMessages === true;
+}
 
 /** Structural view of the active model. */
 export type OutputCapModel = OutputCapReplayTarget & {
@@ -225,14 +254,15 @@ export function estimateOutputCapInputTokens(
 ): number {
   let baseline = 0;
   let cjkChars = 0;
+  const midConvo = supportsMidConvoSystemMessagesOf(model);
   for (const message of context.messages) {
     const estimated = estimateMessageTokens(
       message.content,
       replayOptionsFor(message, model),
     );
-    if (message.role === "system") {
-      // Canonical transcript requests carry instruction sections and schema
-      // updates on the message, without a separate systemPrompt/tools field.
+    if (message.role === "system" && midConvo) {
+      // Mid-conversation requests really send every delta in place, so each
+      // row's state is charged as sent.
       const state = [message.sections, message.toolsAdded, message.toolsRemoved]
         .filter((value) => value !== undefined).map(stringifyForEstimate).join("\n");
       baseline += Math.ceil(state.length / CHARS_PER_TOKEN);
@@ -244,6 +274,22 @@ export function estimateOutputCapInputTokens(
   const hasSystemMessage = context.messages.some(
     (message) => message.role === "system",
   );
+  if (hasSystemMessage && !midConvo) {
+    // Folded requests send one leading system message: charge the replayed
+    // current system state once (its existing chars/4 baseline + CJK
+    // correction), never once per retained journal row.
+    const folded = getCurrentSystemMessage(
+      context.messages as Parameters<typeof getCurrentSystemMessage>[0],
+    );
+    if (folded) {
+      // Content stays additive above (fold appends later content); sections
+      // and tool declarations are the folded state, charged once here.
+      const state = [folded.sections, folded.toolsAdded, folded.toolsRemoved]
+        .filter((value) => value !== undefined).map(stringifyForEstimate).join("\n");
+      baseline += Math.ceil(state.length / CHARS_PER_TOKEN);
+      cjkChars += countCjkChars(state);
+    }
+  }
   if (!hasSystemMessage && context.systemPrompt) {
     baseline += Math.ceil(context.systemPrompt.length / CHARS_PER_TOKEN);
     cjkChars += countCjkChars(context.systemPrompt);

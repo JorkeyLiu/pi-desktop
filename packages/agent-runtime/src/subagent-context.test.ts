@@ -683,6 +683,22 @@ describe("replaceContextMessages", () => {
     expect(messages[1]).toBe(summary);
   });
 
+  it("keeps later system deltas from a rule refresh, not only the first system row", () => {
+    const delta = {
+      role: "system" as const,
+      content: "",
+      sections: { runtime: "refreshed rules" },
+      timestamp: 5,
+    };
+    const summary = { role: "user" as const, content: "summary", timestamp: 9 };
+    const messages = replaceContextMessages({
+      messages: [system, dispatch, segment, delta],
+      replacement: [summary],
+    });
+    expect(messages).toEqual([system, delta, summary]);
+    expect(messages[1]).toBe(delta);
+  });
+
   it("drops a system row from the replacement so exactly one survives", () => {
     const replacementSystem = {
       role: "system" as const,

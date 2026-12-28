@@ -1016,6 +1016,20 @@ and `maxAttempts`, and `startedAt`; terminal frames add `endedAt`,
 `errorCode` category (`summary-failed` | `invalid-output` |
 `install-failed` — a boundary that sends nothing emits no frame, so no
 no-send outcome ever appears here). The envelope carries session/delegation identity.
+Main-owned frames may carry three optional, independently omittable
+numeric trigger-evidence fields, frozen once per operation and identical
+on every frame of that operation: `thresholdTokens` (the actual resolved
+token threshold that fired the attempt — a percent trigger arrives
+already resolved to tokens, never the stored percent), and
+`estimatedContextTokens` (the occupancy estimate at decision time, the
+same number the trigger decision and hard-limit guard used; for main,
+`budget.tokens`). `latestMeasuredContextTokens`, when present, is the
+raw latest real provider usage participating in that estimate (its
+anchor), and is absent when there is no anchor. It is a component
+readout, not a subtotal: consumers must not sum or reconcile the three
+against each other. Delegate frames carry none of these fields and are
+unchanged. Older producers omit some or all three and older consumers
+ignore them; no summary body is ever carried.
 The event is never persisted as a transcript row and never carries
 summary text; boundaries that never send emit nothing.
 

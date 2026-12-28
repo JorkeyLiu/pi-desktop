@@ -7,8 +7,24 @@
  * settling that attempt. Boundaries that never send — below threshold,
  * budgets spent, stale before send — emit nothing, so the transcript never
  * shows work that did not happen. The payload is deliberately bounded:
- * identity, phase, generation, attempt counters, and timestamps only.
- * Never the summary text, never a retained tail, never provider output.
+ * identity, phase, generation, attempt counters, timestamps, and —
+ * optionally — the frozen numeric trigger snapshot that fired the
+ * attempt. Never the summary text, never a retained tail, never provider
+ * output.
+ *
+ * Trigger snapshot: `thresholdTokens` is the actual resolved token
+ * threshold that fired this attempt (a percent trigger arrives already
+ * resolved to tokens by its owner; never the stored percent), and
+ * `estimatedContextTokens` is the occupancy estimate the trigger
+ * decision and hard-limit guard actually used. Both are frozen once per
+ * operation and identical on every frame (generating, retrying, and the
+ * terminal) of that operation. `latestMeasuredContextTokens`, when
+ * present, is the raw latest real provider usage participating in that
+ * estimate (the anchor), omitted when there is none; it is a component
+ * readout, not a subtotal the other two reconcile against — consumers
+ * must not sum or reconcile the three. All three are optional and
+ * independently omittable: older producers omit some or all, older
+ * consumers ignore them.
  *
  * Identity: `operationId` is minted once per boundary attempt by the
  * shared runner and reused by every retry and the terminal frame, so a
@@ -80,7 +96,53 @@ export type HandoffActivityStatus = {
    * text or a summary body.
    */
   errorCode?: string;
+  /**
+   * Actual resolved token threshold that fired this attempt, frozen once
+   * per operation. Present only for a token trigger; absent for other
+   * trigger kinds. Never the stored percent of a percent trigger.
+   */
+  thresholdTokens?: number;
+  /**
+   * Occupancy estimate at decision time — the same number the trigger
+   * decision and hard-limit guard used — frozen once per operation.
+   * Absent when neither source measured occupancy finitely.
+   */
+  estimatedContextTokens?: number;
+  /**
+   * Latest real provider usage participating in `estimatedContextTokens`,
+   * if any (the raw anchor), frozen once per operation. Absent when there
+   * is no anchor. A component readout, not an arithmetic subtotal.
+   */
+  latestMeasuredContextTokens?: number;
 };
+
+/**
+ * Whether a value carries a well-formed handoff trigger snapshot. Pure
+ * boolean check (not a type guard): it validates ONLY the three snapshot
+ * fields and ignores every other field. A non-null, non-array object is
+ * valid when each PRESENT snapshot field is a safe integer within its
+ * floor — `thresholdTokens >= 1`, `estimatedContextTokens >= 0`,
+ * `latestMeasuredContextTokens >= 1`. All three fields are optional, so
+ * `{}` (and any object omitting some or all of them) is valid.
+ */
+function isOptionalSafeTokenCount(value: unknown, minimum: number): boolean {
+  if (value === undefined) return true;
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= minimum
+  );
+}
+
+export function isValidHandoffTriggerSnapshot(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    isOptionalSafeTokenCount(candidate.thresholdTokens, 1) &&
+    isOptionalSafeTokenCount(candidate.estimatedContextTokens, 0) &&
+    isOptionalSafeTokenCount(candidate.latestMeasuredContextTokens, 1)
+  );
+}
 
 /** The live agent event carrying one handoff activity frame. */
 export type HandoffActivityEvent = {

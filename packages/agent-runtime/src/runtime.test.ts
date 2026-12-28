@@ -75,6 +75,8 @@ const subagentRuns = vi.hoisted(() => ({
   steered: [] as string[],
   /** Image blocks steered into live mock runs, one list per steer. */
   steeredImages: [] as unknown[][],
+  /** System prompts pushed into live mock runs via `updateSystemPrompt`. */
+  appliedPrompts: [] as Array<{ delegationId: string; prompt: string }>,
 }));
 vi.mock("./subagent.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./subagent.js")>();
@@ -82,6 +84,7 @@ vi.mock("./subagent.js", async (importOriginal) => {
     ...actual,
     SubagentRun: class {
       private signal?: AbortSignal;
+      private delegationId?: string;
       constructor(options: unknown) {
         if (subagentRuns.constructorError !== undefined) {
           throw subagentRuns.constructorError;
@@ -89,6 +92,7 @@ vi.mock("./subagent.js", async (importOriginal) => {
         subagentRuns.calls.push(options);
         // Per-instance: concurrent delegates must abort on their own signal.
         this.signal = (options as { signal?: AbortSignal }).signal;
+        this.delegationId = (options as { delegationId?: string }).delegationId;
       }
       /** Live progress shape; the runtime guards its absence on real runs. */
       progress() {
@@ -100,6 +104,9 @@ vi.mock("./subagent.js", async (importOriginal) => {
       steer(text: string, images?: unknown[]) {
         subagentRuns.steered.push(String(text));
         subagentRuns.steeredImages.push(images ?? []);
+      }
+      updateSystemPrompt(prompt: string) {
+        subagentRuns.appliedPrompts.push({ delegationId: this.delegationId ?? "", prompt: String(prompt) });
       }
       run() {
         if (subagentRuns.deferred) {
@@ -1588,6 +1595,486 @@ describe("DesktopAgentRuntime configuration matching", () => {
     expect((runtime as any).agent.state.systemPrompt).not.toContain("Use A rules.");
 
   });
+
+describe("DesktopAgentRuntime delegate path instructions", () => {
+  const BASE = "Use root rules.";
+  const A_RULES = "Use A rules.";
+  const B_RULES = "Use B rules.";
+  const explorerDef: AgentDefinition = {
+    id: "explorer",
+    name: "explorer",
+    description: "Search the workspace and report findings.",
+    tools: ["Read", "Glob", "Grep"],
+    prompt: "Report file paths and line numbers.",
+    scope: "global",
+  };
+  const coordinatorDef: AgentDefinition = {
+    id: "coordinator",
+    name: "coordinator",
+    description: "Coordinates explorers.",
+    tools: [],
+    prompt: "Delegate and synthesize.",
+    scope: "global",
+  };
+  const leafDef: AgentDefinition = {
+    id: "leaf",
+    name: "leaf",
+    description: "Reads a subtree.",
+    tools: ["Read"],
+    prompt: "Read and report.",
+    scope: "global",
+  };
+
+  function instructionsHost(resolveByPath: (path: string) => unknown) {
+    return {
+      call: vi.fn(async (method: string, params?: { path?: string }) => {
+        if (method === "project.instructions.resolve") {
+          return resolveByPath(params?.path ?? "");
+        }
+        if (method === "tools.execute") {
+          return { ok: true, content: "fixture contents" };
+        }
+        return { ok: true, content: {} };
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+  }
+
+  function baseChain() {
+    return { entries: [{ source: "AGENTS.md", content: BASE }] };
+  }
+
+  function chainFor(content: string) {
+    return {
+      entries: [
+        { source: "AGENTS.md", content: BASE },
+        { source: "nested/AGENTS.md", content },
+      ],
+    };
+  }
+
+  function rootPrompt(runtime: DesktopAgentRuntime): string {
+    return (runtime as any).agent.state.systemPrompt as string;
+  }
+
+  function taskTool(runtime: DesktopAgentRuntime) {
+    return (runtime as any).agent.state.tools.find(
+      (tool: any) => tool.name === "Task",
+    );
+  }
+
+  it("starts every child from the project BASE chain, not the root's current nested chain", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    const host = instructionsHost((path: string) =>
+      path.includes("/a/") ? chainFor(A_RULES) : chainFor(B_RULES),
+    );
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      const rootRead = (runtime as any).agent.state.tools.find(
+        (tool: any) => tool.name === "Read",
+      );
+      // Root moves onto A's nested chain first (existing root behavior).
+      await rootRead.execute("root-read-a", { path: "packages/a/file.ts" });
+      expect(rootPrompt(runtime)).toContain(A_RULES);
+
+      await taskTool(runtime).execute("task-1", {
+        agent: "explorer",
+        task: "Explore A.",
+      });
+      const childPrompt = subagentRuns.calls[0].systemPrompt as string;
+      expect(childPrompt).toContain(BASE);
+      expect(childPrompt).not.toContain(A_RULES);
+      expect(childPrompt).not.toContain(B_RULES);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("a delegate's resolved path rules replace only its own prompt, never the root's", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    const host = instructionsHost((path: string) =>
+      path.includes("/a/") ? chainFor(A_RULES) : chainFor(B_RULES),
+    );
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      await taskTool(runtime).execute("task-1", {
+        agent: "explorer",
+        task: "Explore B.",
+      });
+      const childId = subagentRuns.calls[0].delegationId as string;
+      const wrappedRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      const result = await wrappedRead.execute(
+        "child-read-b",
+        { path: "packages/b/file.ts" },
+        undefined,
+        undefined,
+      );
+      // Instructions never ride in the tool result.
+      expect(JSON.stringify(result)).not.toContain(B_RULES);
+      // The child's own next-request prompt carries its resolved chain.
+      const applied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === childId,
+      );
+      expect(applied.length).toBeGreaterThan(0);
+      expect(applied[applied.length - 1].prompt).toContain(B_RULES);
+      expect(applied[applied.length - 1].prompt).toContain(BASE);
+      // The root prompt is untouched: still its BASE chain.
+      expect(rootPrompt(runtime)).toContain(BASE);
+      expect(rootPrompt(runtime)).not.toContain(B_RULES);
+      expect(rootPrompt(runtime)).not.toContain(A_RULES);
+    } finally {
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+
+  it("isolates sibling delegates: one child's path rules never enter another child's prompt", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    const host = instructionsHost((path: string) =>
+      path.includes("/a/") ? chainFor(A_RULES) : chainFor(B_RULES),
+    );
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      await taskTool(runtime).execute("task-a", {
+        agent: "explorer",
+        task: "Explore A.",
+      });
+      await taskTool(runtime).execute("task-b", {
+        agent: "explorer",
+        task: "Explore B.",
+      });
+      const firstId = subagentRuns.calls[0].delegationId as string;
+      const secondId = subagentRuns.calls[1].delegationId as string;
+      expect(firstId).not.toBe(secondId);
+      const firstRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      const secondRead = subagentRuns.calls[1].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      await firstRead.execute("a-read", { path: "packages/a/file.ts" }, undefined, undefined);
+      await secondRead.execute("b-read", { path: "packages/b/file.ts" }, undefined, undefined);
+      const firstApplied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === firstId,
+      );
+      const secondApplied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === secondId,
+      );
+      expect(firstApplied[firstApplied.length - 1]?.prompt).toContain(A_RULES);
+      expect(firstApplied[firstApplied.length - 1]?.prompt).not.toContain(B_RULES);
+      expect(secondApplied[secondApplied.length - 1]?.prompt).toContain(B_RULES);
+      expect(secondApplied[secondApplied.length - 1]?.prompt).not.toContain(A_RULES);
+      expect(rootPrompt(runtime)).not.toContain(A_RULES);
+      expect(rootPrompt(runtime)).not.toContain(B_RULES);
+    } finally {
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+
+  it("falls back to the BASE chain in the child's own prompt when its resolution fails", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    const host = instructionsHost(() => {
+      throw new Error("resolver unavailable");
+    });
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      await taskTool(runtime).execute("task-1", {
+        agent: "explorer",
+        task: "Explore.",
+      });
+      const childId = subagentRuns.calls[0].delegationId as string;
+      const wrappedRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      await wrappedRead.execute("child-read", { path: "packages/b/file.ts" }, undefined, undefined);
+      const applied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === childId,
+      );
+      expect(applied.length).toBeGreaterThan(0);
+      expect(applied[applied.length - 1].prompt).toContain(BASE);
+      expect(applied[applied.length - 1].prompt).not.toContain(A_RULES);
+      expect(applied[applied.length - 1].prompt).not.toContain(B_RULES);
+      expect(rootPrompt(runtime)).toContain(BASE);
+    } finally {
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+
+  it("keeps a delegate's host permission fields while resolving its own rules", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    const host = instructionsHost((path: string) =>
+      path.includes("/a/") ? chainFor(A_RULES) : chainFor(B_RULES),
+    );
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    runtime.setSessionPermissionScope("accept-edits");
+    try {
+      await taskTool(runtime).execute("task-1", {
+        agent: "explorer",
+        task: "Explore B.",
+      });
+      const wrappedRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      await wrappedRead.execute("child-read-b", { path: "packages/b/file.ts" }, undefined, undefined);
+      expect(host.call).toHaveBeenCalledWith(
+        "tools.execute",
+        expect.objectContaining({ permissionScope: "accept-edits" }),
+      );
+      expect((runtime as any).delegatePermissionScopes.has("child-read-b")).toBe(false);
+      expect((runtime as any).mutationOwners.has("child-read-b")).toBe(false);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("does not apply a stale resolution after the owning child was cancelled", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    let resolveSlow: ((value: unknown) => void) | undefined;
+    const host = {
+      call: vi.fn(async (method: string, params?: { path?: string }) => {
+        if (method === "project.instructions.resolve") {
+          if ((params?.path ?? "").includes("/b/")) {
+            return new Promise((resolve) => {
+              resolveSlow = resolve;
+            });
+          }
+          return chainFor(A_RULES);
+        }
+        if (method === "tools.execute") {
+          return { ok: true, content: "fixture contents" };
+        }
+        return { ok: true, content: {} };
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      await taskTool(runtime).execute("task-1", {
+        agent: "explorer",
+        task: "Explore.",
+      });
+      const childId = subagentRuns.calls[0].delegationId as string;
+      const wrappedRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      const pending = wrappedRead.execute(
+        "child-read-slow",
+        { path: "packages/b/file.ts" },
+        undefined,
+        undefined,
+      );
+      pending.catch(() => undefined);
+      // Cancel the owning delegation while its resolution is in flight.
+      const record = (runtime as any).delegations.get(childId);
+      record.abort();
+      resolveSlow?.(chainFor(B_RULES));
+      await pending.catch(() => undefined);
+      const applied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === childId,
+      );
+      expect(applied.some((entry) => entry.prompt.includes(B_RULES))).toBe(false);
+      expect(rootPrompt(runtime)).not.toContain(B_RULES);
+    } finally {
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+
+  it("drops a late stale resolution when a newer same-owner resolution already landed", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    let resolveSlowA: ((value: unknown) => void) | undefined;
+    const host = {
+      call: vi.fn(async (method: string, params?: { path?: string }) => {
+        if (method === "project.instructions.resolve") {
+          if ((params?.path ?? "").includes("/a/")) {
+            return new Promise((resolve) => {
+              resolveSlowA = resolve;
+            });
+          }
+          return chainFor(B_RULES);
+        }
+        if (method === "tools.execute") {
+          return { ok: true, content: "fixture contents" };
+        }
+        return { ok: true, content: {} };
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [explorerDef],
+    });
+    try {
+      await taskTool(runtime).execute("task-main", {
+        agent: "explorer",
+        task: "Explore concurrently.",
+      });
+      await taskTool(runtime).execute("task-sibling", {
+        agent: "explorer",
+        task: "Explore sibling.",
+      });
+      const childId = subagentRuns.calls[0].delegationId as string;
+      const siblingId = subagentRuns.calls[1].delegationId as string;
+      const mainRead = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      const siblingRead = subagentRuns.calls[1].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      // Claim the slow A resolution first, then let the fast B resolution land.
+      const slowA = mainRead.execute(
+        "child-read-a-slow",
+        { path: "packages/a/file.ts" },
+        undefined,
+        undefined,
+      );
+      slowA.catch(() => undefined);
+      for (let i = 0; i < 50 && !resolveSlowA; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(resolveSlowA).toBeDefined();
+      await mainRead.execute(
+        "child-read-b-fast",
+        { path: "packages/b/file.ts" },
+        undefined,
+        undefined,
+      );
+      const afterB = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === childId,
+      );
+      expect(afterB.length).toBeGreaterThan(0);
+      expect(afterB[afterB.length - 1].prompt).toContain(B_RULES);
+      // The sibling resolves its own chain independently.
+      await siblingRead.execute(
+        "sibling-read-b",
+        { path: "packages/b/file.ts" },
+        undefined,
+        undefined,
+      );
+      // The slow A resolution lands late and must be dropped as stale.
+      resolveSlowA?.(chainFor(A_RULES));
+      await slowA.catch(() => undefined);
+      const applied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === childId,
+      );
+      expect(applied).toHaveLength(afterB.length);
+      expect(applied.some((entry) => entry.prompt.includes(A_RULES))).toBe(false);
+      expect(applied[applied.length - 1].prompt).toContain(B_RULES);
+      const siblingApplied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === siblingId,
+      );
+      expect(siblingApplied[siblingApplied.length - 1]?.prompt).toContain(B_RULES);
+      expect(siblingApplied.some((entry) => entry.prompt.includes(A_RULES))).toBe(false);
+      expect(rootPrompt(runtime)).not.toContain(A_RULES);
+      expect(rootPrompt(runtime)).not.toContain(B_RULES);
+    } finally {
+      resolveSlowA?.(chainFor(A_RULES));
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+
+  it("gives a nested grandchild the BASE chain and keeps its rules off child and root prompts", async () => {
+    subagentRuns.calls.length = 0;
+    subagentRuns.appliedPrompts.length = 0;
+    subagentRuns.deferred = true;
+    subagentRuns.instances.length = 0;
+    const host = instructionsHost((path: string) =>
+      path.includes("/a/") ? chainFor(A_RULES) : chainFor(B_RULES),
+    );
+    const runtime = createRuntime({
+      host: host as never,
+      projectInstructions: baseChain(),
+      subagentDefs: [coordinatorDef, leafDef],
+      organization: {
+        parents: { coordinator: "default", leaf: "coordinator" },
+      },
+    });
+    try {
+      await taskTool(runtime).execute("task-coord", {
+        agent: "coordinator",
+        task: "Coordinate.",
+      });
+      const coordId = subagentRuns.calls[0].delegationId as string;
+      const coordTask = subagentRuns.calls[0].tools.find(
+        (entry: any) => entry.name === "Task",
+      );
+      expect(coordTask).toBeDefined();
+      await coordTask.execute("coord-task-leaf", {
+        agent: "leaf",
+        task: "Read B.",
+      });
+      const leafId = subagentRuns.calls[1].delegationId as string;
+      const leafPrompt = subagentRuns.calls[1].systemPrompt as string;
+      expect(leafPrompt).toContain(BASE);
+      expect(leafPrompt).not.toContain(A_RULES);
+      expect(leafPrompt).not.toContain(B_RULES);
+      const leafRead = subagentRuns.calls[1].tools.find(
+        (entry: any) => entry.name === "Read",
+      );
+      await leafRead.execute("leaf-read-b", { path: "packages/b/file.ts" }, undefined, undefined);
+      const leafApplied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === leafId,
+      );
+      expect(leafApplied[leafApplied.length - 1]?.prompt).toContain(B_RULES);
+      const coordApplied = subagentRuns.appliedPrompts.filter(
+        (entry) => entry.delegationId === coordId,
+      );
+      expect(coordApplied.some((entry) => entry.prompt.includes(B_RULES))).toBe(false);
+      expect(rootPrompt(runtime)).not.toContain(B_RULES);
+      expect(rootPrompt(runtime)).not.toContain(A_RULES);
+    } finally {
+      subagentRuns.deferred = false;
+      await runtime.dispose();
+    }
+  });
+});
 
   it("uses the active shell dialect in prompts and runtime reuse", async () => {
     const powershell: CommandShellOption = {

@@ -41,6 +41,8 @@ import type {
   Models,
   UserMessage,
 } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, toToolDeclaration } from "@earendil-works/pi-ai";
+import { syncSystemSections } from "./system-transcript.js";
 import { GenerationThroughputSampler } from "./generation-throughput.js";
 import {
   addUsage,
@@ -605,6 +607,14 @@ export class SubagentRun {
   private readonly runAbortController = new AbortController();
   /** Set once `run()` settles; steering a settled run is a no-op rejection. */
   private finished = false;
+  /**
+   * A path-scoped rule refresh landed in `state.messages` while the loop is
+   * mid-turn. The loop keeps its own `currentContext` snapshot, so the
+   * refresh reaches the next request only when `prepareNextTurn` hands the
+   * loop a fresh context built from state; this flag is that order. It is
+   * consumed at the boundary that honors it, never carried past a settled run.
+   */
+  private pendingSystemPromptRefresh = false;
   /** Resolved self-handoff trigger; `off` keeps the whole feature inert. */
   private readonly selfHandoff: ResolvedSubagentSelfHandoffSettings;
   private readonly handoffState: SubagentHandoffState;
@@ -738,7 +748,46 @@ export class SubagentRun {
         model: binding.model,
         tools,
         thinkingLevel: binding.agentThinkingLevel,
-        messages: opts.initialMessages ? [...opts.initialMessages] : [],
+        // Declare the current prompt as a replaceable `runtime` section so
+        // a later path-rule refresh appends a chronological section delta
+        // instead of concatenating onto old prompt text. Cold start (no
+        // replay, no usage anchor): the declaration leads at timestamp 0.
+        // System-less replay (production resume: user/assistant/toolResult
+        // rows carrying real recorded usage): the historical rows are
+        // never rewritten and their anchor baseline stays unknown — an
+        // empty leading declaration row suppresses pi's synthesized
+        // content-shaped row, and the current prompt is declared at the
+        // continuation boundary (tail, timestamp after every replay row),
+        // so the estimator charges the new effective prompt once after
+        // the anchor instead of treating it as already measured. A replay
+        // that genuinely carries system rows is left verbatim.
+        messages: (() => {
+          const starting = opts.initialMessages ? [...opts.initialMessages] : [];
+          if (!opts.systemPrompt) return starting;
+          if (starting.some((message) => message.role === "system")) return starting;
+          // The declaration row replaces pi's synthesized initial row, so
+          // it must also declare the effective tools (pi would have put
+          // them on its own row) — otherwise the folded request sends the
+          // prompt without its tool schemas.
+          const toolDeclarations = tools.map((tool) => toToolDeclaration(tool));
+          const declaration = {
+            role: "system" as const,
+            content: "",
+            sections: { runtime: opts.systemPrompt },
+            ...(toolDeclarations.length > 0 ? { toolsAdded: toolDeclarations } : {}),
+            timestamp: 0,
+          };
+          if (starting.length === 0) return [declaration];
+          const boundary = starting.reduce(
+            (max, message) => Math.max(max, message.timestamp + 1),
+            Date.now(),
+          );
+          return [
+            { role: "system" as const, content: "", timestamp: 0 },
+            ...starting,
+            { ...declaration, timestamp: boundary },
+          ];
+        })(),
       },
       // Same pinned pi-agent-core parallel default as the parent session.
       // Queued child steers drain together into the next request — in
@@ -970,6 +1019,41 @@ export class SubagentRun {
    */
   contextMessages(): readonly AgentMessage[] {
     return this.agent.state.messages;
+  }
+
+  /**
+   * Replace this run's own system prompt (path-scoped instruction refresh).
+   *
+   * The run is the singular owner of its prompt: the session runtime asks,
+   * the run applies — it never reaches into another agent's prompt, and a
+   * finished run refuses so a stale resolution cannot resurrect it. The new
+   * prompt takes effect on the next model request; in-flight requests keep
+   * the prompt they started with.
+   */
+  updateSystemPrompt(prompt: string): void {
+    if (this.finished) return;
+    // Ordinary append-only refresh: `syncSystemSections` appends a
+    // chronological section delta at the end of the journal. History is
+    // never relocated or rewritten — the initial row stays first, any
+    // mid-conversation system rows stay in place, and a delta landing after
+    // a real assistant usage anchor folds to exactly (new system - prefix
+    // system) in the estimator, so the anchored usage keeps describing the
+    // prefix it measured. The loop still holds the snapshot it started this
+    // turn with, so the refresh is marked pending: `prepareNextTurn` hands
+    // the loop a fresh context from state at the next boundary, which is
+    // what makes the new rules ride the next actual request.
+    // Restate every current section alongside the new runtime prompt: the
+    // shared sync emits only changed sections, so other sections a
+    // mid-conversation row contributed (skills, tool activation) survive
+    // the refresh in the fold instead of being deleted by omission.
+    const currentSections = getCurrentSystemMessage(this.agent.state.messages)?.sections ?? {};
+    const next = syncSystemSections(this.agent.state.messages, {
+      ...currentSections,
+      runtime: prompt,
+    });
+    if (next === this.agent.state.messages) return;
+    this.agent.state.messages = next;
+    this.pendingSystemPromptRefresh = true;
   }
 
   /**
@@ -1553,7 +1637,14 @@ export class SubagentRun {
       throw new Error(this.pendingContextOverflow.message);
     }
     if (outcome.kind !== "unchanged") this.installContextOutcome(outcome);
-    if (!handedOff && outcome.kind === "unchanged") return undefined;
+    // A pending rule refresh must refresh the loop's context even when this
+    // boundary otherwise changed nothing: the installs above already carried
+    // the refreshed system rows into state (and handedOff does the same), so
+    // returning a context built from state is the only way the next request
+    // sends the new rules rather than the snapshot the turn started with.
+    const refreshSystemPrompt = this.pendingSystemPromptRefresh;
+    this.pendingSystemPromptRefresh = false;
+    if (!handedOff && outcome.kind === "unchanged" && !refreshSystemPrompt) return undefined;
     return {
       context: {
         // The loop owns its context array: pi appends every streamed assistant

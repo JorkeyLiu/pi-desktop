@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -14,6 +15,8 @@ import {
 } from "./subagent.js";
 import { READ_PARENT_CONVERSATION_TOOL_NAME } from "./parent-conversation.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
+import { estimateContextTokens } from "./pi-runtime-estimates.js";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { classifyAgentError } from "./agent-errors.js";
 import {
   PROVIDER_RATE_LIMIT_MAX_RETRIES,
@@ -265,6 +268,348 @@ describe("SubagentRun parent-conversation tool carriage", () => {
     );
     expect(matches).toHaveLength(1);
     expect(matches[0]).toBe(existing);
+  });
+});
+
+describe("SubagentRun.updateSystemPrompt (real stream seam)", () => {
+  type ChatRequestBody = {
+    model: string;
+    messages: Array<{ role: string; content: unknown }>;
+    tools?: Array<{ function?: { name?: string }; name?: string }>;
+  };
+  const updatePromptServers: Server[] = [];
+  afterEach(async () => {
+    for (const server of updatePromptServers.splice(0)) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+  function sseText(res: ServerResponse, model: string, text: string): void {
+    const base = { id: "fixture", object: "chat.completion.chunk", created: 1, model };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  }
+  function sseToolCall(res: ServerResponse, model: string, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }): void {
+    const base = { id: "fixture", object: "chat.completion.chunk", created: 1, model, ...(usage ? { usage } : {}) };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call-refresh", type: "function", function: { name: "RefreshPrompt", arguments: "{}" } }] }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  }
+  async function fixtureServer(respond: (body: ChatRequestBody, res: ServerResponse) => void): Promise<number> {
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const part of req) raw += part;
+      respond(JSON.parse(raw) as ChatRequestBody, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    updatePromptServers.push(server);
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing fixture address");
+    return address.port;
+  }
+  function fixtureProvider(port: number): RuntimeProviderConfig {
+    return {
+      id: "fixture",
+      name: "Fixture",
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      modelId: "fixture-model",
+      apiKey: "fixture-key",
+      authKind: "api_key_and_base_url",
+      apiStyle: "openai-chat",
+      supportsReasoning: false,
+      supportedThinkingLevels: ["off"],
+    } as unknown as RuntimeProviderConfig;
+  }
+
+  it("sends the updated system prompt on the actual next stream request", async () => {
+    const OLD_RULES = "OLD-PATH-RULES-marker";
+    const NEW_RULES = "NEW-PATH-RULES-marker";
+    const requests: ChatRequestBody[] = [];
+    const port = await fixtureServer((body, res) => {
+      requests.push(body);
+      if (requests.length === 1) sseToolCall(res, body.model);
+      else sseText(res, body.model, "done after refresh");
+    });
+    let liveRun: SubagentRun | undefined;
+    const refreshTool = {
+      name: "RefreshPrompt",
+      label: "Refresh Prompt",
+      description: "Refresh this run's system prompt (test seam).",
+      parameters: Type.Object({}),
+      execute: async () => {
+        liveRun?.updateSystemPrompt(`You are the "explorer" agent. ${NEW_RULES}`);
+        return { content: [{ type: "text", text: "refreshed" }] };
+      },
+    } as any;
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Refresh then report.",
+      provider: fixtureProvider(port),
+      thinkingLevel: "off",
+      systemPrompt: `You are the "explorer" agent. ${OLD_RULES}`,
+      tools: [refreshTool],
+      onEvent: () => undefined,
+    });
+    liveRun = run;
+    const result = await run.run();
+    expect(result.status).toBe("completed");
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    const firstSystem = JSON.stringify(requests[0].messages);
+    const secondSystem = JSON.stringify(requests[1].messages);
+    expect(firstSystem).toContain(OLD_RULES);
+    expect(secondSystem).toContain(NEW_RULES);
+    expect(secondSystem).not.toContain(OLD_RULES);
+  });
+
+  it("rejects updateSystemPrompt after the run finished (no effect)", async () => {
+    const port = await fixtureServer((body, res) => {
+      sseText(res, body.model, "finished report");
+    });
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Report and finish.",
+      provider: fixtureProvider(port),
+      thinkingLevel: "off",
+      systemPrompt: "ORIGINAL-SYSTEM-PROMPT-marker",
+      tools: [],
+      onEvent: () => undefined,
+    });
+    const result = await run.run();
+    expect(result.status).toBe("completed");
+    expect(run.isSettled()).toBe(true);
+    const before = JSON.stringify(run.contextMessages());
+    expect(before).toContain("ORIGINAL-SYSTEM-PROMPT-marker");
+    run.updateSystemPrompt("LATE-PATH-RULES-marker");
+    const after = JSON.stringify(run.contextMessages());
+    expect(after).toBe(before);
+    expect(after).not.toContain("LATE-PATH-RULES-marker");
+  });
+
+  it("keeps the real usage anchor and appends the refresh after it (estimator folds only the delta)", async () => {
+    const OLD_RULES = "OLD-PATH-RULES-marker";
+    const NEW_RULES = "NEW-PATH-RULES-marker " + "x".repeat(700);
+    const usage = { prompt_tokens: 23953, completion_tokens: 10, total_tokens: 23963 };
+    const requests: ChatRequestBody[] = [];
+    const port = await fixtureServer((body, res) => {
+      requests.push(body);
+      if (requests.length === 1) sseToolCall(res, body.model, usage);
+      else sseText(res, body.model, "done after refresh");
+    });
+    let liveRun: SubagentRun | undefined;
+    const refreshTool = {
+      name: "RefreshPrompt",
+      label: "Refresh Prompt",
+      description: "Refresh this run's system prompt (test seam).",
+      parameters: Type.Object({}),
+      execute: async () => {
+        liveRun?.updateSystemPrompt(`You are the "explorer" agent. ${NEW_RULES}`);
+        return { content: [{ type: "text", text: "refreshed" }] };
+      },
+    } as any;
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Refresh then report.",
+      provider: fixtureProvider(port),
+      thinkingLevel: "off",
+      systemPrompt: `You are the "explorer" agent. ${OLD_RULES}`,
+      tools: [refreshTool],
+      onEvent: () => undefined,
+    });
+    liveRun = run;
+    const result = await run.run();
+    expect(result.status).toBe("completed");
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(requests[1].messages)).toContain("NEW-PATH-RULES-marker");
+    expect(JSON.stringify(requests[1].messages)).not.toContain(OLD_RULES);
+    const messages = run.contextMessages() as any[];
+    const anchorIndex = messages.findIndex((m) => m.role === "assistant");
+    expect(anchorIndex).toBeGreaterThan(0);
+    // History is append-only: the refresh delta sits AFTER the anchor row,
+    // with the tool result between them — never relocated to the front.
+    const systemIndices = messages.map((m, i) => (m.role === "system" ? i : -1)).filter((i) => i >= 0);
+    expect(systemIndices[0]).toBe(0);
+    expect(Math.max(...systemIndices)).toBeGreaterThan(anchorIndex);
+    const model = (run as any).agent.state.model;
+    const estimate = estimateContextTokens(messages as never, model);
+    // The 23963-token real usage still anchors; only the folded delta (and
+    // trailing rows) are estimated on top of it.
+    expect(estimate.usageTokens).toBe(23963);
+    expect(estimate.lastUsageIndex).toBe(anchorIndex);
+    expect(estimate.trailingTokens).toBeGreaterThan(150);
+    expect(estimate.tokens).toBe(estimate.usageTokens + estimate.trailingTokens);
+  });
+
+  it("appends an ordinary refresh after mid-conversation system rows without moving them", () => {
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Report.",
+      provider,
+      thinkingLevel: "off",
+      systemPrompt: "BASE-PROMPT-marker",
+      tools: [],
+      onEvent: () => undefined,
+    });
+    const before = (run as any).agent.state.messages as any[];
+    const midSystem = { role: "system", content: "", sections: { skills: "mid skills" }, timestamp: before[0].timestamp + 10 };
+    const assistantRow = assistantMessage({ content: [{ type: "text", text: "working" }] });
+    const userRow = { role: "user", content: "continue", timestamp: assistantRow.timestamp + 1 };
+    (run as any).agent.state.messages = [...before, assistantRow, midSystem, userRow];
+    run.updateSystemPrompt("REFRESHED-PROMPT-marker");
+    const after = (run as any).agent.state.messages as any[];
+    expect(after[0]).toBe(before[0]);
+    expect(after[after.indexOf(assistantRow)]).toBe(assistantRow);
+    expect(after[after.indexOf(midSystem)]).toBe(midSystem);
+    expect(after[after.length - 1].role).toBe("system");
+    expect(after[after.length - 1]).not.toBe(midSystem);
+    const folded = getCurrentSystemPrompt(after as never);
+    expect(folded).toContain("REFRESHED-PROMPT-marker");
+    expect(folded).toContain("mid skills");
+    expect(folded).not.toContain("BASE-PROMPT-marker");
+  });
+
+  it("protection and handoff installs keep the current rules and charge exactly the installed rows", async () => {
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Report.",
+      provider: { ...provider, id: "local", modelId: "local-model" },
+      thinkingLevel: "off",
+      systemPrompt: "OLD-PATH-RULES-marker",
+      tools: [],
+      onEvent: () => undefined,
+      handoffPersistence: "ephemeral",
+    } as SubagentRunOptions);
+    run.updateSystemPrompt("NEW-PATH-RULES-marker");
+    const summary = { role: "user", content: "compacted summary", timestamp: Date.now() + 1000 };
+    (run as any).installContextOutcome({ kind: "compacted", messages: [summary], tokensBefore: 1 });
+    const afterProtection = (run as any).agent.state.messages as any[];
+    expect(getCurrentSystemPrompt(afterProtection as never)).toContain("NEW-PATH-RULES-marker");
+    expect(getCurrentSystemPrompt(afterProtection as never)).not.toContain("OLD-PATH-RULES-marker");
+    const model = (run as any).agent.state.model;
+    const est = estimateContextTokens(afterProtection as never, model);
+    const expectedRows = [...afterProtection.filter((m) => m.role === "system"), summary];
+    expect(est.lastUsageIndex).toBeNull();
+    expect(est.tokens).toBe(estimateContextTokens(expectedRows as never, model).tokens);
+    // Handoff install through the same helper.
+    const headerRow = { role: "user", content: "dispatch task", timestamp: Date.now() + 2000 };
+    (run as any).handoffHeader = [headerRow];
+    const installed = await (run as any).installRuntimeHandoff({ text: "handoff body" }, 1, { contextTokens: 42 }, () => true);
+    expect(installed).toEqual(expect.objectContaining({ installed: true }));
+    const afterHandoff = (run as any).agent.state.messages as any[];
+    const folded = getCurrentSystemPrompt(afterHandoff as never);
+    expect(folded).toContain("NEW-PATH-RULES-marker");
+    expect(folded).not.toContain("OLD-PATH-RULES-marker");
+    expect(JSON.stringify(afterHandoff)).toContain("handoff body");
+  });
+
+  it("resumed run (system-less replay) refreshes to NEW only on the second wire request, anchor intact", async () => {
+    const OLD_RULES = "RESUMED-OLD-PATH-RULES-marker";
+    const NEW_RULES = "RESUMED-NEW-PATH-RULES-marker " + "y".repeat(700);
+    const usage = { prompt_tokens: 23953, completion_tokens: 10, total_tokens: 23963 };
+    const requests: ChatRequestBody[] = [];
+    const port = await fixtureServer((body, res) => {
+      requests.push(body);
+      if (requests.length === 1) sseToolCall(res, body.model, usage);
+      else sseText(res, body.model, "resumed done");
+    });
+    let liveRun: SubagentRun | undefined;
+    const refreshTool = {
+      name: "RefreshPrompt",
+      label: "Refresh Prompt",
+      description: "Refresh this run's system prompt (test seam).",
+      parameters: Type.Object({}),
+      execute: async () => {
+        liveRun?.updateSystemPrompt(`You are the "explorer" agent. ${NEW_RULES}`);
+        return { content: [{ type: "text", text: "refreshed" }] };
+      },
+    } as any;
+    // Production resume replay (seedDelegateMessages): user/assistant/
+    // toolResult rows, NO system row — pi would synthesize a content row.
+    const priorUsage = {
+      input: 23953, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 23963,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const replay = [
+      { role: "user", content: "Original resumed task.", timestamp: 1 },
+      {
+        role: "assistant", api: "openai-completions", provider: "fixture",
+        model: "fixture-model", stopReason: "toolUse", timestamp: 2, usage: priorUsage,
+        content: [{ type: "toolCall", id: "prior-call", name: "Read", arguments: { path: "a.ts" } }],
+      },
+      {
+        role: "toolResult", toolCallId: "prior-call", toolName: "Read",
+        content: [{ type: "text", text: "prior contents" }], isError: false, timestamp: 3,
+      },
+    ] as never[];
+    const run = new SubagentRun({
+      definition: definition(),
+      sessionId: "session-1",
+      turnId: "turn-1",
+      parentToolCallId: "task-1",
+      task: "Continue the resumed task.",
+      provider: fixtureProvider(port),
+      thinkingLevel: "off",
+      systemPrompt: `You are the "explorer" agent. ${OLD_RULES}`,
+      tools: [refreshTool],
+      initialMessages: replay,
+      onEvent: () => undefined,
+    });
+    liveRun = run;
+    // Before any fresh response: the restored usage anchors verbatim and
+    // the newly declared current prompt (baseline unknown) is charged once.
+    const preModel = (run as any).agent.state.model;
+    const preEstimate = estimateContextTokens(run.contextMessages() as never, preModel);
+    expect(preEstimate.usageTokens).toBe(23963);
+    // The short current prompt is charged once after the anchor (~60 tokens).
+    expect(preEstimate.trailingTokens).toBeGreaterThan(30);
+    const result = await run.run();
+    expect(result.status).toBe("completed");
+    expect(requests.length).toBeGreaterThanOrEqual(2);
+    // The seeded declaration declares the effective tools on the wire.
+    const wireToolNames = (requests[0].tools ?? []).map((tool) => tool.function?.name ?? tool.name);
+    expect(wireToolNames).toContain("RefreshPrompt");
+    expect(JSON.stringify(requests[0].messages)).toContain(OLD_RULES);
+    expect(JSON.stringify(requests[0].messages)).not.toContain("RESUMED-NEW-PATH-RULES-marker");
+    expect(JSON.stringify(requests[1].messages)).toContain("RESUMED-NEW-PATH-RULES-marker");
+    expect(JSON.stringify(requests[1].messages)).not.toContain(OLD_RULES);
+    const messages = run.contextMessages() as any[];
+    const anchorIndex = messages.findIndex((m) => m.role === "assistant");
+    expect(anchorIndex).toBeGreaterThan(0);
+    const systemIndices = messages.map((m, i) => (m.role === "system" ? i : -1)).filter((i) => i >= 0);
+    expect(systemIndices[0]).toBe(0);
+    const declarationIndex = messages.findIndex(
+      (m) => m.role === "system" && String(m.sections?.runtime ?? "").includes(OLD_RULES),
+    );
+    expect(declarationIndex).toBeGreaterThan(anchorIndex);
+    expect(Math.max(...systemIndices)).toBeGreaterThan(anchorIndex);
+    // Replay tail preserved chronologically; refresh is the last system row.
+    const lastSystem = messages[Math.max(...systemIndices)];
+    expect(String(lastSystem.sections?.runtime ?? "")).toContain("RESUMED-NEW-PATH-RULES-marker");
+    const model = (run as any).agent.state.model;
+    const estimate = estimateContextTokens(messages as never, model);
+    expect(estimate.usageTokens).toBe(23963);
+    // Anchored on the fresh first response, after the boundary declaration.
+    expect(estimate.lastUsageIndex).toBeGreaterThan(declarationIndex);
+    expect(estimate.trailingTokens).toBeGreaterThan(150);
   });
 });
 

@@ -6,6 +6,10 @@ import {
   providerWithWindow,
   textReply,
 } from "./main-handoff-test-fixture.js";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, SystemMessage } from "@earendil-works/pi-ai";
+import type { RuntimeProviderConfig } from "./runtime.js";
+import { mainSelfHandoffThresholdTokens } from "@pi-desktop/shared";
 
 /**
  * Scenario coverage: the percent trigger at the real next-request
@@ -44,6 +48,21 @@ describe("main handoff percent threshold at the boundary", () => {
     expect(h.summaryRequests).toHaveLength(1);
     expect(h.summaryRequests[0]!.tools).toEqual([]);
     expect(handoffCheckpoints(h)).toHaveLength(1);
+    // Trigger evidence proves the RESOLVED threshold: 25% of the full
+    // (base * 4) window is exactly `base` tokens — never the stored 25 —
+    // frozen identically on every frame of the operation.
+    const activities = h.events
+      .map((e) => e as { event?: { type?: string; status?: Record<string, unknown> } })
+      .filter((e) => e.event?.type === "handoff_activity")
+      .map((e) => e.event!.status!);
+    expect(activities.length).toBeGreaterThanOrEqual(2);
+    for (const status of activities) {
+      expect(status.thresholdTokens).toBe(Math.ceil(((base * 4) * 25) / 100));
+      expect(status.thresholdTokens).not.toBe(25);
+      expect(typeof status.estimatedContextTokens).toBe("number");
+    }
+    expect(new Set(activities.map((s) => s.thresholdTokens)).size).toBe(1);
+    expect(new Set(activities.map((s) => s.estimatedContextTokens)).size).toBe(1);
     const continued = h.requests[h.requests.length - 1]!.texts.join("\n");
     expect(countOccurrences(continued, "[main-session handoff 1]")).toBe(1);
     await h.runtime.dispose();
@@ -117,5 +136,161 @@ describe("repeated identical user text across a handoff", () => {
     expect(h.summaryRequests).toHaveLength(1);
     expect(handoffCheckpoints(h)).toHaveLength(1);
     await h.runtime.dispose();
+  });
+});
+
+/**
+ * Scenario coverage: the main owner's REAL `contextBudget` (calibrated leg
+ * vs output-cap request floor, `max()`) prices a retained system journal
+ * the way the active model's preparation sends it. Folded: 19 rewrites
+ * past a 23,953 anchor cost only the folded delta (6,854) and never cross
+ * 180k. Mid-conversation (catalog-verified compat): every delta is sent,
+ * the floor charges them all and crosses. Cross-switch: a foreign anchor
+ * measured under an unknown protocol is floored at the current-protocol
+ * prefix cost, never discarded. Estimator-level pins for the same shapes
+ * live in `context-budget-system-journal.test.ts`.
+ */
+
+const JOURNAL_THRESHOLD = 180_000;
+const JOURNAL_CHARS = 3.5;
+const journalTokens = (chars: number) => Math.ceil(chars / JOURNAL_CHARS);
+const UPDATE_SIZES = [
+  ...Array.from({ length: 9 }, (_, i) => (i % 2 === 0 ? 33_426 : 30_722)),
+  ...Array.from({ length: 9 }, (_, i) => (i % 2 === 0 ? 30_722 : 33_426)),
+  30_988,
+];
+const EVERY_UPDATE = UPDATE_SIZES.reduce((s, c) => s + journalTokens(c), 0);
+const FOLDED_DELTA = journalTokens(12 + 2 + 30_988) - journalTokens(12 + 2 + 7_000);
+
+function baselineSystem(): SystemMessage {
+  return {
+    role: "system",
+    content: "",
+    sections: { runtime: "base-runtime", context: "x".repeat(7_000) },
+    timestamp: 1_000,
+  };
+}
+function contextDelta(timestamp: number, char: string, chars: number): SystemMessage {
+  return { role: "system", content: "", sections: { context: char.repeat(chars) }, timestamp };
+}
+function usageRow(timestamp: number, totalTokens: number, extra: Partial<AssistantMessage> = {}): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "done" }],
+    api: "openai-completions",
+    provider: "local",
+    model: "local-model",
+    stopReason: "stop",
+    timestamp,
+    usage: {
+      input: totalTokens - 10,
+      output: 10,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    ...extra,
+  } as AssistantMessage;
+}
+function journal(usageTokens = 23_953): AgentMessage[] {
+  return [
+    baselineSystem() as AgentMessage,
+    usageRow(2_000, usageTokens) as AgentMessage,
+    ...UPDATE_SIZES.map((chars, i) =>
+      contextDelta(3_000 + i * 100, i % 2 === 0 ? "a" : "b", chars) as AgentMessage,
+    ),
+  ];
+}
+function mainBudget(runtime: unknown, messages: AgentMessage[]) {
+  const r = runtime as unknown as {
+    contextBudget: (m: AgentMessage[]) => { tokens: number; hardLimit: number };
+  };
+  return r.contextBudget(messages);
+}
+function midConvoProvider(contextWindow: number): RuntimeProviderConfig {
+  const base = providerWithWindow(contextWindow);
+  return {
+    ...base,
+    modelConfig: {
+      ...base.modelConfig!,
+      source: "pi",
+      compat: { supportsMidConvoSystemMessages: true },
+      transcriptBinding: {
+        modelId: base.modelId,
+        api: "openai-completions",
+        baseUrl: base.baseUrl!,
+      },
+    },
+  };
+}
+
+describe("main owner contextBudget: system journal x preparation", () => {
+  it("folded: 19 rewrites estimate at anchor + folded delta, below 180k and the hard limit", async () => {
+    const h = createHarness({
+      provider: providerWithWindow(262_144),
+      mainSelfHandoff: { kind: "context-tokens", value: JOURNAL_THRESHOLD },
+    });
+    try {
+      expect(
+        mainSelfHandoffThresholdTokens(
+          { kind: "context-tokens", value: JOURNAL_THRESHOLD },
+          { contextWindow: 262_144 },
+        ),
+      ).toBe(JOURNAL_THRESHOLD);
+      const budget = mainBudget(h.runtime, journal());
+      expect(budget.tokens).toBeLessThan(JOURNAL_THRESHOLD);
+      expect(budget.tokens).toBeLessThan(budget.hardLimit);
+      expect(budget.tokens).toBeGreaterThanOrEqual(23_953 + FOLDED_DELTA);
+      const crossed = mainBudget(h.runtime, journal(250_000));
+      expect(crossed.tokens).toBeGreaterThanOrEqual(crossed.hardLimit);
+    } finally {
+      await h.runtime.dispose();
+    }
+  });
+
+  it("mid-conversation: the request floor charges every delta and crosses 180k", async () => {
+    const h = createHarness({
+      provider: midConvoProvider(262_144),
+      mainSelfHandoff: { kind: "context-tokens", value: JOURNAL_THRESHOLD },
+    });
+    try {
+      const r = h.runtime as unknown as {
+        model: { compat?: { supportsMidConvoSystemMessages?: boolean } };
+      };
+      expect(r.model.compat?.supportsMidConvoSystemMessages).toBe(true);
+      const tokens = mainBudget(h.runtime, journal()).tokens;
+      expect(tokens).toBeGreaterThanOrEqual(23_953 + EVERY_UPDATE);
+      expect(tokens).toBeLessThan(23_953 + EVERY_UPDATE + 20_000);
+      expect(tokens).toBeGreaterThanOrEqual(JOURNAL_THRESHOLD);
+    } finally {
+      await h.runtime.dispose();
+    }
+  });
+
+  it("cross-switch: foreign folded-era anchor under a mid main model floors past 180k", async () => {
+    const h = createHarness({
+      provider: midConvoProvider(262_144),
+      mainSelfHandoff: { kind: "context-tokens", value: JOURNAL_THRESHOLD },
+    });
+    try {
+      const messages: AgentMessage[] = [
+        baselineSystem() as AgentMessage,
+        ...UPDATE_SIZES.map((chars, i) =>
+          contextDelta(1_100 + i * 50, i % 2 === 0 ? "a" : "b", chars) as AgentMessage,
+        ),
+        usageRow(2_500, 23_953, {
+          api: "openai-responses" as AssistantMessage["api"],
+          provider: "other-provider",
+          model: "other-model",
+        }) as AgentMessage,
+        { role: "user", content: "x".repeat(20_000), timestamp: 3_000 } as AgentMessage,
+      ];
+      const tokens = mainBudget(h.runtime, messages).tokens;
+      expect(tokens).toBeGreaterThanOrEqual(journalTokens(14 + 7_000) + EVERY_UPDATE);
+      expect(tokens).toBeGreaterThanOrEqual(JOURNAL_THRESHOLD);
+    } finally {
+      await h.runtime.dispose();
+    }
   });
 });

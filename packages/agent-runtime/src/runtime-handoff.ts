@@ -394,6 +394,60 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
     const preparedRequest = prepareHandoffSummaryRequest(input.messages, input.delegationSnapshot);
     const summaryTokens = preparedRequest.estimatedTokens;
     const fingerprintTokens = snapshot.contextTokens ?? summaryTokens;
+    // Frozen trigger evidence for the activity frames (main only, so
+    // delegate frames stay byte-identical to before): the resolved token
+    // threshold, the occupancy the decision/guard actually used
+    // (`guardTokens`), and the snapshot's raw latest-measured anchor when
+    // present. Snapshot/settings are object references an owner could
+    // mutate mid-loop, so the sanitised numbers are captured ONCE here,
+    // before the first send, and spread into every operating and terminal
+    // frame of this operation. Each field is independently omittable:
+    // threshold only for a context-tokens trigger, anchor only when the
+    // snapshot carries one; invalid values are omitted, never emitted.
+    // Round first (existing semantics for fractional owner values), then
+    // emit only when the ROUNDED value is a safe integer at/above its
+    // floor — the exact contract `isValidHandoffTriggerSnapshot` in
+    // shared enforces. Unsafe (> MAX_SAFE_INTEGER), non-finite, or
+    // below-floor results are omitted per-field, never emitted as
+    // contract-invalid frames. (-0 normalizes to 0.)
+    const frozenTokenEvidence = (
+      value: number | undefined,
+      minimum: number,
+    ): number | undefined => {
+      if (value === undefined) return undefined;
+      const rounded = Math.round(value);
+      return Number.isSafeInteger(rounded) && rounded >= minimum
+        ? rounded === 0
+          ? 0
+          : rounded
+        : undefined;
+    };
+    const frozenThresholdTokens =
+      settings.kind === "context-tokens"
+        ? frozenTokenEvidence(settings.value, 1)
+        : undefined;
+    const frozenEstimatedContextTokens = frozenTokenEvidence(guardTokens, 0);
+    const frozenLatestMeasuredContextTokens = frozenTokenEvidence(
+      snapshot.latestMeasuredContextTokens,
+      1,
+    );
+    const mainTriggerEvidence: Pick<
+      HandoffActivityStatus,
+      "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
+    > =
+      (input.owner ?? "main") === "main"
+        ? {
+            ...(frozenThresholdTokens !== undefined
+              ? { thresholdTokens: frozenThresholdTokens }
+              : {}),
+            ...(frozenEstimatedContextTokens !== undefined
+              ? { estimatedContextTokens: frozenEstimatedContextTokens }
+              : {}),
+            ...(frozenLatestMeasuredContextTokens !== undefined
+              ? { latestMeasuredContextTokens: frozenLatestMeasuredContextTokens }
+              : {}),
+          }
+        : {};
 
     const fingerprint = fingerprintOf(input, fingerprintTokens);
     if (lastFailureFingerprint !== undefined && lastFailureFingerprint === fingerprint) {
@@ -473,6 +527,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         maxAttempts: RUNTIME_HANDOFF_MAX_RAW_ATTEMPTS,
         startedAt: activityStartedAt,
         continued: false,
+        ...mainTriggerEvidence,
       });
     };
     const emitTerminal = (
@@ -495,6 +550,7 @@ export function createRuntimeHandoffRunner(): RuntimeHandoffRunner {
         disposition,
         endedAt: nowFn(),
         ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+        ...mainTriggerEvidence,
       });
     };
     // Settlement for an abort-discard exit after at least one send. The

@@ -596,6 +596,26 @@ describe("main handoff activity visibility", () => {
       disposition: "installed",
     });
     expect(activities[1]!.status.startedAt).toBe(activities[0]!.status.startedAt);
+    // Trigger evidence (main, context-tokens): the configured resolved
+    // threshold, frozen identically on both frames; the decision
+    // estimate is a finite token count at/above it; an anchor, when the
+    // transcript carries one, is a positive integer — never reconciled
+    // arithmetically against the other two.
+    for (const a of activities) {
+      expect(a.status.thresholdTokens).toBe(1_000);
+      expect(typeof a.status.estimatedContextTokens).toBe("number");
+      expect(a.status.estimatedContextTokens as number).toBeGreaterThanOrEqual(1_000);
+      if ("latestMeasuredContextTokens" in a.status) {
+        expect(a.status.latestMeasuredContextTokens as number).toBeGreaterThanOrEqual(1);
+        expect(Number.isInteger(a.status.latestMeasuredContextTokens)).toBe(true);
+      }
+    }
+    expect(activities[1]!.status.estimatedContextTokens).toBe(
+      activities[0]!.status.estimatedContextTokens,
+    );
+    expect("latestMeasuredContextTokens" in activities[1]!.status).toBe(
+      "latestMeasuredContextTokens" in activities[0]!.status,
+    );
     expect(typeof activities[1]!.status.endedAt).toBe("number");
     expect(JSON.stringify(activities)).not.toContain("HANDOFF PROSE ONE");
     await h.runtime.dispose();

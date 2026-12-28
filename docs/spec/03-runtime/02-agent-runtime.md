@@ -234,6 +234,26 @@ the candidate `generation` the attempt would install (installed count + 1,
 confirmed installed only by a `completed` terminal), the 1-based real
 `attempt` and its raw-attempt `maxAttempts` limit (the existing
 at-most-3-sends budget), and `startedAt`, the first send's epoch-ms origin.
+For a main-owned attempt the runner additionally freezes three optional
+numeric trigger-evidence values once per operation, before the first
+send, and stamps the identical values on the generating, retrying, and
+terminal frames of that operation: `thresholdTokens`, the actual
+resolved token threshold (the main owner resolves percent-or-token
+settings through `mainSelfHandoffThresholdTokens` and hands the runner
+`context-tokens` settings, so a percent trigger is reported in resolved
+tokens, never as the stored percent), and `estimatedContextTokens`, the
+decision occupancy (`budget.tokens`, the same number the trigger
+decision and hard-limit guard used). `latestMeasuredContextTokens` is
+the raw latest real provider usage participating in that estimate — the
+`estimateContextTokens(messages, model)` anchor (`usageTokens` when a
+last-usage anchor exists), read once by the main owner into its snapshot
+— and is absent when there is no anchor. It is a component readout, not
+a subtotal the other two reconcile against. Each field is independently
+omittable when invalid or inapplicable (non-token trigger, missing
+measurement), values are frozen so owner-side snapshot mutation mid-loop
+cannot change later frames, and delegate frames carry none of these
+fields, unchanged. Older producers omit some or all; older consumers
+ignore them. No threshold, retry, or persistence behavior changes.
 Terminal frames settle truthfully — `completed` (durable install reached;
 a stop after the commit point is still `completed`, never `cancelled`),
 `cancelled`, or `failed`, each with `disposition` (`installed` | `failed`
@@ -470,8 +490,10 @@ model context window minus request headroom: the maximum of a 16,384-token
 reserve floor (itself capped at half the window), the model maximum output
 capped at 25% of the window, and a 5% safety margin. One calibrated estimate
 — pi-ai message estimation anchored on the last reported usage, floored by
-the full-request estimate over conversation messages, system prompt, and
-tool schemas — is compared against that limit at prompt preflight
+the full-request estimate over the conversation messages as the request
+will carry them (raw system rows when the transcript has any, priced by the
+same journal protocol; otherwise the live system prompt and tool schemas
+once) — is compared against that limit at prompt preflight
 (including the pending user message) and at every next-turn preparation.
 Below the hard limit the turn proceeds unchanged, including above the
 former 90% trigger. At or above the hard limit no provider request starts:
@@ -483,6 +505,58 @@ terminal `CONTEXT_TOO_LARGE` with no compressed retry; the classifier
 recognizes every overflow wording pi-ai's `isContextOverflow` recognizes
 (including Bedrock's `prompt is too long: N tokens > M maximum` form), while
 Bedrock's token throttle stays rate limiting.
+
+**System-journal budget protocol.** The retained journal may accumulate many
+`system` rows, but a request does not send them all as-is: provider preparation
+(`resolveTranscript(context, supportsMidConvoSystemMessages)`) folds them into
+one effective leading system message unless the target model's compat declares
+mid-conversation system support (only a model carrying compat can prove
+that flag — a full `Model`, or a partial model that itself carries compat;
+a compat-less partial model folds). Folding is `getCurrentSystemMessage`: later `content`
+appends, `sections` replace by name with `null` deleting the section, and tool
+declarations resolve to the current set. Every context budget in the runtime
+prices what the next request would actually send under that preparation, never
+the sum of retained journal rows: the main hard-limit/preflight and
+handoff-trigger estimate, delegate budgets, and the output-cap input estimate
+and clamp all follow the same rule. With a real provider-usage anchor, the
+anchor is chosen on the original committed journal and keeps its historical
+position: its token count already contains the folded system as of that point,
+so only the effective positive growth past it is charged — `max(0, folded
+current system − folded system at the anchor)`, the baseline folded from the
+original prefix up to the anchor — plus the true non-system tail after the
+anchor (post-anchor system rows are not charged individually on the folded
+path). If no system row existed in that prefix, the amount of system inside
+the anchored usage is unknown, so the baseline is 0 and the whole effective
+current system is charged exactly once rather than manufacturing the current
+prompt as its own baseline. With no usage anchor, the estimate is the one
+effective folded system snapshot plus every non-system row. On a provider that
+supports mid-conversation system messages, preparation sends each update in
+place, so each actually transmitted system row is charged instead (with an
+anchor, every post-anchor row including system rows; without one, every row).
+A conservative consequence on the folded path: when the effective system
+shrinks past the anchor, the `max(0, delta)` floor earns no credit — the
+estimate retains the last actual usage until a later anchor replaces it.
+Cross-model switch: an anchor produced by a different model (its assistant
+row's (api, provider, model) identity differs from the current model's)
+measured the prefix under an unknown preparation — the identity triple
+alone never proves the old model's compat, so no semantics are guessed from
+it. When the triples match, anchoring is preserved exactly. When they
+differ, the estimate keeps the full measured usage but floors it at what
+the prefix costs as the current model will send it (folded once, or every
+delta mid-conversation) plus the same tail, so a folded-era anchor can
+never understate a mid-conversation request; the reverse direction keeps
+the larger measured usage until the next same-model anchor resets it — a
+deliberate conservative overcount bounded by the dropped-intermediate
+deltas. With no usage anchor there is nothing to preserve: the whole
+journal is priced under the current preparation alone. The
+still-streaming row is likewise never read as an anchor
+(`estimateLiveContextTokens`): the last committed anchor stands and the pending
+row is charged as trailing content. This alignment changes only the charge for
+retained system rows: the estimator heuristics (the 3.5 chars-per-token
+provider estimate and the output-cap leg's chars/4 plus CJK correction), all
+thresholds and hard-limit arithmetic, the raw journal and stored history, and
+every persistence format are unchanged, so a folded budget can no longer
+double-count rows the request never sends separately.
 
 Stored checkpoints are untouched. `summary`, `fresh_window`, and
 retained-tail fallback records written before the retirement still decode,
@@ -621,7 +695,12 @@ is running the runtime emits the `handoff_activity` event above with its
 real operation identity, candidate generation, attempt count, and limit;
 exactly one terminal frame settles it, and a cancellation or staleness
 rejection before commit settles it with nothing installed, exactly as the
-install truth requires (ADR 0360). The renderer reduction is scoped by the
+install truth requires (ADR 0360).
+The main attempt's snapshot also carries its frozen trigger evidence
+(above): the resolved token threshold, the decision `budget.tokens`,
+and the raw latest-measured anchor when one exists, identical across
+that operation's generating, retrying, and terminal frames. The
+renderer reduction is scoped by the
 envelope's own run identity (`turnId` / `parentToolCallId` / delegate
 `agentName`): a run's start clears only its own scope's operations
 (including a previous run's terminal), its end drops only its own scope's
@@ -3201,6 +3280,34 @@ resolver or its host RPC is unavailable or exceeds that deadline, the file
 tool continues with the runtime's base/root chain rather than waiting for the
 general host RPC timeout. A failed resolution never leaves a previously
 resolved sibling-directory chain active.
+
+**Delegate path-rule ownership.** The root agent keeps the behavior above
+unchanged: its initial prompt targets the project root, and its own path
+resolution replaces its active instruction section as before. Every delegate,
+by contrast, is owned by a single per-child instruction owner
+(`DelegateInstructionOwner`, keyed by delegation): a child always starts from
+the project BASE chain — the root-targeted initial chain — never from its
+parent's or the root's current nested chain, so a nested grandchild starts
+from BASE exactly as a first-level child does. Only that child's own
+successful path resolution replaces its own current chain, and the replacement
+is visible on its next request; a failed resolution leaves its own prompt on
+the BASE chain. Ownership is isolated in both directions: one child's resolved
+rules never reach a sibling, its parent, the root, or a child it spawns, and
+no child's apply ever rewrites another agent's prompt. Generations make stale
+results inert: each claim takes the owner's next generation, and a resolution
+that lands after a newer claim, after settlement, or after cancellation is
+discarded and must not overwrite the child's current chain (the tool call
+itself still proceeds with the prompt the child already had). The resolution
+*promise* may be shared read-only — the per-directory claim cache keyed by
+project root and target directory means concurrent readers of the same
+directory observe one resolution — but each agent applies it only to its own
+prompt under its own generation guard; caching the promise never shares the
+applied chain. Resolved instructions live in the system prompt only: they are
+never written into a tool result, so file contents and tool output carry no
+instruction text. Existing permission and cancellation semantics are
+unchanged, and no persistence format changes: the owner is in-memory runtime
+state that dies with the delegation, and the BASE chain is recomputed from
+the session's project instructions, not stored per child.
 
 All discovery stays within the session project root. A target path outside the
 project root, or the root path itself, resolves to the root's own chain instead

@@ -17,6 +17,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   estimateContextTokens,
   estimateLiveContextTokens,
+  type MidConvoCompatCarrier,
 } from "./pi-runtime-estimates.js";
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -84,6 +85,15 @@ export function automaticCompactionThresholdFor(
 export type ContextBudgetModel = {
   contextWindow?: number;
   maxTokens?: number;
+  /**
+   * Carried compat, preserved through estimation (see
+   * `estimateContextTokensFor`): a partial model that proves
+   * mid-conversation system support must not lose that fact at the gate.
+   */
+  compat?: { supportsMidConvoSystemMessages?: boolean } & Record<
+    string,
+    unknown
+  >;
 };
 
 /**
@@ -154,9 +164,19 @@ function estimateContextTokensFor(
   model: ContextBudgetModelInput,
   messages: AgentMessage[],
 ): ReturnType<typeof estimateContextTokens> {
-  return "api" in model
-    ? estimateContextTokens(messages, model)
-    : estimateContextTokens(messages);
+  // Preserve every fact the caller actually holds: a full model travels
+  // whole; a partial window-facts model that carries compat still proves
+  // its system preparation, so it travels too (the estimator's compat read
+  // is structural). Only a model with neither api nor compat is estimated
+  // model-less, keeping the conservative folded/hosted-search behavior.
+  if ("api" in model) return estimateContextTokens(messages, model);
+  if ((model as MidConvoCompatCarrier).compat !== undefined) {
+    return estimateContextTokens(
+      messages,
+      model as unknown as Model<Api>,
+    );
+  }
+  return estimateContextTokens(messages);
 }
 
 /** Thresholds for a model window, plus the estimated size of `messages`. */
@@ -186,7 +206,13 @@ export function contextBudgetForStreaming(
   const estimate =
     "api" in model
       ? estimateLiveContextTokens(committed, live, model)
-      : estimateLiveContextTokens(committed, live);
+      : (model as MidConvoCompatCarrier).compat !== undefined
+        ? estimateLiveContextTokens(
+            committed,
+            live,
+            model as unknown as Model<Api>,
+          )
+        : estimateLiveContextTokens(committed, live);
   return {
     tokens: estimate.tokens,
     ...contextBudgetLimitsFor(model),
