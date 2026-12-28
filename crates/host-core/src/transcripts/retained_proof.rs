@@ -614,15 +614,58 @@ fn clear_memory(data_dir: &Path, session_id: &str) {
     }
 }
 
+fn remove_durable_file(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "retained proof cleanup failed");
+        }
+    }
+}
+
+/// Remove the durable sidecar plus every publication temp a crashed
+/// [`persist_durable`] may have left for this session. Temp names are
+/// `unique_tmp_path` suffixes on `<session_id>.retained-proof.tmp`, so
+/// they share the exact prefix swept here; no other session's files —
+/// and no non-temp file of this session — match it. Best-effort:
+/// failures are logged (above) and never change the outcome of the
+/// deletion that triggered the sweep.
+fn remove_durable_files(data_dir: &Path, session_id: &str) {
+    let Some(path) = durable_path(data_dir, session_id) else {
+        return;
+    };
+    remove_durable_file(&path);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp_prefix = format!("{session_id}.retained-proof.tmp.tmp");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(path = %parent.display(), %error, "retained proof temp sweep failed");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&tmp_prefix))
+        {
+            remove_durable_file(&entry.path());
+        }
+    }
+}
+
 /// Drop a session's proof, memory and durable sidecar alike (session
-/// deletion / full removal). The sidecar removal is best-effort: a
-/// leftover file can only ever miss (its session's files are gone, so
-/// no key can reconstruct), never grant a proof.
+/// deletion / full removal), including any crashed-persist temp
+/// leftovers. Removal is best-effort: a leftover file can only ever
+/// miss (its session's files are gone, so no key can reconstruct),
+/// never grant a proof, and a cleanup failure never alters the
+/// deletion's semantics — it only leaves a diagnosable warning.
 pub(crate) fn forget(data_dir: &Path, session_id: &str) {
     clear_memory(data_dir, session_id);
-    if let Some(path) = durable_path(data_dir, session_id) {
-        let _ = std::fs::remove_file(&path);
-    }
+    remove_durable_files(data_dir, session_id);
 }
 
 /// Test-only cold-process simulation: drop the in-memory entry but
