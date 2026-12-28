@@ -280,12 +280,17 @@ export async function handoffActivitySamples(driver, { scope = "main" } = {}) {
       '[data-testid="handoff-activity"], [data-testid="run-activity-indicator"][data-phase*="handoff"]',
     ));
     return nodes.map((node) => ({
+      operationId: node.getAttribute("data-operation-id"),
       phase: node.getAttribute("data-phase") ?? node.getAttribute("data-status") ?? "",
       generation: node.getAttribute("data-generation"),
       attempt: node.getAttribute("data-attempt"),
       maxAttempts: node.getAttribute("data-max-attempts") ?? node.getAttribute("data-maxAttempts"),
       elapsedMs: node.getAttribute("data-elapsed-ms"),
       outcome: node.getAttribute("data-outcome"),
+      thresholdTokens: node.getAttribute("data-threshold-tokens"),
+      estimatedContextTokens: node.getAttribute("data-estimated-context-tokens"),
+      latestMeasuredContextTokens: node.getAttribute("data-latest-measured-context-tokens"),
+      triggerText: (node.querySelector('[data-testid="handoff-activity-trigger"]')?.textContent ?? "").trim().replace(/\\s+/g, " ").slice(0, 300),
       text: (node.textContent ?? "").trim().replace(/\\s+/g, " ").slice(0, 300),
     }));
   })()`);

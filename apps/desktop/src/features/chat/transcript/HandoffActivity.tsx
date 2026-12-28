@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { formatToolDuration } from "../../../lib/tool-display";
+import { formatCompactTokens } from "../../../lib/subagent-ui-metrics";
 import {
+  handoffActivityTriggerSnapshot,
   isTerminalHandoffPhase,
   type StoredHandoffActivity,
 } from "../../../lib/handoff-visibility";
-
 /**
  * One live handoff generation attempt, stated truthfully from its frames:
  * the candidate generation, the real send counters, and elapsed time
@@ -23,8 +24,34 @@ export function HandoffActivityRow({
   /** Current epoch ms for live elapsed; tests pin it through SSR props. */
   now?: number;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { status } = stored;
+  const snapshot = handoffActivityTriggerSnapshot(status);
+  const snapshotParts = snapshot
+    ? [
+        ...(snapshot.thresholdTokens !== undefined
+          ? [
+              t("chat.handoffActivityThreshold", {
+                value: formatCompactTokens(snapshot.thresholdTokens, i18n.language),
+              }),
+            ]
+          : []),
+        ...(snapshot.estimatedContextTokens !== undefined
+          ? [
+              t("chat.handoffActivityEstimatedContext", {
+                value: formatCompactTokens(snapshot.estimatedContextTokens, i18n.language),
+              }),
+            ]
+          : []),
+        ...(snapshot.latestMeasuredContextTokens !== undefined
+          ? [
+              t("chat.handoffActivityLatestMeasured", {
+                value: formatCompactTokens(snapshot.latestMeasuredContextTokens, i18n.language),
+              }),
+            ]
+          : []),
+      ]
+    : [];
   const live = !isTerminalHandoffPhase(status.phase);
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -75,12 +102,22 @@ export function HandoffActivityRow({
       data-max-attempts={status.maxAttempts}
       data-elapsed-ms={elapsedMs}
       data-outcome={outcome}
+      data-threshold-tokens={snapshot?.thresholdTokens}
+      data-estimated-context-tokens={snapshot?.estimatedContextTokens}
+      data-latest-measured-context-tokens={snapshot?.latestMeasuredContextTokens}
       role="status"
     >
-      <span className="handoff-activity-label">{label}</span>
-      <span className="handoff-activity-elapsed">{elapsed}</span>
-      {status.phase === "failed" && status.errorCode ? (
-        <span className="handoff-activity-error">{status.errorCode}</span>
+      <span className="handoff-activity-line">
+        <span className="handoff-activity-label">{label}</span>
+        <span className="handoff-activity-elapsed">{elapsed}</span>
+        {status.phase === "failed" && status.errorCode ? (
+          <span className="handoff-activity-error">{status.errorCode}</span>
+        ) : null}
+      </span>
+      {snapshotParts.length > 0 ? (
+        <span className="handoff-activity-trigger" data-testid="handoff-activity-trigger">
+          {snapshotParts.join(" · ")}
+        </span>
       ) : null}
     </div>
   );

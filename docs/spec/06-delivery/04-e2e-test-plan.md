@@ -24004,6 +24004,27 @@ recorded trees.
   summary attempt (bounded retries exhausted) installs nothing and the
   run continues on its original context; default `off` changes nothing
   and makes no summary request.
+- **Live trigger snapshot (phases G1/G2):** while the summary request is
+  held (G1) or backing off before its retry (G2), the live activity node
+  states the frozen trigger snapshot beside its generation/attempt
+  stamps: the resolved token threshold that fired the attempt (phase G
+  arms 1k, asserted as `data-threshold-tokens=1000`), the estimated
+  next-request context at the decision (`data-estimated-context-tokens`,
+  at/above that threshold), and the latest measured figure
+  (`data-latest-measured-context-tokens`) asserted at its exact seeded
+  value — the filler row's provider usage, 24400, rendered as
+  `latest measured 24.4K` — each also labelled in the snapshot line's
+  text. The G2 retrying frame restates its own operation's generating
+  frame snapshot exactly (same `operationId`); values are never compared
+  across different operations (G1 vs G2). The fixture samples these
+  attributes (`handoffActivitySamples` in
+  `scripts/e2e/context-lifecycle/fixture.mjs`); the desktop component
+  suite (`apps/desktop/test/handoff-visibility.test.mjs`) additionally
+  proves that an omitted field states nothing, that untrusted snapshot
+  values render nothing, that a snapshot-disagreeing retry cannot
+  splice onto an operation, and that a same-identity terminal frame
+  still settles while retaining the first-stated snapshot. Historical
+  checkpoints are unchanged.
 - **Runner:** `scripts/e2e-main-self-handoff.mjs` — the real built Desktop in
   a hidden window (`e2eEnv()`), Host SQLite and the agent sidecar behind one
   loopback scripted model that records every provider request. Phases: (A)

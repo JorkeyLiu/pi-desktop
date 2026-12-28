@@ -2648,6 +2648,24 @@ limit, elapsed from its real start — which settles to its one terminal
 frame (installed / failed / cancelled / stale / disposed) and then leaves
 the installed checkpoint row (or nothing, when nothing installed) as the
 standing evidence.
+When the frame carries the optional trigger snapshot, the activity node
+adds a second, precisely labelled line under its first: the resolved
+token threshold that fired the attempt, the estimated next-request
+context at that decision, and — only when the runtime stated a real
+provider measurement behind the estimate — that latest measured figure,
+each in the compact locale token form and only for fields actually
+present. The three are raw component readouts frozen for the life of one
+operation (identical on generating, retrying, and terminal frames); the
+renderer never sums or reconciles them, never derives one from another,
+and treats any malformed snapshot value as rejecting the frame whole at
+parse time. At reduction time a terminal frame with the same operation
+identity and a lawful terminal phase still settles its operation even
+when its snapshot numbers differ from the first frame's, retaining the
+snapshot the operation first stated; only a non-terminal frame that
+disagrees is ignored. A frame that omits the snapshot (an older producer, a non-token trigger,
+or an unanchored estimate) draws no snapshot line and states no figure.
+On a narrow transcript column the snapshot line wraps within the column
+rather than overflowing it.
 
 
 ### 8.4b Delegated-task handoff checkpoint

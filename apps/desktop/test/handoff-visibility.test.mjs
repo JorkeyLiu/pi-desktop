@@ -32,6 +32,7 @@ async function loadLib() {
           `export {`,
           `  mainHandoffOf, isMainHandoffMark, isExactHandoffSummary,`,
           `  parseHandoffActivityStatus, reduceHandoffActivity, pruneHandoffActivities,`,
+          `  handoffActivityTriggerSnapshot,`,
           `  mainHandoffActivities, delegateHandoffActivities,`,
           `  delegationHandoffCheckpointOf, runtimeHandoffCheckpoints,`,
           `} from "../src/lib/handoff-visibility.ts";`,
@@ -152,6 +153,84 @@ test("activity frames validate whole and reduce first-terminal-wins", async () =
   assert.deepEqual(lib.delegateHandoffActivities(withDelegate, new Set(["other"])), []);
 });
 
+test("trigger snapshot: optional fields validate whole, retry consistency is frozen", async () => {
+  const lib = await loadLib();
+  const base = {
+    operationId: "opT", owner: "main", phase: "generating", generation: 2,
+    attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+  };
+  const snapshot = { thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000 };
+  // Old producer frames (no snapshot fields) still validate unchanged.
+  assert.deepEqual(lib.parseHandoffActivityStatus(base), base);
+  assert.deepEqual(lib.parseHandoffActivityStatus({ ...base, ...snapshot }), { ...base, ...snapshot });
+  // Each field is independently omittable.
+  assert.deepEqual(
+    lib.parseHandoffActivityStatus({ ...base, estimatedContextTokens: 0 }),
+    { ...base, estimatedContextTokens: 0 },
+  );
+  assert.deepEqual(lib.handoffActivityTriggerSnapshot(base), undefined);
+  assert.deepEqual(lib.handoffActivityTriggerSnapshot({ ...base, ...snapshot }), snapshot);
+  // Untrusted snapshot values reject the whole frame.
+  for (const bad of [
+    { thresholdTokens: 0 }, { thresholdTokens: -1 }, { thresholdTokens: 1.5 },
+    { thresholdTokens: "180000" }, { thresholdTokens: Number.NaN },
+    { estimatedContextTokens: -1 }, { estimatedContextTokens: Infinity },
+    { latestMeasuredContextTokens: 0 }, { latestMeasuredContextTokens: null },
+  ]) {
+    assert.equal(lib.parseHandoffActivityStatus({ ...base, ...bad }), undefined, JSON.stringify(bad));
+    assert.equal(lib.handoffActivityTriggerSnapshot({ ...base, ...snapshot, ...bad }), undefined);
+  }
+  // Retries carry the identical snapshot; a disagreeing retry is ignored whole.
+  let trigOps = lib.reduceHandoffActivity(undefined, { status: { ...base, ...snapshot } });
+  const retrySame = lib.reduceHandoffActivity(trigOps, { status: { ...base, phase: "retrying", attempt: 2, ...snapshot } });
+  assert.equal(retrySame.opT.status.attempt, 2);
+  assert.equal(retrySame.opT.status.thresholdTokens, 180000);
+  const retryDisagree = lib.reduceHandoffActivity(retrySame, {
+    status: { ...base, phase: "retrying", attempt: 3, ...snapshot, estimatedContextTokens: 999 },
+  });
+  assert.equal(retryDisagree, retrySame, "snapshot disagreement cannot splice onto the operation");
+  // An older-producer retry that omits the snapshot keeps the stated one.
+  const retryOmits = lib.reduceHandoffActivity(retrySame, { status: { ...base, phase: "retrying", attempt: 3 } });
+  assert.equal(retryOmits.opT.status.attempt, 3);
+  assert.equal(retryOmits.opT.status.latestMeasuredContextTokens, 24000);
+  // The terminal frame with the same snapshot settles; a later disagreeing terminal is ignored.
+  const done = lib.reduceHandoffActivity(retryOmits, {
+    status: { ...base, phase: "completed", continued: true, disposition: "installed", endedAt: 5000, ...snapshot },
+  });
+  assert.equal(done.opT.status.phase, "completed");
+  assert.equal(done.opT.status.estimatedContextTokens, 200000);
+  // Regression: a terminal frame with the same identity but disagreeing
+  // snapshot values must still settle (never dropped over its numbers),
+  // retaining the snapshot the operation first stated.
+  const termBase = { ...base, operationId: "opT2" };
+  let termOps = lib.reduceHandoffActivity(undefined, { status: { ...termBase, ...snapshot } });
+  const settled = lib.reduceHandoffActivity(termOps, {
+    status: {
+      ...termBase, phase: "completed", continued: true, disposition: "installed", endedAt: 6000,
+      thresholdTokens: 999, estimatedContextTokens: 12345, latestMeasuredContextTokens: 7,
+    },
+  });
+  assert.equal(settled.opT2.status.phase, "completed", "terminal settles despite snapshot disagreement");
+  assert.equal(settled.opT2.status.disposition, "installed");
+  assert.equal(settled.opT2.status.endedAt, 6000);
+  assert.equal(settled.opT2.status.thresholdTokens, 180000, "first-stated snapshot retained");
+  assert.equal(settled.opT2.status.estimatedContextTokens, 200000);
+  assert.equal(settled.opT2.status.latestMeasuredContextTokens, 24000);
+  const afterSettled = lib.reduceHandoffActivity(settled, {
+    status: { ...termBase, phase: "cancelled", continued: false, disposition: "cancelled", endedAt: 7000, ...snapshot },
+  });
+  assert.equal(afterSettled, settled, "first terminal still wins after a disagreeing settle");
+  // Same for a failed terminal carrying different values.
+  let failOps = lib.reduceHandoffActivity(undefined, { status: { ...termBase, operationId: "opT3", ...snapshot } });
+  const failed = lib.reduceHandoffActivity(failOps, {
+    status: {
+      ...termBase, operationId: "opT3", phase: "failed", continued: false,
+      disposition: "failed", endedAt: 6500, errorCode: "summary-failed", estimatedContextTokens: 1,
+    },
+  });
+  assert.equal(failed.opT3.status.phase, "failed", "failed terminal settles despite disagreement");
+  assert.equal(failed.opT3.status.estimatedContextTokens, 200000, "failed settle retains first snapshot");
+});
 test("summary result must exactly match the requested identity", async () => {
   const lib = await loadLib();
   const req = { checkpointId: "cp1", generation: 2, throughMessageId: "m1" };
@@ -353,6 +432,54 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
     }));
     assert.match(completed, /data-outcome="installed"/);
     assert.match(completed, /continuing automatically/);
+    // Trigger snapshot: all three figures render precisely labelled, as
+    // data attributes and as the second snapshot line.
+    const withSnapshot = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op4", owner: "main", phase: "retrying", generation: 2,
+          attempt: 2, maxAttempts: 3, startedAt: 1000, continued: false,
+          thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
+        },
+      },
+      now: 61000,
+    }));
+    assert.match(withSnapshot, /data-threshold-tokens="180000"/);
+    assert.match(withSnapshot, /data-estimated-context-tokens="200000"/);
+    assert.match(withSnapshot, /data-latest-measured-context-tokens="24000"/);
+    assert.match(withSnapshot, /data-testid="handoff-activity-trigger"/);
+    assert.match(withSnapshot, /trigger threshold 180K/);
+    assert.match(withSnapshot, /estimated request context 200K/);
+    assert.match(withSnapshot, /latest measured 24K/);
+    // Partial snapshot (delegate non-token trigger / unanchored estimate):
+    // only the stated figure renders.
+    const partial = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op5", owner: "delegate", phase: "generating", generation: 1,
+          attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+          estimatedContextTokens: 5000,
+        },
+        parentToolCallId: "call-1",
+      },
+      now: 2000,
+    }));
+    assert.match(partial, /estimated request context 5K/);
+    assert.doesNotMatch(partial, /trigger threshold|latest measured/, "omitted fields state nothing");
+    // Old producer frame: no snapshot line, no snapshot attributes.
+    assert.doesNotMatch(retrying, /handoff-activity-trigger|data-threshold-tokens/, "legacy frame renders no snapshot");
+    // Untrusted snapshot values never render, even bypassing the parser.
+    const hostile = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op6", owner: "main", phase: "generating", generation: 1,
+          attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+          thresholdTokens: -5, estimatedContextTokens: 1.5, latestMeasuredContextTokens: "x",
+        },
+      },
+      now: 2000,
+    }));
+    assert.doesNotMatch(hostile, /handoff-activity-trigger|data-threshold-tokens|NaN/, "untrusted figures render nothing");
   } finally { await vite.close(); }
 });
 

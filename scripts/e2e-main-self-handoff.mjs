@@ -822,6 +822,16 @@ async function main() {
       assert.ok(genActivity.attempt === "1" || genActivity.attempt === "0", `phase G1: the live activity stamps the current attempt, saw ${genActivity.attempt}`);
       assert.ok(genActivity.generation === "1" || genActivity.generation === null || genActivity.generation === undefined, `phase G1: the live activity stamps the candidate generation, saw ${genActivity.generation}`);
       assert.ok(genActivity.elapsedMs === null || genActivity.elapsedMs === undefined || /^\d+$/.test(genActivity.elapsedMs), `phase G1: elapsed is a real millisecond stamp, saw ${genActivity.elapsedMs}`);
+      // Trigger snapshot: phase G armed a 1k context-tokens threshold, so
+      // the held generating frame carries the resolved threshold (1000),
+      // the decision estimate at/above it, and a labelled snapshot line.
+      // The seeded filler row anchors the latest measured context at its
+      // provider usage (24_400 total tokens), frozen at the decision —
+      // assert that exact value, not merely a digit shape.
+      assert.equal(genActivity.thresholdTokens, "1000", `phase G1: trigger snapshot states the resolved 1k threshold, saw ${genActivity.thresholdTokens}`);
+      assert.ok(/^\d+$/.test(genActivity.estimatedContextTokens ?? "") && Number(genActivity.estimatedContextTokens) >= 1000, `phase G1: estimated context at the firing decision is at/above the threshold, saw ${genActivity.estimatedContextTokens}`);
+      assert.equal(genActivity.latestMeasuredContextTokens, "24400", `phase G1: latest measured is the seeded filler row's provider usage (24400), saw ${genActivity.latestMeasuredContextTokens}`);
+      assert.ok(/trigger threshold/i.test(genActivity.triggerText ?? "") && /estimated request context/i.test(genActivity.triggerText ?? "") && /latest measured 24\.4K/i.test(genActivity.triggerText ?? ""), `phase G1: snapshot line labels threshold, estimated context, and latest measured, saw ${JSON.stringify(genActivity.triggerText)}`);
       assert.equal((await renderedHandoffRows(driver)).length, 0, "phase G1: no success row is drawn while the summary is in flight");
       held3Gate.release();
       await driver.waitForIdle(held3Seeded.sessionId, "phase G1: turn settled after release (auto-continue)");
@@ -850,6 +860,13 @@ async function main() {
       const beforeG2 = model.state.requests.length;
       await driver.sendPrompt(RETRY3_TURN);
       await waitForRequest((r) => r.index >= beforeG2 && isSummaryRequest(r) && r.raw.includes("RETRY3-USER"), "phase G2: first (failing) summary request reached the model", beforeG2);
+      // Opportunistically capture this operation's generating frame first;
+      // the retrying frame below must restate its frozen snapshot exactly
+      // (same operationId only — never compare across operations).
+      let genActivityG2 = null;
+      try {
+        genActivityG2 = await waitForHandoffActivity(driver, activityIsGenerating, "phase G2: generating handoff activity visible while first attempt is in flight", { timeoutMs: 8_000 });
+      } catch { genActivityG2 = null; }
       let retryActivity = null;
       try {
         retryActivity = await waitForHandoffActivity(driver, activityIsRetrying, "phase G2: retrying handoff activity visible during backoff", { timeoutMs: 30_000 });
@@ -862,6 +879,22 @@ async function main() {
       assert.ok(g2Summaries.length >= 2, `phase G2: at least the failed send plus the successful retry fired, saw ${g2Summaries.length}`);
       if (retryActivity) {
         assert.equal(retryActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "phase G2: the retrying activity stamps the raw attempt limit (3)");
+        // The retrying frame carries this operation's frozen trigger
+        // snapshot: the 1k resolved threshold and the seeded filler row's
+        // provider usage (24400) as latest measured. Assert exact values,
+        // not digit shapes. (G1 is a different operation; its snapshot is
+        // never compared against this one's.)
+        assert.equal(retryActivity.thresholdTokens, "1000", `phase G2: retrying snapshot keeps the resolved 1k threshold, saw ${retryActivity.thresholdTokens}`);
+        assert.ok(/^\d+$/.test(retryActivity.estimatedContextTokens ?? "") && Number(retryActivity.estimatedContextTokens) >= 1000, `phase G2: retrying estimated context is at/above the threshold, saw ${retryActivity.estimatedContextTokens}`);
+        assert.equal(retryActivity.latestMeasuredContextTokens, "24400", `phase G2: retrying latest measured is the seeded filler row's provider usage (24400), saw ${retryActivity.latestMeasuredContextTokens}`);
+        assert.ok(/trigger threshold/i.test(retryActivity.triggerText ?? "") && /estimated request context/i.test(retryActivity.triggerText ?? "") && /latest measured 24\.4K/i.test(retryActivity.triggerText ?? ""), `phase G2: retrying snapshot line labels threshold, estimated context, and latest measured, saw ${JSON.stringify(retryActivity.triggerText)}`);
+        // Retry consistency within this operation: when both frames were
+        // captured under the same operationId, the snapshot must be frozen.
+        if (genActivityG2 && genActivityG2.operationId && genActivityG2.operationId === retryActivity.operationId) {
+          assert.equal(retryActivity.thresholdTokens, genActivityG2.thresholdTokens, "phase G2: retry restates the generating frame's thresholdTokens within the same operation");
+          assert.equal(retryActivity.estimatedContextTokens, genActivityG2.estimatedContextTokens, "phase G2: retry restates the generating frame's estimatedContextTokens within the same operation");
+          assert.equal(retryActivity.latestMeasuredContextTokens, genActivityG2.latestMeasuredContextTokens, "phase G2: retry restates the generating frame's latestMeasuredContextTokens within the same operation");
+        }
       }
       await assertNoLiveHandoffActivity(driver, "phase G2 after install");
       await installClipboardRecorder(driver);

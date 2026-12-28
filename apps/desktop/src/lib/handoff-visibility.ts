@@ -1,5 +1,6 @@
 import {
   isDelegationHandoffCheckpoint,
+  isValidHandoffTriggerSnapshot,
   mainHandoffCheckpointDetails,
   type ContextCompactionMark,
   type DelegationHandoffCheckpoint,
@@ -73,6 +74,58 @@ const TERMINAL_PHASES = new Set(["completed", "cancelled", "failed"]);
 function isSafeCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
+/**
+ * The optional trigger snapshot a frame may carry, named from the shared
+ * status type (no second field definition): the resolved token threshold
+ * that fired the attempt, the estimated next-request context at the
+ * decision boundary, and the latest real provider measurement behind
+ * that estimate. Each field is independently omittable (a non-token
+ * trigger has no threshold; an unanchored estimate has no measurement).
+ * The three are raw component readouts, frozen at the decision boundary
+ * for the life of one operation — the renderer never sums or reconciles
+ * them against each other.
+ */
+export type HandoffActivityTriggerSnapshot = Pick<
+  HandoffActivityStatus,
+  "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
+>;
+
+/**
+ * The validated trigger snapshot of one status, or `undefined` when the
+ * status carries no snapshot fields — or when the shared snapshot check
+ * rejects a present field. A status built without going through
+ * `parseHandoffActivityStatus` gets the same treatment here, so the row
+ * never renders an unvalidated figure.
+ */
+export function handoffActivityTriggerSnapshot(
+  status: HandoffActivityTriggerSnapshot,
+): HandoffActivityTriggerSnapshot | undefined {
+  if (!isValidHandoffTriggerSnapshot(status)) return undefined;
+  const { thresholdTokens, estimatedContextTokens, latestMeasuredContextTokens } = status;
+  if (
+    thresholdTokens === undefined &&
+    estimatedContextTokens === undefined &&
+    latestMeasuredContextTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(thresholdTokens !== undefined ? { thresholdTokens } : {}),
+    ...(estimatedContextTokens !== undefined ? { estimatedContextTokens } : {}),
+    ...(latestMeasuredContextTokens !== undefined ? { latestMeasuredContextTokens } : {}),
+  };
+}
+
+function sameTriggerSnapshot(
+  a: HandoffActivityTriggerSnapshot,
+  b: HandoffActivityTriggerSnapshot,
+): boolean {
+  return (
+    a.thresholdTokens === b.thresholdTokens &&
+    a.estimatedContextTokens === b.estimatedContextTokens &&
+    a.latestMeasuredContextTokens === b.latestMeasuredContextTokens
+  );
+}
 
 /**
  * Structural validation of one live handoff activity frame. Anything
@@ -116,6 +169,10 @@ export function parseHandoffActivityStatus(
     return undefined;
   }
   if (s.errorCode !== undefined && typeof s.errorCode !== "string") return undefined;
+  // The trigger snapshot is optional and independently omittable; its
+  // three fields are validated by the one shared check. One malformed
+  // field rejects the whole frame rather than rendering a partial figure.
+  if (!isValidHandoffTriggerSnapshot(value)) return undefined;
   return value as HandoffActivityStatus;
 }
 
@@ -138,7 +195,14 @@ export type StoredHandoffActivity = {
  * operation — a duplicate terminal, a non-terminal landing after the
  * commit point, or anything predating the terminal's start — are ignored,
  * so a stop racing the durable commit can never rewrite a completed
- * install as cancelled (or vice versa).
+ * install as cancelled (or vice versa). The trigger snapshot is frozen at
+ * the decision boundary: a non-terminal frame that disagrees with — or
+ * invalidly restates — the snapshot already stored for this operation
+ * is ignored whole, and a frame that merely omits the snapshot (an older
+ * producer) keeps the stated one. A terminal frame is never dropped over
+ * its snapshot values: same operation identity and a lawful terminal
+ * phase settle the operation normally, retaining the snapshot the
+ * operation first stated.
  *
  * Returns the same record object when the frame changes nothing.
  */
@@ -153,6 +217,39 @@ export function reduceHandoffActivity(
     if (stored.status.generation !== current.status.generation) return operations as Record<string, StoredHandoffActivity>;
     if (!isTerminalHandoffPhase(stored.status.phase) && stored.status.attempt < current.status.attempt) {
       return operations as Record<string, StoredHandoffActivity>;
+    }
+    const existing = handoffActivityTriggerSnapshot(current.status);
+    const incoming = handoffActivityTriggerSnapshot(stored.status);
+    const hasSnapshotFields =
+      stored.status.thresholdTokens !== undefined ||
+      stored.status.estimatedContextTokens !== undefined ||
+      stored.status.latestMeasuredContextTokens !== undefined;
+    const terminal = isTerminalHandoffPhase(stored.status.phase);
+    if (!terminal && hasSnapshotFields) {
+      // Non-terminal frames must restate the frozen snapshot exactly (or
+      // omit it, keeping the stored one below); anything else is ignored.
+      if (incoming === undefined) return operations as Record<string, StoredHandoffActivity>;
+      if (existing !== undefined && !sameTriggerSnapshot(existing, incoming)) {
+        return operations as Record<string, StoredHandoffActivity>;
+      }
+    }
+    if (existing !== undefined && (incoming === undefined || !sameTriggerSnapshot(existing, incoming))) {
+      // Omitted on this frame, or a terminal frame whose values differ:
+      // settle/advance with the snapshot the operation first stated.
+      // (A terminal frame reaches here only with same identity — checked
+      // above — so its settlement is never dropped over snapshot values.)
+      return {
+        ...(operations ?? {}),
+        [stored.status.operationId]: {
+          ...stored,
+          status: {
+            ...stored.status,
+            thresholdTokens: existing.thresholdTokens,
+            estimatedContextTokens: existing.estimatedContextTokens,
+            latestMeasuredContextTokens: existing.latestMeasuredContextTokens,
+          },
+        },
+      };
     }
   }
   return { ...(operations ?? {}), [stored.status.operationId]: stored };
