@@ -1357,7 +1357,7 @@ fn scoped_turn_delete_pure_discards_inline_launch_and_retains_pack_and_sidecar()
 
     // The off-lock prepared splice (the path the RPC layer drives).
     let capture = capture_scoped_splice(&db, &session_id).unwrap();
-    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture)
+    let prepared = prepare_scoped_splice(&db, db.data_dir(), &session_id, "u2", "turn", &capture)
         .unwrap()
         .unwrap_or_else(|_| panic!("nonempty sidecar made the prepared splice ineligible"));
     transcripts::read_stats::reset();
@@ -2818,7 +2818,7 @@ fn scoped_splice_settlement_race_retries_and_retained_settlement_survives() {
         let _ = release_tx.send(());
     });
     let capture = capture_scoped_splice(&db, &session_id).unwrap();
-    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture);
+    let prepared = prepare_scoped_splice(&db, db.data_dir(), &session_id, "u2", "turn", &capture);
     settler.join().expect("settler thread panicked");
     // The settlement moved the sidecar under preparation: no stale
     // proof may be committed. Either preparation itself refused the
@@ -2858,7 +2858,7 @@ fn scoped_splice_settlement_race_retries_and_retained_settlement_survives() {
     // The discard now applies legitimately, the retained launch and
     // its entry stay byte-identical, and the settlement still serves.
     let capture = capture_scoped_splice(&db, &session_id).unwrap();
-    let prepared = prepare_scoped_splice(db.data_dir(), &session_id, "u2", "turn", &capture)
+    let prepared = prepare_scoped_splice(&db, db.data_dir(), &session_id, "u2", "turn", &capture)
         .expect("retry preparation")
         .unwrap();
     let result = match commit_prepared_scoped_splice(&db, &session_id, prepared).unwrap() {

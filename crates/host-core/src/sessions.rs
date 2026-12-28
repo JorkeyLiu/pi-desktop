@@ -6526,7 +6526,7 @@ fn survivor_inline_and_proof_match(
 ) -> bool {
     let conn = db.conn();
     let mut stmt = match conn.prepare_cached(
-        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+        "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
          FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
     ) {
         Ok(stmt) => stmt,
@@ -6534,13 +6534,14 @@ fn survivor_inline_and_proof_match(
     };
     let rows = match stmt.query_map(params![session_id], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, Option<i64>>(7)?,
         ))
     }) {
         Ok(rows) => rows,
@@ -6553,10 +6554,11 @@ fn survivor_inline_and_proof_match(
     let mut position = 0usize;
     let mut packed_hashed = 0usize;
     for row in rows {
-        let Ok((id, role, tool_name, is_error, text, created_at, streaming)) = row else {
+        let Ok((seq, id, role, tool_name, is_error, text, created_at, streaming)) = row else {
             return false;
         };
-        if position >= physical_ids.len() || id != physical_ids[position] {
+        if position >= physical_ids.len() || seq != position as i64 || id != physical_ids[position]
+        {
             return false;
         }
         position += 1;
@@ -6634,7 +6636,7 @@ fn survivor_columns_match(
 ) -> bool {
     let conn = db.conn();
     let mut stmt = match conn.prepare_cached(
-        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+        "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
          FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
     ) {
         Ok(stmt) => stmt,
@@ -6642,13 +6644,14 @@ fn survivor_columns_match(
     };
     let rows = match stmt.query_map(params![session_id], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, Option<i64>>(7)?,
         ))
     }) {
         Ok(rows) => rows,
@@ -6666,7 +6669,7 @@ fn survivor_columns_match(
     }
     for (position, row) in stored.iter().enumerate() {
         let id = &physical_ids[position];
-        if row.0 != *id {
+        if row.0 != position as i64 || row.1 != *id {
             return false;
         }
         if discarded.contains(id.as_str()) {
@@ -6675,12 +6678,12 @@ fn survivor_columns_match(
         let Some(columns) = packed.get(id).or_else(|| inline.get(id)) else {
             return false;
         };
-        if row.1 != columns.role
-            || row.2 != columns.tool_name
-            || row.3 != i64::from(columns.is_error)
-            || row.4 != columns.text
-            || row.5 != columns.created_at_ms
-            || row.6 != Some(columns.streaming)
+        if row.2 != columns.role
+            || row.3 != columns.tool_name
+            || row.4 != i64::from(columns.is_error)
+            || row.5 != columns.text
+            || row.6 != columns.created_at_ms
+            || row.7 != Some(columns.streaming)
         {
             return false;
         }
@@ -6695,8 +6698,9 @@ fn survivor_columns_match(
 /// -authoritative metadata the turn bound needs. Returns `None` on any
 /// doubt (caller runs the full preimage path, mutation-free), and
 /// `Some(Err)` only for refusals proven identical to the full path.
-/// The database sequence is validated against the physical ids here so
-/// the splice commit never has to guess the index state; turn ownership
+/// The database sequence is validated against the physical ids by the
+/// caller's survivor comparison before any rename, so the splice
+/// commit never has to guess the index state; turn ownership
 /// is read from the DB but every row field it is combined with comes
 /// from the transcript lines just streamed.
 fn try_splice_scoped_plan(
@@ -6784,32 +6788,12 @@ fn try_splice_scoped_plan(
     if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
         return None;
     }
-    // The stored index sequence must be exactly the physical sequence;
-    // any drift takes the full reseat path, which repairs it.
-    {
-        let conn = db.conn();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-            )
-            .ok()?;
-        let stored = stmt
-            .query_map(params![session_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .ok()?;
-        let mut position = 0usize;
-        for row in stored {
-            let (seq, id) = row.ok()?;
-            if seq != position as i64 || id != physical_ids[position] {
-                return None;
-            }
-            position += 1;
-        }
-        if position != physical_ids.len() {
-            return None;
-        }
-    }
+    // No standalone seq/id scan here: the stored sequence is proven
+    // against these physical ids by the survivor all-column comparison
+    // every splice caller runs before renaming (it reads seq in that
+    // same pass), and revalidated independently inside the commit
+    // transaction. Any drift refuses the splice and takes the full
+    // reseat path, which repairs it.
     let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
     let anchor = &rows[anchor_slot];
     // Anchor rule, in the full path's order and wording.
@@ -6859,22 +6843,7 @@ fn try_splice_scoped_plan(
     // payload write this splice never does, so any such root (other
     // than the revision root a survivor-empty revision deletion clears
     // itself) makes the plan fall back, mutation-free.
-    let indexed_roots: Vec<String> = {
-        let conn = db.conn();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
-            )
-            .ok()?;
-        let qr = stmt
-            .query_map(params![session_id], |row| row.get::<_, String>(0))
-            .ok()?;
-        let mut roots = Vec::new();
-        for row in qr {
-            roots.push(row.ok()?);
-        }
-        roots
-    };
+    let indexed_roots = fresh_indexed_roots(db, session_id).ok()?;
     let kept_has_branch_start = |kept: &[delete_options::LightProjection], root: &str| {
         kept.iter().any(|row| {
             row.id == root || (row.role == "user" && row.revision_root_id.as_deref() == Some(root))
@@ -7047,11 +7016,18 @@ fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedP
         let mut resequence =
             tx.prepare_cached("UPDATE messages SET seq = ?1 WHERE session_id = ?2 AND id = ?3")?;
         let mut target: i64 = 0;
-        for id in &plan.physical_ids {
+        for (position, id) in plan.physical_ids.iter().enumerate() {
             if discard_set.contains(id.as_str()) {
                 continue;
             }
-            resequence.execute(params![target, session_id, id])?;
+            // The in-transaction revalidation above proved the stored
+            // seq equals the physical position, so a survivor already
+            // at its target needs no write. Ascending targets cannot
+            // collide: each new seq was freed by a deleted discard or
+            // vacated by an earlier (lower) survivor already moved.
+            if position as i64 != target {
+                resequence.execute(params![target, session_id, id])?;
+            }
             target += 1;
         }
     }
@@ -7162,35 +7138,6 @@ fn light_rows_stream(data_dir: &std::path::Path, session_id: &str) -> Option<Lig
         return None;
     }
     Some((rows, physical_ids, index_columns))
-}
-
-/// The turn bound over light rows, mirroring `turn_range_end` combined
-/// with DB turn ownership.
-fn light_turn_end(
-    rows: &[delete_options::LightProjection],
-    anchor_slot: usize,
-    ownership: &HashMap<String, String>,
-) -> usize {
-    let anchor_owner = ownership.get(&rows[anchor_slot].id);
-    let mut turn_end = anchor_slot + 1;
-    while turn_end < rows.len() {
-        let row = &rows[turn_end];
-        if row.role == "user" && !(row.parent_present || row.nested_present) {
-            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
-                (Some(a), Some(r)) => Some(a == r),
-                _ => None,
-            };
-            let boundary = match same_turn {
-                Some(same) => !same,
-                None => row.steering != Some(true),
-            };
-            if boundary {
-                break;
-            }
-        }
-        turn_end += 1;
-    }
-    turn_end
 }
 
 /// The scoped anchor rule over a light row, in the full path's order
@@ -7461,38 +7408,44 @@ pub(crate) fn commit_prepared_tail_splice(
     }))
 }
 
-/// Small owned DB capture for off-lock scoped planning: turn ownership
-/// and indexed revision roots. It only plans the range; commit
-/// re-derives everything from fresh reads and retries on any move.
+/// Small owned DB capture for off-lock scoped planning: indexed
+/// revision roots only. Turn ownership is never loaded whole on the
+/// async splice path: the turn bound is resolved by targeted point
+/// lookups in a brief intermediate reacquisition, and commit
+/// re-resolves it fresh (Retry on drift, Fallback on ambiguous
+/// ownership).
 pub(crate) struct ScopedSpliceCapture {
-    ownership: HashMap<String, String>,
-    indexed_roots: Vec<String>,
+    pub(crate) indexed_roots: Vec<String>,
+}
+
+/// Fresh indexed revision roots for a session. Commit revalidation
+/// reads only the roots, so it uses this directly instead of another
+/// full scoped capture (whose ownership re-read would prove nothing
+/// the fresh ownership read above it did not already prove).
+fn fresh_indexed_roots(db: &Database, session_id: &str) -> Result<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+    )?;
+    let qr = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+    let mut roots = Vec::new();
+    for row in qr {
+        roots.push(row?);
+    }
+    Ok(roots)
 }
 
 pub(crate) fn capture_scoped_splice(
     db: &Database,
     session_id: &str,
 ) -> Option<ScopedSpliceCapture> {
-    let ownership = reliable_turn_ownership(db, session_id).ok()?;
-    let conn = db.conn();
-    let mut stmt = conn
-        .prepare_cached("SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1")
-        .ok()?;
-    let qr = stmt
-        .query_map(params![session_id], |row| row.get::<_, String>(0))
-        .ok()?;
-    let mut indexed_roots = Vec::new();
-    for row in qr {
-        indexed_roots.push(row.ok()?);
-    }
     Some(ScopedSpliceCapture {
-        ownership,
-        indexed_roots,
+        indexed_roots: fresh_indexed_roots(db, session_id).ok()?,
     })
 }
 
 /// A scoped turn/after splice prepared off-lock from the light stream,
-/// a captured ownership map, and captured indexed roots. Revision
+/// a targeted turn bound, and captured indexed roots. Revision
 /// scope is deliberately not prepared here: its survivor materialization
 /// stays on the locked path (which still splices the survivor-empty
 /// case via `try_splice_scoped_plan`).
@@ -7504,14 +7457,27 @@ pub(crate) struct PreparedScopedSplice {
     turn_end: usize,
 }
 
-pub(crate) fn prepare_scoped_splice(
+/// Phase 1 of the async scoped splice, off-lock: the single light
+/// stream under a source fence, plus the anchor verdict. No DB reads.
+/// Carries the rows and fence into the brief boundary reacquisition
+/// and the off-lock staging phase, so the transcript is streamed
+/// exactly once. `None` is any doubt (ineligible shape, moved source,
+/// unknown anchor); `Some(Err)` is an anchor refusal proven after the
+/// fence recheck, with the locked path's exact wording.
+pub(crate) struct ScopedSpliceStream {
+    fence: transcripts::TranscriptSourceStamp,
+    rows: Vec<delete_options::LightProjection>,
+    physical_ids: Vec<String>,
+    index_columns: HashMap<String, transcripts::child_pack::IndexColumns>,
+    anchor_slot: usize,
+}
+
+pub(crate) fn stream_scoped_splice(
     data_dir: &std::path::Path,
     session_id: &str,
     message_id: &str,
     scope: &str,
-    capture: &ScopedSpliceCapture,
-) -> Option<Result<PreparedScopedSplice>> {
-    use std::collections::HashSet;
+) -> Option<Result<ScopedSpliceStream>> {
     // Trimmed up front, matching the locked path; an empty id is
     // doubt here — the locked path answers INVALID_PARAMS.
     let message_id = message_id.trim();
@@ -7536,7 +7502,54 @@ pub(crate) fn prepare_scoped_splice(
     if let Err(e) = light_anchor_check(&rows[anchor_slot]) {
         return Some(Err(e));
     }
-    let turn_end = light_turn_end(&rows, anchor_slot, &capture.ownership);
+    Some(Ok(ScopedSpliceStream {
+        fence,
+        rows,
+        physical_ids,
+        index_columns,
+        anchor_slot,
+    }))
+}
+
+/// Phase 2 of the async scoped splice, under a brief AppState
+/// reacquisition: the targeted turn bound for a streamed anchor.
+/// Point ownership lookups only (see
+/// `delete_options::targeted_turn_end`); `None` is ambiguous or
+/// erroneous ownership, and the caller falls back to the full oracle.
+pub(crate) fn resolve_scoped_splice_turn_end(
+    db: &Database,
+    session_id: &str,
+    stream: &ScopedSpliceStream,
+) -> Option<usize> {
+    delete_options::targeted_turn_end(db, session_id, &stream.rows, stream.anchor_slot)
+}
+
+/// Phase 3 of the async scoped splice, off-lock: stage the
+/// pure-discard proof for the already-resolved range over the carried
+/// stream. No DB reads and no second stream. `None` is any doubt
+/// (empty discard, dropped indexed root on the captured roots, proof
+/// ineligible, or a proof that does not describe the fenced stream);
+/// commit re-proves roots and the stamp fresh.
+pub(crate) fn stage_scoped_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    scope: &str,
+    stream: ScopedSpliceStream,
+    turn_end: usize,
+    indexed_roots: &[String],
+) -> Option<PreparedScopedSplice> {
+    use std::collections::HashSet;
+    let scope = scope.trim();
+    if scope != "turn" && scope != "after" {
+        return None;
+    }
+    let ScopedSpliceStream {
+        fence,
+        rows,
+        physical_ids,
+        index_columns,
+        anchor_slot,
+    } = stream;
     let discard: Vec<delete_options::LightProjection> = match scope {
         "turn" => rows[anchor_slot..turn_end].to_vec(),
         _ => rows[turn_end..].to_vec(),
@@ -7549,7 +7562,7 @@ pub(crate) fn prepare_scoped_splice(
         .filter(|row| !discard.iter().any(|d| d.id == row.id))
         .cloned()
         .collect();
-    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+    if any_dropped_root(indexed_roots, &kept, None) {
         return None;
     }
     let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
@@ -7566,7 +7579,7 @@ pub(crate) fn prepare_scoped_splice(
     if proof.stamp != fence || proof.physical_ids != physical_ids {
         return None;
     }
-    Some(Ok(PreparedScopedSplice {
+    Some(PreparedScopedSplice {
         plan: SpliceScopedPlan {
             discarded_ids: proof.discarded_ids.clone(),
             physical_ids,
@@ -7578,11 +7591,109 @@ pub(crate) fn prepare_scoped_splice(
         projections: rows,
         anchor_slot,
         turn_end,
-    }))
+    })
+}
+
+/// Synchronous composition of the three async phases (stream, brief
+/// targeted boundary, staging) for tests that already hold the
+/// database. The RPC path drives the phases separately so the
+/// AppState lock is released between the off-lock stream/staging and
+/// the brief boundary reacquisition.
+#[cfg(test)]
+pub(crate) fn prepare_scoped_splice(
+    db: &Database,
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedSpliceCapture,
+) -> Option<Result<PreparedScopedSplice>> {
+    let stream = stream_scoped_splice(data_dir, session_id, message_id, scope)?;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => return Some(Err(error)),
+    };
+    let turn_end = resolve_scoped_splice_turn_end(db, session_id, &stream)?;
+    stage_scoped_splice(
+        data_dir,
+        session_id,
+        scope,
+        stream,
+        turn_end,
+        &capture.indexed_roots,
+    )
+    .map(Ok)
+}
+
+/// Outcome of the targeted running-turn guard at splice commit.
+enum TargetedDiscardGuard {
+    Clear,
+    Fallback,
+}
+
+/// The `guard_scoped_discard` running-turn refusal for the async
+/// splice commit, with targeted point ownership lookups only and the
+/// full path's exact wording. Protected rows refuse first. The fresh
+/// running-turn set is queried next: when it is empty the discard is
+/// clear and no discarded id is looked up at all. Only when running
+/// turns exist is every discarded id (hidden, assistant, and tool
+/// rows included, short-circuiting on the first conflict) looked up
+/// by point query, freshly, never from an earlier phase. Ambiguous
+/// ownership or a failed running-set read is `Fallback`, never a
+/// guess.
+fn targeted_light_discard_guard(
+    db: &Database,
+    session_id: &str,
+    discarded: &[delete_options::LightProjection],
+) -> Result<TargetedDiscardGuard> {
+    if discarded.iter().any(|row| row.session_message_present) {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    let conn = db.conn();
+    let mut stmt = match conn
+        .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")
+    {
+        Ok(stmt) => stmt,
+        Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+    };
+    let rows = match stmt.query_map(params![session_id], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+    };
+    let mut running = std::collections::HashSet::new();
+    for row in rows {
+        match row {
+            Ok(id) => {
+                running.insert(id);
+            }
+            Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+        }
+    }
+    if running.is_empty() {
+        return Ok(TargetedDiscardGuard::Clear);
+    }
+    for row in discarded {
+        match delete_options::targeted_owner(db, session_id, &row.id) {
+            delete_options::OwnerLookup::Ambiguous => {
+                return Ok(TargetedDiscardGuard::Fallback);
+            }
+            delete_options::OwnerLookup::Absent => {}
+            delete_options::OwnerLookup::One(turn_id) => {
+                if running.contains(&turn_id) {
+                    return Err(anyhow!(
+                        "CONFLICT: cannot delete messages owned by a running turn"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(TargetedDiscardGuard::Clear)
 }
 
 /// Commit a prepared scoped splice under a fresh exclusive lock:
-/// session existence, turn ownership + bound, discard guards, dropped
+/// session existence, the targeted turn bound, discard guards, dropped
 /// revision roots, and the stored DB sequence are all re-queried fresh;
 /// the staged rename then rechecks the exact source stamp inside the
 /// session write lock. A moved input is `Retry`, a shape this splice
@@ -7603,10 +7714,20 @@ pub(crate) fn commit_prepared_scoped_splice(
     ) {
         return Ok(PreparedCommit::Retry);
     }
-    let ownership = reliable_turn_ownership(db, session_id)?;
-    let fresh_turn_end = light_turn_end(&prepared.projections, prepared.anchor_slot, &ownership);
-    // For "after", turn_end is the discard start; either way a moved
-    // bound means the captured ownership no longer proves this range.
+    // Fresh targeted bound (point lookups only, never a whole-session
+    // ownership load). Ambiguous ownership falls back to the full
+    // oracle; a moved bound means the earlier resolution no longer
+    // proves this range. For "after", turn_end is the discard start,
+    // so either scope retries on the same drift.
+    let fresh_turn_end = match delete_options::targeted_turn_end(
+        db,
+        session_id,
+        &prepared.projections,
+        prepared.anchor_slot,
+    ) {
+        Some(end) => end,
+        None => return Ok(PreparedCommit::Fallback),
+    };
     if fresh_turn_end != prepared.turn_end {
         return Ok(PreparedCommit::Retry);
     }
@@ -7616,10 +7737,14 @@ pub(crate) fn commit_prepared_scoped_splice(
         .filter(|row| prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
         .cloned()
         .collect();
-    light_discard_guard(db, session_id, &ownership, &discard)?;
-    let capture = capture_scoped_splice(db, session_id);
-    let Some(capture) = capture else {
-        return Ok(PreparedCommit::Retry);
+    match targeted_light_discard_guard(db, session_id, &discard)? {
+        TargetedDiscardGuard::Clear => {}
+        TargetedDiscardGuard::Fallback => return Ok(PreparedCommit::Fallback),
+    }
+    // Only the roots are still needed here, read fresh.
+    let indexed_roots = match fresh_indexed_roots(db, session_id) {
+        Ok(roots) => roots,
+        Err(_) => return Ok(PreparedCommit::Retry),
     };
     let kept: Vec<delete_options::LightProjection> = prepared
         .projections
@@ -7627,33 +7752,13 @@ pub(crate) fn commit_prepared_scoped_splice(
         .filter(|row| !prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
         .cloned()
         .collect();
-    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+    if any_dropped_root(&indexed_roots, &kept, None) {
         return Ok(PreparedCommit::Fallback);
     }
-    // Stored sequence revalidation against the proven physical ids.
-    {
-        let conn = db.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-        )?;
-        let qr = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut position = 0usize;
-        for row in qr {
-            let (seq, id) = row?;
-            if position >= prepared.plan.physical_ids.len()
-                || seq != position as i64
-                || id != prepared.plan.physical_ids[position]
-            {
-                return Ok(PreparedCommit::Fallback);
-            }
-            position += 1;
-        }
-        if position != prepared.plan.physical_ids.len() {
-            return Ok(PreparedCommit::Fallback);
-        }
-    }
+    // Stored sequence revalidation rides on the survivor comparison
+    // below: it reads seq in the same pass and refuses on any drift
+    // (sequence, id order, or column), yielding the same Fallback
+    // this separate scan produced.
     // Survivor column drift refuses the splice for the locked full
     // reseat, which repairs the index — never a stale-commit retry,
     // because the file stamp still matches.
@@ -7724,20 +7829,7 @@ pub(crate) fn capture_scoped_full(db: &Database, session_id: &str) -> Option<Sco
             running_turns.insert(row.ok()?);
         }
     }
-    let mut indexed_roots = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
-            )
-            .ok()?;
-        let qr = stmt
-            .query_map(params![session_id], |row| row.get::<_, String>(0))
-            .ok()?;
-        for row in qr {
-            indexed_roots.push(row.ok()?);
-        }
-    }
+    let indexed_roots = fresh_indexed_roots(db, session_id).ok()?;
     Some(ScopedFullCapture {
         ownership,
         running_turns,
@@ -7931,12 +8023,13 @@ pub(crate) fn validate_prepared_scoped_full(
     }
     let ownership = reliable_turn_ownership(db, session_id)?;
     guard_scoped_discard(db, session_id, &ownership, &prepared.discarded)?;
-    let capture = capture_scoped_full(db, session_id);
-    let Some(capture) = capture else {
-        return Ok(PreparedCommit::Fallback);
+    // Fresh ownership was read above (and fed the discard guard);
+    // only the roots are still needed here.
+    let indexed_roots = match fresh_indexed_roots(db, session_id) {
+        Ok(roots) => roots,
+        Err(_) => return Ok(PreparedCommit::Fallback),
     };
-    if capture
-        .indexed_roots
+    if indexed_roots
         .iter()
         .any(|root| live_branch_start(&prepared.kept, root).is_none())
     {
@@ -8109,14 +8202,19 @@ pub fn delete_messages_scoped(
         {
             let plan = plan?;
             if plan.discarded_ids.is_empty() {
-                let kept_count = plan.physical_ids.len() as i64;
-                return Ok(DeleteMessagesResult {
-                    ok: true,
-                    session_id: session_id.to_string(),
-                    deleted_ids: Vec::new(),
-                    kept_count,
-                    last_seq: kept_count,
-                });
+                // An empty discard runs no survivor comparison, so
+                // prove the stored sequence here; drift falls through
+                // to the full reseat below instead of returning stale.
+                if stored_sequence_matches(db, session_id, &plan.physical_ids) {
+                    let kept_count = plan.physical_ids.len() as i64;
+                    return Ok(DeleteMessagesResult {
+                        ok: true,
+                        session_id: session_id.to_string(),
+                        deleted_ids: Vec::new(),
+                        kept_count,
+                        last_seq: kept_count,
+                    });
+                }
             }
             let discard_set: std::collections::HashSet<String> =
                 plan.discarded_ids.iter().cloned().collect();
@@ -10677,6 +10775,8 @@ mod compaction_integration_tests;
 mod delegation_runs_tests;
 #[cfg(test)]
 mod delete_fast_path_tests;
+#[cfg(test)]
+mod delete_locality_work_tests;
 #[cfg(test)]
 mod delete_options_tests;
 #[cfg(test)]

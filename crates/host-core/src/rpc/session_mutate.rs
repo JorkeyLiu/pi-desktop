@@ -160,9 +160,11 @@ pub(super) async fn delete_messages_scoped(
         return serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"));
     }
     for _attempt in 0..SESSION_MUTATE_MAX_ATTEMPTS {
-        // Brief capture: data_dir + owned ownership/roots. The captured
-        // ownership only plans the off-lock range; commit re-derives the
-        // bound from a fresh ownership read and retries on any move.
+        // Brief capture: data_dir + indexed roots only. Ownership is
+        // never loaded whole on this path: the bound is resolved by
+        // targeted point lookups in a brief intermediate
+        // reacquisition, and commit re-resolves it fresh (Retry on
+        // drift, Fallback on ambiguous ownership).
         let capture = {
             let st = state.lock().await;
             match sessions::session_summary(&st.db, &session_id) {
@@ -174,18 +176,48 @@ pub(super) async fn delete_messages_scoped(
         let Some((data_dir, capture)) = capture else {
             break;
         };
+        // Phase 1, off-lock: one light stream under a source fence.
+        // Anchor refusals proven there surface immediately.
+        let stream_dir = data_dir.clone();
         let sid = session_id.clone();
         let mid = message_id.clone();
         let scope_c = scope.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
-            sessions::prepare_scoped_splice(&data_dir, &sid, &mid, &scope_c, &capture)
+        let stream = tokio::task::spawn_blocking(move || {
+            sessions::stream_scoped_splice(&stream_dir, &sid, &mid, &scope_c)
         })
         .await
         .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
-        let prepared = match prepared {
-            Some(Ok(prepared)) => prepared,
+        let stream = match stream {
+            Some(Ok(stream)) => stream,
             Some(Err(error)) => return Err(session_collaboration_rpc_err(error)),
             None => break,
+        };
+        // Phase 2, brief reacquisition: targeted boundary only.
+        let turn_end = {
+            let st = state.lock().await;
+            sessions::resolve_scoped_splice_turn_end(&st.db, &session_id, &stream)
+        };
+        let Some(turn_end) = turn_end else {
+            break;
+        };
+        // Phase 3, off-lock: stage the proof over the carried stream.
+        let sid = session_id.clone();
+        let scope_c = scope.clone();
+        let indexed_roots = capture.indexed_roots.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            sessions::stage_scoped_splice(
+                &data_dir,
+                &sid,
+                &scope_c,
+                stream,
+                turn_end,
+                &indexed_roots,
+            )
+        })
+        .await
+        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+        let Some(prepared) = prepared else {
+            break;
         };
         enum Next {
             Done(Value),
@@ -854,6 +886,65 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         assert_eq!(deleted, vec!["u2", "a2"]);
+    }
+
+    /// The off-lock scoped splice resolves its turn bound with
+    /// targeted ownership: a steering successor proven to share the
+    /// anchor turn stays inside the turn, and a still-running turn
+    /// owning only retained rows does not block the discard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_lock_scoped_splice_uses_targeted_ownership() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(AppState::open(data_dir.path()).unwrap()));
+        let session_id = {
+            let st = state.lock().await;
+            let session = sessions::create_session(&st.db, None, None, None, None, None).unwrap();
+            let turn1 = sessions::begin_turn(&st.db, &session.id, None, None).unwrap();
+            let mut steer = msg("steer", "user", "steered ask", 4, json!({}));
+            steer.steering = Some(true);
+            for row in [
+                msg("u1", "user", "root ask", 0, json!({})),
+                msg("a1", "assistant", "root answer", 1, json!({})),
+                msg("u2", "user", "second ask", 2, json!({})),
+                msg("a2", "assistant", "second answer", 3, json!({})),
+                steer,
+                msg("a3", "assistant", "steered answer", 5, json!({})),
+            ] {
+                sessions::append_message(&st.db, &session.id, &row, Some(&turn1)).unwrap();
+            }
+            sessions::end_turn(&st.db, &turn1, "completed", None, None, false).unwrap();
+            // A retained turn that stays running: the targeted guard
+            // looks up the discarded ids, finds none owned by it, and
+            // lets the splice apply.
+            let running = sessions::begin_turn(&st.db, &session.id, None, None).unwrap();
+            for row in [
+                msg("u4", "user", "third ask", 6, json!({})),
+                msg("a4", "assistant", "third answer", 7, json!({})),
+            ] {
+                sessions::append_message(&st.db, &session.id, &row, Some(&running)).unwrap();
+            }
+            session.id
+        };
+        let result = delete_messages_scoped(
+            state.clone(),
+            session_id.clone(),
+            "u2".to_string(),
+            "turn".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let deleted: Vec<String> = result["deletedIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(deleted, vec!["u2", "a2", "steer", "a3"]);
+        let st = state.lock().await;
+        let detail = sessions::get_session(&st.db, &session_id).unwrap().unwrap();
+        let ids: Vec<&str> = detail.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "a1", "u4", "a4"]);
     }
 
     /// An empty scoped-full reseat revalidates stamp + stored

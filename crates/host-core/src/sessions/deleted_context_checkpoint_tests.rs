@@ -1101,7 +1101,7 @@ fn splice_delete_preserves_packed_child_snapshot_and_prior_checkpoint_identity()
 }
 
 #[test]
-fn failed_staged_swap_removes_only_its_own_kept_temp() {
+fn failed_final_splice_swap_leaves_live_and_foreign_temp_untouched() {
     let db = test_db();
     let session = create_session(&db, None, None, None, None, None).unwrap();
     four_turns(&db, &session.id);
@@ -1132,29 +1132,63 @@ fn failed_staged_swap_removes_only_its_own_kept_temp() {
         .into_owned();
     assert_eq!(temp_names(data_dir), vec![foreign_name.clone()]);
 
-    // Covering checkpoints force the staged filtering rewrite
-    // (retired lines omitted via the kept temp); inject a one-shot
-    // failure into its swap onto the staged owner. The destination
-    // fragment is this session's id, unique to this test's files.
+    // One-pass staging performs no swap of its own: arm the one-shot
+    // failure before preparation and require preparation to succeed
+    // with exactly one new staged temp beside the foreign one. Any
+    // stage swap onto a per-session destination would consume the arm
+    // and refuse here. The destination fragment is this session's id,
+    // unique to this test's files.
     transcripts::arm_swap_failure_for_test(&session.id);
     let discard_set: std::collections::HashSet<String> =
         ["u3".to_string(), "a3".to_string()].into_iter().collect();
-    let splice = transcripts::prepare_splice_discard(
+    let proof = transcripts::prepare_splice_discard(
         data_dir,
         &session.id,
         &discard_set,
         true,
         transcripts::SpliceOverlayPolicy::Preserve,
     )
-    .unwrap();
+    .unwrap()
+    .expect("preparation stages in one pass without any swap");
+    let staged_names = temp_names(data_dir);
+    assert_eq!(
+        staged_names.len(),
+        2,
+        "exactly the foreign temp and this call's staged owner: {staged_names:?}"
+    );
+    assert!(staged_names.contains(&foreign_name));
+
+    // The single remaining swap is the commit rename onto the live
+    // path; its injected failure must surface as an error and leave
+    // the staged owner where it was staged, the live transcript
+    // byte-identical, and the foreign temp untouched.
+    let error = transcripts::commit_splice_discard(data_dir, &session.id, &proof).unwrap_err();
     assert!(
-        splice.is_none(),
-        "an injected staged-swap failure must refuse the splice"
+        error.to_string().contains("injected swap failure"),
+        "commit must surface the injected swap failure: {error}"
+    );
+    assert_eq!(
+        std::fs::read(&live_path).unwrap(),
+        live_before,
+        "a failed commit swap must leave the live transcript untouched"
+    );
+    assert_eq!(
+        std::fs::read(&foreign_tmp).unwrap(),
+        b"another writer staged bytes",
+        "a foreign temp must never be cleaned up by this call"
     );
     assert_eq!(
         temp_names(data_dir),
+        staged_names,
+        "a failed commit swap leaves its staged owner in place"
+    );
+
+    // Dropping the proof removes only its own staged temp.
+    drop(proof);
+    assert_eq!(
+        temp_names(data_dir),
         vec![foreign_name],
-        "the failed call must remove its own kept temp and the staged owner, and no other temp"
+        "dropping the proof must remove only its own staged temp"
     );
     assert_eq!(
         std::fs::read(&foreign_tmp).unwrap(),
@@ -1166,8 +1200,150 @@ fn failed_staged_swap_removes_only_its_own_kept_temp() {
         live_before,
         "a failed staged swap must leave the live transcript untouched"
     );
+
+    // No loss: the untouched live transcript still serves the full
+    // pre-delete history, and an unarmed retry applies the delete
+    // through the same one-pass splice.
+    assert_eq!(
+        served_ids(&db, &session.id),
+        vec!["u1", "a1", "u2", "a2", "u3", "a3", "u4", "a4"]
+    );
+    let result = delete_messages_scoped(&db, &session.id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_after_delete(&db, &session.id);
 }
 
+#[test]
+fn splice_falls_back_when_checkpoint_anchor_is_forward_of_its_line() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    four_turns(&db, &session.id);
+
+    // A retained anchor (`a2`) filed before its own row: one-pass
+    // staging meets the checkpoint before the anchor is streamed, so
+    // coverage cannot be proven either way and the splice must fall
+    // back to the full rewrite instead of guessing.
+    let record = checkpoint(
+        "cp-forward",
+        "a2",
+        None,
+        tail_entry("a2", "assistant", "betakeep second answer"),
+        "2026-01-01T00:00:08Z",
+    );
+    let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+    let owner = std::fs::read_to_string(&path).unwrap();
+    let checkpoint_line = format!(
+        "{{\"type\":\"compaction\",{}}}\n",
+        serde_json::to_string(&record)
+            .unwrap()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+    );
+    let mut rebuilt = String::new();
+    for line in owner.lines() {
+        if line.contains("\"a2\"") && line.contains("\"type\":\"message\"") {
+            rebuilt.push_str(checkpoint_line.trim_end_matches('\n'));
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str(line);
+        rebuilt.push('\n');
+    }
+    std::fs::write(&path, rebuilt).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    let live_before = std::fs::read(&path).unwrap();
+
+    let discard_set: std::collections::HashSet<String> =
+        ["u3".to_string(), "a3".to_string()].into_iter().collect();
+    let splice = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session.id,
+        &discard_set,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .unwrap();
+    assert!(
+        splice.is_none(),
+        "a forward anchor cannot be proven in one pass; the splice must fall back"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), live_before);
+    let leftovers: Vec<String> = std::fs::read_dir(db.data_dir().join("sessions"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert_eq!(
+        leftovers,
+        Vec::<String>::new(),
+        "no staged temp survives a refusal"
+    );
+
+    // The production delete still applies through the fallback rewrite.
+    let result = delete_messages_scoped(&db, &session.id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        served_ids(&db, &session.id),
+        vec!["u1", "a1", "u2", "a2", "u4", "a4"]
+    );
+}
+
+#[test]
+fn splice_falls_back_when_checkpoint_anchor_is_dangling() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    four_turns(&db, &session.id);
+
+    // The through anchor names no row in the file: one-pass staging
+    // can never stream it, so the splice must fall back instead of
+    // treating the missing anchor as covering nothing.
+    let record = checkpoint(
+        "cp-dangling",
+        "ghost",
+        Some("a1"),
+        tail_entry("a1", "assistant", "alphakeep first answer"),
+        "2026-01-01T00:00:08Z",
+    );
+    let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+    let owner = std::fs::read_to_string(&path).unwrap();
+    let checkpoint_line = format!(
+        "{{\"type\":\"compaction\",{}}}\n",
+        serde_json::to_string(&record)
+            .unwrap()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+    );
+    std::fs::write(&path, format!("{owner}{checkpoint_line}")).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    let live_before = std::fs::read(&path).unwrap();
+
+    let discard_set: std::collections::HashSet<String> =
+        ["u3".to_string(), "a3".to_string()].into_iter().collect();
+    let splice = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session.id,
+        &discard_set,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .unwrap();
+    assert!(
+        splice.is_none(),
+        "a dangling anchor cannot be proven in one pass; the splice must fall back"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), live_before);
+    let leftovers: Vec<String> = std::fs::read_dir(db.data_dir().join("sessions"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert_eq!(
+        leftovers,
+        Vec::<String>::new(),
+        "no staged temp survives a refusal"
+    );
+}
 #[test]
 fn prepare_tail_splice_refuses_physical_through_into_tail() {
     let db = test_db();
