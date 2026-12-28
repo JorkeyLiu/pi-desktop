@@ -2223,6 +2223,13 @@ pub(crate) struct SpliceProof {
     /// retained frames. Commit revalidates it against the stored index
     /// columns before the rename (see `sessions::retained_columns_proven`).
     pub(crate) retained_proof: Option<retained_proof::RetainedProof>,
+    /// Both aggregate digests over the retained packed set, folded during
+    /// preparation's single pass (proof-hit digests, or the strict loop's
+    /// incremental fold) — commit re-registers these directly instead of
+    /// re-hashing every retained column under the write lock. `None` when
+    /// the retained set is empty or outside the evidence bound (nothing
+    /// to plant; the strict columns still ride `retained_columns`).
+    pub(crate) retained_digests: Option<retained_proof::RetainedProof>,
     /// Retained packed-ref metas in physical order, for the proof
     /// revalidation at commit.
     pub(crate) retained_metas: Vec<child_pack::ChildRefMeta>,
@@ -2671,6 +2678,17 @@ pub(crate) fn prepare_splice_discard(
         }
     }
     let mut verify_key: Option<retained_proof::ProofKey> = None;
+    // Fold both aggregate digests during the strict pass itself when
+    // this preparation may plant (explicit scoped turn/after, within
+    // the evidence bound): each frame's verified columns are hashed
+    // once, here, instead of again from the retained map at plant /
+    // commit time. `retained_columns` is still collected unchanged for
+    // the direct per-row DB comparison at commit.
+    let fold_digests = allow_retained_proof
+        && !retained_metas.is_empty()
+        && retained_proof::within_evidence_bound(&retained_metas);
+    let mut strict_packed_hasher = retained_proof::packed_refs_digest_hasher();
+    let mut strict_columns_hasher = retained_proof::columns_digest_hasher();
     if retained_proof_hit.is_none() {
         // Captured BEFORE the strict verification this key will vouch
         // for. The proof is planted only after the end-of-preparation
@@ -2684,6 +2702,14 @@ pub(crate) fn prepare_splice_discard(
         for meta in &retained_metas {
             match pack_reader.verify_retained_frame_with_columns(meta, &meta.id) {
                 Ok(columns) => {
+                    if fold_digests {
+                        retained_proof::update_packed_ref_digest(&mut strict_packed_hasher, meta);
+                        retained_proof::update_columns_digest(
+                            &mut strict_columns_hasher,
+                            &meta.id,
+                            &columns,
+                        );
+                    }
                     retained_columns.insert(meta.id.clone(), columns);
                 }
                 Err(_) => {
@@ -2791,12 +2817,22 @@ pub(crate) fn prepare_splice_discard(
     // re-captures and refuses on any inequality or failure). `verify_key`
     // is `Some` only on the explicit scoped turn/after path; tail and
     // revision preparations plant nothing.
-    if let Some(captured) = &verify_key {
-        retained_proof::store_with_captured_key(
+    use sha2::Digest as _;
+    let strict_digests = if fold_digests && retained_proof_hit.is_none() {
+        Some(retained_proof::RetainedProof {
+            packed_digest: strict_packed_hasher.finalize().into(),
+            columns_digest: strict_columns_hasher.finalize().into(),
+        })
+    } else {
+        None
+    };
+    if let (Some(captured), Some(digests)) = (&verify_key, &strict_digests) {
+        retained_proof::store_digest_with_captured_key(
             data_dir,
             session_id,
             &retained_metas,
-            &retained_columns,
+            digests.packed_digest,
+            digests.columns_digest,
             captured,
         );
     }
@@ -2810,6 +2846,7 @@ pub(crate) fn prepare_splice_discard(
         discarded_ids: discarded_in_order,
         physical_ids,
         retained_columns,
+        retained_digests: retained_proof_hit.or(strict_digests),
         retained_proof: retained_proof_hit,
         retained_metas,
         allow_reregister: allow_retained_proof,
@@ -2846,17 +2883,17 @@ pub(crate) fn commit_splice_discard(
         // post-rename key and plant under it with the store's own
         // recheck — a source that moved between capture and insert
         // plants nothing.
-        let digest = match proof.retained_proof {
-            Some(hit) => Some(hit.columns_digest),
-            None => retained_proof::columns_digest(&proof.retained_metas, &proof.retained_columns),
-        };
-        if let Some(digest) = digest {
+        // Re-register the digests preparation already confirmed (proof
+        // hit or strict fold): no retained column text is re-hashed
+        // here, under the write lock or anywhere else.
+        if let Some(digests) = &proof.retained_digests {
             if let Some(captured) = retained_proof::capture_key(data_dir, session_id) {
                 retained_proof::store_digest_with_captured_key(
                     data_dir,
                     session_id,
                     &proof.retained_metas,
-                    digest,
+                    digests.packed_digest,
+                    digests.columns_digest,
                     &captured,
                 );
             }

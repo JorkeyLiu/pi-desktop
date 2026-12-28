@@ -582,11 +582,20 @@ fn proof_store_with_stale_captured_key_never_plants() {
             streaming: 0,
         },
     )]);
-    transcripts::retained_proof::store_with_captured_key(
+    let columns_digest_value = {
+        use sha2::Digest as _;
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        for (id, cols) in &columns {
+            transcripts::retained_proof::update_columns_digest(&mut hasher, id, cols);
+        }
+        hasher.finalize().into()
+    };
+    transcripts::retained_proof::store_digest_with_captured_key(
         db.data_dir(),
         &session_id,
         std::slice::from_ref(&meta),
-        &columns,
+        transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta)),
+        columns_digest_value,
         &captured,
     );
     assert!(

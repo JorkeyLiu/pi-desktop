@@ -45,7 +45,7 @@
 //! retained sub-histories.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::Path,
     sync::{Mutex, OnceLock},
     time::SystemTime,
@@ -167,7 +167,7 @@ fn aggregate_evidence_bytes(metas: &[ChildRefMeta]) -> u64 {
     })
 }
 
-fn within_evidence_bound(metas: &[ChildRefMeta]) -> bool {
+pub(crate) fn within_evidence_bound(metas: &[ChildRefMeta]) -> bool {
     !metas.is_empty() && aggregate_evidence_bytes(metas) <= MAX_AGGREGATE_EVIDENCE_BYTES
 }
 
@@ -226,27 +226,27 @@ pub(crate) fn columns_digest_hasher() -> Sha256 {
 }
 
 /// Digest over the ordered packed-ref identities `metas` (physical order).
-fn packed_refs_digest(metas: &[ChildRefMeta]) -> [u8; 32] {
+#[cfg(test)]
+pub(crate) fn packed_refs_digest_of(metas: &[ChildRefMeta]) -> [u8; 32] {
+    packed_refs_digest(metas)
+}
+
+pub(crate) fn packed_refs_digest_hasher() -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(PACKED_REFS_DOMAIN);
+    hasher
+}
+
+pub(crate) fn update_packed_ref_digest(hasher: &mut Sha256, meta: &ChildRefMeta) {
+    update_packed_refs_digest(hasher, meta);
+}
+
+fn packed_refs_digest(metas: &[ChildRefMeta]) -> [u8; 32] {
+    let mut hasher = packed_refs_digest_hasher();
     for meta in metas {
         update_packed_refs_digest(&mut hasher, meta);
     }
     hasher.finalize().into()
-}
-
-/// Digest over the ordered index columns of `metas`, taking each row's
-/// columns from `columns`. Returns `None` when any meta has no columns —
-/// a partial map proves nothing.
-pub(crate) fn columns_digest(
-    metas: &[ChildRefMeta],
-    columns: &HashMap<String, IndexColumns>,
-) -> Option<[u8; 32]> {
-    let mut hasher = columns_digest_hasher();
-    for meta in metas {
-        update_columns_digest(&mut hasher, &meta.id, columns.get(&meta.id)?);
-    }
-    Some(hasher.finalize().into())
 }
 
 /// Look up a proof for the current source and the ordered packed refs
@@ -318,38 +318,21 @@ fn insert_entry(key: ProofKey, packed_digest: [u8; 32], columns_digest: [u8; 32]
     });
 }
 
-/// Register a proof from columns derived for exactly `metas`, but ONLY
-/// under a key the caller captured before deriving them and that still
-/// matches the source now. A moved source (or a failed re-capture)
-/// stores nothing — the proof is never re-keyed unconditionally to
-/// whatever the files happen to be at store time.
-pub(crate) fn store_with_captured_key(
-    data_dir: &Path,
-    session_id: &str,
-    metas: &[ChildRefMeta],
-    columns: &HashMap<String, IndexColumns>,
-    captured: &ProofKey,
-) {
-    if !within_evidence_bound(metas) {
-        return;
-    }
-    if proof_key(data_dir, session_id).as_ref() != Some(captured) {
-        return;
-    }
-    let Some(columns_digest) = columns_digest(metas, columns) else {
-        return;
-    };
-    insert_entry(captured.clone(), packed_refs_digest(metas), columns_digest);
-}
-
-/// Register a proof from a digest already established for exactly
-/// `metas`, but ONLY under a key captured immediately before the call
-/// and re-verified equal at insert time. A source that moved between
-/// capture and insert plants nothing — the key is never simply re-taken.
+/// Register a proof from digests already folded for exactly `metas`
+/// (the strict splice preparation folds both digests during its single
+/// per-frame verification pass; a splice commit reuses the digests its
+/// preparation confirmed), but ONLY under a key the caller
+/// captured before deriving them and that still matches the source
+/// now. A moved source (or a failed re-capture) stores nothing — the
+/// proof is never re-keyed unconditionally to whatever the files
+/// happen to be at store time. `metas` is used only for the evidence
+/// bound; both digests arrive precomputed so no frame text is hashed
+/// a second time here.
 pub(crate) fn store_digest_with_captured_key(
     data_dir: &Path,
     session_id: &str,
     metas: &[ChildRefMeta],
+    packed_digest: [u8; 32],
     columns_digest_value: [u8; 32],
     captured: &ProofKey,
 ) {
@@ -359,11 +342,7 @@ pub(crate) fn store_digest_with_captured_key(
     if proof_key(data_dir, session_id).as_ref() != Some(captured) {
         return;
     }
-    insert_entry(
-        captured.clone(),
-        packed_refs_digest(metas),
-        columns_digest_value,
-    );
+    insert_entry(captured.clone(), packed_digest, columns_digest_value);
 }
 
 /// Register a proof from digests already established for exactly `metas`:
