@@ -162,14 +162,29 @@ export type DelegationHandoffActivityTiming = {
   endedAt: number;
   attempts: number;
   maxAttempts: number;
+  /**
+   * Actual resolved token threshold that fired this install, when the
+   * trigger was a token trigger (a percent trigger arrives already
+   * resolved to tokens by its owner; never the stored percent). Absent
+   * for other trigger kinds and on older records.
+   */
+  thresholdTokens?: number;
+  /**
+   * Occupancy estimate the trigger decision and hard-limit guard actually
+   * used, frozen once per operation. Absent when neither source measured
+   * occupancy finitely, and on older records.
+   */
+  estimatedContextTokens?: number;
+  /**
+   * Latest real provider usage participating in `estimatedContextTokens`,
+   * if any (the raw anchor), frozen once per operation. Absent when there
+   * is no anchor and on older records. A component readout, not a
+   * subtotal the other two reconcile against.
+   */
+  latestMeasuredContextTokens?: number;
 };
 
-/** Whether a value from untrusted input is a well-formed timing record. */
-export function isDelegationHandoffActivityTiming(
-  value: unknown,
-): value is DelegationHandoffActivityTiming {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
+function hasValidTimingCore(candidate: Record<string, unknown>): boolean {
   return (
     typeof candidate.startedAt === "number" &&
     Number.isFinite(candidate.startedAt) &&
@@ -185,4 +200,65 @@ export function isDelegationHandoffActivityTiming(
     candidate.maxAttempts >= 1 &&
     candidate.attempts <= candidate.maxAttempts
   );
+}
+
+function validOptionalToken(value: unknown, minimum: number): number | undefined {
+  return isOptionalSafeTokenCount(value, minimum) && value !== undefined
+    ? (value as number)
+    : undefined;
+}
+
+/**
+ * Whether a value from untrusted input is a well-formed timing record.
+ * The generation core must be valid, and each PRESENT optional trigger
+ * field must satisfy the same safe-integer floors as
+ * `isValidHandoffTriggerSnapshot` (threshold >= 1, estimate >= 0, anchor
+ * >= 1). Records written before the optional fields existed stay valid.
+ */
+export function isDelegationHandoffActivityTiming(
+  value: unknown,
+): value is DelegationHandoffActivityTiming {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    hasValidTimingCore(candidate) &&
+    isOptionalSafeTokenCount(candidate.thresholdTokens, 1) &&
+    isOptionalSafeTokenCount(candidate.estimatedContextTokens, 0) &&
+    isOptionalSafeTokenCount(candidate.latestMeasuredContextTokens, 1)
+  );
+}
+
+/**
+ * Salvage a timing record from untrusted input: a valid core keeps its
+ * valid optional trigger fields, each corrupt optional field is dropped
+ * independently, and a malformed core yields `undefined`. Display-only
+ * metadata must degrade per-field, never take the core (or the checkpoint
+ * carrying it) down with it.
+ */
+export function sanitizeDelegationHandoffActivityTiming(
+  value: unknown,
+): DelegationHandoffActivityTiming | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (!hasValidTimingCore(candidate)) return undefined;
+  const thresholdTokens = validOptionalToken(candidate.thresholdTokens, 1);
+  const estimatedContextTokens = validOptionalToken(
+    candidate.estimatedContextTokens,
+    0,
+  );
+  const latestMeasuredContextTokens = validOptionalToken(
+    candidate.latestMeasuredContextTokens,
+    1,
+  );
+  return {
+    startedAt: candidate.startedAt as number,
+    endedAt: candidate.endedAt as number,
+    attempts: candidate.attempts as number,
+    maxAttempts: candidate.maxAttempts as number,
+    ...(thresholdTokens !== undefined ? { thresholdTokens } : {}),
+    ...(estimatedContextTokens !== undefined ? { estimatedContextTokens } : {}),
+    ...(latestMeasuredContextTokens !== undefined
+      ? { latestMeasuredContextTokens }
+      : {}),
+  };
 }

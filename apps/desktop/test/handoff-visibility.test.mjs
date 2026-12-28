@@ -35,6 +35,10 @@ async function loadLib() {
           `  handoffActivityTriggerSnapshot,`,
           `  mainHandoffActivities, delegateHandoffActivities,`,
           `  delegationHandoffCheckpointOf, runtimeHandoffCheckpoints,`,
+          `  isHandoffActivityVisibleAt, visibleHandoffActivities,`,
+          `  mainHandoffMetadata, delegateHandoffMetadata,`,
+          `  HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS, HANDOFF_ACTIVITY_MAX_TOMBSTONES,`,
+          `  recordClosedHandoffRuns, isHandoffActivityRunClosed, HANDOFF_ACTIVITY_MAX_CLOSED_RUNS, terminalTaskSettlementParent,`,
           `} from "../src/lib/handoff-visibility.ts";`,
           `export { projectableCompactionMarks } from "../src/lib/context-rebuild.ts";`,
           ``,
@@ -145,12 +149,318 @@ test("activity frames validate whole and reduce first-terminal-wins", async () =
     status: { ...base, operationId: "op2", owner: "delegate" },
     parentToolCallId: "call-9",
   });
-  assert.deepEqual(lib.mainHandoffActivities(withDelegate).map((e) => e.status.operationId), ["op1"]);
+  assert.deepEqual(lib.mainHandoffActivities(withDelegate).map((e) => e.status.operationId), [], "completed success is never a visible footer activity");
   assert.deepEqual(
     lib.delegateHandoffActivities(withDelegate, new Set(["call-9"])).map((e) => e.status.operationId),
     ["op2"],
   );
   assert.deepEqual(lib.delegateHandoffActivities(withDelegate, new Set(["other"])), []);
+});
+
+test("visible activities: completed absent, failed/cancelled temporary until expiry, late frames do not resurrect retained tombstones", async () => {
+  const lib = await loadLib();
+  const base = { generation: 2, attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false };
+  const completed = { status: { ...base, operationId: "done", owner: "main", phase: "completed", continued: true, disposition: "installed", endedAt: 2000 } };
+  const failed = { status: { ...base, operationId: "bad", owner: "main", phase: "failed", disposition: "failed", endedAt: 2000, errorCode: "summary-failed" } };
+  const cancelled = { status: { ...base, operationId: "stop", owner: "delegate", phase: "cancelled", disposition: "cancelled", endedAt: 2000 }, parentToolCallId: "call-1" };
+  const live = { status: { ...base, operationId: "live", owner: "main", phase: "generating" } };
+  const ttl = lib.HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS;
+  assert.equal(typeof ttl, "number");
+  assert.equal(lib.isHandoffActivityVisibleAt(completed, 2500), false, "completed immediately absent");
+  assert.equal(lib.isHandoffActivityVisibleAt(failed, 2000 + ttl - 1), true, "failure stays briefly visible");
+  assert.equal(lib.isHandoffActivityVisibleAt(failed, 2000 + ttl), false, "failure expires at TTL");
+  assert.equal(lib.isHandoffActivityVisibleAt(cancelled, 2000 + ttl - 1), true);
+  assert.equal(lib.isHandoffActivityVisibleAt(live, 999999), true, "live activity has no TTL");
+  assert.deepEqual(lib.visibleHandoffActivities([completed, failed, live], 2500).map((e) => e.status.operationId), ["bad", "live"]);
+  // Run-end prune keeps a failed terminal visible (not swallowed) but closes live ops as tombstones.
+  let ops = lib.reduceHandoffActivity(undefined, live, { now: 2500 });
+  ops = lib.reduceHandoffActivity(ops, failed, { now: 2500 });
+  const afterEnd = lib.pruneHandoffActivities(ops, {}, "end", 2500);
+  assert.equal(lib.isHandoffActivityVisibleAt(afterEnd.bad, 2500), true, "run end does not immediately swallow failure");
+  assert.equal(lib.isHandoffActivityVisibleAt(afterEnd.live, 2500), false, "closed live op is not visible");
+  // A late/duplicated frame for the closed op (even a completed one) cannot resurrect it.
+  const late = lib.reduceHandoffActivity(afterEnd, { status: { ...base, operationId: "live", owner: "main", phase: "completed", continued: true, disposition: "installed", endedAt: 3000 } }, { now: 3500 });
+  assert.equal(late, afterEnd, "closed run tombstone blocks late completed frame");
+  // Next run start also keeps the tombstone: a stale generating frame arriving in the new run is ignored.
+  const afterStart = lib.pruneHandoffActivities(afterEnd, {}, "start", 4000);
+  const staleGen = lib.reduceHandoffActivity(afterStart, { status: { ...base, operationId: "live", owner: "main", phase: "generating" } }, { now: 4500 });
+  assert.equal(staleGen, afterStart, "tombstone survives run start so late frames cannot resurrect");
+  assert.equal(lib.isHandoffActivityVisibleAt(afterStart.bad, 4000), false, "new run start closes prior temporary failure");
+  // Ownership mismatch: same operationId under a different delegate parent is a different run's frame.
+  const owned = lib.reduceHandoffActivity(undefined, { status: { ...base, operationId: "own", owner: "delegate" }, parentToolCallId: "call-1", turnId: "t1" });
+  const alien = lib.reduceHandoffActivity(owned, { status: { ...base, operationId: "own", owner: "delegate", phase: "retrying", attempt: 2 }, parentToolCallId: "call-2", turnId: "t2" });
+  assert.equal(alien, owned, "parent/turn ownership mismatch is ignored (resume chain isolation)");
+  // Bounded tombstones: many closed ops never grow the record without bound.
+  let many = undefined;
+  for (let i = 0; i < lib.HANDOFF_ACTIVITY_MAX_TOMBSTONES + 25; i++) {
+    const id = `m${i}`;
+    many = lib.reduceHandoffActivity(many, { status: { ...base, operationId: id, owner: "main", phase: "completed", continued: true, disposition: "installed", startedAt: 1000 + i, endedAt: 2000 + i } });
+  }
+  const tombstoneCount = Object.values(many).filter((e) => e.status.phase === "completed" || e.closed).length;
+  assert.ok(tombstoneCount <= lib.HANDOFF_ACTIVITY_MAX_TOMBSTONES, `bounded tombstones, saw ${tombstoneCount}`);
+});
+
+test("F4: expired failed/cancelled terminals count toward the bounded tombstone cap on reduce/prune, across scopes", async () => {
+  const lib = await loadLib();
+  const base = { generation: 1, attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false };
+  const ttl = lib.HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS;
+  // A still-visible failure (inside TTL at the reduction's clock) stays open.
+  const fresh = lib.reduceHandoffActivity(undefined, {
+    status: { ...base, operationId: "fresh", owner: "main", phase: "failed", disposition: "failed", endedAt: 2000 },
+  }, { now: 2500 });
+  assert.equal(fresh.fresh.closed, undefined, "inside TTL the failure is not closed");
+  assert.equal(lib.isHandoffActivityVisibleAt(fresh.fresh, 2500), true);
+  // Expired failures (past TTL) become closed tombstones and are capped even
+  // though no lifecycle prune ever scoped them.
+  let many = undefined;
+  const now = 2000 + ttl + 5000;
+  for (let i = 0; i < lib.HANDOFF_ACTIVITY_MAX_TOMBSTONES + 25; i++) {
+    many = lib.reduceHandoffActivity(many, {
+      status: { ...base, operationId: `f${i}`, owner: i % 2 ? "delegate" : "main", phase: "failed", disposition: "failed", startedAt: 1000 + i, endedAt: 2000 + i },
+      ...(i % 2 ? { parentToolCallId: `call-${i}` } : {}),
+    }, { now });
+  }
+  const tombstones = Object.values(many).filter((e) => e.closed || e.status.phase === "completed");
+  assert.ok(tombstones.length <= lib.HANDOFF_ACTIVITY_MAX_TOMBSTONES, `expired failures bounded, saw ${tombstones.length}`);
+  assert.ok(Object.values(many).every((e) => !lib.isHandoffActivityVisibleAt(e, now)), "nothing expired remains visible");
+  assert.ok(Object.values(many).some((e) => e.closed === true), "expired terminals are normalized to closed tombstones on reduction");
+});
+
+test("F3: a first frame arriving after its run ended does not revive activity while retained; a reopened run does", async () => {
+  const lib = await loadLib();
+  const base = { generation: 2, attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false };
+  // Run t1 ends (main scope): its scope becomes a closed run.
+  let closedRuns = lib.recordClosedHandoffRuns(undefined, { owner: "main", turnId: "t1" }, "end", 5000);
+  // Unknown operation, first-ever frame, same ended run: rejected whole.
+  const lateFirst = { status: { ...base, operationId: "never-seen", owner: "main", phase: "generating" }, turnId: "t1" };
+  assert.equal(lib.isHandoffActivityRunClosed(closedRuns, lateFirst), true);
+  assert.equal(lib.reduceHandoffActivity(undefined, lateFirst, { now: 6000, closedRuns }), undefined, "late first frame after run end creates nothing");
+  // The turnless wildcard also closes a turn-carrying frame whose turn was
+  // never reopened by a run start: an unknown new turn does not flow until
+  // its own start records the reopen (production turn_start precedes frames).
+  const newRunFrame = { status: { ...base, operationId: "op-new", owner: "main", phase: "generating", startedAt: 7000 }, turnId: "t2" };
+  assert.equal(lib.isHandoffActivityRunClosed(closedRuns, newRunFrame), true, "unreopened turn closed by the turnless wildcard");
+  closedRuns = lib.recordClosedHandoffRuns(closedRuns, { owner: "main", turnId: "t2" }, "start", 6500);
+  assert.equal(lib.isHandoffActivityRunClosed(closedRuns, newRunFrame), false, "reopened current run flows");
+  assert.equal(lib.isHandoffActivityRunClosed(closedRuns, lateFirst), true, "prior turn closure survives the new run's start");
+  const accepted = lib.reduceHandoffActivity(undefined, newRunFrame, { now: 7000, closedRuns });
+  assert.equal(accepted["op-new"].status.phase, "generating");
+  // Turnless frames of the ended generic main run are also rejected until a start reopens the lane.
+  const turnlessLate = { status: { ...base, operationId: "never-seen-2", owner: "main", phase: "retrying", attempt: 2 } };
+  assert.equal(lib.isHandoffActivityRunClosed(closedRuns, turnlessLate), false, "t2 reopen marker supersedes the turnless wildcard");
+  // A turnless-only end closes turn-carrying frames, and a later turnless
+  // end closes a previously reopened turn again.
+  let turnlessClosed = lib.recordClosedHandoffRuns(undefined, { owner: "main" }, "end", 5000);
+  const carrying = { status: { ...base, operationId: "carry-1", owner: "main", phase: "generating" }, turnId: "t9" };
+  assert.equal(lib.isHandoffActivityRunClosed(turnlessClosed, carrying), true, "turn-carrying frame after turnless end rejected");
+  turnlessClosed = lib.recordClosedHandoffRuns(turnlessClosed, { owner: "main", turnId: "t9" }, "start", 6000);
+  assert.equal(lib.isHandoffActivityRunClosed(turnlessClosed, carrying), false, "own start reopens the turn");
+  turnlessClosed = lib.recordClosedHandoffRuns(turnlessClosed, { owner: "main" }, "end", 7000);
+  assert.equal(lib.isHandoffActivityRunClosed(turnlessClosed, carrying), true, "later turnless end re-closes the reopened turn");
+  // Delegate resume: closing T1's parent run rejects late T1 frames during T2, accepts T2's own.
+  let delegateClosed = lib.recordClosedHandoffRuns(undefined, { owner: "delegate", parentToolCallId: "call-1", turnId: "run-1" }, "end", 5000);
+  const lateT1 = { status: { ...base, operationId: "t1-op", owner: "delegate" }, parentToolCallId: "call-1", turnId: "run-1" };
+  const legitT2 = { status: { ...base, operationId: "t2-op", owner: "delegate", startedAt: 9000 }, parentToolCallId: "call-2", turnId: "run-2" };
+  assert.equal(lib.isHandoffActivityRunClosed(delegateClosed, lateT1), true, "late T1 frame rejected inside T2 resume");
+  assert.equal(lib.isHandoffActivityRunClosed(delegateClosed, legitT2), false, "T2's own frame accepted");
+  // Same parent, next turn: its own start reopens it, T1 stays closed.
+  delegateClosed = lib.recordClosedHandoffRuns(delegateClosed, { owner: "delegate", parentToolCallId: "call-1", turnId: "run-2" }, "start", 8000);
+  const legitSameParent = { status: { ...base, operationId: "t2-same", owner: "delegate", startedAt: 9000 }, parentToolCallId: "call-1", turnId: "run-2" };
+  assert.equal(lib.isHandoffActivityRunClosed(delegateClosed, legitSameParent), false, "reopened same-parent turn flows");
+  assert.equal(lib.isHandoffActivityRunClosed(delegateClosed, lateT1), true, "T1 specific closure kept after same-parent reopen");
+  // Known operation after tombstone-cap eviction: the closed run still blocks revival.
+  let ops = undefined;
+  for (let i = 0; i < lib.HANDOFF_ACTIVITY_MAX_TOMBSTONES + 10; i++) {
+    ops = lib.reduceHandoffActivity(ops, {
+      status: { ...base, operationId: `done-${i}`, owner: "main", phase: "completed", continued: true, disposition: "installed", startedAt: 1000 + i, endedAt: 2000 + i },
+      turnId: "t1",
+    }, { now: 3000 });
+  }
+  assert.equal(ops["done-0"], undefined, "oldest tombstone evicted at the cap");
+  const closedRunsAgain = lib.recordClosedHandoffRuns(undefined, { owner: "main", turnId: "t1" }, "end", 3500);
+  const revive = lib.reduceHandoffActivity(ops, {
+    status: { ...base, operationId: "done-0", owner: "main", phase: "generating", startedAt: 1000 },
+    turnId: "t1",
+  }, { now: 4000, closedRuns: closedRunsAgain });
+  assert.equal(revive, ops, "evicted operation cannot revive while its run is closed");
+  assert.equal(lib.HANDOFF_ACTIVITY_MAX_CLOSED_RUNS > 0, true);
+});
+
+test("terminal Task settlement parent: only a proven terminal summary closes, by the row's own call id", async () => {
+  const lib = await loadLib();
+  const settlement = (status, extra = {}) => taskRow(checkpoint(), {
+    toolResult: {
+      content: [{ type: "text", text: "Delegation d1: x." }],
+      details: { delegationId: "d1", agent: "explorer", status, turns: 1, toolCalls: 0 },
+    },
+    ...extra,
+  });
+  for (const status of ["completed", "failed", "aborted", "timed_out", "stopped"]) {
+    assert.equal(lib.terminalTaskSettlementParent(settlement(status)), "call-1", `${status} closes`);
+  }
+  assert.equal(lib.terminalTaskSettlementParent(settlement("running")), undefined, "running progress never closes");
+  assert.equal(
+    lib.terminalTaskSettlementParent(taskRow(checkpoint(), {
+      toolResult: { content: [], details: { status: "completed" } },
+    })),
+    undefined,
+    "summary without delegation identity proves nothing",
+  );
+  assert.equal(
+    lib.terminalTaskSettlementParent(settlement("completed", { toolName: "Bash" })),
+    undefined,
+    "a non-Task row never closes a delegation run",
+  );
+  assert.equal(
+    lib.terminalTaskSettlementParent(settlement("completed", { role: "assistant" })),
+    undefined,
+    "only the tool row itself settles",
+  );
+});
+
+test("event-slice user path: main agent_end closes its run, delegate closes at terminal Task settlement", async () => {
+  const { vite } = await setup();
+  try {
+    // Minimal events-slice harness (the session-runtime-updates pattern):
+    // the production slice wired to a production session runtime, with only
+    // the unrelated session-list refresh stubbed — dispatching a real
+    // agent_end through the full app store would refresh sessions over IPC.
+    const eventsMod = await vite.ssrLoadModule("/src/stores/slices/events-slice.ts");
+    const runtimeMod = await vite.ssrLoadModule("/src/stores/runtime/session-runtime.ts");
+    let state = {
+      activeSessionId: "s1",
+      messages: [],
+      retainedSessionIds: ["s1"],
+      retainedTranscripts: {},
+      runningSessions: { s1: true },
+      agentStatuses: {},
+      sessionOutcomes: {},
+      latestTurnResults: {},
+      sessionHistory: {},
+      pendingPermissions: {},
+      pendingAsks: {},
+      sessionTodos: {},
+      handoffActivities: {},
+      handoffClosedRuns: {},
+      refreshQueuedPrompts: async () => {},
+      refreshSessions: async () => {},
+      restorePendingPlan: async () => {},
+      showToast: () => {},
+    };
+    let runtime;
+    const access = {
+      get: () => state,
+      set: (patch) => {
+        const previous = state;
+        const next = typeof patch === "function" ? patch(state) : patch;
+        if (next === state) return;
+        state = { ...state, ...next };
+        runtime?.syncTranscriptProjection?.(state, previous);
+      },
+    };
+    runtime = runtimeMod.createSessionRuntime(access);
+    Object.assign(state, eventsMod.createEventsSlice({
+      ...access,
+      runtime,
+      withoutRecordKey: (record, key) => {
+        const next = { ...record };
+        delete next[key];
+        return next;
+      },
+      openPlanArtifact: () => {},
+      notifyInteractivePrompt: () => {},
+      flushPendingSessionConfiguration: async () => {},
+      assistantErrorMessage: () => "",
+      withCompactionMark: (mark) => mark,
+      refreshSessions: async () => {},
+    }));
+    const send = (envelope) => state.handleAgentEvent(envelope);
+    const activities = () => state.handoffActivities.s1 ?? {};
+    const AT = "2026-10-13T00:00:00.000Z";
+    const frame = (operationId, owner, extra = {}) => ({
+      type: "handoff_activity",
+      status: {
+        operationId, owner, phase: "generating", generation: 1,
+        attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+        ...extra,
+      },
+    });
+    // Main: t1 ends before any frame exists; a late unknown t1 frame creates
+    // nothing, t2 reopens and flows, and late t1 stays rejected during t2.
+    send({ sessionId: "s1", turnId: "t1", ts: 5000, event: { type: "agent_end" } });
+    send({ sessionId: "s1", turnId: "t1", ts: 5100, event: frame("late-t1", "main") });
+    assert.equal(activities()["late-t1"], undefined, "late t1 first frame creates nothing");
+    send({ sessionId: "s1", turnId: "t2", ts: 6000, event: { type: "agent_start" } });
+    send({ sessionId: "s1", turnId: "t2", ts: 6100, event: frame("op-t2", "main") });
+    assert.equal(activities()["op-t2"]?.status.phase, "generating", "t2 frame accepted after its start");
+    send({ sessionId: "s1", turnId: "t1", ts: 6200, event: frame("late-t1-2", "main") });
+    assert.equal(activities()["late-t1-2"], undefined, "unknown t1 frame still rejected during t2");
+    // Delegate: no lifecycle events exist in production, so closure rides the
+    // forwarded terminal Task settlement message_end. The envelope carries
+    // NO parent (root settlement) — closure must scope by the row's call id.
+    state.handoffActivities = {};
+    state.handoffClosedRuns = {};
+    const delegateFrame = (operationId, parentToolCallId, extra = {}) => ({
+      sessionId: "s1", turnId: "parent-turn", parentToolCallId, ts: 7000,
+      event: frame(operationId, "delegate", extra),
+    });
+    send(delegateFrame("d-op", "call-1"));
+    assert.equal(activities()["d-op"]?.status.phase, "generating");
+    const settlementMessage = (status) => ({
+      id: "call-1", role: "tool", content: JSON.stringify({
+        content: [{ type: "text", text: `Delegation d1: ${status}.` }],
+        details: { delegationId: "d1", agent: "explorer", status, turns: 2, toolCalls: 0 },
+      }),
+      createdAt: AT, status: "complete", toolName: "Task", toolCallId: "call-1",
+      toolStatus: "success",
+      toolResult: {
+        content: [{ type: "text", text: `Delegation d1: ${status}.` }],
+        details: { delegationId: "d1", agent: "explorer", status, turns: 2, toolCalls: 0 },
+      },
+    });
+    send({
+      sessionId: "s1", turnId: "parent-turn", ts: 7100,
+      event: { type: "message_end", message: settlementMessage("running") },
+    });
+    send(delegateFrame("d-op", "call-1", { phase: "retrying", attempt: 2 }));
+    assert.equal(activities()["d-op"]?.status.attempt, 2, "running progress snapshot closes nothing");
+    send({
+      sessionId: "s1", turnId: "parent-turn", ts: 7200,
+      event: { type: "message_end", message: settlementMessage("completed") },
+    });
+    assert.equal(activities()["d-op"]?.closed, true, "settlement closes the delegate op as a tombstone");
+    send(delegateFrame("d-late", "call-1"));
+    assert.equal(activities()["d-late"], undefined, "late T1 first frame after settlement creates nothing");
+    send(delegateFrame("d-t2", "call-2"));
+    assert.equal(activities()["d-t2"]?.status.phase, "generating", "resumed T2 (new Task call) flows");
+    send(delegateFrame("d-late", "call-1", { phase: "retrying", attempt: 2 }));
+    assert.equal(activities()["d-late"], undefined, "late T1 frame still rejected during T2");
+  } finally { await vite.close(); }
+});
+
+test("expanded metadata: main and delegate read only validated present fields, missing omitted", async () => {
+  const lib = await loadLib();
+  const mainMark = mark({
+    contextUsage: { version: 1, measurement: "estimate", beforeTokens: 100000, afterTokens: 40000 },
+    mainHandoff: { version: 1, generation: 2, handoffActivity: { startedAt: 1000, endedAt: 4500, attempts: 2, maxAttempts: 3, thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000 } },
+  });
+  assert.deepEqual(lib.mainHandoffMetadata(mainMark), {
+    durationMs: 3500, attempts: 2, maxAttempts: 3, beforeTokens: 100000, afterTokens: 40000, savingsPercent: 60,
+    thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
+  });
+  assert.deepEqual(lib.mainHandoffMetadata(mark({ contextUsage: undefined, mainHandoff: { version: 1, generation: 2 } })), {}, "legacy main mark carries no fabricated metadata");
+  const cp = checkpoint({ contextTokens: 90000, handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 1, maxAttempts: 3, thresholdTokens: 50000 } });
+  assert.deepEqual(lib.delegateHandoffMetadata(cp), {
+    durationMs: 2000, attempts: 1, maxAttempts: 3, beforeTokens: 90000, thresholdTokens: 50000,
+  }, "delegate states scheduled occupancy alone: no after figure, no fabricated savings");
+  // Shared sanitizer salvage: valid core keeps valid optionals, corrupt ones drop.
+  const salvaged = checkpoint({ handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 2, maxAttempts: 3, thresholdTokens: -5, estimatedContextTokens: 42000 } });
+  assert.deepEqual(lib.delegateHandoffMetadata(salvaged), {
+    durationMs: 2000, attempts: 2, maxAttempts: 3, estimatedContextTokens: 42000,
+  }, "corrupt optional trigger field drops independently of the valid core");
+  assert.deepEqual(lib.delegateHandoffMetadata(checkpoint()), {}, "legacy delegate checkpoint has no timing metadata");
+  const hostile = checkpoint({ handoffActivity: { startedAt: -1, endedAt: 5, attempts: 99, maxAttempts: 3, thresholdTokens: -2 } });
+  assert.deepEqual(lib.delegateHandoffMetadata(hostile), {}, "malformed extended timing renders nothing");
 });
 
 test("trigger snapshot: optional fields validate whole, retry consistency is frozen", async () => {
@@ -344,7 +654,8 @@ test("main handoff row SSR: collapsed, identity attrs, no summary, no fetch trig
       }),
       sessionId: "s1", loadSummary: loader,
     }));
-    assert.match(withSavings, /Context handoff · #2 · ~60% smaller/);
+    assert.match(withSavings, /Context handoff · #2/);
+    assert.doesNotMatch(withSavings, /smaller|60%/, "collapsed title states only the handoff count, never savings");
     const noGain = render(createElement(mods.Main.MainHandoffCheckpointRow, {
       mark: mark({
         contextUsage: { version: 1, measurement: "estimate", beforeTokens: 400, afterTokens: 900 },
@@ -352,6 +663,7 @@ test("main handoff row SSR: collapsed, identity attrs, no summary, no fetch trig
       sessionId: "s1", loadSummary: loader,
     }));
     assert.doesNotMatch(noGain, /smaller/, "no savings invented when estimate did not improve");
+    assert.match(noGain, /Context handoff · #2</, "collapsed title is exactly the count even with usage present");
   } finally { await vite.close(); }
 });
 
@@ -402,7 +714,18 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
     assert.match(retrying, /data-attempt="2"/);
     assert.match(retrying, /data-max-attempts="3"/);
     assert.match(retrying, /data-elapsed-ms="60000"/);
-    assert.match(retrying, /attempt 2\/3/);
+    assert.match(retrying, /Regenerating handoff summary · 2\/3/, "retrying states only the regeneration attempt");
+    const generatingRow = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op1g", owner: "main", phase: "generating", generation: 2,
+          attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+        },
+      },
+      now: 2000,
+    }));
+    assert.match(generatingRow, /Handing off context · #2/, "generating label is the handoff wording with generation");
+    assert.doesNotMatch(retrying, /attempt 2\/3|Retrying handoff/, "retrying label is the regeneration wording");
 
     const failed = render(createElement(mods.Activity.HandoffActivityRow, {
       stored: {
@@ -412,12 +735,36 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
           disposition: "failed", endedAt: 4000, errorCode: "summary-failed",
         },
       },
+      now: 5000,
+    }));
+    const failedExpired = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op2x", owner: "main", phase: "failed", generation: 2,
+          attempt: 3, maxAttempts: 3, startedAt: 1000, continued: false,
+          disposition: "failed", endedAt: 4000, errorCode: "summary-failed",
+        },
+      },
       now: 999999,
     }));
+    assert.equal(failedExpired, "", "expired temporary failure renders nothing");
     assert.match(failed, /data-outcome="failed"/);
     assert.match(failed, /summary-failed/, "category code only");
-    assert.match(failed, /original context kept/);
+    assert.doesNotMatch(failed, /original context kept/, "failure never claims the original context was kept");
     assert.doesNotMatch(failed, /continuing automatically/, "failure never claims continuation");
+    const cancelledRow = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op2c", owner: "delegate", phase: "cancelled", generation: 1,
+          attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+          disposition: "cancelled", endedAt: 4000,
+        },
+        parentToolCallId: "call-1",
+      },
+      now: 5000,
+    }));
+    assert.match(cancelledRow, /Handoff cancelled · #1/);
+    assert.doesNotMatch(cancelledRow, /original context kept|continuing automatically/, "cancellation claims no unproven outcome");
 
     const completed = render(createElement(mods.Activity.HandoffActivityRow, {
       stored: {
@@ -430,8 +777,8 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
       },
       now: 999999,
     }));
-    assert.match(completed, /data-outcome="installed"/);
-    assert.match(completed, /continuing automatically/);
+    assert.equal(completed, "", "completed activity renders nothing immediately");
+    assert.doesNotMatch(completed, /continuing automatically|installed/, "no stale success footer survives completion");
     // Trigger snapshot: all three figures render precisely labelled, as
     // data attributes and as the second snapshot line.
     const withSnapshot = render(createElement(mods.Activity.HandoffActivityRow, {
@@ -541,6 +888,234 @@ test("real runtime child checkpoint anchors in the delegate tab and numbers with
   } finally { await vite.close(); }
 });
 
+test("expanded metadata list: labelled present fields only, shared by main and delegate rows", async () => {
+  const { vite, mods, render } = await setup();
+  try {
+    const full = render(createElement(mods.Body.HandoffMetadataList, {
+      metadata: {
+        durationMs: 65000, attempts: 2, maxAttempts: 3,
+        beforeTokens: 100000, afterTokens: 40000, savingsPercent: 60,
+        thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
+      },
+    }));
+    assert.match(full, /data-testid="handoff-metadata"/);
+    assert.match(full, /generation time 1m 5s/);
+    assert.match(full, /attempts 2\/3/);
+    assert.match(full, /context usage 100K → 40K/);
+    assert.match(full, /reduction ≈60%/);
+    assert.match(full, /trigger threshold 180K/);
+    assert.match(full, /estimated request context 200K/);
+    assert.match(full, /latest measured 24K/);
+    const empty = render(createElement(mods.Body.HandoffMetadataList, { metadata: {} }));
+    assert.equal(empty, "", "no stated metadata renders no metadata block");
+    const partial = render(createElement(mods.Body.HandoffMetadataList, {
+      metadata: { attempts: 1, maxAttempts: 3 },
+    }));
+    assert.match(partial, /attempts 1\/3/);
+    assert.doesNotMatch(partial, /generation time|context usage|reduction|trigger threshold/, "unstated fields are omitted, never fabricated");
+    const beforeOnly = render(createElement(mods.Body.HandoffMetadataList, {
+      metadata: { beforeTokens: 90000 },
+    }));
+    assert.match(beforeOnly, /context usage before 90K/, "delegate scheduled occupancy renders alone, without an invented after figure");
+    assert.doesNotMatch(beforeOnly, /→|reduction/, "no after arrow or savings without an after figure");
+  } finally { await vite.close(); }
+});
+
+test("handoff i18n: zh live/activity wording and en parity", async () => {
+  const zh = flattenCatalog(catalogs["zh-CN"]);
+  const en = flattenCatalog(catalogs.en);
+  assert.equal(zh["chat.handoffActivityGenerating"], "正在交接上下文 · 第 {{generation}} 次");
+  assert.equal(zh["chat.handoffActivityRetrying"], "正在重新生成交接摘要 · {{attempt}}/{{maxAttempts}}");
+  assert.match(zh["chat.handoffMetadataSavings"], /≈/);
+  for (const key of [
+    "chat.handoffActivityGenerating", "chat.handoffActivityRetrying",
+    "chat.handoffActivityFailed", "chat.handoffActivityCancelled",
+    "chat.handoffMetadataDuration", "chat.handoffMetadataAttempts",
+    "chat.handoffMetadataUsage", "chat.handoffMetadataSavings",
+    "chat.mainHandoffRow", "chat.subagentHandoffCheckpointCount",
+  ]) {
+    assert.ok(typeof en[key] === "string" && en[key], `en has ${key}`);
+    assert.ok(typeof zh[key] === "string" && zh[key], `zh has ${key}`);
+  }
+  assert.equal(en["chat.handoffActivityCompleted"], undefined, "no completed footer wording remains");
+  assert.equal(zh["chat.handoffActivityCompleted"], undefined);
+  assert.doesNotMatch(zh["chat.handoffActivityFailed"], /已保留原上下文/, "failure claims no unproven kept context");
+});
+
+test("resume chain: T1 checkpoint dedupes to one anchor under T2 and no completed footer survives", async () => {
+  const { vite, mods, render } = await setup();
+  try {
+    const AT = "2026-10-13T00:00:00.000Z";
+    const cp = checkpoint({
+      handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 1, maxAttempts: 3 },
+    });
+    const t1 = taskRow(cp); // call-1 / d1, source matches this row
+    const t2 = taskRow(cp, {
+      id: "task-2", toolCallId: "call-2", toolArgs: { resume: "d1" },
+      toolResult: { content: [{ type: "text", text: "ok" }], details: { delegationId: "d2", handoffCheckpoint: cp } },
+    });
+    const msg = (id, role, content = "", extra = {}) => ({
+      id, role, content, createdAt: AT, status: "complete", ...extra,
+    });
+    const anchor = msg("row-2", "assistant", "absorbed reply", { parentToolCallId: "call-2", agentName: "explorer" });
+    const after = msg("row-3", "assistant", "later reply", { parentToolCallId: "call-2", agentName: "explorer" });
+    Object.assign(mods.store.useAppStore.getInitialState(), {
+      activeSessionId: "s1",
+      sessions: [{ id: "s1", source: "local", title: "fixture" }],
+      messages: [t1, t2, anchor, after],
+      agentStatuses: { s1: { currentTurnId: "turn-parent" } },
+      runningSessions: { s1: true },
+      settings: { enterToSend: true },
+      handoffActivities: {
+        s1: {
+          doneT1: {
+            status: {
+              operationId: "doneT1", owner: "delegate", phase: "completed", generation: 1,
+              attempt: 1, maxAttempts: 3, startedAt: 1000, continued: true,
+              disposition: "installed", endedAt: 2000,
+            },
+            parentToolCallId: "call-1",
+          },
+        },
+      },
+    });
+    const html = render(createElement(mods.Tab.SubagentTranscriptTab, { delegationId: "d1" }));
+    const anchors = html.match(/data-testid="subagent-handoff-checkpoint"/g) ?? [];
+    assert.equal(anchors.length, 1, "T1 checkpoint anchors exactly once in the resumed chain");
+    assert.match(html, /data-through-row-id="row-2"/);
+    assert.match(html, /Context handoff · #1/, "collapsed resumed-chain title is only the count");
+    assert.doesNotMatch(html, /continuing automatically|Handoff installed|data-testid="handoff-activity"/,
+      "no completed handoff footer rides into the resumed chain");
+  } finally { await vite.close(); }
+});
+
+/**
+ * F1/F2 mounted-clock regression: the real HandoffActivityList (not SSR
+ * Row pins) must tick live elapsed on its own and must rearm terminal
+ * expiry after the first expiry fires, so a second failure behind the
+ * first still disappears on schedule. Real timers, timestamps anchored
+ * to the probe's own Date.now(); Electron binary via the supported
+ * PI_ELECTRON_BINARY override or the worktree dist.
+ */
+test("activity list mounted clock: live elapsed ticks and overlapping terminal expiries both fire (Electron DOM)", async (t) => {
+  const override = process.env.PI_ELECTRON_BINARY?.trim();
+  const electronBinary = override || join(
+    root, "apps/desktop/node_modules/electron/dist",
+    process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : "electron",
+  );
+  if (!existsSync(electronBinary)) { t.skip("Electron binary not installed"); return; }
+  if (process.platform === "linux" && !process.env.DISPLAY) { t.skip("Electron requires a display"); return; }
+  const desktopRoot = join(root, "apps/desktop");
+  const temp = await mkdtemp(join(tmpdir(), "pi-handoff-list-clock-"));
+  try {
+    const entry = join(temp, "probe.tsx");
+    await writeFile(entry, `
+import { createElement, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { createInstance } from "i18next";
+import { I18nextProvider } from "react-i18next";
+import { catalogs, flattenCatalog } from "@pi-desktop/i18n";
+import { HandoffActivityList } from ${JSON.stringify(join(desktopRoot, "src/features/chat/transcript/HandoffActivity.tsx"))};
+let setActivities = null;
+function Harness() {
+  const [activities, setA] = useState([]);
+  setActivities = setA;
+  return createElement(HandoffActivityList, { activities });
+}
+window.__setActivities = (a) => { flushSync(() => { setActivities(a); }); };
+const i18n = createInstance();
+void i18n.init({ lng: "en", resources: { en: { translation: flattenCatalog(catalogs.en) } }, interpolation: { escapeValue: false } }).then(() => {
+  createRoot(document.getElementById("root")).render(createElement(I18nextProvider, { i18n }, createElement(Harness)));
+});
+`);
+    await build({
+      entryPoints: [entry], outfile: join(temp, "renderer.js"), bundle: true,
+      platform: "browser", format: "iife", jsx: "automatic",
+      define: { "process.env.NODE_ENV": '"production"' },
+      loader: { ".css": "empty" },
+      alias: {
+        "@pi-desktop/i18n": join(root, "packages/i18n/src/index.ts"),
+        "@pi-desktop/shared": join(root, "packages/shared/src/index.ts"),
+        react: join(desktopRoot, "node_modules/react"),
+        "react-dom": join(desktopRoot, "node_modules/react-dom"),
+        i18next: join(desktopRoot, "node_modules/i18next"),
+        "react-i18next": join(desktopRoot, "node_modules/react-i18next"),
+      },
+      nodePaths: [join(desktopRoot, "node_modules")],
+    });
+    await writeFile(join(temp, "index.html"), `<!doctype html><meta charset="utf-8"><div id="root"></div><script src="renderer.js"></script>`);
+    await writeFile(join(temp, "main.cjs"), `
+const { app, BrowserWindow } = require("electron");
+const path = require("node:path");
+app.setPath("userData", path.join(__dirname, "profile"));
+const READ = \`(() => {
+  const rows = [...document.querySelectorAll('[data-testid="handoff-activity"]')];
+  return rows.map((r) => ({
+    op: r.getAttribute("data-operation-id"),
+    phase: r.getAttribute("data-phase"),
+    elapsedMs: Number(r.getAttribute("data-elapsed-ms")),
+    text: r.textContent,
+  }));
+})()\`;
+app.whenReady().then(async () => {
+  const win = new BrowserWindow({ show: false, width: 720, height: 600, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+  win.webContents.on("console-message", (event) => console.error("[renderer] " + event.message));
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const read = () => win.webContents.executeJavaScript(READ);
+  const set = (js) => win.webContents.executeJavaScript("window.__setActivities(" + js + ")");
+  const steps = {};
+  try {
+    await win.loadFile(path.join(__dirname, "index.html"));
+    for (let i = 0; i < 100; i++) { await pause(50); const ok = await win.webContents.executeJavaScript("Boolean(window.__setActivities)").catch(() => false); if (ok) break; }
+    const t0 = Date.now();
+    const gen = (op, startedAt) => ({ status: { operationId: op, owner: "main", phase: "generating", generation: 1, attempt: 1, maxAttempts: 3, startedAt, continued: false } });
+    const fail = (op, endedAt) => ({ status: { operationId: op, owner: "main", phase: "failed", generation: 1, attempt: 3, maxAttempts: 3, startedAt: endedAt - 1000, continued: false, disposition: "failed", endedAt, errorCode: "summary-failed" } });
+    // F1: live elapsed must advance while mounted with no new props.
+    await set(JSON.stringify([gen("live-1", t0 - 2000)])); await pause(300);
+    steps.liveAtMount = await read();
+    await pause(1400);
+    steps.liveAfterWait = await read();
+    // F2: A expires ~0.6s after mount, B ~2.2s; both must disappear.
+    const tf = Date.now();
+    await set(JSON.stringify([fail("fail-a", tf - 9400), fail("fail-b", tf - 7800)])); await pause(300);
+    steps.bothFailed = await read();
+    await pause(900);
+    steps.afterFirstExpiry = await read();
+    await pause(1600);
+    steps.afterSecondExpiry = await read();
+    console.log("HANDOFF_LIST_CLOCK_PROBE " + JSON.stringify({ ok: true, steps }));
+    app.quit();
+  } catch (error) {
+    console.error("HANDOFF_LIST_CLOCK_PROBE " + JSON.stringify({ ok: false, error: error && error.stack || String(error), steps }));
+    app.exit(1);
+  }
+});
+`);
+    const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(electronBinary, [join(temp, "main.cjs")], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", (d) => { output += d; }); child.stderr.on("data", (d) => { output += d; });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 90000);
+    let code;
+    try { code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); }); }
+    finally { clearTimeout(timer); }
+    const line = output.split(/\r?\n/).find((e) => e.startsWith("HANDOFF_LIST_CLOCK_PROBE "));
+    assert(line, `no probe result (exit=${code}): ${output.slice(-3000)}`);
+    const result = JSON.parse(line.slice("HANDOFF_LIST_CLOCK_PROBE ".length));
+    assert.equal(code, 0, output.slice(-4000));
+    assert.equal(result.ok, true);
+    const s = result.steps;
+    const live0 = s.liveAtMount.find((r) => r.op === "live-1");
+    const live1 = s.liveAfterWait.find((r) => r.op === "live-1");
+    assert.ok(live0 && live1, `live row present both reads: ${JSON.stringify(s)}`);
+    assert.ok(live1.elapsedMs >= live0.elapsedMs + 1000, `F1: mounted elapsed advances (was ${live0.elapsedMs}, now ${live1.elapsedMs})`);
+    assert.deepEqual(s.bothFailed.map((r) => r.op).sort(), ["fail-a", "fail-b"], "both failures initially visible");
+    assert.deepEqual(s.afterFirstExpiry.map((r) => r.op), ["fail-b"], "F2: first expiry fires, second failure remains");
+    assert.deepEqual(s.afterSecondExpiry, [], "F2: rearmed expiry removes the second failure too");
+  } finally { await rm(temp, { recursive: true, force: true }); }
+});
+
 test("lazy-fetch lifecycle is token-cancelled on collapse (source contract)", async () => {
   const src = await read("apps/desktop/src/features/chat/transcript/MainHandoffCheckpointRow.tsx");
   assert.match(src, /requestTokenRef\.current \+= 1/, "collapse/unmount bumps the request token");
@@ -554,33 +1129,45 @@ test("lazy-fetch lifecycle is token-cancelled on collapse (source contract)", as
   assert.match(events, /parseHandoffActivityStatus/);
 });
 
-test("F4: activity pruning is scoped to the envelope run, terminals retained at end", async () => {
+test("F4: activity pruning is scoped to the envelope run and closes tombstones, never deletes dedup state", async () => {
   const lib = await loadLib();
   const base = { generation: 1, attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false };
+  const visibleIds = (record, now = 2500) =>
+    lib.visibleHandoffActivities(Object.values(record), now).map((e) => e.status.operationId).sort();
   const ops = {
     mainLive: { status: { ...base, operationId: "mainLive", owner: "main", phase: "generating" } },
     mainDone: { status: { ...base, operationId: "mainDone", owner: "main", phase: "completed", continued: true, disposition: "installed", endedAt: 2000 } },
+    mainBad: { status: { ...base, operationId: "mainBad", owner: "main", phase: "failed", disposition: "failed", endedAt: 2000 } },
     childA: { status: { ...base, operationId: "childA", owner: "delegate", phase: "generating" }, parentToolCallId: "callA" },
     childB: { status: { ...base, operationId: "childB", owner: "delegate", phase: "retrying" }, parentToolCallId: "callB" },
   };
-  // A delegate's lifecycle end drops only its own non-terminal.
-  const afterChildAEnd = lib.pruneHandoffActivities(ops, { parentToolCallId: "callA" }, "end");
-  assert.deepEqual(Object.keys(afterChildAEnd).sort(), ["childB", "mainDone", "mainLive"]);
-  // A main run's start clears only main scope (incl. its terminal), never delegates.
-  const afterMainStart = lib.pruneHandoffActivities(ops, {}, "start");
-  assert.deepEqual(Object.keys(afterMainStart).sort(), ["childA", "childB"]);
-  // A main run's end retains its terminal for accurate display, drops live only.
-  const afterMainEnd = lib.pruneHandoffActivities(ops, {}, "end");
-  assert.deepEqual(Object.keys(afterMainEnd).sort(), ["childA", "childB", "mainDone"]);
-  // R2: a new main run (new turnId) clears the previous run's main terminal.
+  // A delegate's lifecycle end closes only its own live attempt (as a
+  // tombstone); concurrent main and sibling attempts stay visible, and a
+  // completed main attempt is never visible at all.
+  const afterChildAEnd = lib.pruneHandoffActivities(ops, { parentToolCallId: "callA" }, "end", 2500);
+  assert.equal(afterChildAEnd.childA.closed, true, "scoped live op closed as tombstone, not deleted");
+  assert.deepEqual(visibleIds(afterChildAEnd), ["childB", "mainBad", "mainLive"]);
+  // A main run's start closes only main scope (incl. its temporary failure), never delegates.
+  const afterMainStart = lib.pruneHandoffActivities(ops, {}, "start", 2500);
+  assert.deepEqual(visibleIds(afterMainStart), ["childA", "childB"]);
+  assert.equal(afterMainStart.mainLive.closed, true);
+  assert.equal(afterMainStart.mainBad.closed, true);
+  // A main run's end closes live scope but does not swallow its fresh failure.
+  const afterMainEnd = lib.pruneHandoffActivities(ops, {}, "end", 2500);
+  assert.deepEqual(visibleIds(afterMainEnd), ["childA", "childB", "mainBad"]);
+  assert.equal(afterMainEnd.mainLive.closed, true);
+  // The expired failure (past TTL) is closed by a later prune and leaves visibility.
+  const afterExpiry = lib.pruneHandoffActivities(afterMainEnd, {}, "end", 2000 + lib.HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS + 1);
+  assert.deepEqual(visibleIds(afterExpiry, 2000 + lib.HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS + 1), ["childA", "childB"]);
+  // R2: a new main run (new turnId) closes the previous run's main failure, delegate untouched.
   const oldTurn = {
     mainOld: { status: { ...base, operationId: "mainOld", owner: "main", phase: "failed", disposition: "failed", endedAt: 2000 }, turnId: "turn-1" },
     childKeep: { status: { ...base, operationId: "childKeep", owner: "delegate", phase: "generating" }, parentToolCallId: "callB", turnId: "turn-1" },
   };
-  assert.deepEqual(Object.keys(lib.pruneHandoffActivities(oldTurn, { turnId: "turn-2" }, "start")), ["childKeep"],
-    "new main turn clears prior main terminal, delegate untouched");
+  const newRun = lib.pruneHandoffActivities(oldTurn, { turnId: "turn-2" }, "start", 2500);
+  assert.deepEqual(visibleIds(newRun), ["childKeep"], "new main turn closes prior main failure, delegate untouched");
   // Unscoped/no-op prune returns the same record.
-  assert.equal(lib.pruneHandoffActivities(ops, { parentToolCallId: "missing" }, "end"), ops);
+  assert.equal(lib.pruneHandoffActivities(ops, { parentToolCallId: "missing" }, "end", 2500), ops);
   const events = await read("apps/desktop/src/stores/slices/events-slice.ts");
   assert.match(events, /pruneHandoffActivities\(/, "F4: events slice prunes scoped, not whole-session");
   assert.doesNotMatch(events, /withoutRecordKey\(\s*state\.handoffActivities/, "F4: no whole-session wipe remains");
@@ -605,7 +1192,7 @@ test("F2/F5/F6 source contracts: keyed identity state, exact parent attribution,
  * ordering is exact. Modeled on subagent-handoff-checkpoint.test.mjs.
  */
 test("main handoff summary: expand-pending-collapse-reopen and identity-change-while-open (Electron DOM)", async (t) => {
-  const electronBinary = join(
+  const electronBinary = process.env.PI_ELECTRON_BINARY?.trim() || join(
     root, "apps/desktop/node_modules/electron/dist",
     process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : "electron",
   );
@@ -625,7 +1212,7 @@ import { catalogs, flattenCatalog } from "@pi-desktop/i18n";
 import { TranscriptDisclosureProvider } from ${JSON.stringify(join(desktopRoot, "src/features/chat/transcript/disclosure.tsx"))};
 import { MainHandoffCheckpointRow } from ${JSON.stringify(join(desktopRoot, "src/features/chat/transcript/MainHandoffCheckpointRow.tsx"))};
 const marks = {
-  a: { id: "cpA", throughMessageId: "mA", generation: 1, summaryTokens: 10, summarized: false, strategy: "task_flow", rebuildMode: "message_flow", mainHandoff: { version: 1, generation: 1 } },
+  a: { id: "cpA", throughMessageId: "mA", generation: 1, summaryTokens: 10, summarized: false, strategy: "task_flow", rebuildMode: "message_flow", contextUsage: { version: 1, measurement: "estimate", beforeTokens: 100000, afterTokens: 40000 }, mainHandoff: { version: 1, generation: 1, handoffActivity: { startedAt: 1000, endedAt: 4500, attempts: 2, maxAttempts: 3, thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000 } } },
   b: { id: "cpB", throughMessageId: "mB", generation: 3, summaryTokens: 10, summarized: false, strategy: "task_flow", rebuildMode: "message_flow", mainHandoff: { version: 1, generation: 3 } },
 };
 window.__pending = [];
@@ -685,6 +1272,7 @@ const READ = ${JSON.stringify(`(() => {
     checkpointId: row ? row.getAttribute("data-checkpoint-id") : null,
     generation: row ? row.getAttribute("data-generation") : null,
     text: body ? body.textContent : (row ? (row.querySelector(".handoff-summary-status")?.textContent ?? null) : null),
+    rowText: row ? row.textContent : null,
     calls: window.__calls ? window.__calls.map((c) => c.checkpointId + ":" + c.generation + ":" + c.throughMessageId) : null,
     pending: window.__pending ? window.__pending.length : null,
   };
@@ -765,6 +1353,16 @@ app.whenReady().then(async () => {
     assert.deepEqual(s.identitySwappedPending.calls, ["cpA:1:mA", "cpA:1:mA", "cpB:3:mB"]);
     assert.doesNotMatch(s.identitySwappedPending.text ?? "", /SECOND-RESPONSE-BODY/, "previous identity body not shown for new mark");
     assert.match(s.identityLoaded.text ?? "", /IDENTITY-B-BODY/);
+    // Expanded main metadata: labelled timing/attempts/usage/savings/snapshot
+    // from the mark's own records, inside the expanded body only.
+    assert.match(s.reopenedLoaded.rowText ?? "", /generation time 3s/, "expanded main row states generation duration");
+    assert.match(s.reopenedLoaded.rowText ?? "", /attempts 2\/3/);
+    assert.match(s.reopenedLoaded.rowText ?? "", /context usage 100K → 40K/);
+    assert.match(s.reopenedLoaded.rowText ?? "", /reduction ≈60%/);
+    assert.match(s.reopenedLoaded.rowText ?? "", /trigger threshold 180K/);
+    assert.match(s.reopenedLoaded.rowText ?? "", /estimated request context 200K/);
+    assert.match(s.reopenedLoaded.rowText ?? "", /latest measured 24K/);
+    assert.doesNotMatch(s.mounted.rowText ?? "", /generation time|context usage/, "collapsed title carries no metadata");
   } finally { await rm(temp, { recursive: true, force: true }); }
 });
 
@@ -777,7 +1375,7 @@ app.whenReady().then(async () => {
  * the same wait the E2E fixture now performs — on the very first expand.
  */
 test("main handoff first-open resolves through the real api/IPC boundary (Electron DOM)", async (t) => {
-  const electronBinary = join(
+  const electronBinary = process.env.PI_ELECTRON_BINARY?.trim() || join(
     root, "apps/desktop/node_modules/electron/dist",
     process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : "electron",
   );
@@ -916,7 +1514,7 @@ app.whenReady().then(async () => {
  * the IPC boundary, settled on schedule by the probe.
  */
 test("main handoff summary: unmount-remount while pending re-reads and renders (Electron DOM)", async (t) => {
-  const electronBinary = join(
+  const electronBinary = process.env.PI_ELECTRON_BINARY?.trim() || join(
     root, "apps/desktop/node_modules/electron/dist",
     process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : "electron",
   );

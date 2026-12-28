@@ -76,6 +76,7 @@ import {
   installClipboardRecorder,
   isSummaryRequest,
   waitForHandoffActivity,
+  waitForHandoffElapsedAdvance,
 } from "./e2e/context-lifecycle/fixture.mjs";
 import {
   awaitCheckpoint,
@@ -822,6 +823,11 @@ async function main() {
       assert.ok(genActivity.attempt === "1" || genActivity.attempt === "0", `phase G1: the live activity stamps the current attempt, saw ${genActivity.attempt}`);
       assert.ok(genActivity.generation === "1" || genActivity.generation === null || genActivity.generation === undefined, `phase G1: the live activity stamps the candidate generation, saw ${genActivity.generation}`);
       assert.ok(genActivity.elapsedMs === null || genActivity.elapsedMs === undefined || /^\d+$/.test(genActivity.elapsedMs), `phase G1: elapsed is a real millisecond stamp, saw ${genActivity.elapsedMs}`);
+      // Elapsed must ADVANCE while held (audit: List mount-time now froze
+      // row ticks). Poll the same operation until its stamp grows.
+      const elapsedAdvanceG1 = await waitForHandoffElapsedAdvance(driver, { scope: "main" });
+      assert.ok(elapsedAdvanceG1.advanceMs >= 250, `phase G1: held elapsed advanced measurably, saw ${JSON.stringify(elapsedAdvanceG1)}`);
+      runResult.phases.g1ElapsedAdvance = elapsedAdvanceG1;
       // Trigger snapshot: phase G armed a 1k context-tokens threshold, so
       // the held generating frame carries the resolved threshold (1000),
       // the decision estimate at/above it, and a labelled snapshot line.

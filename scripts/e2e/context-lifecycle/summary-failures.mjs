@@ -235,6 +235,18 @@ export async function runSummaryFailures({ keep, modeArg }) {
         // a settle rejection here is not itself a failure.
         await cancelSettle.catch(() => undefined);
         await driver.waitForIdle(cancelSeeded.sessionId, "cancellation: session idle after abort (no stuck turn)");
+        // Accurate temporary result (strengthened acceptance): the abort
+        // must become visible as a CANCELLED terminal exactly once while
+        // the gate is immediate — terminal-or-absent alone could pass on
+        // a result that never rendered. TTL expiry itself (10s) is proven
+        // by the mounted UI test, not by a long E2E wait.
+        const cancelTerminalSeen = await waitForHandoffActivity(
+          driver,
+          (s) => activityIsTerminal(s) && /cancel/i.test(`${s.phase} ${s.outcome ?? ""}`),
+          "cancellation: cancelled terminal activity becomes visible after abort",
+          { scope: "main", timeoutMs: 15_000 },
+        );
+        assert.ok(cancelTerminalSeen.operationId, `cancellation: the cancelled terminal names its operation, saw ${JSON.stringify(cancelTerminalSeen)}`);
         const cancelDetail = await driver.sessionDetail(cancelSeeded.sessionId);
         const cancelSlice = model.state.requests.slice(beforeCancel);
         assert.equal(cancelSlice.filter(isSummaryRequest).length, 1, "cancellation: exactly the one held summary request was sent");
@@ -243,8 +255,9 @@ export async function runSummaryFailures({ keep, modeArg }) {
         // No stale live activity may survive the abort: the held
         // generating indicator is gone (or terminal), never still-live.
         const cancelSamplesAfter = await assertNoLiveHandoffActivity(driver, "cancellation after abort");
-        const cancelTerminal = cancelSamplesAfter.some(activityIsTerminal);
-        assert.ok(cancelTerminal || cancelSamplesAfter.length === 0, `cancellation: post-abort activity is terminal or absent, saw ${JSON.stringify(cancelSamplesAfter)}`);
+        const cancelTerminals = cancelSamplesAfter.filter((s) => activityIsTerminal(s) && /cancel/i.test(`${s.phase} ${s.outcome ?? ""}`));
+        assert.equal(cancelTerminals.length, 1, `cancellation: exactly one cancelled terminal result is visible for the aborted operation, saw ${JSON.stringify(cancelSamplesAfter)}`);
+        assert.equal(new Set(cancelTerminals.map((s) => s.operationId)).size, 1, "cancellation: the cancelled terminal is not duplicated per operation");
         assert.equal((await handoffRows(driver)).length, 0, "cancellation: no success row fabricated for the aborted summary");
         runResult.phases.cancellation = { summaryIndex: heldSummary.index, summaries: 1, checkpoint: null };
 
@@ -329,8 +342,18 @@ export async function runSummaryFailures({ keep, modeArg }) {
         assertNothingInstalled(httpDetail, httpSlice, "http");
         // Visibility: after exhaustion the failure is TERMINAL (or the
         // activity is gone) — never still retrying, never a success row.
+        const httpFailedSeen = await waitForHandoffActivity(
+          driver,
+          (s) => activityIsTerminal(s) && /fail/i.test(`${s.phase} ${s.outcome ?? ""}`),
+          "http: failed terminal activity becomes visible after exhaustion",
+          { scope: "main", timeoutMs: 15_000 },
+        );
+        assert.ok(httpFailedSeen.operationId, `http: the failed terminal names its operation, saw ${JSON.stringify(httpFailedSeen)}`);
         const httpSamplesAfter = await assertNoLiveHandoffActivity(driver, "http after exhaustion");
-        assert.ok(httpSamplesAfter.length === 0 || httpSamplesAfter.some(activityIsTerminal), `http: post-exhaustion activity is terminal or absent, saw ${JSON.stringify(httpSamplesAfter)}`);
+        const httpTerminals = httpSamplesAfter.filter((s) => activityIsTerminal(s) && /fail/i.test(`${s.phase} ${s.outcome ?? ""}`));
+        assert.ok(httpTerminals.length >= 1, `http: a failed terminal result survives the turn end, saw ${JSON.stringify(httpSamplesAfter)}`);
+        assert.equal(new Set(httpTerminals.map((s) => s.operationId)).size, httpTerminals.length, `http: each failed operation renders its terminal exactly once (unique operationIds), saw ${JSON.stringify(httpTerminals)}`);
+        const httpFailedTerminals = httpTerminals.map((s) => ({ operationId: s.operationId, phase: s.phase, outcome: s.outcome }));
         assert.equal((await handoffRows(driver)).length, 0, "http: no success row fabricated for the failed summaries");
         if (httpRetryActivity) {
           assert.equal(httpRetryActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "http: the retrying activity stamps the raw attempt limit (3)");
@@ -338,7 +361,7 @@ export async function runSummaryFailures({ keep, modeArg }) {
         runResult.phases.httpRetryActivitySeen = Boolean(httpRetryActivity);
         const httpOrdinary = httpSlice.filter((r) => !isSummaryRequest(r));
         assert.ok(httpOrdinary.some((r) => requestText(r.body).includes("SF-HTTP-SEED")), "http: after exhaustion the turn continued on the retained original context");
-        runResult.phases.http = { summaryAttempts: httpSummaries.length, boundaryRuns: httpRuns.map((r) => r.length), checkpoint: null };
+        runResult.phases.http = { summaryAttempts: httpSummaries.length, boundaryRuns: httpRuns.map((r) => r.length), checkpoint: null, failedTerminals: httpFailedTerminals };
 
         const beforeHttpFollowup = model.state.requests.length;
         await promptAndSettle(driver, model, httpSeeded.sessionId, "SF-HTTP-FOLLOWUP: accepted after exhaustion.", "summary-failures http followup");
@@ -391,11 +414,16 @@ export async function runSummaryFailures({ keep, modeArg }) {
           30_000,
           "child-cancel: no live handoff activity remains in the panel after stop",
         );
-        const childSamplesAfter = await handoffActivitySamples(driver, { scope: "panel" });
-        assert.ok(
-          childSamplesAfter.length === 0 || childSamplesAfter.some(activityIsTerminal),
-          `child-cancel: post-stop panel activity is terminal or absent, saw ${JSON.stringify(childSamplesAfter)}`,
+        const childCancelledSeen = await waitForHandoffActivity(
+          driver,
+          (s) => activityIsTerminal(s) && /cancel/i.test(`${s.phase} ${s.outcome ?? ""}`),
+          "child-cancel: cancelled terminal activity becomes visible in the panel after stop",
+          { scope: "panel", timeoutMs: 15_000 },
         );
+        assert.ok(childCancelledSeen.operationId, `child-cancel: the cancelled terminal names its operation, saw ${JSON.stringify(childCancelledSeen)}`);
+        const childSamplesAfter = await handoffActivitySamples(driver, { scope: "panel" });
+        const childTerminals = childSamplesAfter.filter((s) => activityIsTerminal(s) && /cancel/i.test(`${s.phase} ${s.outcome ?? ""}`));
+        assert.equal(childTerminals.length, 1, `child-cancel: exactly one cancelled terminal result survives the stop in the panel, saw ${JSON.stringify(childSamplesAfter)}`);
         assert.equal((await handoffRows(driver, { scope: "panel" })).length, 0, "child-cancel: no panel success row fabricated for the stopped summary");
         assert.ok(!model.state.requests.slice(beforeChild).some((r) => r.raw.includes(CHILD_CANCEL_TEXT) && !isSummaryRequest(r)), "child-cancel: the stopped summary text was never installed on any continuation");
         runResult.phases.childCancellation = {

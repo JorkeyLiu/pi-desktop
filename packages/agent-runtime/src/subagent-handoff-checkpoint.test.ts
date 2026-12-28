@@ -1508,7 +1508,7 @@ describe("delegate handoff activity visibility", () => {
         summary: "[Delegated-task handoff 1]\nSummary text.",
         absorbedRowIds: ["child-1"],
         installedAt: Date.parse(CREATED),
-        handoffActivity: { startedAt: 1_700_000_000_000, endedAt: 1_700_000_001_500, attempts: 2, maxAttempts: 3 },
+        handoffActivity: { startedAt: 1_700_000_000_000, endedAt: 1_700_000_001_500, attempts: 2, maxAttempts: 3, thresholdTokens: 100_000, estimatedContextTokens: 120_000, latestMeasuredContextTokens: 110_000 },
       },
     });
     expect(written.checkpoint.handoffActivity).toEqual({
@@ -1516,6 +1516,9 @@ describe("delegate handoff activity visibility", () => {
       endedAt: 1_700_000_001_500,
       attempts: 2,
       maxAttempts: 3,
+      thresholdTokens: 100_000,
+      estimatedContextTokens: 120_000,
+      latestMeasuredContextTokens: 110_000,
     });
     const payload = JSON.stringify(call.mock.calls[0]?.[1]);
     expect(payload).toContain('"handoffActivity"');

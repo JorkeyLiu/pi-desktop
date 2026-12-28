@@ -325,6 +325,30 @@ export async function waitForHandoffActivity(driver, predicate, label, { scope =
 }
 
 /** Assert no live (generating/retrying) handoff activity remains in scope. */
+/**
+ * Elapsed-advance observation for a held generating operation: poll the
+ * SAME operation's `data-elapsed-ms` until it has measurably increased
+ * (>=250ms beyond the first sample). A frozen stamp (e.g. a List
+ * mount-time clock overriding row ticks) times out and fails with both
+ * samples named — text presence alone never proves the clock advances.
+ * No fixed sleep: polling is the synchronization point.
+ */
+export async function waitForHandoffElapsedAdvance(driver, { scope = "main", timeoutMs = 30_000, minAdvanceMs = 250, predicate = activityIsGenerating } = {}) {
+  let first = null;
+  let last = null;
+  await waitFor(async () => {
+    const samples = await handoffActivitySamples(driver, { scope }).catch(() => []);
+    const hit = samples.find((s) => predicate(s) && /^\d+$/.test(s.elapsedMs ?? ""));
+    if (!hit) return false;
+    if (!first) { first = hit; last = hit; return false; }
+    if (hit.operationId && first.operationId && hit.operationId !== first.operationId) return false;
+    last = hit;
+    return Number(hit.elapsedMs) >= Number(first.elapsedMs) + minAdvanceMs;
+  }, timeoutMs, `handoff elapsed advances by >=${minAdvanceMs}ms while held (scope=${scope})`);
+  assert.ok(first && last, "elapsed advance produced first/last samples");
+  return { first, last, advanceMs: Number(last.elapsedMs) - Number(first.elapsedMs) };
+}
+
 export async function assertNoLiveHandoffActivity(driver, label, { scope = "main" } = {}) {
   const samples = await handoffActivitySamples(driver, { scope });
   const live = samples.filter((s) => activityIsGenerating(s) || activityIsRetrying(s));
@@ -646,6 +670,59 @@ export async function expandHandoffSummary(driver, { scope = "main", checkpointI
  * Identity resolution matches expand (same row across toggle/copy);
  * raw copied payload equality remains the caller's assert.
  */
+/**
+ * DOM-order evidence for the resumed-chain contract: every rendered
+ * handoff success row in scope, classified against the FINAL report
+ * element (the smallest element carrying `finalMarker` outside any
+ * handoff row). `rowsAfterFinal` uses `compareDocumentPosition`, so a
+ * success row drawn after the final report — the old bug — is named
+ * explicitly instead of being inferred from counts. Identity fields
+ * are read tolerantly (same aliases as `handoffRows`); no scoped-read
+ * or `throughRowId` validation is weakened here.
+ */
+export async function handoffSuccessAfterFinalReport(driver, { scope = "panel", finalMarker } = {}) {
+  assert.ok(typeof finalMarker === "string" && finalMarker.length > 0, "handoffSuccessAfterFinalReport requires a finalMarker");
+  const root = scopeExpr(scope);
+  return driver.evaluate(`(() => {
+    const scopeEl = ${root};
+    if (!scopeEl) return { scopeFound: false, finalFound: false, rows: [], rowsAfterFinal: [] };
+    const rows = Array.from(scopeEl.querySelectorAll(
+      '[data-testid="main-handoff-checkpoint"], [data-testid="subagent-handoff-checkpoint"]',
+    ));
+    const norm = (node) => ({
+      testid: node.getAttribute("data-testid"),
+      generation: node.getAttribute("data-generation"),
+      checkpointId: node.getAttribute("data-checkpoint-id"),
+      throughRowId: node.getAttribute("data-through-row-id") ?? node.getAttribute("data-through-message-id") ?? node.getAttribute("data-message-id"),
+      delegationId: node.getAttribute("data-delegation-id"),
+    });
+    const inRow = (el) => Boolean(el.closest('[data-testid="main-handoff-checkpoint"], [data-testid="subagent-handoff-checkpoint"]'));
+    const candidates = Array.from(scopeEl.querySelectorAll("*")).filter((el) =>
+      !inRow(el)
+      && (el.textContent ?? "").includes(${JSON.stringify(finalMarker)})
+      && !Array.from(el.children).some((c) => (c.textContent ?? "").includes(${JSON.stringify(finalMarker)})));
+    const finalEl = candidates[0] ?? null;
+    const rowsAfterFinal = finalEl
+      ? rows.filter((r) => Boolean(finalEl.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING)).map(norm)
+      : [];
+    return {
+      scopeFound: true,
+      finalFound: Boolean(finalEl),
+      finalText: finalEl ? (finalEl.textContent ?? "").trim().replace(/\\s+/g, " ").slice(0, 300) : null,
+      rows: rows.map(norm),
+      rowsAfterFinal,
+    };
+  })()`);
+}
+
+/** Assert no handoff success row renders after the final report in scope. */
+export async function assertNoHandoffSuccessAfterFinalReport(driver, label, { scope = "panel", finalMarker } = {}) {
+  const order = await handoffSuccessAfterFinalReport(driver, { scope, finalMarker });
+  assert.ok(order.finalFound, `${label}: final report marker rendered in scope ${scope}, saw ${JSON.stringify(order)}`);
+  assert.deepEqual(order.rowsAfterFinal, [], `${label}: no old handoff success row after the final report (scope=${scope}), saw ${JSON.stringify(order)}`);
+  return order;
+}
+
 export async function clickHandoffCopy(driver, { scope = "main", checkpointId, delegationId, throughRowId, generation } = {}) {
   const identity = { checkpointId: checkpointId ?? null, delegationId: delegationId ?? null, throughRowId: throughRowId ?? null, generation: generation ?? null };
   assert.ok(identity.checkpointId != null || identity.delegationId != null, `clickHandoffCopy requires a durable row identity, saw ${JSON.stringify(identity)}`);

@@ -1016,20 +1016,20 @@ and `maxAttempts`, and `startedAt`; terminal frames add `endedAt`,
 `errorCode` category (`summary-failed` | `invalid-output` |
 `install-failed` — a boundary that sends nothing emits no frame, so no
 no-send outcome ever appears here). The envelope carries session/delegation identity.
-Main-owned frames may carry three optional, independently omittable
-numeric trigger-evidence fields, frozen once per operation and identical
-on every frame of that operation: `thresholdTokens` (the actual resolved
-token threshold that fired the attempt — a percent trigger arrives
-already resolved to tokens, never the stored percent), and
-`estimatedContextTokens` (the occupancy estimate at decision time, the
-same number the trigger decision and hard-limit guard used; for main,
-`budget.tokens`). `latestMeasuredContextTokens`, when present, is the
-raw latest real provider usage participating in that estimate (its
-anchor), and is absent when there is no anchor. It is a component
+Frames for either owner (`main` or `delegate`) may carry three
+optional, independently omittable numeric trigger-evidence fields,
+frozen once per operation and identical on every frame of that
+operation, each only when actually known: `thresholdTokens` (the
+actual resolved token threshold that fired the attempt — a percent
+trigger arrives already resolved to tokens, never the stored percent),
+and `estimatedContextTokens` (the occupancy estimate at decision time,
+the same number the trigger decision and hard-limit guard used; for
+main, `budget.tokens`). `latestMeasuredContextTokens`, when present,
+is the raw latest real provider usage participating in that estimate
+(its anchor), and is absent when there is no anchor. It is a component
 readout, not a subtotal: consumers must not sum or reconcile the three
-against each other. Delegate frames carry none of these fields and are
-unchanged. Older producers omit some or all three and older consumers
-ignore them; no summary body is ever carried.
+against each other. Older producers omit some or all three and older
+consumers ignore them; no summary body is ever carried.
 The event is never persisted as a transcript row and never carries
 summary text; boundaries that never send emit nothing.
 
@@ -1093,7 +1093,15 @@ additionally carries `mainHandoff: { version: 1, generation }` — the
 validated identity projection of the checkpoint's `details.mainHandoff`
 record, present on no other family (a manual rebuild in the same
 `task_flow`/`message_flow` family carries none) — so the handoff row can
-precede the manual-rebuild rendering without reading the record (ADR 0360). A `context_restore` mark installs the inverse but is
+precede the manual-rebuild rendering without reading the record (ADR 0360).
+Since ADR 0363 the identity may also carry optional frozen
+`handoffActivity` timing (`startedAt`/`endedAt`/`attempts`/`maxAttempts`
+plus the optional trigger-evidence numbers above, salvaged independently
+by `sanitizeDelegationHandoffActivityTiming` — a corrupt optional field
+never invalidates the checkpoint, and legacy records without the field
+remain valid); the durable delegate checkpoint record
+(`DelegationHandoffCheckpoint.handoffActivity`, ADR 0333) carries the
+same optional timing shape. A `context_restore` mark installs the inverse but is
 not an actual compaction: readers exclude it from the ordinary compaction count
 and it draws no rebuild row.
 

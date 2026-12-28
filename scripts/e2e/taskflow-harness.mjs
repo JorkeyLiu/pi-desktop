@@ -423,7 +423,17 @@ export function unwrapAgentStatus(envelope) {
  * evaluate in the renderer, invoke through the real preload envelope, drive the
  * composer, and record compaction lifecycle events per session.
  */
-export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW", evaluateImpl = null }) {
+export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW", evaluateImpl = null, visible = null }) {
+  // Bounded explicit visible opt-in: only a caller that states the native
+  // assertion needing a real window may show it (`visible: { reason }`).
+  // Default remains hidden; `e2eEnv()` re-validates the reason at launch
+  // and strips any inherited `PI_E2E_SHOW` otherwise.
+  if (visible !== null && visible !== undefined) {
+    if (typeof visible !== "object" || typeof visible.reason !== "string" || visible.reason.trim() === "") {
+      throw new Error("createDesktopDriver visible opt-in must state a non-empty reason (bounded explicit visible run)");
+    }
+  }
+  const visibleReason = visible ? visible.reason.trim() : null;
   const port = await freePort();
   const cdp = createCdp(port);
   let child = null;
@@ -433,6 +443,8 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
   const exceptions = [];
   /** Hidden-window evidence gathered at each launch, printed by the runner. */
   const hiddenEvidence = {};
+  /** Window evidence for every launch (hidden evidence is its hidden-mode subset). */
+  const windowEvidence = {};
 
   async function launch() {
     const env = e2eEnv({
@@ -448,7 +460,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
       HTTPS_PROXY: "",
       ALL_PROXY: "",
       NO_PROXY: "127.0.0.1,localhost",
-    });
+    }, visible ? { visible: { reason: visibleReason } } : {});
     delete env.ELECTRON_RUN_AS_NODE;
     output = "";
     childEnv = env;
@@ -474,7 +486,13 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     // never focused. The launcher policy (`e2eEnv`) and the renderer's own
     // visibility state are both read here, so a suite cannot silently depend on
     // a user's visible desktop.
-    hiddenEvidence.startup = await assertHiddenWindow("desktop startup");
+    if (visible) {
+      windowEvidence.startup = await assertVisibleWindow("desktop startup");
+      hiddenEvidence.startup = null;
+    } else {
+      hiddenEvidence.startup = await assertHiddenWindow("desktop startup");
+      windowEvidence.startup = hiddenEvidence.startup;
+    }
   }
 
   async function stop() {
@@ -541,6 +559,20 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     assert.equal(state.shown, false, `${label}: no launcher opt-in showed the window (PI_E2E_SHOW is absent)`);
     assert.equal(state.hasFocus, false, `${label}: the renderer never held keyboard focus`);
     return state;
+  }
+
+  /**
+   * Assert the explicit visible opt-in took effect: automation is marked,
+   * the launcher showed the window (`PI_E2E_SHOW=1` via `e2eEnv`), and the
+   * stated reason is carried into the evidence. Focus is not asserted
+   * either way — a real visible window may or may not hold it.
+   */
+  async function assertVisibleWindow(label) {
+    assert.ok(visibleReason, `${label}: visible assertion requires the explicit opt-in reason`);
+    const state = await windowVisibility();
+    assert.equal(state.automation, "1", `${label}: the launcher marked this run automated (PI_E2E=1)`);
+    assert.equal(state.shown, true, `${label}: explicit visible opt-in showed the window (PI_E2E_SHOW=1)`);
+    return { ...state, visibleReason };
   }
 
   /** Invoke one renderer-facing IPC channel through the real preload envelope. */
@@ -1001,8 +1033,11 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     waitForIdle,
     // Hidden-window evidence and the context-inspector user path.
     hiddenEvidence,
+    windowEvidence,
+    visibleReason,
     windowVisibility,
     assertHiddenWindow,
+    assertVisibleWindow,
     // Session ownership for harnesses that must prove the chat — not a
     // retained secondary-window plate over it — is what the renderer shows.
     sessionOwnership,

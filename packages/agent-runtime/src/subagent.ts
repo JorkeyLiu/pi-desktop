@@ -59,6 +59,7 @@ import {
   type AgentThinkingLevel,
   type GenerationThroughputTotals,
   type UiMessage,
+  type DelegationHandoffActivityTiming,
 } from "@pi-desktop/shared";
 import { classifyAgentError } from "./agent-errors.js";
 import type { AcceptedMessage } from "./delivery-receipt.js";
@@ -1319,7 +1320,14 @@ export class SubagentRun {
       install: (context) =>
         this.installRuntimeHandoff(context.payload, context.generation, snapshot, () =>
           this.isHandoffCurrent(identity, modelId, providerId),
-        { startedAt: context.startedAt, attempts: context.attempts, maxAttempts: context.maxAttempts }),
+        {
+          startedAt: context.startedAt,
+          attempts: context.attempts,
+          maxAttempts: context.maxAttempts,
+          ...(context.triggerEvidence
+            ? { triggerEvidence: context.triggerEvidence }
+            : {}),
+        }),
     });
     return outcome.kind === "installed";
   }
@@ -1370,7 +1378,15 @@ export class SubagentRun {
     generation: number,
     snapshot: SubagentHandoffSnapshot,
     isCurrent: () => boolean,
-    activity?: { startedAt: number; attempts: number; maxAttempts: number },
+    activity?: {
+      startedAt: number;
+      attempts: number;
+      maxAttempts: number;
+      triggerEvidence?: Pick<
+        DelegationHandoffActivityTiming,
+        "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
+      >;
+    },
   ): Promise<RuntimeHandoffInstallResult> {
     // Pre-commit freshness: a stale attempt must never write a checkpoint
     // for a context it will not install (nor replace one). Report WHY it
@@ -1428,6 +1444,21 @@ export class SubagentRun {
                 endedAt: now,
                 attempts: activity.attempts,
                 maxAttempts: activity.maxAttempts,
+                ...(activity.triggerEvidence?.thresholdTokens !== undefined
+                  ? { thresholdTokens: activity.triggerEvidence.thresholdTokens }
+                  : {}),
+                ...(activity.triggerEvidence?.estimatedContextTokens !== undefined
+                  ? {
+                      estimatedContextTokens:
+                        activity.triggerEvidence.estimatedContextTokens,
+                    }
+                  : {}),
+                ...(activity.triggerEvidence?.latestMeasuredContextTokens !== undefined
+                  ? {
+                      latestMeasuredContextTokens:
+                        activity.triggerEvidence.latestMeasuredContextTokens,
+                    }
+                  : {}),
               },
             }
           : {}),

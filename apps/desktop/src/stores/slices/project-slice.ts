@@ -260,6 +260,7 @@ function clearLocalSessionState(
     const planCheckpoints = withoutRecordKey(state.planCheckpoints, id);
     const sessionCompactions = withoutRecordKey(state.sessionCompactions, id);
     const handoffActivities = withoutRecordKey(state.handoffActivities, id);
+    const handoffClosedRuns = withoutRecordKey(state.handoffClosedRuns, id);
     const sessionHistory = withoutRecordKey(state.sessionHistory, id);
     // Delegate pages are keyed per session/chain; a removed session releases
     // them with the rest of its renderer-local state.
@@ -292,6 +293,7 @@ function clearLocalSessionState(
       planCheckpoints,
       sessionCompactions,
       handoffActivities,
+      handoffClosedRuns,
       sessionHistory,
       subagentHistory,
       navStack,

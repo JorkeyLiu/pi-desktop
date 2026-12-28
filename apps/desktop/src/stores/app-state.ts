@@ -226,6 +226,12 @@ export type AppState = {
   /** Live handoff generation attempts per session, keyed by operation id. */
   handoffActivities: Record<string, Record<string, StoredHandoffActivity>>;
   /**
+   * Closed handoff run scopes per session (scope key -> close time): the
+   * freshness registry that rejects a first-ever or tombstone-evicted
+   * operation's frame when it arrives after its run ended.
+   */
+  handoffClosedRuns: Record<string, Record<string, number>>;
+  /**
    * Rebuilds the runtime accepted that have not reported a task-flow
    * checkpoint outcome yet, keyed by session. A reply to the request only
    * marks the rebuild queued; that session's own compaction events settle it.

@@ -1717,7 +1717,10 @@
   cursor: pointer;
 }
 
-.handoff-runtime-timing {
+.handoff-metadata-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   margin-bottom: 6px;
   color: var(--ds-text-muted);
   font-variant-numeric: tabular-nums;

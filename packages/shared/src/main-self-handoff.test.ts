@@ -249,4 +249,95 @@ describe("mainHandoffCheckpointDetails", () => {
       expect(mainHandoffCheckpointDetails(details)).toBeUndefined();
     }
   });
+
+  const activity = {
+    startedAt: 1_700_000_000_000,
+    endedAt: 1_700_000_001_500,
+    attempts: 2,
+    maxAttempts: 3,
+    thresholdTokens: 100_000,
+    estimatedContextTokens: 120_000,
+    latestMeasuredContextTokens: 110_000,
+  };
+
+  it("returns a valid durable handoffActivity alongside the identity", () => {
+    expect(
+      mainHandoffCheckpointDetails({
+        mainHandoff: { version: 1, generation: 4, handoffActivity: activity },
+      }),
+    ).toEqual({ version: 1, generation: 4, handoffActivity: activity });
+  });
+
+  it("never invalidates identity for corrupt optional handoffActivity", () => {
+    // A malformed core (or non-object) degrades to identity-only.
+    for (const bad of [
+      "nope",
+      null,
+      { ...activity, attempts: 0 },
+      { ...activity, endedAt: activity.startedAt - 1 },
+    ]) {
+      expect(
+        mainHandoffCheckpointDetails({
+          mainHandoff: { version: 1, generation: 4, handoffActivity: bad },
+        }),
+      ).toEqual({ version: 1, generation: 4 });
+    }
+    // One corrupt optional field is dropped; the rest survives.
+    expect(
+      mainHandoffCheckpointDetails({
+        mainHandoff: {
+          version: 1,
+          generation: 4,
+          handoffActivity: { ...activity, thresholdTokens: "100k" },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      generation: 4,
+      handoffActivity: {
+        startedAt: activity.startedAt,
+        endedAt: activity.endedAt,
+        attempts: 2,
+        maxAttempts: 3,
+        estimatedContextTokens: 120_000,
+        latestMeasuredContextTokens: 110_000,
+      },
+    });
+  });
+
+  it("salvages valid optional fields from a partially corrupt handoffActivity", () => {
+    expect(
+      mainHandoffCheckpointDetails({
+        mainHandoff: {
+          version: 1,
+          generation: 4,
+          handoffActivity: { ...activity, thresholdTokens: Number.NaN },
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      generation: 4,
+      handoffActivity: {
+        startedAt: activity.startedAt,
+        endedAt: activity.endedAt,
+        attempts: 2,
+        maxAttempts: 3,
+        estimatedContextTokens: 120_000,
+        latestMeasuredContextTokens: 110_000,
+      },
+    });
+  });
+
+  it("keeps a legacy text record identity-only even when activity is present", () => {
+    const parsed = mainHandoffCheckpointDetails({
+      mainHandoff: {
+        version: 1,
+        generation: 2,
+        text: "[main-session handoff 2] LEGACY BODY MUST NOT SURFACE",
+        handoffActivity: activity,
+      },
+    });
+    expect(parsed).toEqual({ version: 1, generation: 2, handoffActivity: activity });
+    expect(JSON.stringify(parsed)).not.toContain("LEGACY BODY MUST NOT SURFACE");
+  });
 });

@@ -1,16 +1,12 @@
 import { useTranslation } from "react-i18next";
 import { useId } from "react";
-import {
-  isDelegationHandoffActivityTiming,
-  type DelegationHandoffCheckpoint,
-  type UiMessage,
-} from "@pi-desktop/shared";
+import type { DelegationHandoffCheckpoint, UiMessage } from "@pi-desktop/shared";
+import { delegateHandoffMetadata } from "../../../lib/handoff-visibility";
 import { IconChevronRight } from "../../../components/icons";
 import { BlockHead } from "../../../components/tool/BlockHead";
-import { formatToolDuration } from "../../../lib/tool-display";
 import { toolResultPayload } from "../../../lib/tool-presentation";
 import { disclosureKey, useAutomaticDisclosure } from "./disclosure";
-import { HandoffSummaryBody } from "./HandoffSummaryBody";
+import { HandoffMetadataList, HandoffSummaryBody } from "./HandoffSummaryBody";
 
 /**
  * The delegate-visible tool a subagent rolls its own context over through.
@@ -190,9 +186,7 @@ export function RuntimeHandoffCheckpointRow({
     times === undefined
       ? t("chat.subagentHandoffCheckpoint")
       : t("chat.subagentHandoffCheckpointCount", { times });
-  const timing = isDelegationHandoffActivityTiming(checkpoint.handoffActivity)
-    ? checkpoint.handoffActivity
-    : undefined;
+  const metadata = delegateHandoffMetadata(checkpoint);
   return (
     <div
       className="transcript-handoff-row"
@@ -224,13 +218,7 @@ export function RuntimeHandoffCheckpointRow({
           ref={bodyRef}
           {...bodyEvents}
         >
-          {timing ? (
-            <div className="handoff-runtime-timing">
-              {formatToolDuration((timing.endedAt - timing.startedAt) / 1000)}
-              {" · "}
-              {timing.attempts}/{timing.maxAttempts}
-            </div>
-          ) : null}
+          <HandoffMetadataList metadata={metadata} />
           <HandoffSummaryBody text={checkpoint.summary} />
         </div>
       ) : null}

@@ -19,6 +19,7 @@ import type {
   ContextCompactionStrategy,
   ContextLifecycle,
   ContextRebuildMode,
+  DelegationHandoffActivityTiming,
   TaskFlowStats,
 } from "@pi-desktop/shared";
 import { contextLifecycle, rebuildWindowMode } from "@pi-desktop/shared";
@@ -113,6 +114,22 @@ export const HYBRID_BOUNDARY_NOTICE =
 export type MainHandoffInstallPlan = {
   generation: number;
   injectionText: string;
+  /**
+   * Actual generation timing of the send that produced this install
+   * (first-send epoch ms + sends used/budget) plus the trigger evidence
+   * frozen for that operation. Preparation stamps `endedAt` at the
+   * moment it phrases the checkpoint — the same instant the durable
+   * record is written. Absent for plans built without a runner send.
+   */
+  activity?: {
+    startedAt: number;
+    attempts: number;
+    maxAttempts: number;
+    triggerEvidence?: Pick<
+      DelegationHandoffActivityTiming,
+      "thresholdTokens" | "estimatedContextTokens" | "latestMeasuredContextTokens"
+    >;
+  };
 };
 
 /** Why preparation produced nothing; the checkpoint is never created. */
@@ -884,6 +901,32 @@ export function prepareMainHandoff(
         mainHandoff: {
           version: 1,
           generation: plan.generation,
+          ...(plan.activity
+            ? {
+                handoffActivity: {
+                  startedAt: plan.activity.startedAt,
+                  endedAt: now,
+                  attempts: plan.activity.attempts,
+                  maxAttempts: plan.activity.maxAttempts,
+                  ...(plan.activity.triggerEvidence?.thresholdTokens !== undefined
+                    ? { thresholdTokens: plan.activity.triggerEvidence.thresholdTokens }
+                    : {}),
+                  ...(plan.activity.triggerEvidence?.estimatedContextTokens !== undefined
+                    ? {
+                        estimatedContextTokens:
+                          plan.activity.triggerEvidence.estimatedContextTokens,
+                      }
+                    : {}),
+                  ...(plan.activity.triggerEvidence
+                    ?.latestMeasuredContextTokens !== undefined
+                    ? {
+                        latestMeasuredContextTokens:
+                          plan.activity.triggerEvidence.latestMeasuredContextTokens,
+                      }
+                    : {}),
+                },
+              }
+            : {}),
         },
       },
       source: sourceForBoundary(view, throughId),

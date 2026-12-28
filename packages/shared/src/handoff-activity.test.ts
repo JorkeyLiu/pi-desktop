@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isValidHandoffTriggerSnapshot } from "./handoff-activity.js";
+import {
+  isDelegationHandoffActivityTiming,
+  isValidHandoffTriggerSnapshot,
+  sanitizeDelegationHandoffActivityTiming,
+} from "./handoff-activity.js";
 
 const MAX = Number.MAX_SAFE_INTEGER;
 
@@ -95,5 +99,62 @@ describe("isValidHandoffTriggerSnapshot", () => {
     ["one bad field among valid ones", { thresholdTokens: 1, estimatedContextTokens: -1, latestMeasuredContextTokens: 1 }],
   ])("rejects %s", (_label, value) => {
     expect(isValidHandoffTriggerSnapshot(value)).toBe(false);
+  });
+});
+
+describe("DelegationHandoffActivityTiming optional trigger evidence", () => {
+  const core = { startedAt: 1_700_000_000_000, endedAt: 1_700_000_001_500, attempts: 2, maxAttempts: 3 };
+
+  it("still accepts an older timing record with no trigger evidence", () => {
+    expect(isDelegationHandoffActivityTiming(core)).toBe(true);
+    expect(sanitizeDelegationHandoffActivityTiming(core)).toEqual(core);
+  });
+
+  it("accepts timing with each valid optional field independently", () => {
+    expect(isDelegationHandoffActivityTiming({ ...core, thresholdTokens: 100_000 })).toBe(true);
+    expect(isDelegationHandoffActivityTiming({ ...core, estimatedContextTokens: 0 })).toBe(true);
+    expect(isDelegationHandoffActivityTiming({ ...core, latestMeasuredContextTokens: 1 })).toBe(true);
+    expect(
+      isDelegationHandoffActivityTiming({
+        ...core,
+        thresholdTokens: 100_000,
+        estimatedContextTokens: 120_000,
+        latestMeasuredContextTokens: 110_000,
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["thresholdTokens: 0", { thresholdTokens: 0 }],
+    ["estimatedContextTokens: -1", { estimatedContextTokens: -1 }],
+    ["latestMeasuredContextTokens: 0", { latestMeasuredContextTokens: 0 }],
+    ["thresholdTokens: fractional", { thresholdTokens: 1.5 }],
+    ["estimatedContextTokens: string", { estimatedContextTokens: "120000" }],
+    ["latestMeasuredContextTokens: null", { latestMeasuredContextTokens: null }],
+    ["thresholdTokens: unsafe", { thresholdTokens: Number.MAX_SAFE_INTEGER + 1 }],
+  ])("strict guard rejects present-but-invalid optional: %s", (_label, extra) => {
+    expect(isDelegationHandoffActivityTiming({ ...core, ...extra })).toBe(false);
+  });
+
+  it("sanitize drops only the invalid optional fields and keeps a valid core", () => {
+    expect(
+      sanitizeDelegationHandoffActivityTiming({
+        ...core,
+        thresholdTokens: "corrupt",
+        estimatedContextTokens: 120_000,
+        latestMeasuredContextTokens: -3,
+      }),
+    ).toEqual({ ...core, estimatedContextTokens: 120_000 });
+  });
+
+  it.each([
+    ["null", null],
+    ["string", "timing"],
+    ["attempts above budget", { ...core, attempts: 4 }],
+    ["endedAt before startedAt", { ...core, endedAt: core.startedAt - 1 }],
+    ["attempts 0", { ...core, attempts: 0 }],
+  ])("sanitize rejects a malformed core: %s", (_label, value) => {
+    expect(sanitizeDelegationHandoffActivityTiming(value)).toBeUndefined();
+    expect(isDelegationHandoffActivityTiming(value)).toBe(false);
   });
 });

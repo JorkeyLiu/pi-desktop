@@ -1,10 +1,12 @@
 /** Shared public types grouped by the owning application domain. */
-import type { RemoteWorkspace } from "./workspace.js";
-import type { Mode, AgentId } from "./common.js";
+
+import type { DelegationHandoffActivityTiming } from "../handoff-activity.js";
+import type { AgentId, Mode } from "./common.js";
+import type { CanonicalPosition, UiMessage } from "./messages.js";
 import type { ModelSelectionSource, SessionThinkingLevel, ThinkingLevel } from "./models.js";
 import type { PermissionMode } from "./permissions.js";
-import type { CanonicalPosition, UiMessage } from "./messages.js";
 import type { PlanHistoryEntry } from "./plans.js";
+import type { RemoteWorkspace } from "./workspace.js";
 import type { SessionWorktreeSummary } from "./worktree.js";
 /**
  * Which part of a session transcript one bounded read selects.
@@ -617,7 +619,12 @@ export type ContextCompactionMark = ContextCompactionStatus & {
    * rebuilds and undo restores never carry it, so a renderer can tell a
    * handoff divider from a plain history rebuild without guessing.
    */
-  mainHandoff?: { version: 1; generation: number };
+  mainHandoff?: {
+    version: 1;
+    generation: number;
+    /** Durable generation timing + frozen trigger evidence, when recorded. */
+    handoffActivity?: DelegationHandoffActivityTiming;
+  };
 };
 
 export type ContextCompactionReason = "manual" | "threshold" | "overflow";
