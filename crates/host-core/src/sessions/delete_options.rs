@@ -31,7 +31,8 @@
 //! packed row proven non-Task is skipped, and only when every source
 //! agrees: the ref says non-Task, the layout task index never claimed the
 //! row, and the indexed `messages` row (loaded once per call in a single
-//! batch query, never per row) agrees on role and tool name. Any missing,
+//! batch query, never per row, and only when a retained packed row
+//! actually needs the proof) agrees on role and tool name. Any missing,
 //! incomplete, or disagreeing identity reads the frame, exactly as before
 //! the prefilter existed.
 
@@ -61,6 +62,7 @@ thread_local! {
     static LIGHT_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PACKED_FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PACKED_FRAMES_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DB_IDENTITY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn reset_counters() {
@@ -69,6 +71,7 @@ pub(super) fn reset_counters() {
         LIGHT_LINES.with(|counter| counter.set(0));
         PACKED_FRAMES_READ.with(|counter| counter.set(0));
         PACKED_FRAMES_SKIPPED.with(|counter| counter.set(0));
+        DB_IDENTITY_LOADS.with(|counter| counter.set(0));
     }
 }
 
@@ -85,6 +88,16 @@ pub(super) fn packed_frames_read() -> usize {
 #[cfg(test)]
 pub(super) fn packed_frames_skipped() -> usize {
     PACKED_FRAMES_SKIPPED.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn db_identity_loads() -> usize {
+    DB_IDENTITY_LOADS.with(|counter| counter.get())
+}
+
+fn count_db_identity_load() {
+    #[cfg(test)]
+    DB_IDENTITY_LOADS.with(|counter| counter.set(counter.get() + 1));
 }
 
 fn count_packed_frame_read() {
@@ -146,16 +159,35 @@ pub(super) struct LightProjection {
     pub(super) active_revision: Option<i64>,
 }
 
+/// Everything `resolve_packed_candidate` needs to prove a packed row
+/// non-Task without touching the frame, captured from the ref line and
+/// the layout meta at stream time. The indexed `messages` row and the
+/// layout task index are consulted only when the row is actually
+/// retained for overlay validation, so packed rows before the anchor,
+/// past the provisional boundary, or replaced by a duplicate outside
+/// the window never pay for either lookup.
+struct PackedCandidate {
+    index: usize,
+    tool_name: Option<String>,
+    meta_agrees: bool,
+}
+
 pub(super) struct LightRow {
     pub(super) projection: LightProjection,
     /// Raw line, retained only for rows from the anchor slot onward so the
     /// snapshot overlay can be re-run over exactly the relevant window.
     line: Option<String>,
     /// Proven non-Task irrelevance for a packed-child row (see
-    /// `packed_child_proven_non_task`): the snapshot overlay's Task-only
-    /// gate cannot reach it, so it needs no retained line. Inline rows
-    /// and packed Task rows are never marked.
+    /// `PackedCandidate`): the snapshot overlay's Task-only gate cannot
+    /// reach it, so it needs no retained line. Inline rows and packed
+    /// Task rows are never marked. A packed candidate that was never
+    /// retained (it sits outside the streamed window) stays unmarked
+    /// with no line, so overlay validation falls back if a later
+    /// duplicate moves the final boundary over it.
     overlay_irrelevant: bool,
+    /// Deferred proof obligation for a packed row, resolved only if the
+    /// row is retained for overlay validation. `None` for inline rows.
+    packed_candidate: Option<PackedCandidate>,
 }
 
 impl LightRow {
@@ -183,6 +215,7 @@ impl LightRow {
             },
             line: None,
             overlay_irrelevant: false,
+            packed_candidate: None,
         }
     }
 }
@@ -240,8 +273,10 @@ pub(super) fn projection_from_child_ref(
 
 /// Indexed `(role, tool_name)` for every message of the session, loaded
 /// once per `try_delete_message_options` call in a single batch query
-/// (built lazily on the first packed child; an inline-only transcript
-/// never pays for it). This is the one identity source the owner file
+/// (built lazily by `resolve_packed_candidate` on the first retained
+/// packed candidate that passes the free checks; a transcript whose
+/// packed children all sit outside the retained window, or are all
+/// settled by the free Task/meta checks, never pays for it). This is the one identity source the owner file
 /// cannot rewrite: the ref and the layout task index are both derived
 /// from those bytes, and the whole light projection already trusts the
 /// ref's meta for parentage/steering, so the prefilter additionally
@@ -254,6 +289,7 @@ fn load_db_identities(
     db: &Database,
     session_id: &str,
 ) -> HashMap<String, (String, Option<String>)> {
+    count_db_identity_load();
     let mut identities = HashMap::new();
     let conn = db.conn();
     let Ok(mut stmt) =
@@ -276,51 +312,80 @@ fn load_db_identities(
     identities
 }
 
-/// Whether a packed-child row is proven non-Task, hence unreachable by
-/// the snapshot overlay's Task-only gate. Proof needs every source to
-/// agree, never the ref alone:
+/// Lazily built proof caches for packed-child overlay irrelevance.
+/// Both maps are built at most once per `try_delete_message_options`
+/// call and only when a retained packed candidate actually reaches
+/// them: the layout task grouping is built from the in-memory layout
+/// (cheap), and the whole-session `messages` identities batch runs
+/// only when a candidate has passed the free ref/layout checks and
+/// no task entry claims its row. Packed rows outside the retained
+/// window never build either map.
+#[derive(Default)]
+struct PackedProofCaches {
+    /// Physical row -> task-entry count, grouped from `layout.task_calls()`.
+    task_counts_by_index: Option<HashMap<usize, usize>>,
+    db_identities: Option<HashMap<String, (String, Option<String>)>>,
+}
+
+/// Resolve a deferred packed candidate: prove it non-Task, hence
+/// unreachable by the snapshot overlay's Task-only gate. Proof needs
+/// every source to agree, never the ref alone:
 ///
-/// - the ref line just parsed says `toolName != "Task"` (the indexed
-///   layout meta was already required to equal the whole ref meta index
-///   by the caller, so a stale layout falls back before this runs);
-/// - no layout task index entry claims this physical row (the map is
-///   built once per call; this is a lookup, never a scan);
+/// - the indexed layout meta equals the ref identity captured at
+///   stream time (`meta_agrees`);
+/// - the ref says `toolName != "Task"`;
+/// - no layout task index entry claims this physical row;
 /// - the indexed `messages` row agrees on role and tool name.
 ///
-/// A packed Task row, a ref whose indexed row disagrees or is absent,
-/// or a row any task entry claims all return `false` and the frame is
-/// read. There is deliberately no Task-pair proof and no deferred
-/// verdict: the pair has no owner-file-independent derivation, so
-/// proving it would need either trusting same-source metadata or a
-/// second, delayed state machine for a rare path.
-fn packed_child_proven_non_task(
-    db_identities: &HashMap<String, (String, Option<String>)>,
-    tasks_by_index: &HashMap<usize, Vec<&transcripts::layout::TaskCallIndex>>,
-    index: usize,
-    reference: &transcripts::child_pack::ChildRef,
-    meta: &transcripts::child_pack::ChildRefMeta,
+/// The first two checks cost no database work and never build a
+/// cache. The task grouping is built from the in-memory layout only
+/// when they pass, and the whole-session identities batch loads only
+/// when no task entry claims the row. A packed Task row, a ref whose
+/// indexed row disagrees or is absent, or a row any task entry
+/// claims all return `false` and the frame is read. There is
+/// deliberately no Task-pair proof: the pair has no
+/// owner-file-independent derivation.
+fn resolve_packed_candidate(
+    candidate: &PackedCandidate,
+    id: &str,
+    role: &str,
+    caches: &mut PackedProofCaches,
+    layout: &transcripts::TranscriptLayout,
+    db: &Database,
+    session_id: &str,
 ) -> bool {
-    // The indexed meta is the layout-time copy of the ref's identity
-    // fields; disagreement means the layout is stale for this row.
-    if meta.id != reference.id
-        || meta.call_id != reference.call_id
-        || meta.tool_name != reference.tool_name
+    if !candidate.meta_agrees {
+        return false;
+    }
+    if candidate.tool_name.as_deref() == Some("Task") {
+        return false;
+    }
+    if caches.task_counts_by_index.is_none() {
+        let mut grouped: HashMap<usize, usize> = HashMap::new();
+        for task in layout.task_calls() {
+            *grouped.entry(task.message_index).or_insert(0) += 1;
+        }
+        caches.task_counts_by_index = Some(grouped);
+    }
+    if caches
+        .task_counts_by_index
+        .as_ref()
+        .expect("built above")
+        .get(&candidate.index)
+        .is_some_and(|count| *count > 0)
     {
         return false;
     }
-    if reference.tool_name.as_deref() == Some("Task") {
-        return false;
+    if caches.db_identities.is_none() {
+        caches.db_identities = Some(load_db_identities(db, session_id));
     }
-    if tasks_by_index
-        .get(&index)
-        .is_some_and(|entries| !entries.is_empty())
-    {
-        return false;
-    }
-    db_identities
-        .get(&reference.id)
-        .is_some_and(|(role, tool_name)| {
-            *role == reference.role && *tool_name == reference.tool_name
+    caches
+        .db_identities
+        .as_ref()
+        .expect("built above")
+        .get(id)
+        .is_some_and(|(db_role, db_tool_name)| {
+            db_role == role && *db_tool_name == candidate.tool_name
         })
 }
 
@@ -329,7 +394,7 @@ fn packed_child_proven_non_task(
 /// line; a packed-child row retains its resolved frame line (via the existing
 /// indexed transcript reader, the one transcripts resolver) re-serialized, so
 /// the snapshot overlay re-runs over the same record the full path sees. A
-/// packed child proven non-Task (see [`packed_child_proven_non_task`])
+/// packed child proven non-Task (see `resolve_packed_candidate`)
 /// — including every such child when no snapshot sidecar exists —
 /// retains nothing and its frame is never read. Packed Task rows always
 /// reach this function and are read.
@@ -547,6 +612,16 @@ fn overlay_may_change_light(db: &Database, session_id: &str, rows: &[LightRow]) 
     if rows.iter().all(|row| row.overlay_irrelevant) {
         return false;
     }
+    // A packed candidate that was never retained (it sat outside the
+    // streamed window, but a later duplicate moved the final boundary
+    // over it) was never proven and holds no line: the overlay may
+    // change it, so the caller falls back instead of guessing.
+    if rows
+        .iter()
+        .any(|row| !row.overlay_irrelevant && row.packed_candidate.is_some())
+    {
+        return true;
+    }
     let mut records: Vec<MessageRecord> = Vec::with_capacity(rows.len());
     for row in rows {
         if row.overlay_irrelevant {
@@ -682,13 +757,14 @@ pub(super) fn try_delete_message_options(
         return None;
     }
     let mut reader = OffsetReader::new(&path)?;
-    // Layout task entries grouped by physical row and indexed
-    // (role, tool_name) by message id, each built once on the first
-    // packed child (an inline-only transcript builds neither): per-row
-    // judgement below is map lookups only — never a scan of every task
-    // entry per row and never a per-row DB query.
-    let mut tasks_by_index: Option<HashMap<usize, Vec<&transcripts::layout::TaskCallIndex>>> = None;
-    let mut db_identities: Option<HashMap<String, (String, Option<String>)>> = None;
+    // Proof caches for packed-child overlay irrelevance, built lazily
+    // by `resolve_packed_candidate` only when a packed row is actually
+    // retained for overlay validation (see `PackedProofCaches`):
+    // packed rows before the anchor, past the provisional boundary,
+    // or settled by the free ref/layout checks cost no task-grouping
+    // scan and no whole-session DB batch. An inline-only transcript
+    // builds neither.
+    let mut proof_caches = PackedProofCaches::default();
 
     let mut rows: Vec<LightRow> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -714,32 +790,27 @@ pub(super) fn try_delete_message_options(
         // parser and take the light fields from its verbatim meta. The
         // layout index and the ref line must agree, or fall back.
         let child_meta = layout.child_ref(index).cloned();
-        let mut overlay_irrelevant = false;
         let mut row = if let Some(meta) = &child_meta {
             let reference = transcripts::child_pack::parse_ref_line(reader.line.trim()).ok()?;
             if reference.meta_index() != *meta {
                 return None;
             }
-            if tasks_by_index.is_none() {
-                let mut grouped: HashMap<usize, Vec<&transcripts::layout::TaskCallIndex>> =
-                    HashMap::new();
-                for task in layout.task_calls() {
-                    grouped.entry(task.message_index).or_default().push(task);
-                }
-                tasks_by_index = Some(grouped);
-                db_identities = Some(load_db_identities(db, session_id));
-            }
-            overlay_irrelevant = packed_child_proven_non_task(
-                db_identities.as_ref().expect("built above"),
-                tasks_by_index.as_ref().expect("built above"),
-                index,
-                &reference,
-                meta,
-            );
+            // Defer the proof: capture the candidate now, resolve it
+            // only if this row is retained below. Packed rows outside
+            // the retained window keep the candidate, which forces a
+            // fallback if a later duplicate moves the final relevant
+            // window over them (see `overlay_may_change_light`).
             LightRow {
                 projection: projection_from_child_ref(&reference),
                 line: None,
-                overlay_irrelevant,
+                overlay_irrelevant: false,
+                packed_candidate: Some(PackedCandidate {
+                    index,
+                    tool_name: reference.tool_name.clone(),
+                    meta_agrees: meta.id == reference.id
+                        && meta.call_id == reference.call_id
+                        && meta.tool_name == reference.tool_name,
+                }),
             }
         } else {
             let light: LightLine = serde_json::from_str(reader.line.trim()).ok()?;
@@ -756,6 +827,17 @@ pub(super) fn try_delete_message_options(
             let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
                 && provisional_boundary.is_none_or(|boundary| slot <= boundary);
             if retain {
+                if let Some(candidate) = row.packed_candidate.take() {
+                    row.overlay_irrelevant = resolve_packed_candidate(
+                        &candidate,
+                        &row.projection.id,
+                        &row.projection.role,
+                        &mut proof_caches,
+                        &layout,
+                        db,
+                        session_id,
+                    );
+                }
                 let retained = retained_line(
                     db,
                     session_id,
@@ -763,7 +845,7 @@ pub(super) fn try_delete_message_options(
                     index,
                     is_child,
                     &reader.line,
-                    overlay_irrelevant,
+                    row.overlay_irrelevant,
                 )?;
                 if let Some(old) = &rows[slot].line {
                     retained_bytes -= old.len();
@@ -793,6 +875,17 @@ pub(super) fn try_delete_message_options(
         let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
             && provisional_boundary.is_none_or(|boundary| slot <= boundary);
         if retain {
+            if let Some(candidate) = row.packed_candidate.take() {
+                row.overlay_irrelevant = resolve_packed_candidate(
+                    &candidate,
+                    &row.projection.id,
+                    &row.projection.role,
+                    &mut proof_caches,
+                    &layout,
+                    db,
+                    session_id,
+                );
+            }
             let retained = retained_line(
                 db,
                 session_id,
@@ -800,7 +893,7 @@ pub(super) fn try_delete_message_options(
                 index,
                 is_child,
                 &reader.line,
-                overlay_irrelevant,
+                row.overlay_irrelevant,
             )?;
             if let Some(line) = &retained {
                 retained_bytes += line.len();
