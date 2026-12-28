@@ -33,24 +33,37 @@
 //! stored rows only as a drift check, exactly as the strict path compares
 //! stored rows against frame-derived columns.
 //!
-//! This is a process-local derived cache in the same family as the layout
-//! and snapshot caches: it is never persisted, never trusted across a
-//! stamp change, and a miss always runs the strict verification whose
-//! verdict is unchanged. Frames the proof covers are still hash/shape
-//! verified at the moment the proof is created; afterwards, a frame
-//! whose body alone is corrupted in place (same length, same ref) is
-//! detected when the row is next truly read, which fails closed there —
-//! the splice neither serves nor alters the retained body, and the user
-//! explicitly accepted that delayed detection for completely unrelated
-//! retained sub-histories.
+//! The proof is a derived cache in the same family as the layout and
+//! snapshot caches, and it is also persisted — as a versioned sidecar
+//! (`<session_id>.retained-proof.json` beside the transcript) holding
+//! only the proof key stamps and the two digests above — so a verified
+//! proof survives a restart and the first scoped delete after it can
+//! reuse it at zero frame reads. The sidecar is never a message fact
+//! and never a proof source on its own: a durable hit is accepted only
+//! through the same [`lookup`] fence as a memory hit (exact current
+//! key equality plus the current ordered packed refs hashing to the
+//! proven digest), is re-seeded into memory, and remains subject to
+//! the caller's stored-columns revalidation. A missing, corrupt,
+//! wrong-schema, or stamp-mismatched sidecar is a plain miss and runs
+//! the strict verification whose verdict is unchanged. Frames the
+//! proof covers are still hash/shape verified at the moment the proof
+//! is created; afterwards, a frame whose body alone is corrupted in
+//! place (same length, same ref) is detected when the row is next
+//! truly read, which fails closed there — the splice neither serves
+//! nor alters the retained body, and the user explicitly accepted
+//! that delayed detection for completely unrelated retained
+//! sub-histories. Deleting a session removes its sidecar with the
+//! transcript (see `super::remove_session_files` via [`forget`]).
 
 use std::{
     collections::HashSet,
-    path::Path,
+    io::Write as _,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -76,6 +89,16 @@ const MAX_ENTRIES: usize = 64;
 /// known delegations (22068 child rows) — and a source past it simply
 /// takes the strict verification path, unchanged.
 const MAX_AGGREGATE_EVIDENCE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Durable sidecar schema. Bump on any incompatible shape change; a
+/// reader that meets any other schema misses and runs strict
+/// verification (the next successful plant rewrites the sidecar).
+const DURABLE_SCHEMA: u64 = 1;
+/// A durable sidecar is one stamp set plus two digests — a few hundred
+/// bytes for any realistic pack-generation count. Anything larger is
+/// not a sidecar this code wrote and is refused unread.
+const MAX_DURABLE_BYTES: u64 = 1024 * 1024;
+const MAX_DURABLE_PACKS: usize = 4096;
 
 /// One frame identity file stamp: length, modification time, and stable
 /// file identity — the same triple `transcript_source_stamp` fences on.
@@ -121,6 +144,209 @@ fn proof_state() -> &'static Mutex<ProofState> {
 pub(crate) struct RetainedProof {
     pub(crate) packed_digest: [u8; 32],
     pub(crate) columns_digest: [u8; 32],
+}
+
+/// One persisted file stamp. Modification time is split into
+/// seconds/nanoseconds since the Unix epoch so the restored
+/// `SystemTime` compares exactly equal to a freshly captured one;
+/// a pre-epoch mtime cannot be represented and simply never persists
+/// (its proof stays memory-only / strict-verified).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableStamp {
+    len: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+    platform: String,
+    volume_id: u64,
+    file_id: String,
+}
+
+/// The on-disk sidecar: stamps and digests only — no frame bodies, no
+/// message rows, nothing a transcript reader may treat as a message
+/// fact. Unknown fields or a schema other than [`DURABLE_SCHEMA`]
+/// refuse the whole file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DurableProofFile {
+    schema: u64,
+    session_id: String,
+    owner: DurableStamp,
+    packs: Vec<(u64, DurableStamp)>,
+    packed_digest: String,
+    columns_digest: String,
+}
+
+/// `<session_id>.retained-proof.json` beside the transcript, under the
+/// same traversal-safe session-id rule as every other session file.
+pub(crate) fn durable_path(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    super::path_for(data_dir, session_id, ".retained-proof.json").ok()
+}
+
+fn stamp_to_durable(stamp: &FileStamp) -> Option<DurableStamp> {
+    let (len, modified, identity) = stamp;
+    let FileIdentity::Available {
+        platform,
+        volume_id,
+        file_id,
+    } = identity
+    else {
+        return None;
+    };
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(DurableStamp {
+        len: *len,
+        modified_secs: since_epoch.as_secs(),
+        modified_nanos: since_epoch.subsec_nanos(),
+        platform: (*platform).to_string(),
+        volume_id: *volume_id,
+        file_id: hex::encode(file_id),
+    })
+}
+
+fn stamp_from_durable(stamp: &DurableStamp) -> Option<FileStamp> {
+    if stamp.modified_nanos >= 1_000_000_000 {
+        return None;
+    }
+    let modified =
+        UNIX_EPOCH.checked_add(Duration::new(stamp.modified_secs, stamp.modified_nanos))?;
+    let identity = FileIdentity::from_tokens(
+        &stamp.platform,
+        &format!("{:x}", stamp.volume_id),
+        &stamp.file_id,
+    )?;
+    Some((stamp.len, modified, identity))
+}
+
+fn key_to_durable(
+    key: &ProofKey,
+    packed_digest: [u8; 32],
+    columns_digest: [u8; 32],
+) -> Option<DurableProofFile> {
+    if key.packs.len() > MAX_DURABLE_PACKS {
+        return None;
+    }
+    let mut packs = Vec::with_capacity(key.packs.len());
+    for (gen, stamp) in &key.packs {
+        packs.push((*gen, stamp_to_durable(stamp)?));
+    }
+    Some(DurableProofFile {
+        schema: DURABLE_SCHEMA,
+        session_id: key.session_id.clone(),
+        owner: stamp_to_durable(&key.owner)?,
+        packs,
+        packed_digest: hex::encode(packed_digest),
+        columns_digest: hex::encode(columns_digest),
+    })
+}
+
+fn decode_digest(text: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(text).ok()?;
+    let digest: [u8; 32] = bytes.try_into().ok()?;
+    // Canonical lowercase only: anything else was not written by
+    // `key_to_durable` and is treated as corruption, not a variant.
+    if hex::encode(digest) != text {
+        return None;
+    }
+    Some(digest)
+}
+
+/// Persist a proof that has already passed every planting fence in
+/// the `store_*` callers. Best-effort derived state: any failure
+/// (unrepresentable stamp, IO error) leaves the memory entry in place
+/// and the next plant/strict pass overwrites or ignores the sidecar —
+/// persistence failure never fails the splice/rewrite that proved it.
+fn persist_durable(key: &ProofKey, packed_digest: [u8; 32], columns_digest: [u8; 32]) {
+    let Some(file) = key_to_durable(key, packed_digest, columns_digest) else {
+        return;
+    };
+    let Ok(raw) = serde_json::to_string(&file) else {
+        return;
+    };
+    if raw.len() as u64 > MAX_DURABLE_BYTES {
+        return;
+    }
+    let Some(path) = durable_path(Path::new(&key.data_dir), &key.session_id) else {
+        return;
+    };
+    let persisted = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = child_pack::unique_tmp_path(&path.with_extension("retained-proof.tmp"));
+        let written = (|| -> std::io::Result<()> {
+            let mut writer = child_pack::create_new_file(&tmp).map_err(std::io::Error::other)?;
+            writer.write_all(raw.as_bytes())?;
+            writer.sync_data()?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        // Atomic replace of the whole sidecar: a crash leaves either
+        // the previous complete proof or the new complete proof,
+        // never a torn mix (and a torn file would miss anyway).
+        if let Err(error) = super::swap_into_place(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::other(error));
+        }
+        if let Some(parent) = path.parent() {
+            child_pack::fsync_dir(parent);
+        }
+        Ok(())
+    })();
+    if let Err(error) = persisted {
+        tracing::warn!(%error, session_id = %key.session_id, "failed to persist retained proof sidecar");
+    }
+}
+
+/// Load and strictly validate the durable sidecar against the CURRENT
+/// key and packed digest. Any deviation — missing/unreadable/oversized
+/// file, undecodable JSON, wrong schema, wrong session, non-canonical
+/// digest, or any stamp byte differing from the current source — is a
+/// plain miss. This is the sole durable entry point and it grants
+/// nothing the in-memory [`lookup`] fence would not grant.
+fn load_durable(
+    data_dir: &Path,
+    session_id: &str,
+    current_key: &ProofKey,
+    packed_digest: [u8; 32],
+) -> Option<RetainedProof> {
+    let path = durable_path(data_dir, session_id)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DURABLE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let file: DurableProofFile = serde_json::from_str(&raw).ok()?;
+    if file.schema != DURABLE_SCHEMA
+        || file.session_id != session_id
+        || file.packs.len() > MAX_DURABLE_PACKS
+    {
+        return None;
+    }
+    let columns_digest = decode_digest(&file.columns_digest)?;
+    if decode_digest(&file.packed_digest)? != packed_digest {
+        return None;
+    }
+    let mut packs = Vec::with_capacity(file.packs.len());
+    for (gen, stamp) in &file.packs {
+        packs.push((*gen, stamp_from_durable(stamp)?));
+    }
+    let restored_key = ProofKey {
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        session_id: session_id.to_string(),
+        owner: stamp_from_durable(&file.owner)?,
+        packs,
+    };
+    if restored_key != *current_key {
+        return None;
+    }
+    Some(RetainedProof {
+        packed_digest,
+        columns_digest,
+    })
 }
 
 fn stamp_one(path: &Path) -> Option<FileStamp> {
@@ -263,21 +489,31 @@ pub(crate) fn lookup(
     }
     let key = proof_key(data_dir, session_id)?;
     let packed_digest = packed_refs_digest(metas);
-    let Ok(mut state) = proof_state().lock() else {
-        return None;
-    };
-    let position = state
-        .entries
-        .iter()
-        .position(|entry| entry.key == key && entry.packed_digest == packed_digest)?;
-    state.tick = state.tick.wrapping_add(1);
-    let tick = state.tick;
-    let entry = &mut state.entries[position];
-    entry.last_used = tick;
-    Some(RetainedProof {
-        packed_digest: entry.packed_digest,
-        columns_digest: entry.columns_digest,
-    })
+    if let Ok(mut state) = proof_state().lock() {
+        if let Some(position) = state
+            .entries
+            .iter()
+            .position(|entry| entry.key == key && entry.packed_digest == packed_digest)
+        {
+            state.tick = state.tick.wrapping_add(1);
+            let tick = state.tick;
+            let entry = &mut state.entries[position];
+            entry.last_used = tick;
+            return Some(RetainedProof {
+                packed_digest: entry.packed_digest,
+                columns_digest: entry.columns_digest,
+            });
+        }
+    }
+    // Memory miss (cold process / evicted entry): the durable sidecar
+    // may still hold a proof planted by a previous process. It is
+    // admitted only through the identical fence above — restored key
+    // exactly equal to the current key, packed digest exactly the
+    // current refs' digest — and then re-seeded into memory so repeats
+    // stay memory hits. Any sidecar deviation is a plain miss here.
+    let proof = load_durable(data_dir, session_id, &key, packed_digest)?;
+    insert_entry(key, proof.packed_digest, proof.columns_digest);
+    Some(proof)
 }
 
 fn insert_entry(key: ProofKey, packed_digest: [u8; 32], columns_digest: [u8; 32]) {
@@ -343,6 +579,7 @@ pub(crate) fn store_digest_with_captured_key(
         return;
     }
     insert_entry(captured.clone(), packed_digest, columns_digest_value);
+    persist_durable(captured, packed_digest, columns_digest_value);
 }
 
 /// Register a proof from digests already established for exactly `metas`:
@@ -363,17 +600,36 @@ pub(crate) fn store_with_digests(
     let Some(key) = proof_key(data_dir, session_id) else {
         return;
     };
-    insert_entry(key, packed_refs_digest(metas), columns_digest);
+    let packed_digest = packed_refs_digest(metas);
+    insert_entry(key.clone(), packed_digest, columns_digest);
+    persist_durable(&key, packed_digest, columns_digest);
 }
 
-/// Drop a session's proof (session deletion / full removal).
-pub(crate) fn forget(data_dir: &Path, session_id: &str) {
+fn clear_memory(data_dir: &Path, session_id: &str) {
     let data_dir = data_dir.to_string_lossy();
     if let Ok(mut state) = proof_state().lock() {
         state
             .entries
             .retain(|entry| entry.key.session_id != session_id || entry.key.data_dir != data_dir);
     }
+}
+
+/// Drop a session's proof, memory and durable sidecar alike (session
+/// deletion / full removal). The sidecar removal is best-effort: a
+/// leftover file can only ever miss (its session's files are gone, so
+/// no key can reconstruct), never grant a proof.
+pub(crate) fn forget(data_dir: &Path, session_id: &str) {
+    clear_memory(data_dir, session_id);
+    if let Some(path) = durable_path(data_dir, session_id) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Test-only cold-process simulation: drop the in-memory entry but
+/// keep the durable sidecar, exactly as a restart would.
+#[cfg(test)]
+pub(crate) fn forget_in_memory_only_for_test(data_dir: &Path, session_id: &str) {
+    clear_memory(data_dir, session_id);
 }
 
 pub(crate) fn task_indices_without_accepted_overlay(

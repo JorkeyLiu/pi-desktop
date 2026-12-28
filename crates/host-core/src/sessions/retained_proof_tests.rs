@@ -713,3 +713,178 @@ fn revision_delete_never_uses_or_plants_the_retained_proof() {
     );
     assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
 }
+
+fn durable_sidecar(db: &Database, session_id: &str) -> std::path::PathBuf {
+    transcripts::retained_proof::durable_path(db.data_dir(), session_id)
+        .expect("durable retained-proof sidecar path")
+}
+
+#[test]
+fn durable_proof_survives_restart_and_keeps_delete_context_correct() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(
+        std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) > 0,
+        "seeded proof was not persisted to its durable sidecar"
+    );
+
+    // Simulate a restart: only the in-memory entry is gone, exactly as
+    // after a process restart. The first scoped delete must reuse the
+    // durable proof — zero retained frame reads — with the same
+    // deletion and retained context as the in-memory hit.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "durable proof was not reused after restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // The splice commit re-registers the proof under the post-rename
+    // key; that registration is durable too, so a second restart still
+    // hits at zero frame reads.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "post-rename durable proof was not reused after a second restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn missing_durable_sidecar_falls_back_to_strict_verification() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    std::fs::remove_file(&sidecar).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "missing durable sidecar must fall back to strict verification"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    // The strict pass + commit re-plant the proof durably.
+    assert!(
+        std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) > 0,
+        "strict fallback did not re-plant the durable sidecar"
+    );
+}
+
+#[test]
+fn corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    std::fs::write(&sidecar, "{\"schema\":1,\"sessionId\":").unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "corrupt durable sidecar must fall back to strict verification"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // The strict fallback re-planted a valid sidecar; a version from
+    // the future must likewise miss rather than be interpreted.
+    let mut value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    value["schema"] = json!(999);
+    std::fs::write(&sidecar, value.to_string()).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "wrong-schema durable sidecar must fall back to strict verification"
+    );
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}
+
+#[test]
+fn source_stamp_change_after_restart_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Move the owner stamp without changing any bytes: the durable
+    // key no longer equals the current source, so the proof must miss
+    // even though the sidecar itself is intact.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&owner_path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "durable proof survived a source-stamp change"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn session_removal_deletes_the_durable_sidecar() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(sidecar.exists(), "seeded proof sidecar must exist");
+    transcripts::remove_session_files(db.data_dir(), &session_id);
+    assert!(!sidecar.exists(), "durable sidecar outlived its session");
+}
