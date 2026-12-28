@@ -306,6 +306,17 @@ pub fn context(
         start,
         Some(end - start),
     )?;
+    // No snapshot overlay here, deliberately: every field this context
+    // serves from a record (`id`, `role`, `created_at`, `tool_name`,
+    // and `content` from `record_index_text`) is overlay-invariant for
+    // a Task row. An accepted snapshot is the launch row with only its
+    // first changed tool-call block's `result`/`text` replaced, so the
+    // first four fields are identical with or without it, and a Task
+    // row is a `tool` row, whose index text is always `None` — its
+    // `content` is empty either way. Applying the overlay would charge
+    // a whole-sidecar read (cold) to every context window for no
+    // observable difference; the effective row remains available on
+    // the ordinary session reads that expose result details.
     let messages = sessions::dedupe_records(read.messages)
         .into_iter()
         .map(|record| {

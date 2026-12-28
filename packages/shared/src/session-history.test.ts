@@ -3,6 +3,9 @@ import { test } from "vitest";
 import type { SessionDetail, UiMessage } from "./types.js";
 import {
   delegationHistoryScope,
+  delegationRunHistoryForDetail,
+  delegationRunsForRead,
+  hasIndependentDelegationRuns,
   MAIN_HISTORY_SCOPE,
   normalizeSessionHistoryScope,
   projectChildFactsForRead,
@@ -223,6 +226,61 @@ test("runtime projection is eligible only on the unbounded unscoped cold read", 
   }
 });
 
+test("independent delegation runs require the literal opt-in plus a supported companion", () => {
+  // Sidecar cold boot companion.
+  assert.equal(
+    delegationRunsForRead({ delegationRuns: true, runtimeProjection: true }),
+    true,
+  );
+  // Bounded latest main display companion.
+  assert.equal(
+    delegationRunsForRead({
+      delegationRuns: true,
+      projectChildFacts: true,
+      historyScope: MAIN_HISTORY_SCOPE,
+      messageLimit: 100,
+    }),
+    true,
+  );
+  const ineligible: Record<string, unknown>[] = [
+    // Bare opt-in with neither companion.
+    { delegationRuns: true },
+    { delegationRuns: true, runtimeProjection: false },
+    { delegationRuns: true, projectChildFacts: false },
+    // Non-literal opt-in values.
+    { delegationRuns: false, runtimeProjection: true },
+    { delegationRuns: "true", runtimeProjection: true },
+    { delegationRuns: 1, runtimeProjection: true },
+    // Boot companion on an ineligible read shape.
+    { delegationRuns: true, runtimeProjection: true, historyScope: { kind: "main" } },
+    { delegationRuns: true, runtimeProjection: true, historyScope: { kind: "delegation", id: "d1" } },
+    { delegationRuns: true, runtimeProjection: true, messageLimit: 10 },
+    { delegationRuns: true, runtimeProjection: true, messageBefore: 3 },
+    { delegationRuns: true, runtimeProjection: true, messageAround: "row-1" },
+    { delegationRuns: true, runtimeProjection: true, announceOrder: true },
+    { delegationRuns: true, runtimeProjection: true, contentLimit: 100 },
+    // Display companion on an ineligible read shape.
+    { delegationRuns: true, projectChildFacts: true, historyScope: delegationHistoryScope("d1"), messageLimit: 100 },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, messageBefore: 40 },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, messageAround: "row-1" },
+    { delegationRuns: true, projectChildFacts: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100, announceOrder: true },
+    // The payload companion is not a supported companion.
+    { delegationRuns: true, projectChildPayloads: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100 },
+  ];
+  for (const options of ineligible) {
+    assert.equal(delegationRunsForRead(options), undefined, JSON.stringify(options));
+  }
+});
+
+test("only the literal delegationRuns echo marks the independent path", () => {
+  assert.equal(hasIndependentDelegationRuns({ delegationRuns: true }), true);
+  for (const value of [undefined, null, false, "true", 1, {}]) {
+    assert.equal(hasIndependentDelegationRuns({ delegationRuns: value }), false);
+  }
+  assert.equal(hasIndependentDelegationRuns({}), false);
+});
+
 test("a projected child summary validates with or without readResultLineCount", () => {
   // Rows projected before the line-count carrier existed keep validating:
   // descendants already marked in stored transcripts must stay recognisable.
@@ -248,5 +306,69 @@ test("a projected child summary validates with or without readResultLineCount", 
       childPayloadSummary: { hasContent: true } as never,
     }),
     false,
+  );
+});
+
+test("delegationRunHistory is accepted only with the literal independent echo", () => {
+  const valid = [
+    { callId: "task-1", childCount: 3, readFiles: ["src/app.ts"], readLineCount: 2, lastRowAt: 1700000000000 },
+    { callId: "task-2", childCount: 0, readFiles: [], readLineCount: 0 },
+  ];
+  const detail = {
+    delegationRuns: true,
+    delegationRunHistory: valid,
+  } as unknown as SessionDetail;
+  assert.deepEqual(delegationRunHistoryForDetail(detail), valid);
+
+  // No independent echo: summaries are not a bootstrap contract at all.
+  assert.equal(
+    delegationRunHistoryForDetail({ delegationRunHistory: valid } as SessionDetail),
+    undefined,
+  );
+  assert.equal(
+    delegationRunHistoryForDetail({
+      delegationRuns: "true",
+      delegationRunHistory: valid,
+    } as unknown as SessionDetail),
+    undefined,
+  );
+  // Echo true but metadata absent or malformed: never an accepted bootstrap.
+  assert.equal(
+    delegationRunHistoryForDetail({ delegationRuns: true } as SessionDetail),
+    undefined,
+  );
+  const malformed: unknown[] = [
+    "nope",
+    [null],
+    [{ callId: "", childCount: 1, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: -1, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1.5, readFiles: [], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: "x", readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: [1], readLineCount: 0 }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: -2 }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: 0, lastRowAt: "now" }],
+    [{ callId: "t", childCount: 1, readFiles: [], readLineCount: 0, lastRowAt: -5 }],
+    [
+      { callId: "t", childCount: 1, readFiles: [], readLineCount: 0 },
+      { callId: "t", childCount: 2, readFiles: [], readLineCount: 0 },
+    ],
+  ];
+  for (const delegationRunHistory of malformed) {
+    assert.equal(
+      delegationRunHistoryForDetail({
+        delegationRuns: true,
+        delegationRunHistory,
+      } as unknown as SessionDetail),
+      undefined,
+      JSON.stringify(delegationRunHistory),
+    );
+  }
+  // An empty array is a valid answer: no call was shortened.
+  assert.deepEqual(
+    delegationRunHistoryForDetail({
+      delegationRuns: true,
+      delegationRunHistory: [],
+    } as unknown as SessionDetail),
+    [],
   );
 });

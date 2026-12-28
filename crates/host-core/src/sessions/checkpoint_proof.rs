@@ -122,6 +122,10 @@ pub(crate) fn needs_full_read(
 struct ChainProofs {
     mixed: Option<PrefixDigests>,
     main: Option<PrefixDigests>,
+    /// Main-scheme tail digest, captured only when the caller also needs
+    /// the capture tail from the same pass (see
+    /// [`merged_resolve_and_capture`]). `None` on every other path.
+    main_tail: Option<String>,
 }
 
 impl ChainProofs {
@@ -129,6 +133,7 @@ impl ChainProofs {
         records: &[MessageRecord],
         compactions: &[CompactionRecord],
         extra: Option<(&str, PrefixProofScheme)>,
+        want_main_tail: bool,
     ) -> Result<Self> {
         let mut mixed_anchors: Vec<&str> = Vec::new();
         let mut main_anchors: Vec<&str> = Vec::new();
@@ -151,6 +156,26 @@ impl ChainProofs {
                 PrefixProofScheme::Main => main_anchors.push(anchor),
             }
         }
+        // The main pass additionally yields the tail digest when the
+        // caller asked for it, so a caller that also captures a source
+        // from this slice gets both from this one pass instead of
+        // re-hashing the line.
+        let main = if main_anchors.is_empty() && !want_main_tail {
+            None
+        } else {
+            Some(prefix_digest::prefix_digests_main(
+                records,
+                &main_anchors,
+                want_main_tail,
+            )?)
+        };
+        let main_tail = if want_main_tail {
+            main.as_ref()
+                .and_then(|digests| digests.tail())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Ok(Self {
             mixed: if mixed_anchors.is_empty() {
                 None
@@ -161,15 +186,8 @@ impl ChainProofs {
                     false,
                 )?)
             },
-            main: if main_anchors.is_empty() {
-                None
-            } else {
-                Some(prefix_digest::prefix_digests_main(
-                    records,
-                    &main_anchors,
-                    false,
-                )?)
-            },
+            main,
+            main_tail,
         })
     }
 
@@ -254,10 +272,10 @@ pub(crate) fn resolve_chain_with_overlay(
     raw_records: Option<&[MessageRecord]>,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    let proofs = ChainProofs::capture(records, compactions, None)?;
+    let proofs = ChainProofs::capture(records, compactions, None, false)?;
     let raw_proofs = match raw_records {
         Some(raw) if !std::ptr::eq(raw, records) => {
-            Some(ChainProofs::capture(raw, compactions, None)?)
+            Some(ChainProofs::capture(raw, compactions, None, false)?)
         }
         _ => None,
     };
@@ -288,6 +306,65 @@ pub(crate) fn capture_source(
             .to_owned(),
         base_checkpoint_id: resolved.last().map(|base| base.id.clone()),
     }))
+}
+
+/// Resolve a filed chain and capture the next source from the *same*
+/// slice in one main-scheme pass: the returned chain and source are
+/// exactly what [`resolve_chain`]`(records, filed)` followed by
+/// [`capture_source`]`(records, resolved)` produced, but the main
+/// scheme encodes each row of the line once instead of hashing the
+/// prefix through the last filed anchor and then the whole line again
+/// for the tail. The legacy (mixed) pass, when the chain carries one,
+/// keeps its own anchors-only walk exactly as before.
+///
+/// Only the main-scheme tail merges: `capture_source` over a *different*
+/// slice than the resolution slice (the compaction-source finish's
+/// full-read arm, whose proof slice is the full mixed line while the
+/// captured source tails the parent slice) stays a separate pass, so
+/// the two slices keep deciding exactly what they decided before.
+///
+/// `None` source exactly when the slice is empty, as before; otherwise
+/// the anchor is the slice's last row and the digest its main-scheme
+/// tail — callers pass the parent projection, so the anchor is the last
+/// parent row. Mirroring [`capture_source`] row-for-row keeps this an
+/// exact substitution on any slice, not only on parent slices.
+pub(crate) fn merged_resolve_and_capture(
+    records: &[MessageRecord],
+    filed: &[CompactionRecord],
+) -> Result<(Vec<CompactionRecord>, Option<CompactionSource>)> {
+    merged_resolve_and_capture_with_overlay(records, None, filed)
+}
+
+/// [`merged_resolve_and_capture`] plus the snapshot-overlay derivation of
+/// the same durable rows (see [`resolve_chain_with_overlay`]): a source
+/// proof filed while a covered Task row still read `running` validates
+/// against the raw slice, judged under the same one-pass main-tail
+/// capture. Callers holding no raw slice pass `None`.
+pub(crate) fn merged_resolve_and_capture_with_overlay(
+    records: &[MessageRecord],
+    raw_records: Option<&[MessageRecord]>,
+    filed: &[CompactionRecord],
+) -> Result<(Vec<CompactionRecord>, Option<CompactionSource>)> {
+    let proofs = ChainProofs::capture(records, filed, None, true)?;
+    let raw_proofs = match raw_records {
+        Some(raw) if !std::ptr::eq(raw, records) => {
+            Some(ChainProofs::capture(raw, filed, None, false)?)
+        }
+        _ => None,
+    };
+    let resolved = resolve_with_proofs_and_raw(records, filed, &proofs, raw_proofs.as_ref());
+    let source = match records.last() {
+        None => None,
+        Some(last) => Some(CompactionSource {
+            through_message_id: last.id.clone(),
+            prefix_digest: proofs
+                .main_tail
+                .clone()
+                .expect("main tail was requested above"),
+            base_checkpoint_id: resolved.last().map(|base| base.id.clone()),
+        }),
+    };
+    Ok((resolved, source))
 }
 
 /// The idempotent-replay / identity-conflict check for a candidate whose id
@@ -335,7 +412,7 @@ pub(crate) fn verify_candidate(
     }
     let extra = prefix_digest::proof_scheme(&source.prefix_digest)
         .map(|scheme| (source.through_message_id.as_str(), scheme));
-    let proofs = ChainProofs::capture(records, compactions, extra)?;
+    let proofs = ChainProofs::capture(records, compactions, extra, false)?;
     let resolved = resolve_with_proofs_and_raw(records, compactions, &proofs, None);
     let base_matches = match &source.base_checkpoint_id {
         None => resolved.is_empty(),
@@ -355,12 +432,23 @@ pub(crate) fn verify_candidate(
     }
 }
 
+/// Test fixtures shared with the sibling `checkpoint_merge_tests`
+/// submodule of `sessions`: one definition for both suites. The
+/// helpers carry `pub(in crate::sessions)` in `tests`; these
+/// re-exports surface them at this level with that same restricted
+/// visibility, which is exactly what lets the sibling module name
+/// them (a `pub(super)` chain would stop at this module).
+#[cfg(test)]
+pub(in crate::sessions) use tests::{
+    legacy_source, main_line, main_source, mixed_line, record, row,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn row(id: &str, text: &str, child: bool) -> MessageRecord {
+    pub(in crate::sessions) fn row(id: &str, text: &str, child: bool) -> MessageRecord {
         MessageRecord {
             id: id.into(),
             role: "user".into(),
@@ -375,7 +463,7 @@ mod tests {
     }
 
     /// Parent rows with interleaved + trailing child rows.
-    fn mixed_line() -> Vec<MessageRecord> {
+    pub(in crate::sessions) fn mixed_line() -> Vec<MessageRecord> {
         vec![
             row("m1", "one", false),
             row("c1", "child one", true),
@@ -384,14 +472,14 @@ mod tests {
         ]
     }
 
-    fn main_line() -> Vec<MessageRecord> {
+    pub(in crate::sessions) fn main_line() -> Vec<MessageRecord> {
         mixed_line()
             .into_iter()
             .filter(prefix_digest::is_main_row)
             .collect()
     }
 
-    fn legacy_source(
+    pub(in crate::sessions) fn legacy_source(
         records: &[MessageRecord],
         anchor: &str,
         base: Option<&str>,
@@ -407,7 +495,7 @@ mod tests {
         }
     }
 
-    fn main_source(
+    pub(in crate::sessions) fn main_source(
         records: &[MessageRecord],
         anchor: &str,
         base: Option<&str>,
@@ -423,7 +511,11 @@ mod tests {
         }
     }
 
-    fn record(id: &str, through: &str, source: Option<CompactionSource>) -> CompactionRecord {
+    pub(in crate::sessions) fn record(
+        id: &str,
+        through: &str,
+        source: Option<CompactionSource>,
+    ) -> CompactionRecord {
         CompactionRecord {
             id: id.into(),
             summary: format!("summary {id}"),

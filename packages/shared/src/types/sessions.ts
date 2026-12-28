@@ -75,6 +75,23 @@ export type SessionHistoryReadOptions = {
    * it and keeps the legacy full answer. See `runtimeProjectionForRead`.
    */
   runtimeProjection?: boolean;
+  /**
+   * Opt into the independent delegation-run projection on a read that
+   * already carries one of the two supported companions: the literal `true`
+   * with `runtimeProjection: true` (the sidecar cold boot) or with
+   * `projectChildFacts: true` (the bounded latest main display read). On
+   * either shape the host keeps only main rows, structural `Task`/`TaskWait`
+   * rows (nested included), and the recovery-critical child rows (among
+   * them each run's final assistant row), and omits every other delegate
+   * child row — no shells. For display, the omitted rows' facts ride on the
+   * retained `Task` rows in the existing `ChildRunFacts` shape. The host
+   * signals the independent path with `SessionDetail.delegationRuns`;
+   * absence after an opted-in read means an older host answered with the
+   * legacy projection (shells on a boot read, full span on a display read).
+   * Every other combination resolves to `undefined` and drops the field.
+   * See `delegationRunsForRead`.
+   */
+  delegationRuns?: true;
 };
 
 /**
@@ -187,6 +204,33 @@ export type SessionSummary = {
   createdAt: string;
 };
 
+/**
+ * Per-call summary of one independently shortened delegation run, sent on
+ * the independent runtime response (`delegationRuns: true`) as
+ * `SessionDetail.delegationRunHistory`. One entry per shortened call:
+ * `childCount` is the number of DISTINCT child row ids owned directly by
+ * the call (`parentToolCallId` = the call) that replay would serve, and
+ * `readFiles`/`readLineCount`/`lastRowAt` carry exactly the statistics a
+ * legacy shell seed would have preserved for that call (`lastRowAt` is
+ * epoch milliseconds, the same unit as `DelegationView` timestamps).
+ * Display-only peers such as `ChildRunFacts` never substitute for this:
+ * the runtime seeds its read statistics and recovery timestamps from it
+ * and validates the lazy scoped fetch against `childCount` before it may
+ * clear a shortened call's pending hydration.
+ */
+export type DelegationRunHistorySummary = {
+  /** The `Task` tool call this entry summarises. */
+  callId: string;
+  /** Distinct direct-child row ids owned by `callId` at boot time. */
+  childCount: number;
+  /** Read-only tool targets across the call's rows, first-seen order. */
+  readFiles: string[];
+  /** Cumulative read-tool result lines across the call's rows. */
+  readLineCount: number;
+  /** Latest owned row timestamp, epoch ms; absent when the call owned none. */
+  lastRowAt?: number;
+};
+
 export type SessionDetail = SessionSummary & {
   messages: UiMessage[];
   /**
@@ -229,6 +273,27 @@ export type SessionDetail = SessionSummary & {
    * older host, an ineligible read, or no opt-in) and no bound is claimed.
    */
   mainDisplayProjection?: "childRunFacts";
+  /**
+   * Present (`true`) only when this answer was served by the host's
+   * independent delegation-run path — the `delegationRuns` opt-in was
+   * honoured, so non-structural delegate child rows were omitted rather
+   * than shelled (boot) or spanned in full (display). Absent means the
+   * legacy path served the read, including every host that predates the
+   * opt-in; readers must keep the legacy shell/span rules and must never
+   * treat an absent flag as an independent answer. Only the literal
+   * `true` counts; any other value is malformed and reads as absent.
+   */
+  delegationRuns?: true;
+  /**
+   * Per-call summaries of the runs this independent answer shortened.
+   * Present only on the independent runtime response (`delegationRuns:
+   * true` on an eligible `runtimeProjection` cold boot); an older host
+   * that echoes the flag without this metadata has not sent a complete
+   * independent answer, and consumers must refuse the independent
+   * bootstrap rather than guess the omitted rows are gone for good.
+   * Validate with `delegationRunHistoryForDetail`.
+   */
+  delegationRunHistory?: DelegationRunHistorySummary[];
   order?: "announce";
   /** Zero-based offset of the first message returned by a bounded history read. */
   messageStart?: number;

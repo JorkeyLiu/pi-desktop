@@ -12,6 +12,7 @@ use crate::transcripts::{
     self, CanonicalPosition, CompactionRecord, MessageRecord, RevisionRecord,
 };
 
+mod bounded_checkpoint;
 mod bounded_compaction_memo;
 pub(crate) mod checkpoint_proof;
 pub(crate) mod child_facts;
@@ -185,7 +186,7 @@ pub struct SessionSummary {
     pub worktree: Option<crate::session_worktrees::lifecycle::WorktreeSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageUsage {
     pub input_tokens: i64,
@@ -570,6 +571,32 @@ pub struct SessionDetail {
     /// host's response to an opted-in read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_display_projection: Option<String>,
+    /// Opt-in echo: `Some(true)` only when a verified delegation run
+    /// record path actually served this read (see `SessionReadOptions::
+    /// delegation_runs`). Omitted on every legacy answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_runs: Option<bool>,
+    /// Per-call read metadata for calls the runtime cold-start read
+    /// shortened via run records. Present only on that
+    /// `runtimeProjection` + `delegationRuns` shape when it was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_run_history: Option<Vec<DelegationRunHistoryEntry>>,
+}
+
+/// Per-call metadata the runtime cold-start seed needs for one call
+/// whose child rows a `delegationRuns` runtime read shortened to its
+/// final assistant row. `lastRowAt` is the maximum child `createdAt`
+/// in epoch milliseconds (`Option<u64>`; absent when no child carried
+/// a valid timestamp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationRunHistoryEntry {
+    pub call_id: String,
+    pub child_count: u64,
+    pub read_files: Vec<String>,
+    pub read_line_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_row_at: Option<u64>,
 }
 
 /// Where one context Task row's run begins in the physical transcript.
@@ -611,6 +638,18 @@ pub struct SessionReadOptions {
     /// `messageStart`/`messageEnd` echo) are then global canonical ranks.
     /// Uncapped reads stay physical.
     pub announce_order: bool,
+    /// Opt-in bounded MAIN latest-page child-run-facts projection. The
+    /// scoped read then plans packed omissions from the layout, verifies
+    /// each omitted frame without deserializing its body, and applies
+    /// the shared `child_facts` policy itself; unset is the legacy read.
+    pub project_child_facts: bool,
+    /// Opt-in verified delegation run records (`delegationRuns: true`).
+    /// Honoured only on the bounded latest MAIN display shape (with
+    /// `project_child_facts`) and on the runtime-projection shape (see
+    /// `runtime_projection`); every other shape ignores it and answers
+    /// exactly as the legacy read does. The response echoes
+    /// `delegation_runs: Some(true)` only when records actually served.
+    pub delegation_runs: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1557,21 +1596,19 @@ fn canonical_compaction_offsets(
 }
 
 pub(crate) fn record_index_text(record: &MessageRecord) -> Option<String> {
-    if record.role == "tool" {
-        return None;
+    transcripts::child_pack::index_text(&record.role, &record.blocks)
+}
+
+/// Projected `messages` index columns of one fully parsed record.
+pub(crate) fn index_columns_of(record: &MessageRecord) -> transcripts::child_pack::IndexColumns {
+    transcripts::child_pack::IndexColumns {
+        role: record.role.clone(),
+        tool_name: record.tool_name.clone(),
+        is_error: record.is_error,
+        text: record_index_text(record),
+        created_at_ms: crate::db::ts_to_ms(&record.created_at),
+        streaming: i64::from(record_is_streaming(record)),
     }
-    let text = record
-        .blocks
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            (block.get("type").and_then(Value::as_str) == Some("text"))
-                .then(|| block.get("text").and_then(Value::as_str))
-                .flatten()
-        })
-        .collect::<String>();
-    (!text.is_empty()).then_some(text)
 }
 
 fn collect_tool_call_ids(records: &[MessageRecord]) -> std::collections::HashMap<String, String> {
@@ -2600,7 +2637,7 @@ pub fn get_session_with_options(
                 let mut records = dedupe_records(read.messages);
                 transcripts::snapshots::overlay(db.data_dir(), id, &mut records)?;
                 let compactions = bounded_window_compactions(
-                    db,
+                    db.data_dir(),
                     id,
                     layout,
                     page_span(&records),
@@ -2707,6 +2744,8 @@ pub fn get_session_with_options(
         history_runs: Vec::new(),
         order: None,
         main_display_projection: None,
+        delegation_runs: None,
+        delegation_run_history: None,
     }))
 }
 
@@ -2773,10 +2812,64 @@ fn reproject_through_coord(
         .as_deref()
         .and_then(|logical_id| coords.get(logical_id).copied());
 }
-fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
-    if compactions.is_empty() {
-        return;
+/// One first-occurrence projection of a physical enumeration: per id,
+/// the effective coord and canonical position of its first row, plus
+/// whether the enumeration overlaps (any coord differs from the raw
+/// stamp-or-physical rule). This is the single derivation every
+/// reprojection shares; callers build it either from records
+/// ([`projection_of_records`], the full-line reads) or from the layout
+/// over the parent rows ([`bounded_checkpoint`]'s fast path, only after
+/// its shape gate proves the layout rows are the records it read).
+pub(crate) struct CoordProjection {
+    coord_by_id: HashMap<String, i64>,
+    position_by_id: HashMap<String, CanonicalPosition>,
+    overlaps: bool,
+}
+
+impl CoordProjection {
+    /// Assemble from pre-derived first-occurrence maps (the fast
+    /// path's layout-derived twin). Callers must prove their maps are
+    /// first-occurrence over the same enumeration the full-line reads
+    /// would derive.
+    pub(crate) fn from_parts(
+        coord_by_id: HashMap<String, i64>,
+        position_by_id: HashMap<String, CanonicalPosition>,
+        overlaps: bool,
+    ) -> Self {
+        Self {
+            coord_by_id,
+            position_by_id,
+            overlaps,
+        }
     }
+
+    fn insert_first(&mut self, id: String, coord: i64, position: CanonicalPosition) {
+        self.coord_by_id.entry(id.clone()).or_insert(coord);
+        self.position_by_id.entry(id).or_insert(position);
+    }
+
+    /// Project served dividers onto this enumeration, in place.
+    pub(crate) fn apply(&self, compactions: &mut [CompactionRecord]) {
+        for compaction in compactions.iter_mut() {
+            // throughPosition is authoritative by id: project whenever the
+            // anchor row is known, overwriting any filed value.
+            if let Some(position) = self.position_by_id.get(&compaction.through_message_id) {
+                compaction.through_position = Some(*position);
+            }
+            // The logical position projects the same way from its own id; an
+            // unknown row or absent id serves no position (never stale filed).
+            compaction.logical_through_position = compaction
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical_id| self.position_by_id.get(logical_id).copied());
+            reproject_through_coord(&self.coord_by_id, compaction, self.overlaps);
+        }
+    }
+}
+
+/// The [`CoordProjection`] of one physical-order enumeration of
+/// records - the derivation every full-line read has always used.
+fn projection_of_records(raw_physical: &[MessageRecord]) -> CoordProjection {
     let coords = effective_coords_of_records(raw_physical);
     let overlaps = raw_physical.iter().enumerate().any(|(idx, r)| {
         let raw_rule = match r.announce_order {
@@ -2785,32 +2878,30 @@ fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [Comp
         };
         coords[idx] != raw_rule
     });
-    let mut coord_map: HashMap<String, i64> = HashMap::new();
-    let mut position_map: HashMap<String, CanonicalPosition> = HashMap::new();
+    let mut projection = CoordProjection {
+        coord_by_id: HashMap::new(),
+        position_by_id: HashMap::new(),
+        overlaps,
+    };
     for (idx, r) in raw_physical.iter().enumerate() {
-        coord_map.entry(r.id.clone()).or_insert(coords[idx]);
-        position_map.entry(r.id.clone()).or_insert_with(|| {
+        projection.insert_first(
+            r.id.clone(),
+            coords[idx],
             transcripts::canonical_position_of(
                 r.announce_order.filter(|v| *v > 0),
                 r.context_anchor.filter(|v| *v > 0),
                 coords[idx],
-            )
-        });
+            ),
+        );
     }
-    for compaction in compactions.iter_mut() {
-        // throughPosition is authoritative by id: project whenever the
-        // anchor row is known, overwriting any filed value.
-        if let Some(position) = position_map.get(&compaction.through_message_id) {
-            compaction.through_position = Some(*position);
-        }
-        // The logical position projects the same way from its own id; an
-        // unknown row or absent id serves no position (never stale filed).
-        compaction.logical_through_position = compaction
-            .logical_through_message_id
-            .as_deref()
-            .and_then(|logical_id| position_map.get(logical_id).copied());
-        reproject_through_coord(&coord_map, compaction, overlaps);
+    projection
+}
+
+fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
+    if compactions.is_empty() {
+        return;
     }
+    projection_of_records(raw_physical).apply(compactions);
 }
 fn fill_canonical_positions(
     messages: &mut [UiMessage],
@@ -2863,6 +2954,68 @@ struct ScopedReadParts {
     navigation_call: Option<String>,
     canonical: transcripts::scope::HistoryScope,
     order: Option<String>,
+    child_facts_planned: bool,
+    child_facts_served_positions: Vec<usize>,
+    child_facts_omissions: Vec<child_facts::PackedChildOmission>,
+    delegation_run_records:
+        Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>,
+    delegation_runs: bool,
+    /// Calls owning a packed child inside the counted page's physical
+    /// span — the legacy fold's attach evidence for record-served calls
+    /// whose packed children were omitted by layout parentage.
+    delegation_packed_attach_calls: std::collections::HashSet<String>,
+}
+
+/// Verified run records serving one opted-in MAIN display read: the
+/// ready view's records filtered to the calls this page may serve.
+/// Absent/stale (or a view with no eligible page call) falls back to
+/// the legacy path with no echo; present-but-invalid already failed
+/// inside `load_runs`.
+pub(crate) fn delegation_runs_for_display_page(
+    data_dir: &std::path::Path,
+    id: &str,
+    layout: &transcripts::TranscriptLayout,
+    read_indices: &[usize],
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
+) -> Result<Option<HashMap<String, transcripts::delegation_runs::DelegationRunRecord>>> {
+    let in_page: std::collections::HashSet<usize> = read_indices.iter().copied().collect();
+    let page_calls: std::collections::HashSet<&str> = layout
+        .task_calls()
+        .iter()
+        .filter(|task| in_page.contains(&task.message_index))
+        .map(|task| task.call_id.as_str())
+        .collect();
+    // Load/backfill first: a present-but-invalid head fails closed even
+    // when this page happens to carry no Task call. Absent/ready views
+    // backfill only this page's preexisting calls (settled ones); stale
+    // or an aborted publish falls back to the legacy path. When the
+    // caller captured an exact source epoch (`expected`), the fold is
+    // gated on it: a source that moved since capture serves legacy for
+    // this attempt and the caller's revalidation retries the whole
+    // read, never combining this page with newer live facts.
+    let wanted: Vec<String> = page_calls.iter().map(|call| (*call).to_string()).collect();
+    let ensured = match expected {
+        Some(expected) => transcripts::delegation_runs::ensure_runs_expected(
+            data_dir, id, layout, &wanted, expected,
+        )?,
+        None => {
+            transcripts::delegation_runs::ensure_preexisting_runs(data_dir, id, layout, &wanted)?
+        }
+    };
+    let view = match ensured {
+        Some(view) => view,
+        None => return Ok(None),
+    };
+    let records: HashMap<_, _> = view
+        .by_call
+        .into_iter()
+        .filter(|(call_id, record)| {
+            record.eligible
+                && page_calls.contains(call_id.as_str())
+                && !view.preexisting_calls.contains(call_id)
+        })
+        .collect();
+    Ok((!records.is_empty()).then_some(records))
 }
 
 /// The compaction divider in force at the page plus every divider inside it.
@@ -2896,11 +3049,12 @@ fn compaction_window_offsets(
 }
 
 fn scoped_read_parts(
-    db: &Database,
+    data_dir: &std::path::Path,
     id: &str,
     layout: &transcripts::TranscriptLayout,
     options: &SessionReadOptions,
     scope: &transcripts::scope::HistoryScope,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<Option<ScopedReadParts>> {
     use transcripts::scope::{self, HistoryScope, ScopedPage};
 
@@ -2949,8 +3103,7 @@ fn scoped_read_parts(
     let mut navigation_call = None;
     let mut around_physical = None;
     if let Some(target_id) = options.message_around.as_deref() {
-        let Some(position) =
-            transcripts::find_message_position(db.data_dir(), id, layout, target_id)?
+        let Some(position) = transcripts::find_message_position(data_dir, id, layout, target_id)?
         else {
             // A named search target that is not in the transcript is an
             // explicit miss; never silently fall back to the physical tail.
@@ -3046,7 +3199,74 @@ fn scoped_read_parts(
     // adjacent pages can never repeat a span child even when their physical
     // spans overlap) and are then ordered by rank over the returned set.
     // Unbounded MAIN reads keep the exact counting set.
-    let return_physical = if matches!(scope, HistoryScope::Main) {
+    let facts_eligible = options.project_child_facts
+        && matches!(scope, HistoryScope::Main)
+        && page.is_some()
+        && !canonical;
+    // Verified run records may serve this page only on the latest
+    // bounded MAIN shape: no cursor, no around target (the same
+    // eligibility `projectChildFacts` already enforces, plus the
+    // latest-row requirement). Absent/stale falls back to the legacy
+    // plan below; invalid fails closed inside `load_runs`. Records
+    // are matched against the counted page (`selected_physical`) —
+    // O(page calls), never the child span.
+    let runs_eligible = options.delegation_runs
+        && facts_eligible
+        && options.message_before.is_none()
+        && options.message_around.is_none();
+    let run_records = if runs_eligible {
+        delegation_runs_for_display_page(data_dir, id, layout, &selected_physical, expected)?
+    } else {
+        None
+    };
+    // Legacy attach evidence for record-served calls: the legacy fold
+    // attaches `childRunFacts` only to a Task owning a folded child, and
+    // its return set is the counted page's physical span. A packed child
+    // with a hint inside that span folds (and attaches) on the legacy
+    // path; a call whose packed children all lie outside the span folds
+    // nothing there. Mirror that set here so record service attaches
+    // exactly when legacy would — independent of `contentLimit`, which
+    // only caps the folded values, never the presence verdict.
+    let delegation_packed_attach_calls: std::collections::HashSet<String> = match (
+        &run_records,
+        selected_physical.iter().min(),
+        selected_physical.iter().max(),
+    ) {
+        (Some(records), Some(&lo), Some(&hi)) => (lo..=hi)
+            .filter_map(|index| {
+                let meta = layout.child_ref(index)?;
+                // Hint presence is not attach evidence: a backfilled
+                // hintless ref folds from its canonical frame and attaches
+                // exactly when the legacy fold would. Nested rows never do.
+                if meta.nested_parent.is_some() {
+                    return None;
+                }
+                let parent = layout.parent_call_id(index)?;
+                records.contains_key(parent).then(|| parent.to_string())
+            })
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    };
+    // When records cover every Task call on the counted page, the
+    // read set is the counted page alone: no span widening, no
+    // per-child scan — O(main rows + runs). Partial coverage keeps
+    // the widened span below (non-served calls keep their children
+    // exactly as the legacy fold serves them); the layout carries
+    // no by-call child index to exclude served children from the
+    // span without scanning it.
+    let runs_cover_page = run_records.as_ref().is_some_and(|records| {
+        let counted: std::collections::HashSet<usize> = selected_physical.iter().copied().collect();
+        let page_calls: Vec<&str> = layout
+            .task_calls()
+            .iter()
+            .filter(|task| counted.contains(&task.message_index))
+            .map(|task| task.call_id.as_str())
+            .collect();
+        !page_calls.is_empty() && page_calls.iter().all(|call| records.contains_key(*call))
+    });
+    let return_physical = if runs_cover_page {
+        selected_physical.clone()
+    } else if matches!(scope, HistoryScope::Main) {
         match &page {
             Some(page) if canonical => scope::main_return_indices_ranked(
                 layout,
@@ -3066,30 +3286,189 @@ fn scoped_read_parts(
     // presentation order is applied after the keep-last dedupe.
     let mut read_indices = return_physical;
     read_indices.sort_unstable();
-    let mut read = transcripts::read_transcript_indices_with_layout(
-        db.data_dir(),
+    // One projected read owns the whole path: the planner names the
+    // packed rows whose hints the layout proves, the reader verifies
+    // each named frame (SHA-256 + id + hint bind, fail-closed) and
+    // omits it without deserializing, and everything else resolves
+    // exactly as before. A hint row whose frame fails verification
+    // errors — there is no second, materializing pass behind this read.
+    // When run records serve, packed children of served calls are
+    // omitted directly by layout parentage — no per-child planning,
+    // no frame IO — and their facts fold from the records instead.
+    let plan = if facts_eligible && !runs_cover_page {
+        child_facts::plan_packed_child_facts(layout, &read_indices, options.content_limit)
+    } else {
+        None
+    };
+    let mut omit: std::collections::HashSet<usize> = plan
+        .as_ref()
+        .map(|plan| {
+            plan.omissions
+                .iter()
+                .map(|o| read_indices[o.position])
+                .collect()
+        })
+        .unwrap_or_default();
+    if !runs_cover_page {
+        if let Some(records) = &run_records {
+            for &index in &read_indices {
+                if layout.child_ref(index).is_some()
+                    && layout
+                        .parent_call_id(index)
+                        .is_some_and(|parent| records.contains_key(parent))
+                {
+                    omit.insert(index);
+                }
+            }
+        }
+    }
+    let projected = transcripts::read_transcript_indices_projected(
+        data_dir,
         id,
         layout,
         &read_indices,
         &compaction_offsets,
+        &omit,
     )?;
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut read.messages)?;
-    let compactions = match &page {
-        Some(_) => bounded_window_compactions(
-            db,
+    let mut read = transcripts::TranscriptRead {
+        messages: projected.messages,
+        compactions: projected.compactions,
+    };
+    transcripts::snapshots::overlay(data_dir, id, &mut read.messages)?;
+    // Duplicate-id repair: an omitted packed id that also occurs as a
+    // served row would break keep-last dedupe (the served copy would
+    // suppress or be suppressed by a row that was never served), so
+    // materialize just those packed rows with a targeted read and drop
+    // their omissions. Normal pages (unique ids) never enter this branch.
+    let collision_positions: Vec<usize> = {
+        let served_ids: std::collections::HashSet<&str> = read
+            .messages
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect();
+        projected
+            .omitted
+            .iter()
+            .copied()
+            .filter(|index| {
+                layout.child_ref(*index).is_some_and(|meta| {
+                    !meta.id.is_empty() && served_ids.contains(meta.id.as_str())
+                })
+            })
+            .map(|index| {
+                read_indices
+                    .iter()
+                    .position(|candidate| *candidate == index)
+                    .expect("omitted index came from the return set")
+            })
+            .collect()
+    };
+    if !collision_positions.is_empty() {
+        let repair_indices: Vec<usize> = collision_positions
+            .iter()
+            .map(|&position| read_indices[position])
+            .collect();
+        let mut repaired = transcripts::read_transcript_indices_with_layout(
+            data_dir,
             id,
             layout,
-            page_span(&read.messages),
-            &read.compactions,
-        )?,
+            &repair_indices,
+            &[],
+        )?;
+        transcripts::snapshots::overlay(data_dir, id, &mut repaired.messages)?;
+        let omitted_set: std::collections::HashSet<usize> =
+            projected.omitted.iter().copied().collect();
+        let mut by_position: std::collections::HashMap<usize, MessageRecord> =
+            std::collections::HashMap::new();
+        let mut served_iter = read.messages.into_iter();
+        for (position, &index) in read_indices.iter().enumerate() {
+            if !omitted_set.contains(&index) {
+                by_position.insert(position, served_iter.next().expect("served row"));
+            }
+        }
+        for (&position, record) in collision_positions.iter().zip(repaired.messages) {
+            by_position.insert(position, record);
+        }
+        let mut merged: Vec<MessageRecord> = Vec::with_capacity(by_position.len());
+        for position in 0..read_indices.len() {
+            if let Some(record) = by_position.remove(&position) {
+                merged.push(record);
+            }
+        }
+        read.messages = merged;
+    }
+    let omitted_indices: std::collections::HashSet<usize> = projected
+        .omitted
+        .iter()
+        .copied()
+        .filter(|index| {
+            !collision_positions
+                .iter()
+                .any(|&position| read_indices[position] == *index)
+        })
+        .collect();
+    let omitted_positions: std::collections::HashSet<usize> = read_indices
+        .iter()
+        .enumerate()
+        .filter(|(_, index)| omitted_indices.contains(index))
+        .map(|(position, _)| position)
+        .collect();
+    let committed_omissions: Vec<child_facts::PackedChildOmission> = plan
+        .map(|plan| {
+            plan.omissions
+                .into_iter()
+                .filter(|o| {
+                    omitted_positions.contains(&o.position)
+                        && run_records
+                            .as_ref()
+                            .is_none_or(|records| !records.contains_key(&o.parent_call_id))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let child_facts_planned = !committed_omissions.is_empty();
+    // Positions (in the sorted return set) of the rows the reader served,
+    // in read order. Dedupe below keeps the first slot per id, so a
+    // duplicated id's later copies never claim their own position.
+    let served_positions_all: Vec<usize> = (0..read_indices.len())
+        .filter(|position| !omitted_positions.contains(position))
+        .collect();
+    let compactions = match &page {
+        Some(_) => {
+            let span: Option<(String, String)> = if child_facts_planned || run_records.is_some() {
+                let span_id = |position: usize| -> Option<String> {
+                    let index = read_indices[position];
+                    if let Some(meta) = layout.child_ref(index) {
+                        if !meta.id.is_empty() {
+                            return Some(meta.id.clone());
+                        }
+                    }
+                    let slot = served_positions_all.iter().position(|&p| p == position)?;
+                    read.messages.get(slot).map(|record| record.id.clone())
+                };
+                let last_pos = read_indices.len().saturating_sub(1);
+                match (span_id(0), span_id(last_pos)) {
+                    (Some(first), Some(last)) => Some((first, last)),
+                    _ => None,
+                }
+            } else {
+                page_span(&read.messages).map(|(first, last)| (first.to_string(), last.to_string()))
+            };
+            bounded_window_compactions(
+                data_dir,
+                id,
+                layout,
+                span.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                &read.compactions,
+            )?
+        }
         // Without a page the scope carries the whole chain, which is the same
         // projection an unbounded read takes.
-        None => projected_window_compactions(db, id, &read.compactions)?,
+        None => projected_window_compactions(data_dir, id, &read.compactions)?,
     };
-    // Coords are first-occurrence-in-served-set (see bounded builder note):
-    // may differ from the global stamp for duplicated ids outside the page.
     let mut coords: HashMap<String, (CanonicalPosition, i64)> = HashMap::new();
-    for (record, &physical) in read.messages.iter().zip(read_indices.iter()) {
+    for (record, &position) in read.messages.iter().zip(served_positions_all.iter()) {
+        let physical = read_indices[position];
         coords.entry(record.id.clone()).or_insert_with(|| {
             (
                 layout.canonical_position(physical),
@@ -3097,10 +3476,26 @@ fn scoped_read_parts(
             )
         });
     }
+    let mut committed_survivor_positions: Vec<usize> = Vec::new();
     let records = if canonical {
         dedupe_and_order_canonical(ranks, read.messages, &read_indices)
     } else {
-        dedupe_records(read.messages)
+        // Keep-last dedupe at the first slot, tracking each survivor's
+        // return-set position so planned omissions still fold in page
+        // order against the rows that remain.
+        let mut ordered: Vec<MessageRecord> = Vec::with_capacity(read.messages.len());
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for (record, &position) in read.messages.into_iter().zip(served_positions_all.iter()) {
+            match by_id.get(&record.id) {
+                Some(&slot) => ordered[slot] = record,
+                None => {
+                    by_id.insert(record.id.clone(), ordered.len());
+                    committed_survivor_positions.push(position);
+                    ordered.push(record);
+                }
+            }
+        }
+        ordered
     };
 
     let mut context_indices = selection.context.clone();
@@ -3121,7 +3516,7 @@ fn scoped_read_parts(
         Vec::new()
     } else {
         transcripts::read_transcript_indices_with_layout(
-            db.data_dir(),
+            data_dir,
             id,
             layout,
             &context_indices,
@@ -3129,7 +3524,7 @@ fn scoped_read_parts(
         )?
         .messages
     };
-    transcripts::snapshots::overlay(db.data_dir(), id, &mut context)?;
+    transcripts::snapshots::overlay(data_dir, id, &mut context)?;
     for (record, &physical) in context.iter().zip(context_indices.iter()) {
         coords.entry(record.id.clone()).or_insert_with(|| {
             (
@@ -3154,6 +3549,13 @@ fn scoped_read_parts(
             first_child_rank: first_child_ranks.get(call_id).map(|rank| *rank as i64),
         })
         .collect();
+    // The run path actually served this page only when a served
+    // record's Task row survived dedupe among the page rows.
+    let delegation_runs_served = run_records.as_ref().is_some_and(|run_records| {
+        run_records
+            .values()
+            .any(|record| records.iter().any(|row| row.id == record.task_message_id))
+    });
     Ok(Some(ScopedReadParts {
         coords,
         records,
@@ -3167,6 +3569,12 @@ fn scoped_read_parts(
         navigation_call,
         canonical: selection.canonical.clone().unwrap_or_else(|| scope.clone()),
         order: canonical.then(|| "announce".to_owned()),
+        child_facts_planned,
+        child_facts_served_positions: committed_survivor_positions,
+        child_facts_omissions: committed_omissions,
+        delegation_run_records: delegation_runs_served.then_some(run_records).flatten(),
+        delegation_runs: delegation_runs_served,
+        delegation_packed_attach_calls,
     }))
 }
 
@@ -3193,24 +3601,89 @@ pub fn get_session_scoped(
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
-    let Some(parts) = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
-        scoped_read_parts(db, id, layout, &options, &scope)
+    get_session_scoped_captured(db.data_dir(), id, summary, options, scope, None)
+}
+
+/// The scoped read over an already-captured summary and data directory,
+/// for finishes that run outside the state lock: the summary lookup is
+/// the only database work and it already happened under the lock, so
+/// this half touches the filesystem only. `expected` gates the
+/// delegation-runs fold on the caller's captured source epoch (see
+/// `delegation_runs_for_display_page`); `None` is the existing wrapper
+/// behaviour.
+pub fn get_session_scoped_captured(
+    data_dir: &std::path::Path,
+    id: &str,
+    summary: SessionSummary,
+    options: SessionReadOptions,
+    scope: transcripts::scope::HistoryScope,
+    expected: Option<&transcripts::delegation_runs::SourceVersion>,
+) -> Result<Option<SessionDetail>> {
+    let Some(parts) = transcripts::layout::with_layout_recovery(data_dir, id, |layout| {
+        scoped_read_parts(data_dir, id, layout, &options, &scope, expected)
     })?
     else {
         return Ok(None);
     };
     let mut messages = records_to_messages(parts.records, &options);
     fill_canonical_positions(&mut messages, &parts.coords);
+    let mut main_display_projection: Option<String> = None;
+    let mut delegation_runs_echo: Option<bool> = None;
+    // Per-call composition: the legacy fold runs first, excluding the
+    // calls run records will serve, so a mixed page (one settled call
+    // served from records, one still-running call folded legacy) folds
+    // every unserved call exactly as the non-opted-in read does and no
+    // served call is overridden. Records attach afterwards.
+    let record_served: std::collections::HashSet<String> = match &parts.delegation_run_records {
+        Some(records) if parts.delegation_runs => {
+            child_facts::record_served_calls(&messages, records)
+        }
+        _ => std::collections::HashSet::new(),
+    };
+    if options.project_child_facts {
+        let applied = if parts.child_facts_planned {
+            child_facts::apply_child_run_facts_projection_excluding(
+                &mut messages,
+                Some(&parts.child_facts_served_positions),
+                &parts.child_facts_omissions,
+                &record_served,
+            )
+        } else {
+            child_facts::apply_child_run_facts_projection_excluding(
+                &mut messages,
+                None,
+                &[],
+                &record_served,
+            )
+        };
+        if applied {
+            main_display_projection = Some("childRunFacts".to_string());
+        }
+    }
+    if parts.delegation_runs {
+        if let Some(records) = &parts.delegation_run_records {
+            let served = child_facts::apply_child_run_facts_from_records(
+                &mut messages,
+                records,
+                options.content_limit,
+                &parts.delegation_packed_attach_calls,
+            );
+            if !served.is_empty() {
+                delegation_runs_echo = Some(true);
+                main_display_projection = Some("childRunFacts".to_string());
+            }
+        }
+    }
     let mut history_context = records_to_messages(parts.context, &options);
     fill_canonical_positions(&mut history_context, &parts.coords);
     let navigation_parent = match parts.navigation_call {
         Some(call_id) => {
-            let record = transcripts::layout::with_layout_recovery(db.data_dir(), id, |layout| {
+            let record = transcripts::layout::with_layout_recovery(data_dir, id, |layout| {
                 let Some(task) = layout.last_task_for_call(&call_id) else {
                     return Ok(None);
                 };
                 Ok(transcripts::read_transcript_indices_with_layout(
-                    db.data_dir(),
+                    data_dir,
                     id,
                     layout,
                     &[task.message_index],
@@ -3223,7 +3696,7 @@ pub fn get_session_scoped(
             match record {
                 Some(mut record) => {
                     transcripts::snapshots::overlay(
-                        db.data_dir(),
+                        data_dir,
                         id,
                         std::slice::from_mut(&mut record),
                     )?;
@@ -3253,7 +3726,9 @@ pub fn get_session_scoped(
         history_context,
         history_runs: parts.runs,
         order: parts.order,
-        main_display_projection: None,
+        main_display_projection,
+        delegation_runs: delegation_runs_echo,
+        delegation_run_history: None,
     }))
 }
 
@@ -3519,6 +3994,8 @@ pub fn fork_session_through_with_window(
         history_scope: None,
         history_context: Vec::new(),
         history_runs: Vec::new(),
+        delegation_runs: None,
+        delegation_run_history: None,
         order: None,
         main_display_projection: None,
     })))
@@ -3635,6 +4112,7 @@ pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
         // failed scheduled-run cleanup) also drops the transcript files.
         transcripts::remove_session_files(db.data_dir(), id);
         bounded_compaction_memo::invalidate_session(db.data_dir(), id);
+        transcripts::delegation_runs::invalidate(db.data_dir(), id);
     }
     Ok(n > 0)
 }
@@ -4035,10 +4513,29 @@ fn repair_unindexed_transcript_message(
     let Some(position) = records.iter().position(|existing| existing.id == record.id) else {
         return Ok(false);
     };
-    if !transcripts::update_message(db.data_dir(), session_id, record)? {
-        return Ok(false);
+    // The replay record is stale evidence beside a Task row whose
+    // settlement may live only in its sidecar entry (pure-discard
+    // ownership): rewriting the raw launch through `update_message`
+    // writes the caller row and then forgets that entry, losing the
+    // settlement. When the stored row already carries an accepted
+    // overlay, the transcript line is already correct as it stands —
+    // the repair only owes the index reseat below, so skip the
+    // `update_message` write (and its forget) entirely and let the
+    // rebuild index the effective row. Rows without an overlay keep
+    // the replay repair.
+    if transcripts::snapshots::snapshot_overlay_changed(
+        db.data_dir(),
+        session_id,
+        &records[position],
+    )? {
+        // The stored line is already correct as it stands; the index
+        // reseat below projects the effective row from the sidecar.
+    } else {
+        if !transcripts::update_message(db.data_dir(), session_id, record)? {
+            return Ok(false);
+        }
+        records[position] = record.clone();
     }
-    records[position] = record.clone();
     rebuild_session_message_index(db, session_id, &records)?;
     tracing::warn!(
         %session_id,
@@ -4352,7 +4849,6 @@ fn update_delegation_snapshot(
         &ms_to_ts(now_ms()),
     )
 }
-
 /// Append one canonical record: transcript line first, then the index row.
 fn append_record(
     db: &Database,
@@ -4585,10 +5081,21 @@ pub fn append_compaction(
     }
     let session_created = session_created_at(db, session_id)?;
     // A record that carries a source is only valid for the durable line it was
-    // captured from. The caller holds the host state lock, so the read below
-    // and the append that follows cannot interleave with another writer.
+    // captured from. Proof verification and the append below run under the
+    // session write lock as one atomic unit: the host state lock alone does
+    // not exclude the off-lock scoped-delete publish, which takes the
+    // session lock only at file-publish time, so a delete could otherwise
+    // land between the proof read and the append and the checkpoint would
+    // be filed against a line that no longer stands. The lock guard must
+    // be held across the whole function (it is not reentrant, so the
+    // append goes through the locked helper). First-use pack migration
+    // takes the same (non-reentrant) lock, so it runs before the guard:
+    // afterwards the reads below see the current schema and migration
+    // inside them is a lock-free no-op.
     // Legacy records (no source) keep the anchor-only rule they were written
     // under (plus the throughCoord stamp below).
+    transcripts::child_pack::migrate_if_needed(db.data_dir(), session_id, "")?;
+    let _guard = transcripts::child_pack::session_write_lock(db.data_dir(), session_id);
     // Stamp authority: host computes through row effective coord from layout
     // (first physical occurrence, matching live dedupe slot) at append.
     let stamp = |anchor_id: &str| -> Option<(i64, CanonicalPosition)> {
@@ -4645,7 +5152,13 @@ pub fn append_compaction(
         .unzip();
     stamped.logical_through_coord = logical_coord;
     stamped.logical_through_position = logical_position;
-    transcripts::append_compaction(db.data_dir(), session_id, &session_created, &stamped)
+    // (sourced records were proof-verified above; source-less records
+    // keep their anchor-only rule, still filed under this same lock).
+    // Deterministic test pause after proof verification, still under
+    // the session write lock: an off-lock delete publish contends on
+    // this same lock, so it cannot land in the proof/append window.
+    transcripts::append_compaction_test_hook(session_id);
+    transcripts::append_compaction_locked(db.data_dir(), session_id, &session_created, &stamped)
 }
 
 /// Check a source-bearing checkpoint against the durable line it names.
@@ -4675,10 +5188,78 @@ pub struct CompactionSourceSnapshot {
 /// Serve one read of the rows, the checkpoint chain, and the boundary between
 /// them, so a runtime can phrase a checkpoint against the line it actually
 /// captured instead of re-reading a line that may have moved since.
+///
+/// The read is split at the coherence boundary. [`compaction_source_capture`]
+/// performs only the in-lock work: the existence check and the coherent reads
+/// (main projection or the legacy full mixed line, snapshot overlay included)
+/// whose rows, chain, and boundary must describe one durable state. It hands
+/// back an owned [`CompactionSourceCapture`]; everything after that point —
+/// proof/digest resolution, checkpoint reprojection, the UI projection, and
+/// (at the RPC boundary) response serialization — is pure work over that
+/// owned input in [`compaction_source_finish`], so it can run outside the
+/// state lock on a blocking thread without any possibility of racing a
+/// concurrent write or delete, and without changing what the same response
+/// anchors to: the capture already froze the coherent line.
+// Kept as the blocking composition of capture+finish for callers without an
+// async runtime (and the test suite's differential baseline); the RPC path
+// drives the two halves directly so it can drop the state lock between them.
+#[allow(dead_code)]
 pub fn compaction_source_snapshot(
     db: &Database,
     session_id: &str,
 ) -> Result<Option<CompactionSourceSnapshot>> {
+    match compaction_source_capture(db, session_id)? {
+        Some(capture) => Ok(Some(compaction_source_finish(capture)?)),
+        None => Ok(None),
+    }
+}
+
+/// The owned, coherent input to the pure finish half of a compaction-source
+/// read. Carries no reference to the database or the state lock.
+///
+/// The variant records which resolution slice the capture decided on:
+/// `Main` resolves against the live parent rows; `Full` (taken only when
+/// [`checkpoint_proof::needs_full_read`] fires for a legacy/unknown proof or
+/// an anchor the main slice cannot vouch for) resolves against the full
+/// mixed line, on its own records, exactly as the pre-split read did.
+// `session_id` is read only by the test gate in `compaction_source_finish`;
+// in production builds it is carried for diagnostics and future tracing.
+#[allow(dead_code)]
+pub(crate) enum CompactionSourceCapture {
+    Main {
+        session_id: String,
+        raw_main: Vec<MessageRecord>,
+        raw_main_deduped: Vec<MessageRecord>,
+        main_records: Vec<MessageRecord>,
+        filed: Vec<CompactionRecord>,
+    },
+    Full {
+        session_id: String,
+        proof_records: Vec<MessageRecord>,
+        raw_full: Vec<MessageRecord>,
+        raw_proof_records: Vec<MessageRecord>,
+        main_records: Vec<MessageRecord>,
+        filed: Vec<CompactionRecord>,
+    },
+}
+
+impl CompactionSourceCapture {
+    #[cfg(test)]
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Main { session_id, .. } | Self::Full { session_id, .. } => session_id,
+        }
+    }
+}
+
+/// Capture half of a compaction-source read: existence plus the coherent
+/// reads, and nothing else. Callers hold the state lock for this call only;
+/// the expensive proof, projection, and serialization work happens later in
+/// [`compaction_source_finish`] over the owned capture.
+pub(crate) fn compaction_source_capture(
+    db: &Database,
+    session_id: &str,
+) -> Result<Option<CompactionSourceCapture>> {
     if session_summary(db, session_id)?.is_none() {
         return Ok(None);
     }
@@ -4690,37 +5271,141 @@ pub fn compaction_source_snapshot(
     // dropped for want of child rows nor re-interpreted as main-only.
     let (raw_main, main_records, filed) = checkpoint_proof::read_main(db, session_id)?;
     let needs_full = checkpoint_proof::needs_full_read(&main_records, &filed, None);
-    let (compactions, coords) = if needs_full {
+    if needs_full {
         let preimage = TranscriptPreimage::read(db, session_id)?;
-        let records = preimage.live_records(db, session_id)?;
-        let deduped = dedupe_records(preimage.records.clone());
-        let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
-            &records,
-            Some(&deduped),
-            &preimage.compactions,
-        )?;
-        reproject_compactions(&preimage.records, &mut compactions);
-        let coords = first_position_map(&preimage.records);
-        (compactions, coords)
+        let proof_records = preimage.live_records(db, session_id)?;
+        let raw_proof_records = deduped_raw(&preimage.records);
+        Ok(Some(CompactionSourceCapture::Full {
+            session_id: session_id.to_owned(),
+            proof_records,
+            raw_full: preimage.records,
+            raw_proof_records,
+            main_records,
+            filed: preimage.compactions,
+        }))
     } else {
-        let raw_main_deduped = dedupe_records(raw_main.clone());
-        let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
-            &main_records,
-            Some(&raw_main_deduped),
-            &filed,
-        )?;
-        reproject_compactions(&raw_main, &mut compactions);
-        let coords = first_position_map(&raw_main);
-        (compactions, coords)
+        Ok(Some(CompactionSourceCapture::Main {
+            session_id: session_id.to_owned(),
+            raw_main_deduped: dedupe_records(raw_main.clone()),
+            raw_main,
+            main_records,
+            filed,
+        }))
+    }
+}
+
+/// Test-only gate armed at the entry of [`compaction_source_finish`], keyed
+/// to one session id so parallel tests using other sessions never consume
+/// it. The barrier test arms it, runs a compaction-source read to the gate,
+/// proves lock-bound work on the same and other sessions completes while
+/// the finish is parked inside the gate (i.e. the state lock is not held),
+/// then releases it.
+///
+/// Every wait is bounded: the gate is a pair of capacity-1 channels
+/// (sends never block) whose receives use `recv_timeout`, so if the test
+/// future is dropped or panics before releasing, the parked finish
+/// proceeds after the timeout at worst instead of hanging a
+/// blocking-pool thread forever; the test's own waits are likewise
+/// timeouts with assertions, never indefinite.
+#[cfg(test)]
+pub(crate) struct CompactionFinishGate {
+    pub(crate) session_id: String,
+    pub(crate) entered_tx: std::sync::Arc<std::sync::mpsc::SyncSender<()>>,
+    pub(crate) release_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+pub(crate) static COMPACTION_FINISH_GATE: std::sync::Mutex<Option<CompactionFinishGate>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn arm_compaction_finish_gate(gate: CompactionFinishGate) {
+    *COMPACTION_FINISH_GATE.lock().unwrap() = Some(gate);
+}
+
+#[cfg(test)]
+const COMPACTION_FINISH_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Finish half of a compaction-source read: pure work over the owned
+/// capture — chain proof resolution (digests), checkpoint reprojection,
+/// source capture, and the UI projection of the parent rows. No database,
+/// no filesystem, no lock: safe to run on a blocking thread after the state
+/// lock has been released, with the response still anchored to exactly the
+/// coherent line the capture froze.
+pub(crate) fn compaction_source_finish(
+    capture: CompactionSourceCapture,
+) -> Result<CompactionSourceSnapshot> {
+    #[cfg(test)]
+    {
+        let gate = {
+            let mut slot = COMPACTION_FINISH_GATE.lock().unwrap();
+            match slot.as_ref() {
+                Some(gate) if gate.session_id == capture.session_id() => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(gate) = gate {
+            // Bounded waits: sends go to capacity-1 channels (never
+            // block); the release receive times out so a dropped/panicked
+            // test future can never park this thread forever.
+            let _ = gate.entered_tx.send(());
+            let _ = gate
+                .release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(COMPACTION_FINISH_GATE_TIMEOUT);
+        }
+    }
+    // Main arm: resolution and capture judge the same parent slice, so
+    // they merge into one main-scheme pass (anchors + tail) instead of
+    // hashing that slice twice. Full arm: the proof slice (full mixed
+    // line) and the capture slice (parent rows) differ, so resolution
+    // and capture stay two steps over their own slices, exactly as
+    // before.
+    let (compactions, coords, main_records, source) = match capture {
+        CompactionSourceCapture::Main {
+            raw_main,
+            raw_main_deduped,
+            main_records,
+            filed,
+            ..
+        } => {
+            let (mut compactions, source) =
+                checkpoint_proof::merged_resolve_and_capture_with_overlay(
+                    &main_records,
+                    Some(&raw_main_deduped),
+                    &filed,
+                )?;
+            reproject_compactions(&raw_main, &mut compactions);
+            let coords = first_position_map(&raw_main);
+            (compactions, coords, main_records, source)
+        }
+        CompactionSourceCapture::Full {
+            proof_records,
+            raw_full,
+            raw_proof_records,
+            main_records,
+            filed,
+            ..
+        } => {
+            let mut compactions = checkpoint_proof::resolve_chain_with_overlay(
+                &proof_records,
+                Some(&raw_proof_records),
+                &filed,
+            )?;
+            reproject_compactions(&raw_full, &mut compactions);
+            let coords = first_position_map(&raw_full);
+            let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
+            (compactions, coords, main_records, source)
+        }
     };
-    let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
     let mut snap_messages: Vec<UiMessage> = main_records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
-    Ok(Some(CompactionSourceSnapshot {
+    Ok(CompactionSourceSnapshot {
         messages: snap_messages,
         compactions,
         source,
-    }))
+    })
 }
 
 /// The checkpoint chain a read may project.
@@ -4796,6 +5481,94 @@ fn resolve_compactions(
 fn deduped_raw(records: &[MessageRecord]) -> Vec<MessageRecord> {
     dedupe_records(records.to_vec())
 }
+/// Resolve and coverage-filter a rewrite's checkpoint chain, in that
+/// order of decision: coverage retirement runs on the ORIGINAL chain
+/// first (see `compactions_surviving_rewrite`), and only the survivors
+/// are resolved against the kept rows. Filtering after resolution
+/// would lose the poison of a record resolution drops on its own (an
+/// anchored undo whose first-kept names a dropped row): the records
+/// filed after it embed its tail, so they fall with it even when
+/// their own coverage ends before the drop.
+fn rewrite_compactions(
+    preimage_records: &[MessageRecord],
+    kept_records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<Vec<CompactionRecord>> {
+    let covering = compactions_surviving_rewrite(preimage_records, kept_records, compactions);
+    resolve_compactions(
+        kept_records,
+        Some(&deduped_raw(preimage_records)),
+        &covering,
+    )
+}
+
+/// The checkpoint chain a rewrite that drops rows may keep.
+///
+/// A checkpoint's payload — its summary and its `retainedTail` — is
+/// generated from the durable prefix its anchors name, and later
+/// checkpoints embed the active tail, so a dropped row can ride inside
+/// a record that names surviving anchors only (an anchored/source-less
+/// rebuild filed at a surviving later boundary, its tail carrying the
+/// dropped turn). Resolution against the kept rows cannot see that:
+/// the proof anchor precedes the drop and the through anchor survives.
+///
+/// Coverage is therefore decided in the preimage's own order, the last
+/// row the record's anchors (physical through, logical through,
+/// first-kept and source through) reach. No native field proves a
+/// payload *starts* after the dropped range — `firstKept` is the
+/// through row for rebuild-family records, and a summary's source is
+/// its capture boundary, not its summarised window — so a record whose
+/// coverage reaches a dropped row is retired, and every later record
+/// with it: each embeds the active tail, so none is provably clean
+/// once an earlier one fell. Records whose coverage ends before the
+/// first dropped row are provably unaffected and survive untouched.
+/// Identity is anchor-based only; payload text is never inspected.
+fn compactions_surviving_rewrite(
+    preimage_records: &[MessageRecord],
+    kept_records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Vec<CompactionRecord> {
+    let kept_ids: std::collections::HashSet<&str> = kept_records
+        .iter()
+        .map(|record| record.id.as_str())
+        .collect();
+    let first_dropped = preimage_records
+        .iter()
+        .position(|record| !kept_ids.contains(record.id.as_str()));
+    let Some(first_dropped) = first_dropped else {
+        return compactions.to_vec();
+    };
+    let position_of: std::collections::HashMap<&str, usize> = preimage_records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.id.as_str(), index))
+        .collect();
+    let mut surviving = Vec::with_capacity(compactions.len());
+    let mut poisoned = false;
+    for record in compactions {
+        let coverage_end = [
+            Some(record.through_message_id.as_str()),
+            record.first_kept_message_id.as_deref(),
+            record.logical_through_message_id.as_deref(),
+            record
+                .source
+                .as_ref()
+                .map(|source| source.through_message_id.as_str()),
+        ]
+        .iter()
+        .flatten()
+        .filter_map(|id| position_of.get(*id))
+        .max();
+        let affected = coverage_end.is_some_and(|end| *end >= first_dropped);
+        if affected {
+            poisoned = true;
+        }
+        if !poisoned {
+            surviving.push(record.clone());
+        }
+    }
+    surviving
+}
 
 /// The checkpoint chain one read may show.
 ///
@@ -4839,7 +5612,7 @@ fn project_compactions(
 /// A bounded page cannot answer from its carried subset and goes through
 /// [`bounded_window_compactions`] instead.
 fn projected_window_compactions(
-    db: &Database,
+    data_dir: &std::path::Path,
     session_id: &str,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
@@ -4852,8 +5625,8 @@ fn projected_window_compactions(
     }) {
         return Ok(compactions.to_vec());
     }
-    let preimage = TranscriptPreimage::read(db, session_id)?;
-    let records = preimage.live_records(db, session_id)?;
+    let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
+    let records = preimage.live_records_dir(data_dir, session_id)?;
     project_compactions(&records, &preimage.records, compactions)
 }
 
@@ -4874,7 +5647,7 @@ fn projected_window_compactions(
 /// scanned for that marker alone, and the page keeps the selection the layout
 /// already made.
 fn bounded_window_compactions(
-    db: &Database,
+    data_dir: &std::path::Path,
     session_id: &str,
     layout: &transcripts::TranscriptLayout,
     page: Option<(&str, &str)>,
@@ -4883,14 +5656,14 @@ fn bounded_window_compactions(
     let proven = carried.iter().any(|record| record.source.is_some());
     if !proven
         && !layout.coords_overlap()
-        && !transcripts::chain_carries_source(db.data_dir(), session_id, layout)?
+        && !transcripts::chain_carries_source(data_dir, session_id, layout)?
     {
         // Even on the layout-fast path, throughPosition is served by id
         // from the layout's canonical positions (filed values never win).
         let mut served = carried.to_vec();
         for record in served.iter_mut() {
             if let Some(pos) = transcripts::find_first_message_position(
-                db.data_dir(),
+                data_dir,
                 session_id,
                 layout,
                 &record.through_message_id,
@@ -4901,10 +5674,7 @@ fn bounded_window_compactions(
             // position+coord; unknown row or absent id -> both None.
             let logical_pos = match record.logical_through_message_id.as_deref() {
                 Some(logical_id) => transcripts::find_first_message_position(
-                    db.data_dir(),
-                    session_id,
-                    layout,
-                    logical_id,
+                    data_dir, session_id, layout, logical_id,
                 )?,
                 None => None,
             };
@@ -4916,25 +5686,51 @@ fn bounded_window_compactions(
     let Some((first_row, last_row)) = page else {
         return Ok(Vec::new());
     };
+    // Eligibility before anything expensive: when either page edge is
+    // a packed-child row the parent projection is guaranteed to
+    // decline, so skip its read entirely and let the memo serve the
+    // oracle answer under its lightweight fingerprint domain (see
+    // `bounded_compaction_memo::FingerprintMode`). Pages that pass
+    // still pay the full gate inside the fast path.
+    let child_edge = bounded_checkpoint::page_edge_is_packed_child(layout, first_row, last_row);
     // Only this slow branch is memoized: a warm reopen of the same page
     // replays the verified dividers instead of re-reading the whole chain.
     // The helper returns the result plus its store gate (no running Task
     // row in the raw chain, so the snapshot overlay cannot have shaped it).
     bounded_compaction_memo::bounded_window_compactions_cached(
-        db.data_dir(),
+        data_dir,
         session_id,
         layout,
+        if child_edge {
+            bounded_compaction_memo::FingerprintMode::OracleLight
+        } else {
+            bounded_compaction_memo::FingerprintMode::MainFull
+        },
         (first_row, last_row),
         carried,
         || {
-            let preimage = TranscriptPreimage::read(db, session_id)?;
+            // Fast path: a chain the parent projection can vouch for
+            // (every proof main-scheme, anchors parent rows, no
+            // duplicate or colliding ids) resolves from that projection
+            // alone - no sequential full parse, no packed child bodies.
+            // Any doubt declines to the full-line oracle below, which
+            // stays the semantic authority for legacy, mixed, unknown,
+            // child-anchored, duplicate-id, and torn shapes.
+            if !child_edge {
+                if let Some(answer) = bounded_checkpoint::bounded_window_compactions_from_main(
+                    data_dir, session_id, layout, first_row, last_row, carried,
+                ) {
+                    return Ok(answer);
+                }
+            }
+            let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
             // The chain and the layout must describe the same file: the page was
             // selected at a layout boundary, and the offsets below place that chain back
             // onto it. A length mismatch is the same torn read as a stale offset.
             if preimage.compactions.len() != layout.compaction_offsets.len() {
                 return Err(transcripts::layout::invalid_boundary());
             }
-            let records = preimage.live_records(db, session_id)?;
+            let records = preimage.live_records_dir(data_dir, session_id)?;
             let store_gate =
                 !bounded_compaction_memo::overlay_may_change_records(&preimage.records);
             let resolved = resolve_compactions(
@@ -4942,37 +5738,14 @@ fn bounded_window_compactions(
                 Some(&deduped_raw(&preimage.records)),
                 &preimage.compactions,
             )?;
-            // `resolved` drops stale records, so a resolved position is not a chain
-            // position: map each accepted record back to its filing line (the same
-            // id + created-at match the legacy loop below uses) before its position
-            // is used as a compaction-offset index.
-            let resolved_chain: Vec<usize> = preimage
-                .compactions
-                .iter()
-                .enumerate()
-                .filter(|(_, filed)| {
-                    resolved
-                        .iter()
-                        .any(|valid| valid.id == filed.id && valid.created_at == filed.created_at)
-                })
-                .map(|(index, _)| index)
-                .collect();
+            // One selection rule for both bounded paths (see
+            // `select_bounded_dividers`): positions here are slots in
+            // the full live line. A page row missing from the live
+            // projection cannot be placed, so only what the chain still
+            // accepts is shown, never a divider this read cannot vouch
+            // for.
             let boundary = |id: &str| records.iter().position(|record| record.id == id);
-            // Placement boundary: a record carrying a distinct logical anchor sits
-            // after that row, not after its later physical filing row; the source
-            // proof itself stays keyed to the physical boundary above. An unknown
-            // logical row falls back to the physical boundary's known position.
-            let placement_boundary = |record: &CompactionRecord| {
-                record
-                    .logical_through_message_id
-                    .as_deref()
-                    .and_then(boundary)
-                    .or_else(|| boundary(&record.through_message_id))
-            };
             let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
-                // The page's own rows are missing from the live projection, so no
-                // boundary can be placed against them. Show only what the chain still
-                // accepts, and never a divider this read cannot vouch for.
                 let mut fallback: Vec<CompactionRecord> = carried
                     .iter()
                     .filter(|record| {
@@ -4984,48 +5757,21 @@ fn bounded_window_compactions(
                 reproject_compactions(&preimage.records, &mut fallback);
                 return Ok((fallback, store_gate));
             };
-            // The divider in force is the last accepted record whose boundary precedes
-            // the page. A stale newest record is already gone from `resolved`, which is
-            // what exposes the valid record it superseded.
-            let active = resolved.iter().rposition(|record| {
-                record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
-            });
-            // A record whose boundary falls inside the page sits below the row it names.
-            let inside: Vec<usize> = resolved
+            let lines_idx = select_bounded_dividers(
+                &preimage.compactions,
+                &resolved,
+                &boundary,
+                first,
+                last,
+                carried,
+            )
+            .ok_or_else(transcripts::layout::invalid_boundary)?;
+            let lines: Vec<u64> = lines_idx
                 .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    record.source.is_some()
-                        && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
-                })
-                .map(|(index, _)| index)
+                .map(|&index| layout.compaction_offsets[index])
                 .collect();
-            // Filing order is line order, so a chain index (`resolved_chain` for the
-            // accepted records) is a line offset and the read below presents the
-            // dividers in the order the chain filed them.
-            let mut lines: Vec<u64> = Vec::new();
-            for record in carried.iter().filter(|record| record.source.is_none()) {
-                let index = preimage
-                    .compactions
-                    .iter()
-                    .position(|filed| {
-                        filed.id == record.id && filed.created_at == record.created_at
-                    })
-                    .ok_or_else(transcripts::layout::invalid_boundary)?;
-                lines.push(layout.compaction_offsets[index]);
-            }
-            if let Some(active) = active {
-                lines.push(layout.compaction_offsets[resolved_chain[active]]);
-            }
-            lines.extend(
-                inside
-                    .iter()
-                    .map(|index| layout.compaction_offsets[resolved_chain[*index]]),
-            );
-            lines.sort_unstable();
-            lines.dedup();
             let read = transcripts::read_transcript_indices_with_layout(
-                db.data_dir(),
+                data_dir,
                 session_id,
                 layout,
                 &[],
@@ -5036,6 +5782,89 @@ fn bounded_window_compactions(
             Ok((served, store_gate))
         },
     )
+}
+
+/// Select the filing-chain indexes a bounded page serves: every carried
+/// legacy divider, the validated source divider in force before the
+/// page, and every validated source divider inside it.
+///
+/// The one selection rule for both bounded paths, parameterized only by
+/// how a row id maps to a position (`boundary`: the full live line on
+/// the slow path, the parent slice on the fast path - the caller proves
+/// the two agree for every id either placement can reach). Filing order
+/// is line order, so the returned indexes are already in served order.
+///
+/// `None` exactly where the slow branch has always failed: an accepted
+/// record with no filing line, or a carried legacy record the chain
+/// does not hold (the layout-boundary error). Repeated `(id,
+/// created_at)` filing keys keep the slow branch's first-match
+/// semantics - the fast path declines such chains in its own gate, so
+/// this helper never has to choose between them.
+pub(crate) fn select_bounded_dividers(
+    filed: &[CompactionRecord],
+    resolved: &[CompactionRecord],
+    boundary: &dyn Fn(&str) -> Option<usize>,
+    first: usize,
+    last: usize,
+    carried: &[CompactionRecord],
+) -> Option<Vec<usize>> {
+    // `resolved` drops stale records, so a resolved position is not a
+    // chain position: map each accepted record back to its filing line
+    // (the same id + created-at match the legacy loop below uses)
+    // before its position is used as a compaction-offset index.
+    let resolved_chain: Vec<usize> = filed
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            resolved
+                .iter()
+                .any(|valid| valid.id == candidate.id && valid.created_at == candidate.created_at)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // Placement boundary: a record carrying a distinct logical anchor
+    // sits after that row, not after its later physical filing row; the
+    // source proof itself stays keyed to the physical boundary. An
+    // unknown logical row falls back to the physical boundary's known
+    // position.
+    let placement_boundary = |record: &CompactionRecord| {
+        record
+            .logical_through_message_id
+            .as_deref()
+            .and_then(boundary)
+            .or_else(|| boundary(&record.through_message_id))
+    };
+    // The divider in force is the last accepted record whose boundary
+    // precedes the page. A stale newest record is already gone from
+    // `resolved`, which is what exposes the valid record it superseded.
+    let active = resolved.iter().rposition(|record| {
+        record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
+    });
+    // A record whose boundary falls inside the page sits below the row
+    // it names.
+    let inside: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.source.is_some()
+                && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let mut indices: Vec<usize> = Vec::new();
+    for record in carried.iter().filter(|record| record.source.is_none()) {
+        let index = filed.iter().position(|candidate| {
+            candidate.id == record.id && candidate.created_at == record.created_at
+        })?;
+        indices.push(index);
+    }
+    if let Some(active) = active {
+        indices.push(resolved_chain[active]);
+    }
+    indices.extend(inside.iter().map(|index| resolved_chain[*index]));
+    indices.sort_unstable();
+    indices.dedup();
+    Some(indices)
 }
 
 /// The first and last durable row a page shows, which bound its dividers.
@@ -5132,7 +5961,14 @@ struct TranscriptPreimage {
 
 impl TranscriptPreimage {
     fn read(db: &Database, session_id: &str) -> Result<Self> {
-        let read = transcripts::read_transcript_with_compactions(db.data_dir(), session_id)?;
+        Self::read_dir(db.data_dir(), session_id)
+    }
+
+    /// The `data_dir`-only preimage read for finishes that run outside the
+    /// state lock (see `get_session_scoped_captured`): the transcript file
+    /// is the only input, so no database resource is carried off-lock.
+    fn read_dir(data_dir: &std::path::Path, session_id: &str) -> Result<Self> {
+        let read = transcripts::read_transcript_with_compactions(data_dir, session_id)?;
         Ok(Self {
             records: read.messages,
             compactions: read.compactions,
@@ -5142,8 +5978,17 @@ impl TranscriptPreimage {
     /// The records as a live read presents them: duplicate ids collapsed onto
     /// their newest row, accepted Task snapshots overlaid.
     fn live_records(&self, db: &Database, session_id: &str) -> Result<Vec<MessageRecord>> {
+        self.live_records_dir(db.data_dir(), session_id)
+    }
+
+    /// `live_records` over an explicit data directory (see `read_dir`).
+    fn live_records_dir(
+        &self,
+        data_dir: &std::path::Path,
+        session_id: &str,
+    ) -> Result<Vec<MessageRecord>> {
         let mut records = dedupe_records(self.records.clone());
-        transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
+        transcripts::snapshots::overlay(data_dir, session_id, &mut records)?;
         Ok(records)
     }
 
@@ -5243,7 +6088,7 @@ fn rewrite_transcript_body_retiring(
     let (records, texts) = records_and_texts(messages);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     transcripts::write_transcript_with_compactions(
         db.data_dir(),
@@ -5271,6 +6116,21 @@ fn rewrite_transcript_body_retiring(
             return Ok(());
         }
     }
+    reseat_live_rows(db, session_id, &records, &texts, retired_roots)
+}
+
+/// Reseat every index row from the already-rewritten transcript records,
+/// carrying each survivor's owning turn across, retiring `retired_roots`
+/// families in the same transaction. The file has already been published
+/// by the caller; this is the index half of a rewrite.
+fn reseat_live_rows(
+    db: &Database,
+    session_id: &str,
+    records: &[MessageRecord],
+    texts: &[Option<String>],
+    retired_roots: &[String],
+) -> Result<()> {
+    let conn = db.conn();
     // A rewrite reseats every index row, so the turn each surviving message was
     // produced in has to be carried across it. Dropping it here cost the whole
     // session its turn/token attribution on any regenerate.
@@ -5315,7 +6175,6 @@ fn rewrite_transcript_body_retiring(
     tx.commit()?;
     Ok(())
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteMessagesResult {
@@ -5502,6 +6361,1610 @@ pub fn delete_messages(
     delete_messages_scoped(db, session_id, message_id, None, None)
 }
 
+/// A proven scoped-delete plan over the light projection: the exact
+/// discarded ids (live order), the physical id sequence it was proven
+/// against, revision families to retire, and — for a revision deletion
+/// whose only survivor would be none — the family root to clear.
+struct SpliceScopedPlan {
+    discarded_ids: Vec<String>,
+    physical_ids: Vec<String>,
+    retired_roots: Vec<String>,
+    revision_root: Option<String>,
+    /// Projected index columns of the inline survivors, keyed by id
+    /// (packed survivors' columns ride on the splice proof). Commit
+    /// refuses on any DB column drift vs these projections, exactly as
+    /// the scoped fast path does, so the full reseat still repairs it.
+    index_columns: HashMap<String, transcripts::child_pack::IndexColumns>,
+}
+
+/// Whether the snapshot sidecar holds any bytes (the same existence test
+/// the light delete-options projection uses). Only the survivor-empty
+/// revision splice still falls back on a non-empty sidecar; turn/after
+/// splices let the splice proof decide overlay safety (see
+/// `prepare_splice_discard`), whose producer-shape preservation keeps
+/// every field the light plan and guards read unchanged.
+fn splice_sidecar_nonempty(data_dir: &std::path::Path, session_id: &str) -> bool {
+    let path = match transcripts::transcript_path(data_dir, session_id) {
+        Ok(path) => path.with_extension("snapshots.jsonl"),
+        Err(_) => return true,
+    };
+    match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// The `guard_scoped_discard` refusals over light projections, with the
+/// full path's exact wording.
+fn light_discard_guard(
+    db: &Database,
+    session_id: &str,
+    ownership: &HashMap<String, String>,
+    discarded: &[delete_options::LightProjection],
+) -> Result<()> {
+    if discarded.iter().any(|row| row.session_message_present) {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    let conn = db.conn();
+    let mut stmt =
+        conn.prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?;
+    let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+    let mut running = std::collections::HashSet::new();
+    for row in rows {
+        running.insert(row?);
+    }
+    if discarded.iter().any(|row| {
+        ownership
+            .get(&row.id)
+            .is_some_and(|turn_id| running.contains(turn_id))
+    }) {
+        return Err(anyhow!(
+            "CONFLICT: cannot delete messages owned by a running turn"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether every survivor's stored `messages` columns already equal
+/// their transcript projections (inline columns from the plan stream,
+/// packed columns from the splice proof). The scoped fast path refuses
+/// on any drift so the full reseat repairs it; the splice must refuse
+/// identically, before anything is renamed.
+fn survivor_inline_and_proof_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    proof: Option<transcripts::retained_proof::RetainedProof>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    use sha2::Digest as _;
+    let packed_ids: std::collections::HashSet<&str> =
+        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
+    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+    let mut position = 0usize;
+    let mut packed_hashed = 0usize;
+    for row in rows {
+        let Ok((id, role, tool_name, is_error, text, created_at, streaming)) = row else {
+            return false;
+        };
+        if position >= physical_ids.len() || id != physical_ids[position] {
+            return false;
+        }
+        position += 1;
+        if discarded.contains(id.as_str()) {
+            continue;
+        }
+        let stored_packed = packed_ids.contains(id.as_str());
+        // Every inline survivor is compared in this same pass, proof or no
+        // proof: a packed proof hit can never mask inline drift. Compared
+        // before the packed hashing moves the stored fields.
+        if !stored_packed {
+            let Some(columns) = inline.get(id.as_str()) else {
+                return false;
+            };
+            if role != columns.role
+                || tool_name != columns.tool_name
+                || is_error != i64::from(columns.is_error)
+                || text != columns.text
+                || created_at != columns.created_at_ms
+                || streaming != Some(columns.streaming)
+            {
+                return false;
+            }
+        } else {
+            let Some(streaming) = streaming else {
+                return false;
+            };
+            transcripts::retained_proof::update_columns_digest(
+                &mut hasher,
+                &id,
+                &transcripts::child_pack::IndexColumns {
+                    role,
+                    tool_name,
+                    is_error: is_error != 0,
+                    text,
+                    created_at_ms: created_at,
+                    streaming,
+                },
+            );
+            packed_hashed += 1;
+        }
+    }
+    if position != physical_ids.len() {
+        return false;
+    }
+    if retained_metas.is_empty() {
+        // No packed rows at all: the inline pass above IS the whole check
+        // (every survivor had an inline entry and matched, or the pass
+        // refused). Only reachable defensively — callers use this helper
+        // only on a proof hit, which requires retained packed rows.
+        return true;
+    }
+    // Packed side: the proof must still be live for the same source, and
+    // the stored packed columns hashed in this pass must equal its digest.
+    let Some(proof) = proof else {
+        return false;
+    };
+    let Some(current) =
+        transcripts::retained_proof::lookup(db.data_dir(), session_id, retained_metas)
+    else {
+        return false;
+    };
+    current == proof
+        && packed_hashed == retained_metas.len()
+        && <[u8; 32]>::from(hasher.finalize()) == proof.columns_digest
+}
+
+fn survivor_columns_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    packed: &HashMap<String, transcripts::child_pack::IndexColumns>,
+) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut stored = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => stored.push(row),
+            Err(_) => return false,
+        }
+    }
+    if stored.len() != physical_ids.len() {
+        return false;
+    }
+    for (position, row) in stored.iter().enumerate() {
+        let id = &physical_ids[position];
+        if row.0 != *id {
+            return false;
+        }
+        if discarded.contains(id.as_str()) {
+            continue;
+        }
+        let Some(columns) = packed.get(id).or_else(|| inline.get(id)) else {
+            return false;
+        };
+        if row.1 != columns.role
+            || row.2 != columns.tool_name
+            || row.3 != i64::from(columns.is_error)
+            || row.4 != columns.text
+            || row.5 != columns.created_at_ms
+            || row.6 != Some(columns.streaming)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Prove a scoped turn/after (or survivor-empty revision) discard from
+/// the light projection only: per-row id/role/parentage/steering/
+/// session/revision fields read from owner lines and verbatim ref meta,
+/// exactly as `delete_options` proves availability, plus the transcript
+/// -authoritative metadata the turn bound needs. Returns `None` on any
+/// doubt (caller runs the full preimage path, mutation-free), and
+/// `Some(Err)` only for refusals proven identical to the full path.
+/// The database sequence is validated against the physical ids here so
+/// the splice commit never has to guess the index state; turn ownership
+/// is read from the DB but every row field it is combined with comes
+/// from the transcript lines just streamed.
+fn try_splice_scoped_plan(
+    db: &Database,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    expected_revision: Option<i64>,
+) -> Option<Result<SpliceScopedPlan>> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader};
+
+    session_summary(db, session_id).ok()?.as_ref()?;
+    // Turn/after splices with a nonempty snapshot sidecar are decided by
+    // the splice proof itself: it pure-discards producer-shaped overlays
+    // over retained inline Task rows (launch lines and sidecar entries
+    // stay byte-identical), and returns no proof (full rewrite) on any
+    // other overlay shape. The survivor-empty revision splice keeps the
+    // blanket exclusion — its materialization stays on the locked full
+    // path when a sidecar exists.
+    if scope == "revision" && splice_sidecar_nonempty(db.data_dir(), session_id) {
+        return None;
+    }
+    let data_dir = db.data_dir();
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let path = transcripts::transcript_path(data_dir, session_id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() == 0 || metadata.len() != layout.file_len {
+        return None;
+    }
+    let mut by_offset: HashMap<u64, usize> = HashMap::new();
+    for (index, offset) in layout.message_offsets.iter().enumerate() {
+        by_offset.insert(*offset, index);
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset: u64 = 0;
+    let mut rows: Vec<delete_options::LightProjection> = Vec::new();
+    let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut index_columns: HashMap<String, transcripts::child_pack::IndexColumns> = HashMap::new();
+    let mut header_done = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let trimmed = line.trim_end();
+        if !header_done {
+            header_done = true;
+            if transcripts::sniff_line_kind(trimmed) != Some("session") {
+                return None;
+            }
+        } else if let Some(&index) = by_offset.get(&offset) {
+            let projection = if let Some(meta) = layout.child_ref(index) {
+                let reference = transcripts::child_pack::parse_ref_line(trimmed).ok()?;
+                if reference.meta_index() != *meta {
+                    return None;
+                }
+                delete_options::projection_from_child_ref(&reference)
+            } else {
+                if transcripts::sniff_line_kind(trimmed) != Some("message") {
+                    return None;
+                }
+                let record: MessageRecord = serde_json::from_str(trimmed).ok()?;
+                index_columns.insert(record.id.clone(), index_columns_of(&record));
+                delete_options::projection_from_record(&record)
+            };
+            if !seen_ids.insert(projection.id.clone()) {
+                return None;
+            }
+            physical_ids.push(projection.id.clone());
+            rows.push(projection);
+        }
+        offset += read as u64;
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
+        return None;
+    }
+    // The stored index sequence must be exactly the physical sequence;
+    // any drift takes the full reseat path, which repairs it.
+    {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+            )
+            .ok()?;
+        let stored = stmt
+            .query_map(params![session_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .ok()?;
+        let mut position = 0usize;
+        for row in stored {
+            let (seq, id) = row.ok()?;
+            if seq != position as i64 || id != physical_ids[position] {
+                return None;
+            }
+            position += 1;
+        }
+        if position != physical_ids.len() {
+            return None;
+        }
+    }
+    let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
+    let anchor = &rows[anchor_slot];
+    // Anchor rule, in the full path's order and wording.
+    if anchor.role != "user" {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        )));
+    }
+    if anchor.parent_present || anchor.nested_present {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        )));
+    }
+    if anchor.steering == Some(true) {
+        return Some(Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        )));
+    }
+    if anchor.session_message_present {
+        return Some(Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        )));
+    }
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    // The turn bound over light rows, mirroring `turn_range_end`.
+    let anchor_owner = ownership.get(&anchor.id);
+    let mut turn_end = anchor_slot + 1;
+    while turn_end < rows.len() {
+        let row = &rows[turn_end];
+        if row.role == "user" && !(row.parent_present || row.nested_present) {
+            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
+                (Some(a), Some(r)) => Some(a == r),
+                _ => None,
+            };
+            let boundary = match same_turn {
+                Some(same) => !same,
+                None => row.steering != Some(true),
+            };
+            if boundary {
+                break;
+            }
+        }
+        turn_end += 1;
+    }
+    // Indexed roots the kept rows no longer start: the full path would
+    // archive those live branches before rewriting. Archiving is a
+    // payload write this splice never does, so any such root (other
+    // than the revision root a survivor-empty revision deletion clears
+    // itself) makes the plan fall back, mutation-free.
+    let indexed_roots: Vec<String> = {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+            )
+            .ok()?;
+        let qr = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
+        let mut roots = Vec::new();
+        for row in qr {
+            roots.push(row.ok()?);
+        }
+        roots
+    };
+    let kept_has_branch_start = |kept: &[delete_options::LightProjection], root: &str| {
+        kept.iter().any(|row| {
+            row.id == root || (row.role == "user" && row.revision_root_id.as_deref() == Some(root))
+        })
+    };
+    let build_plan = |discard: &[delete_options::LightProjection],
+                      revision_root: Option<String>|
+     -> Option<Result<SpliceScopedPlan>> {
+        let kept: Vec<delete_options::LightProjection> = rows
+            .iter()
+            .filter(|row| !discard.iter().any(|d| d.id == row.id))
+            .cloned()
+            .collect();
+        for root in &indexed_roots {
+            if revision_root.as_deref() == Some(root.as_str()) {
+                continue;
+            }
+            if !kept_has_branch_start(&kept, root) {
+                return None;
+            }
+        }
+        Some(Ok(SpliceScopedPlan {
+            discarded_ids: discard.iter().map(|r| r.id.clone()).collect(),
+            physical_ids: physical_ids.clone(),
+            retired_roots: Vec::new(),
+            revision_root,
+            index_columns: index_columns.clone(),
+        }))
+    };
+    match scope {
+        "turn" => {
+            let discard = &rows[anchor_slot..turn_end];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                // The light guard reads raw (un-overlaid) rows. With a
+                // nonempty snapshot sidecar a non-producer overlay may
+                // replace a discarded row's metadata — including the
+                // `sessionMessage` presence this refusal rests on — so
+                // the raw refusal is uncertain: defer to the full
+                // overlaid authorization below, which re-runs the same
+                // guard over effective rows and refuses identically
+                // when the overlay keeps the refusal ground. No check
+                // is weakened; only its owner changes.
+                if splice_sidecar_nonempty(db.data_dir(), session_id) {
+                    return None;
+                }
+                return Some(Err(e));
+            }
+            build_plan(discard, None)
+        }
+        "after" => {
+            let discard = &rows[turn_end..];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                if splice_sidecar_nonempty(db.data_dir(), session_id) {
+                    return None;
+                }
+                return Some(Err(e));
+            }
+            build_plan(discard, None)
+        }
+        "revision" => {
+            let root = revision_family_root_from(anchor.revision_root_id.as_deref(), &anchor.id);
+            let family_rows = match revision_family_rows(db, session_id, &root) {
+                Ok(rows) => rows,
+                Err(_) => return None,
+            };
+            if family_rows.is_empty() {
+                return None;
+            }
+            let current = match resolve_current_revision_from_stamp(
+                anchor.active_revision.unwrap_or(0),
+                &family_rows,
+            ) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
+            let expected = expected_revision?;
+            if current != expected {
+                return Some(Err(anyhow!(
+                    "CONFLICT: expectedRevision {expected} does not match current revision {current}"
+                )));
+            }
+            let discard = &rows[anchor_slot..];
+            if let Err(e) = light_discard_guard(db, session_id, &ownership, discard) {
+                return Some(Err(e));
+            }
+            // Survivor-variant materialization is the full path's work:
+            // a non-empty survivor set, a live/missing/empty payload, or
+            // any read doubt falls back before anything is appended.
+            for row in &family_rows {
+                if row.revision_index == current {
+                    continue;
+                }
+                match transcripts::read_revision(data_dir, session_id, &root, row.revision_index) {
+                    Ok(Some(transcripts::RevisionPayload::Stored(rec)))
+                        if !rec.messages.is_empty() =>
+                    {
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+            build_plan(discard, Some(root))
+        }
+        _ => None,
+    }
+}
+
+/// Commit a proven splice plan against the database: delete exactly the
+/// discarded index rows (their trigger clears FTS), resequence the
+/// suffix with seq-only updates, retire/clear revision families, and
+/// stamp `last_seq` — one transaction, mirroring the fast path's
+/// invariants. The stored sequence is revalidated inside the
+/// transaction; on mismatch (unreachable while the caller holds the
+/// state lock and the plan was proven against the same sequence) the
+/// transaction rolls back and the file the splice just published is
+/// reseated through the ordinary retiring rewrite.
+fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedPlan) -> Result<()> {
+    let conn = db.conn();
+    let tx = conn.unchecked_transaction()?;
+    let stored_ok = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let qr = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ok = true;
+        let mut position = 0usize;
+        for row in qr {
+            let (seq, id) = row?;
+            if position >= plan.physical_ids.len()
+                || seq != position as i64
+                || id != plan.physical_ids[position]
+            {
+                ok = false;
+                break;
+            }
+            position += 1;
+        }
+        ok && position == plan.physical_ids.len()
+    };
+    if !stored_ok {
+        tx.rollback()?;
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let kept = preimage.messages(db, session_id)?;
+        let mut retired = plan.retired_roots.clone();
+        if let Some(root) = &plan.revision_root {
+            retired.push(root.clone());
+        }
+        return rewrite_transcript_from_retiring(
+            db,
+            session_id,
+            &preimage,
+            &kept,
+            &[],
+            &retired,
+            Some(&plan.discarded_ids),
+        );
+    }
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        for id in &plan.discarded_ids {
+            delete.execute(params![session_id, id])?;
+        }
+    }
+    let discard_set: std::collections::HashSet<&str> =
+        plan.discarded_ids.iter().map(String::as_str).collect();
+    {
+        let mut resequence =
+            tx.prepare_cached("UPDATE messages SET seq = ?1 WHERE session_id = ?2 AND id = ?3")?;
+        let mut target: i64 = 0;
+        for id in &plan.physical_ids {
+            if discard_set.contains(id.as_str()) {
+                continue;
+            }
+            resequence.execute(params![target, session_id, id])?;
+            target += 1;
+        }
+    }
+    let mut retire_roots = plan.retired_roots.clone();
+    if let Some(root) = &plan.revision_root {
+        retire_roots.push(root.clone());
+    }
+    if !retire_roots.is_empty() {
+        let mut retire = tx.prepare_cached(
+            "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+        )?;
+        for root in &retire_roots {
+            retire.execute(params![session_id, root])?;
+        }
+    }
+    let kept_count = (plan.physical_ids.len() - plan.discarded_ids.len()) as i64;
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![kept_count, now_ms(), session_id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Outcome of committing a splice prepared off-lock: applied, retry
+/// from a fresh capture (a guard input or the exact source stamp
+/// moved), or fall back to the locked full path (a shape this splice
+/// does not prove, or a state only the full path decides).
+pub(crate) enum PreparedCommit<T> {
+    Applied(T),
+    Retry,
+    Fallback,
+}
+
+/// Stream the light projections + physical id sequence from owner lines
+/// and verbatim ref meta only — the same projection `delete_options`
+/// proves availability from. `data_dir`-only, so it can run without the
+/// AppState lock; any doubt is `None` (caller falls back, mutation-free).
+type LightRowsStream = (
+    Vec<delete_options::LightProjection>,
+    Vec<String>,
+    HashMap<String, transcripts::child_pack::IndexColumns>,
+);
+
+fn light_rows_stream(data_dir: &std::path::Path, session_id: &str) -> Option<LightRowsStream> {
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader};
+
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let path = transcripts::transcript_path(data_dir, session_id).ok()?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if metadata.len() == 0 || metadata.len() != layout.file_len {
+        return None;
+    }
+    let mut by_offset: HashMap<u64, usize> = HashMap::new();
+    for (index, offset) in layout.message_offsets.iter().enumerate() {
+        by_offset.insert(*offset, index);
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset: u64 = 0;
+    let mut rows: Vec<delete_options::LightProjection> = Vec::new();
+    let mut physical_ids: Vec<String> = Vec::with_capacity(layout.message_offsets.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut index_columns: HashMap<String, transcripts::child_pack::IndexColumns> = HashMap::new();
+    let mut header_done = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let trimmed = line.trim_end();
+        if !header_done {
+            header_done = true;
+            if transcripts::sniff_line_kind(trimmed) != Some("session") {
+                return None;
+            }
+        } else if let Some(&index) = by_offset.get(&offset) {
+            let projection = if let Some(meta) = layout.child_ref(index) {
+                let reference = transcripts::child_pack::parse_ref_line(trimmed).ok()?;
+                if reference.meta_index() != *meta {
+                    return None;
+                }
+                delete_options::projection_from_child_ref(&reference)
+            } else {
+                if transcripts::sniff_line_kind(trimmed) != Some("message") {
+                    return None;
+                }
+                let record: MessageRecord = serde_json::from_str(trimmed).ok()?;
+                index_columns.insert(record.id.clone(), index_columns_of(&record));
+                delete_options::projection_from_record(&record)
+            };
+            if !seen_ids.insert(projection.id.clone()) {
+                return None;
+            }
+            physical_ids.push(projection.id.clone());
+            rows.push(projection);
+        }
+        offset += read as u64;
+        if line.capacity() > 1024 * 1024 {
+            line = String::new();
+        }
+    }
+    if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
+        return None;
+    }
+    Some((rows, physical_ids, index_columns))
+}
+
+/// The turn bound over light rows, mirroring `turn_range_end` combined
+/// with DB turn ownership.
+fn light_turn_end(
+    rows: &[delete_options::LightProjection],
+    anchor_slot: usize,
+    ownership: &HashMap<String, String>,
+) -> usize {
+    let anchor_owner = ownership.get(&rows[anchor_slot].id);
+    let mut turn_end = anchor_slot + 1;
+    while turn_end < rows.len() {
+        let row = &rows[turn_end];
+        if row.role == "user" && !(row.parent_present || row.nested_present) {
+            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
+                (Some(a), Some(r)) => Some(a == r),
+                _ => None,
+            };
+            let boundary = match same_turn {
+                Some(same) => !same,
+                None => row.steering != Some(true),
+            };
+            if boundary {
+                break;
+            }
+        }
+        turn_end += 1;
+    }
+    turn_end
+}
+
+/// The scoped anchor rule over a light row, in the full path's order
+/// and wording.
+fn light_anchor_check(row: &delete_options::LightProjection) -> Result<()> {
+    if row.role != "user" {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a user message"
+        ));
+    }
+    if row.parent_present || row.nested_present {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference a top-level user message"
+        ));
+    }
+    if row.steering == Some(true) {
+        return Err(anyhow!(
+            "INVALID_PARAMS: messageId must reference an independent user message"
+        ));
+    }
+    if row.session_message_present {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether any indexed revision root is no longer started by a kept
+/// row (other than one exempt revision root): the full path would
+/// archive those live branches before rewriting, which a splice never
+/// does, so the caller falls back.
+fn any_dropped_root(
+    indexed_roots: &[String],
+    kept: &[delete_options::LightProjection],
+    revision_root: Option<&str>,
+) -> bool {
+    indexed_roots.iter().any(|root| {
+        revision_root != Some(root.as_str())
+            && !kept.iter().any(|row| {
+                row.id == *root
+                    || (row.role == "user"
+                        && row.revision_root_id.as_deref() == Some(root.as_str()))
+            })
+    })
+}
+
+/// A tail splice prepared off-lock: the staged proof discarding exactly
+/// the tail from the anchor.
+pub(crate) struct PreparedTailSplice {
+    proof: transcripts::SpliceProof,
+}
+
+/// `prepare_tail_splice` mirrors the locked tail path's guards over
+/// `data_dir` state only (layout window, compaction chain, snapshot
+/// overlay, inflight checkpoint) and stages the retained-lines splice;
+/// it never takes the AppState or session write lock. `None` is any
+/// doubt (inflight checkpoint present, window unreadable, splice
+/// ineligible) — the locked path re-decides from live state. Proven
+/// refusals keep the locked path's exact wording.
+pub(crate) fn prepare_tail_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    anchor_message_id: &str,
+) -> Option<Result<PreparedTailSplice>> {
+    use std::collections::HashSet;
+    let anchor_message_id = anchor_message_id.trim();
+    if anchor_message_id.is_empty() {
+        return None;
+    }
+    // Fence: capture the exact source stamp before every guarded read.
+    // A refusal proven below is only surfaced while this stamp still
+    // stands; a source that moved during the reads yields `None` (the
+    // locked path re-decides from live state), never a stale proof or a
+    // stale proven error.
+    let fence = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let fence_stands = |data_dir: &std::path::Path| {
+        transcripts::transcript_source_stamp(data_dir, session_id).as_ref() == Some(&fence)
+    };
+    let layout = transcripts::layout::session_layout(data_dir, session_id).ok()?;
+    let Some((anchor_index, cut_offset)) =
+        transcripts::find_message_offset(data_dir, session_id, &layout, anchor_message_id).ok()?
+    else {
+        let compactions =
+            transcripts::read_compactions_with_layout(data_dir, session_id, &layout).ok()?;
+        if compactions.iter().any(|r| r.id == anchor_message_id) {
+            if !fence_stands(data_dir) {
+                return None;
+            }
+            return Some(Err(anyhow!(
+                "CONFLICT: tail deletion cannot start at a compaction record"
+            )));
+        }
+        return None;
+    };
+    let read = transcripts::read_transcript_window_with_layout(
+        data_dir,
+        session_id,
+        &layout,
+        anchor_index,
+        None,
+    )
+    .ok()?;
+    let tail_records = read.messages;
+    // Deterministic test pause between the guarded window read and the
+    // remaining guard reads (early gate): a concurrent append here must
+    // invalidate the fence, not produce a stale splice proof.
+    transcripts::splice_prep_test_hook(session_id);
+    let tail_ids: HashSet<&str> = tail_records.iter().map(|r| r.id.as_str()).collect();
+    let compactions =
+        transcripts::read_compactions_with_layout(data_dir, session_id, &layout).ok()?;
+    let source_depends_on_tail = compactions.iter().any(|record| {
+        record.id == anchor_message_id
+            || tail_ids.contains(record.through_message_id.as_str())
+            || record
+                .source
+                .as_ref()
+                .is_some_and(|source| tail_ids.contains(source.through_message_id.as_str()))
+            || record
+                .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+            || record
+                .logical_through_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+    });
+    // Every guard input above was read under the fence; once the source
+    // has moved, none of their verdicts — refusal or clearance — stand.
+    if !fence_stands(data_dir) {
+        return None;
+    }
+    if layout
+        .compaction_offsets
+        .iter()
+        .any(|offset| *offset >= cut_offset)
+        || source_depends_on_tail
+    {
+        return Some(Err(anyhow!(
+            "CONFLICT: tail deletion crosses a compaction record"
+        )));
+    }
+    let mut overlaid = tail_records.clone();
+    transcripts::snapshots::overlay(data_dir, session_id, &mut overlaid).ok()?;
+    if overlaid.iter().zip(&tail_records).any(|(after, before)| {
+        serde_json::to_value(after).ok() != serde_json::to_value(before).ok()
+    }) {
+        if !fence_stands(data_dir) {
+            return None;
+        }
+        return Some(Err(anyhow!(
+            "CONFLICT: tail deletion crosses an unsettled snapshot"
+        )));
+    }
+    if transcripts::read_inflight(data_dir, session_id)
+        .ok()?
+        .is_some()
+    {
+        return None;
+    }
+    if tail_records.iter().any(|record| {
+        record
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.get("sessionMessage").is_some())
+    }) {
+        if !fence_stands(data_dir) {
+            return None;
+        }
+        return Some(Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        )));
+    }
+    let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
+    // Tail keeps the pre-existing fold behavior: never preserve a
+    // changed retained overlay here (see `SpliceOverlayPolicy`).
+    let proof = transcripts::prepare_splice_discard(
+        data_dir,
+        session_id,
+        &discard_set,
+        false,
+        transcripts::SpliceOverlayPolicy::Fold,
+    )
+    .ok()??;
+    // The splice proof must describe the fenced source and discard
+    // exactly the physical suffix from the anchor — a subset discard
+    // (an append raced the fence) is doubt, not a tail cut.
+    if proof.stamp != fence
+        || anchor_index > proof.physical_ids.len()
+        || proof.discarded_ids != proof.physical_ids[anchor_index..]
+    {
+        return None;
+    }
+    Some(Ok(PreparedTailSplice { proof }))
+}
+
+/// Commit a prepared tail splice under a fresh exclusive lock: session
+/// existence and the revision-family gate are re-queried fresh, and the
+/// staged rename rechecks the exact source stamp inside the session
+/// write lock. A moved source is `Retry`; revision families (whose
+/// dropped branches the locked path archives first) are `Fallback`.
+pub(crate) fn commit_prepared_tail_splice(
+    db: &Database,
+    session_id: &str,
+    prepared: PreparedTailSplice,
+) -> Result<PreparedCommit<DeleteTailFromResult>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(
+        db.data_dir(),
+        session_id,
+        &prepared.proof.stamp,
+    ) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let has_revisions: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_revisions WHERE session_id = ?1)",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    if has_revisions {
+        return Ok(PreparedCommit::Fallback);
+    }
+    // The inflight checkpoint is not covered by the source stamp: it can
+    // appear after preparation. Recheck it at commit; the locked path
+    // owns the exact CONFLICT refusal. Atomicity of this recheck with
+    // the rename below rests on AppState serialization, verified by
+    // writer audit: every production inflight writer
+    // (`save_inflight_message` via its RPC handler, and the
+    // append/end-turn/truncate paths that write or remove the checkpoint
+    // or accept Task snapshots in `update_delegation_snapshot`) runs
+    // under the AppState lock, the sole production caller here holds it,
+    // and off-lock preparations write only staged temps. The stamp
+    // recheck inside `commit_splice_discard` additionally covers every
+    // transcript/sidecar writer not under that lock; concurrent writers
+    // on one data directory remain unsupported (single-writer host).
+    if transcripts::read_inflight(db.data_dir(), session_id)?.is_some() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
+        transcripts::SpliceOutcome::Applied => {}
+        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    }
+    let deleted_ids = prepared.proof.discarded_ids.clone();
+    let tx = db.conn().unchecked_transaction()?;
+    {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+        for id in &deleted_ids {
+            delete.execute(params![session_id, id])?;
+        }
+    }
+    let kept_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![kept_count, now_ms(), session_id])?;
+    tx.commit()?;
+    Ok(PreparedCommit::Applied(DeleteTailFromResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids,
+        kept_count,
+        last_seq: kept_count,
+    }))
+}
+
+/// Small owned DB capture for off-lock scoped planning: turn ownership
+/// and indexed revision roots. It only plans the range; commit
+/// re-derives everything from fresh reads and retries on any move.
+pub(crate) struct ScopedSpliceCapture {
+    ownership: HashMap<String, String>,
+    indexed_roots: Vec<String>,
+}
+
+pub(crate) fn capture_scoped_splice(
+    db: &Database,
+    session_id: &str,
+) -> Option<ScopedSpliceCapture> {
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare_cached("SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1")
+        .ok()?;
+    let qr = stmt
+        .query_map(params![session_id], |row| row.get::<_, String>(0))
+        .ok()?;
+    let mut indexed_roots = Vec::new();
+    for row in qr {
+        indexed_roots.push(row.ok()?);
+    }
+    Some(ScopedSpliceCapture {
+        ownership,
+        indexed_roots,
+    })
+}
+
+/// A scoped turn/after splice prepared off-lock from the light stream,
+/// a captured ownership map, and captured indexed roots. Revision
+/// scope is deliberately not prepared here: its survivor materialization
+/// stays on the locked path (which still splices the survivor-empty
+/// case via `try_splice_scoped_plan`).
+pub(crate) struct PreparedScopedSplice {
+    plan: SpliceScopedPlan,
+    proof: transcripts::SpliceProof,
+    projections: Vec<delete_options::LightProjection>,
+    anchor_slot: usize,
+    turn_end: usize,
+}
+
+pub(crate) fn prepare_scoped_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedSpliceCapture,
+) -> Option<Result<PreparedScopedSplice>> {
+    use std::collections::HashSet;
+    // Trimmed up front, matching the locked path; an empty id is
+    // doubt here — the locked path answers INVALID_PARAMS.
+    let message_id = message_id.trim();
+    let scope = scope.trim();
+    if scope != "turn" && scope != "after" {
+        return None;
+    }
+    // No blanket sidecar exclusion here: the splice proof pure-discards
+    // producer-shaped overlays over retained inline Task rows (and
+    // returns no proof otherwise), and the proof's stamp — which covers
+    // the sidecar — is rechecked at commit. A sidecar that moves between
+    // this light stream and the proof yields `None`/Retry, never a stale
+    // splice.
+    // Fence before the light stream, exactly as the tail path: anchor
+    // verdicts proven from a moved source never surface.
+    let fence = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let (rows, physical_ids, index_columns) = light_rows_stream(data_dir, session_id)?;
+    if transcripts::transcript_source_stamp(data_dir, session_id).as_ref() != Some(&fence) {
+        return None;
+    }
+    let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
+    if let Err(e) = light_anchor_check(&rows[anchor_slot]) {
+        return Some(Err(e));
+    }
+    let turn_end = light_turn_end(&rows, anchor_slot, &capture.ownership);
+    let discard: Vec<delete_options::LightProjection> = match scope {
+        "turn" => rows[anchor_slot..turn_end].to_vec(),
+        _ => rows[turn_end..].to_vec(),
+    };
+    if discard.is_empty() {
+        return None;
+    }
+    let kept: Vec<delete_options::LightProjection> = rows
+        .iter()
+        .filter(|row| !discard.iter().any(|d| d.id == row.id))
+        .cloned()
+        .collect();
+    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+        return None;
+    }
+    let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
+    // Explicit scoped turn/after only: preserve the retained overlay.
+    let proof = transcripts::prepare_splice_discard(
+        data_dir,
+        session_id,
+        &discard_set,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .ok()??;
+    // The proof must describe the fenced, light-streamed source exactly.
+    if proof.stamp != fence || proof.physical_ids != physical_ids {
+        return None;
+    }
+    Some(Ok(PreparedScopedSplice {
+        plan: SpliceScopedPlan {
+            discarded_ids: proof.discarded_ids.clone(),
+            physical_ids,
+            retired_roots: Vec::new(),
+            revision_root: None,
+            index_columns,
+        },
+        proof,
+        projections: rows,
+        anchor_slot,
+        turn_end,
+    }))
+}
+
+/// Commit a prepared scoped splice under a fresh exclusive lock:
+/// session existence, turn ownership + bound, discard guards, dropped
+/// revision roots, and the stored DB sequence are all re-queried fresh;
+/// the staged rename then rechecks the exact source stamp inside the
+/// session write lock. A moved input is `Retry`, a shape this splice
+/// does not prove is `Fallback`, and a proven refusal is `Err` with the
+/// full path's wording.
+pub(crate) fn commit_prepared_scoped_splice(
+    db: &Database,
+    session_id: &str,
+    prepared: PreparedScopedSplice,
+) -> Result<PreparedCommit<DeleteMessagesResult>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(
+        db.data_dir(),
+        session_id,
+        &prepared.proof.stamp,
+    ) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    let fresh_turn_end = light_turn_end(&prepared.projections, prepared.anchor_slot, &ownership);
+    // For "after", turn_end is the discard start; either way a moved
+    // bound means the captured ownership no longer proves this range.
+    if fresh_turn_end != prepared.turn_end {
+        return Ok(PreparedCommit::Retry);
+    }
+    let discard: Vec<delete_options::LightProjection> = prepared
+        .projections
+        .iter()
+        .filter(|row| prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
+        .cloned()
+        .collect();
+    light_discard_guard(db, session_id, &ownership, &discard)?;
+    let capture = capture_scoped_splice(db, session_id);
+    let Some(capture) = capture else {
+        return Ok(PreparedCommit::Retry);
+    };
+    let kept: Vec<delete_options::LightProjection> = prepared
+        .projections
+        .iter()
+        .filter(|row| !prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
+        .cloned()
+        .collect();
+    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+        return Ok(PreparedCommit::Fallback);
+    }
+    // Stored sequence revalidation against the proven physical ids.
+    {
+        let conn = db.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let qr = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut position = 0usize;
+        for row in qr {
+            let (seq, id) = row?;
+            if position >= prepared.plan.physical_ids.len()
+                || seq != position as i64
+                || id != prepared.plan.physical_ids[position]
+            {
+                return Ok(PreparedCommit::Fallback);
+            }
+            position += 1;
+        }
+        if position != prepared.plan.physical_ids.len() {
+            return Ok(PreparedCommit::Fallback);
+        }
+    }
+    // Survivor column drift refuses the splice for the locked full
+    // reseat, which repairs the index — never a stale-commit retry,
+    // because the file stamp still matches.
+    let discard_set: std::collections::HashSet<String> =
+        prepared.plan.discarded_ids.iter().cloned().collect();
+    let columns_match = if prepared.proof.retained_proof.is_some() {
+        survivor_inline_and_proof_match(
+            db,
+            session_id,
+            &prepared.plan.physical_ids,
+            &discard_set,
+            &prepared.plan.index_columns,
+            prepared.proof.retained_proof,
+            &prepared.proof.retained_metas,
+        )
+    } else {
+        survivor_columns_match(
+            db,
+            session_id,
+            &prepared.plan.physical_ids,
+            &discard_set,
+            &prepared.plan.index_columns,
+            &prepared.proof.retained_columns,
+        )
+    };
+    if !columns_match {
+        return Ok(PreparedCommit::Fallback);
+    }
+    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
+        transcripts::SpliceOutcome::Applied => {}
+        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    }
+    let deleted_ids = prepared.proof.discarded_ids.clone();
+    let kept_count = (prepared.proof.physical_ids.len() - deleted_ids.len()) as i64;
+    commit_splice_scoped_db(db, session_id, &prepared.plan)?;
+    Ok(PreparedCommit::Applied(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids,
+        kept_count,
+        last_seq: kept_count,
+    }))
+}
+
+/// Small owned DB capture for off-lock scoped materialize planning:
+/// turn ownership, running turn ids, indexed revision roots, and the
+/// session creation stamp the rewrite funnel needs. Planning only —
+/// commit re-derives every guard from fresh reads.
+pub(crate) struct ScopedFullCapture {
+    ownership: HashMap<String, String>,
+    running_turns: std::collections::HashSet<String>,
+    indexed_roots: Vec<String>,
+    session_created: String,
+}
+
+pub(crate) fn capture_scoped_full(db: &Database, session_id: &str) -> Option<ScopedFullCapture> {
+    let ownership = reliable_turn_ownership(db, session_id).ok()?;
+    let conn = db.conn();
+    let mut running_turns = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")
+            .ok()?;
+        let rows = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
+        for row in rows {
+            running_turns.insert(row.ok()?);
+        }
+    }
+    let mut indexed_roots = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+            )
+            .ok()?;
+        let qr = stmt
+            .query_map(params![session_id], |row| row.get::<_, String>(0))
+            .ok()?;
+        for row in qr {
+            indexed_roots.push(row.ok()?);
+        }
+    }
+    Some(ScopedFullCapture {
+        ownership,
+        running_turns,
+        indexed_roots,
+        session_created: session_created_at(db, session_id).ok()?,
+    })
+}
+
+/// A scoped turn/after deletion fully materialized off-lock: the kept
+/// and discarded live rows, the rewrite records/texts and restamped
+/// compaction chain, the live physical id sequence the preparation saw,
+/// and the exact source stamp that sequence was read under. Publishing
+/// rechecks the stamp inside the session write lock; reseating
+/// revalidates the stored sequence before touching the index.
+pub(crate) struct PreparedScopedFull {
+    stamp: transcripts::TranscriptSourceStamp,
+    session_created: String,
+    kept: Vec<UiMessage>,
+    discarded: Vec<UiMessage>,
+    deleted_ids: Vec<String>,
+    records: Vec<MessageRecord>,
+    texts: Vec<Option<String>>,
+    compactions: Vec<CompactionRecord>,
+    physical_ids: Vec<String>,
+}
+
+impl PreparedScopedFull {
+    pub(crate) fn deleted_ids(&self) -> &[String] {
+        &self.deleted_ids
+    }
+}
+
+/// Materialize a scoped turn/after delete from `data_dir` state plus
+/// the captured guard facts — the same live read, anchor rule, discard
+/// guards, provenance validation, and compaction restamp the locked
+/// full path performs, with snapshot overlays applied by the live read
+/// exactly as there. Nothing is written. `None` is any doubt (splice-
+/// only revision scope, dropped revision families the locked path
+/// archives first, or a source that moved mid-preparation) — the
+/// locked path re-decides from live state. Proven refusals keep the
+/// full path's exact wording.
+pub(crate) fn prepare_scoped_full(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedFullCapture,
+) -> Option<Result<std::sync::Arc<PreparedScopedFull>>> {
+    let message_id = message_id.trim();
+    let scope = scope.trim();
+    if message_id.is_empty() || (scope != "turn" && scope != "after") {
+        return None;
+    }
+    let stamp0 = transcripts::transcript_source_stamp(data_dir, session_id)?;
+    let inner = (|| -> Result<Option<PreparedScopedFull>> {
+        let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
+        let live_records = preimage.live_records_dir(data_dir, session_id)?;
+        transcripts::splice_prep_test_hook(session_id);
+        let messages: Vec<UiMessage> = live_records.into_iter().map(record_to_ui).collect();
+        let physical_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        let index = messages
+            .iter()
+            .position(|message| message.id == message_id)
+            .ok_or_else(|| anyhow!("NOT_FOUND: messageId is not in this session"))?;
+        validate_scoped_delete_anchor(&messages[index])?;
+        let turn_end = turn_range_end(&messages, index, &capture.ownership);
+        let (start, end) = if scope == "turn" {
+            (index, turn_end)
+        } else {
+            (turn_end, messages.len())
+        };
+        let discarded: Vec<UiMessage> = messages[start..end].to_vec();
+        // `guard_scoped_discard` over the captured facts, same wording.
+        if discarded.iter().any(|m| m.session_message.is_some()) {
+            return Err(anyhow!(
+                "PERMISSION_DENIED: session messages cannot be deleted"
+            ));
+        }
+        if discarded.iter().any(|m| {
+            capture
+                .ownership
+                .get(&m.id)
+                .is_some_and(|turn_id| capture.running_turns.contains(turn_id))
+        }) {
+            return Err(anyhow!(
+                "CONFLICT: cannot delete messages owned by a running turn"
+            ));
+        }
+        let kept: Vec<UiMessage> = messages[..start]
+            .iter()
+            .chain(messages[end..].iter())
+            .cloned()
+            .collect();
+        // Dropped regenerate families are archived by the locked path
+        // before rewriting; this preparation never archives, so any
+        // dropped family falls back instead of being silently lost.
+        if capture
+            .indexed_roots
+            .iter()
+            .any(|root| live_branch_start(&kept, root).is_none())
+        {
+            return Ok(None);
+        }
+        crate::session_collaboration::validate_replacement(&kept, &preimage.records)?;
+        let (records, texts) = records_and_texts(&kept);
+        // Same coverage retirement as the locked rewrite path: this
+        // off-lock preparation is what `publish_prepared_scoped_full`
+        // writes unchanged, so a checkpoint covering a discarded row
+        // must fall here, not only in `rewrite_transcript_body_retiring`.
+        let compactions = restamp_for_rewrite(
+            &records,
+            &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
+        );
+        Ok(Some(PreparedScopedFull {
+            stamp: stamp0.clone(),
+            session_created: capture.session_created.clone(),
+            kept,
+            discarded,
+            deleted_ids: messages[start..end].iter().map(|m| m.id.clone()).collect(),
+            records,
+            texts,
+            compactions,
+            physical_ids,
+        }))
+    })();
+    // A moved source invalidates the whole preparation, error or not:
+    // never surface a refusal proven against a file that no longer
+    // stands. The end stamp must equal the stamp the read began under.
+    let stamp_now = transcripts::transcript_source_stamp(data_dir, session_id);
+    if stamp_now.as_ref() != Some(&stamp0) {
+        return None;
+    }
+    match inner {
+        Err(error) => Some(Err(error)),
+        Ok(None) => None,
+        Ok(Some(prepared)) => Some(Ok(std::sync::Arc::new(prepared))),
+    }
+}
+
+/// Whether the stored DB sequence is exactly `physical_ids` at
+/// positions 0..n — the reseat precondition the locked path holds by
+/// construction under the state lock.
+fn stored_sequence_matches(db: &Database, session_id: &str, physical_ids: &[String]) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut position = 0usize;
+    for row in rows {
+        match row {
+            Ok((seq, id)) => {
+                if position >= physical_ids.len()
+                    || seq != position as i64
+                    || id != physical_ids[position]
+                {
+                    return false;
+                }
+                position += 1;
+            }
+            Err(_) => return false,
+        }
+    }
+    position == physical_ids.len()
+}
+
+/// Re-run every DB guard fresh against a prepared scoped-full deletion
+/// (session existence, exact source stamp, discard guards, dropped
+/// revision families, stored sequence). `Applied(())` means publish
+/// may proceed; `Retry` means the source moved; `Fallback` means a
+/// shape only the locked path decides. A proven refusal is `Err` with
+/// the full path's wording.
+pub(crate) fn validate_prepared_scoped_full(
+    db: &Database,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<PreparedCommit<()>> {
+    if session_summary(db, session_id)?.is_none() {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !transcripts::transcript_source_stamp_matches(db.data_dir(), session_id, &prepared.stamp) {
+        return Ok(PreparedCommit::Retry);
+    }
+    let ownership = reliable_turn_ownership(db, session_id)?;
+    guard_scoped_discard(db, session_id, &ownership, &prepared.discarded)?;
+    let capture = capture_scoped_full(db, session_id);
+    let Some(capture) = capture else {
+        return Ok(PreparedCommit::Fallback);
+    };
+    if capture
+        .indexed_roots
+        .iter()
+        .any(|root| live_branch_start(&prepared.kept, root).is_none())
+    {
+        return Ok(PreparedCommit::Fallback);
+    }
+    if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
+        return Ok(PreparedCommit::Fallback);
+    }
+    Ok(PreparedCommit::Applied(()))
+}
+
+/// Publish a prepared scoped-full deletion's transcript: the rewrite
+/// funnel rechecks the exact source stamp inside the session write
+/// lock and publishes nothing on a move (`Stale`). Runs without the
+/// AppState lock; the caller reseats the index afterwards.
+pub(crate) fn publish_prepared_scoped_full(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<transcripts::SpliceOutcome> {
+    let applied = transcripts::write_transcript_with_compactions_if_stamp(
+        data_dir,
+        session_id,
+        &prepared.session_created,
+        &prepared.records,
+        &prepared.compactions,
+        &prepared.stamp,
+    )?;
+    Ok(if applied {
+        transcripts::SpliceOutcome::Applied
+    } else {
+        transcripts::SpliceOutcome::Stale
+    })
+}
+
+/// Reseat the index after a scoped-full publish. The stored sequence
+/// is revalidated first: if a same-session append interleaved after
+/// the publish, the live file (authority) is reseated wholesale —
+/// including the append — instead of deleting its row. Otherwise the
+/// validated fast path applies, falling back to the ordinary reseat.
+pub(crate) fn reseat_prepared_scoped_full(
+    db: &Database,
+    session_id: &str,
+    prepared: &PreparedScopedFull,
+) -> Result<DeleteMessagesResult> {
+    if prepared.deleted_ids.is_empty() {
+        // Revalidated at reseat, not merely at the earlier validate: an
+        // append between validate and reseat moves both the stamp and
+        // the stored sequence, and the prepared kept count is stale.
+        // Reseat the live file wholesale instead of reporting it.
+        if transcripts::transcript_source_stamp_matches(db.data_dir(), session_id, &prepared.stamp)
+            && stored_sequence_matches(db, session_id, &prepared.physical_ids)
+        {
+            let kept_count = prepared.kept.len() as i64;
+            return Ok(DeleteMessagesResult {
+                ok: true,
+                session_id: session_id.to_string(),
+                deleted_ids: Vec::new(),
+                kept_count,
+                last_seq: kept_count,
+            });
+        }
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let messages = preimage.messages(db, session_id)?;
+        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let kept_count = messages.len() as i64;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids: Vec::new(),
+            kept_count,
+            last_seq: kept_count,
+        });
+    }
+    if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let messages = preimage.messages(db, session_id)?;
+        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let kept_count = messages.len() as i64;
+        return Ok(DeleteMessagesResult {
+            ok: true,
+            session_id: session_id.to_string(),
+            deleted_ids: prepared.deleted_ids.clone(),
+            kept_count,
+            last_seq: kept_count,
+        });
+    }
+    let conn = db.conn();
+    let outcome = scoped_delete_fast_path::apply(
+        conn,
+        session_id,
+        &prepared.records,
+        &prepared.texts,
+        &prepared.deleted_ids,
+        &[],
+        now_ms(),
+    )?;
+    if outcome != scoped_delete_fast_path::FastDeleteOutcome::Applied {
+        reseat_live_rows(db, session_id, &prepared.records, &prepared.texts, &[])?;
+    }
+    let kept_count = prepared.kept.len() as i64;
+    Ok(DeleteMessagesResult {
+        ok: true,
+        session_id: session_id.to_string(),
+        deleted_ids: prepared.deleted_ids.clone(),
+        kept_count,
+        last_seq: kept_count,
+    })
+}
+
 /// Delete a bounded range selected from the canonical transcript.
 ///
 /// `scope` is required by the scoped RPC (`turn`, `after`, `revision`);
@@ -5552,6 +8015,90 @@ pub fn delete_messages_scoped(
     }
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
+    }
+    // Splice retention for scoped discards: a light-projection plan proven
+    // against the transcript plus a staged retained-lines splice commits
+    // without materializing retained rows. Any doubt falls through to the
+    // full preimage path below with nothing mutated. A survivor-empty
+    // revision deletion is included; branch materialization is not.
+    if let Some(scope_str) = scope {
+        if let Some(plan) =
+            try_splice_scoped_plan(db, session_id, message_id, scope_str, expected_revision)
+        {
+            let plan = plan?;
+            if plan.discarded_ids.is_empty() {
+                let kept_count = plan.physical_ids.len() as i64;
+                return Ok(DeleteMessagesResult {
+                    ok: true,
+                    session_id: session_id.to_string(),
+                    deleted_ids: Vec::new(),
+                    kept_count,
+                    last_seq: kept_count,
+                });
+            }
+            let discard_set: std::collections::HashSet<String> =
+                plan.discarded_ids.iter().cloned().collect();
+            // Only explicit turn/after scopes may reuse or plant the
+            // aggregate retained proof. Revision splices (including the
+            // survivor-empty case) always strict-verify retained frames.
+            // The same scopes are the only ones approved to preserve a
+            // changed retained overlay; revision splices keep the
+            // pre-existing fold-on-rewrite behavior (`Fold`).
+            let proof_eligible = scope_str == "turn" || scope_str == "after";
+            let overlay_policy = if proof_eligible {
+                transcripts::SpliceOverlayPolicy::Preserve
+            } else {
+                transcripts::SpliceOverlayPolicy::Fold
+            };
+            if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+                db.data_dir(),
+                session_id,
+                &discard_set,
+                proof_eligible,
+                overlay_policy,
+            ) {
+                // Drifted survivor columns refuse the splice exactly as
+                // they refuse the fast path: nothing has been renamed
+                // yet, so the full reseat below repairs the index.
+                let columns_match = if proof.retained_proof.is_some() {
+                    survivor_inline_and_proof_match(
+                        db,
+                        session_id,
+                        &plan.physical_ids,
+                        &discard_set,
+                        &plan.index_columns,
+                        proof.retained_proof,
+                        &proof.retained_metas,
+                    )
+                } else {
+                    survivor_columns_match(
+                        db,
+                        session_id,
+                        &plan.physical_ids,
+                        &discard_set,
+                        &plan.index_columns,
+                        &proof.retained_columns,
+                    )
+                };
+                if columns_match
+                    && matches!(
+                        transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
+                        Ok(transcripts::SpliceOutcome::Applied)
+                    )
+                {
+                    let deleted_ids = proof.discarded_ids.clone();
+                    let kept_count = (proof.physical_ids.len() - deleted_ids.len()) as i64;
+                    commit_splice_scoped_db(db, session_id, &plan)?;
+                    return Ok(DeleteMessagesResult {
+                        ok: true,
+                        session_id: session_id.to_string(),
+                        deleted_ids,
+                        kept_count,
+                        last_seq: kept_count,
+                    });
+                }
+            }
+        }
     }
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let mut messages = preimage.messages(db, session_id)?;
@@ -5933,7 +8480,7 @@ pub fn delete_tail_from(
     else {
         // A checkpoint id is not a message offset. Name the refusal explicitly
         // so the caller does not mistake it for a bad request.
-        let compactions = transcripts::read_compactions(data_dir, session_id)?;
+        let compactions = transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
         if compactions
             .iter()
             .any(|record| record.id == anchor_message_id)
@@ -5956,19 +8503,30 @@ pub fn delete_tail_from(
         .iter()
         .map(|record| record.id.as_str())
         .collect();
-    let compactions = transcripts::read_compactions(data_dir, session_id)?;
+    let compactions = transcripts::read_compactions_with_layout(data_dir, session_id, &layout)?;
     // A checkpoint filed below the cut can still name a row inside it; folding
     // or projecting it after the cut would summarize history that no longer
     // exists. `compaction_offsets` is the physical evidence of a divider in the
-    // discarded suffix; the source check covers the logical dependency.
+    // discarded suffix; the source and logical-through checks cover the
+    // logical dependency. A record reaching coverage into the tail by
+    // its logical anchor refuses exactly like one naming it physically:
+    // the physical `through_message_id` anchor is checked as its own
+    // disjunct, so a legacy/source-less or out-of-order record whose
+    // only tail anchor is the physical through refuses here too, even
+    // when it was filed before the cut.
     let source_depends_on_tail = compactions.iter().any(|record| {
         record.id == anchor_message_id
+            || tail_ids.contains(record.through_message_id.as_str())
             || record
                 .source
                 .as_ref()
                 .is_some_and(|source| tail_ids.contains(source.through_message_id.as_str()))
             || record
                 .first_kept_message_id
+                .as_ref()
+                .is_some_and(|id| tail_ids.contains(id.as_str()))
+            || record
+                .logical_through_message_id
                 .as_ref()
                 .is_some_and(|id| tail_ids.contains(id.as_str()))
     });
@@ -6035,9 +8593,36 @@ pub fn delete_tail_from(
         };
         archive_dropped_live_branches(db, session_id, &before, &before[..anchor_position], &[])?;
     }
+    // Splice retention: when the discarded tail carries no packed child
+    // and every retained frame/compaction proves out (see
+    // `prepare_splice_discard`), the staged retained-lines owner replaces
+    // the transcript without deserializing or repacking retained children.
+    // Any doubt falls through to the existing branches below unchanged.
+    let mut spliced = false;
+    if !has_revisions {
+        let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
+        // Tail keeps the pre-existing fold behavior (`Fold`): a changed
+        // retained overlay falls back to the full rewrite below.
+        if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+            data_dir,
+            session_id,
+            &discard_set,
+            false,
+            transcripts::SpliceOverlayPolicy::Fold,
+        ) {
+            if matches!(
+                transcripts::commit_splice_discard(data_dir, session_id, &proof),
+                Ok(transcripts::SpliceOutcome::Applied)
+            ) {
+                spliced = true;
+            }
+        }
+    }
     // Mirror the rewrite path's ordering: the file becomes the authority first,
     // then the index transaction reseats itself against it.
-    if layout.has_child_rows() {
+    if spliced {
+        // The splice already published the retained-lines owner.
+    } else if layout.has_child_rows() {
         // Packed-child file: a raw `set_len` would strand the dropped rows'
         // pack frames as orphans forever. Cut through the full write funnel
         // instead — survivor rows (child refs resolved) plus the retained
@@ -6970,6 +9555,87 @@ fn delete_revision_variant(
     })
 }
 
+/// The unchanged-prefix length a revision commit may keep in place, or
+/// `None` to reseat everything. The prefix must be identical between the
+/// live messages and the combined replacement (full-record equality, so
+/// snapshot-overlay or live-materialization drift breaks it), free of
+/// duplicate ids on both sides, and verified against the actual stored
+/// index rows: the first `prefix` rows in seq order must be exactly the
+/// projected columns of the combined records there. Any doubt returns
+/// `None` and the caller keeps the full reseat, which also repairs drift.
+pub(crate) fn revision_suffix_reseat_start(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    live: &[UiMessage],
+    combined: &[UiMessage],
+    records: &[MessageRecord],
+    texts: &[Option<String>],
+) -> Option<usize> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in combined {
+        if !seen.insert(message.id.as_str()) {
+            return None;
+        }
+    }
+    let mut seen_live: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for message in live {
+        if !seen_live.insert(message.id.as_str()) {
+            return None;
+        }
+    }
+    let mut prefix = 0usize;
+    for (before, after) in live.iter().zip(combined.iter()) {
+        if serde_json::to_value(before).ok()? != serde_json::to_value(after).ok()? {
+            break;
+        }
+        prefix += 1;
+    }
+    if prefix == 0 || prefix > records.len() {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
+             FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC LIMIT ?2",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![session_id, prefix as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ))
+        })
+        .ok()?;
+    let mut count = 0usize;
+    for row in rows {
+        let (seq, id, role, tool_name, is_error, text, created_at, streaming) = row.ok()?;
+        let record = &records[count];
+        if seq != count as i64
+            || id != record.id
+            || role != record.role
+            || tool_name.as_deref() != record.tool_name.as_deref()
+            || is_error != i64::from(record.is_error)
+            || text != texts[count]
+            || created_at != crate::db::ts_to_ms(&record.created_at)
+            || streaming != Some(i64::from(record_is_streaming(record)))
+        {
+            return None;
+        }
+        count += 1;
+    }
+    if count != prefix {
+        return None;
+    }
+    Some(prefix)
+}
+
 /// Shared transcript + index commit for revision activation and deletion.
 /// `family_rows` replaces the whole family index (used when deleting and
 /// renumbering); otherwise `revision_index` flips the active flag in place.
@@ -6990,7 +9656,7 @@ fn commit_revision_transcript(
     let (records, texts) = records_and_texts(combined);
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     archive_dropped_live_branches(db, session_id, live, combined, already_stored)?;
     transcripts::write_transcript_with_compactions(
@@ -7021,6 +9687,15 @@ fn commit_revision_transcript(
             .or_insert_with(|| turn_id.clone());
     }
     let tx = conn.unchecked_transaction()?;
+    // Narrow reseat: when the unchanged prefix verifies against the
+    // stored rows (checked here, inside the same transaction), only the
+    // suffix is deleted/reinserted (its DELETE trigger clears the
+    // obsolete FTS rows); prefix rows keep their index and FTS entries
+    // untouched. Any mismatch keeps the full reseat below, which
+    // repairs drift as before. The transcript file is already rewritten
+    // above, exactly as the full reseat expects.
+    let suffix_start =
+        revision_suffix_reseat_start(&tx, session_id, live, combined, &records, &texts);
     if let Some(rows) = family_rows {
         tx.prepare_cached(
             "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
@@ -7050,17 +9725,35 @@ fn commit_revision_transcript(
         )?
         .execute(params![session_id, root_user_id, index])?;
     }
-    tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
-        .execute(params![session_id])?;
-    for (seq, record) in records.iter().enumerate() {
-        insert_index_row(
-            &tx,
-            session_id,
-            seq as i64,
-            owning_turns.get(&record.id).map(String::as_str),
-            record,
-            texts[seq].as_deref(),
-        )?;
+    match suffix_start {
+        Some(start) => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
+                .execute(params![session_id, start as i64])?;
+            for (seq, record) in records.iter().enumerate().skip(start) {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+                .execute(params![session_id])?;
+            for (seq, record) in records.iter().enumerate() {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
@@ -7171,7 +9864,7 @@ pub fn activate_message_revision(
     // dropped with the branch it summarised, exactly as on truncation.
     let compactions = restamp_for_rewrite(
         &records,
-        &resolve_compactions(&records, Some(&records), &preimage.compactions)?,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
     // The switch drops everything the restored variant does not contain. Any
     // other family whose root is in that prefix was referenced rather than
@@ -7219,17 +9912,41 @@ pub fn activate_message_revision(
          WHERE session_id = ?1 AND root_user_id = ?2",
     )?
     .execute(params![session_id, root_user_id, revision_index])?;
-    tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
-        .execute(params![session_id])?;
-    for (seq, record) in records.iter().enumerate() {
-        insert_index_row(
-            &tx,
-            session_id,
-            seq as i64,
-            owning_turns.get(&record.id).map(String::as_str),
-            record,
-            texts[seq].as_deref(),
-        )?;
+    // Same narrow suffix reseat as commit_revision_transcript: verified
+    // inside this transaction against the stored rows, suffix-only
+    // DELETE/INSERT on a proven unchanged prefix, full reseat otherwise.
+    // Canonical positions below are computed from `records` either way.
+    let suffix_start =
+        revision_suffix_reseat_start(&tx, session_id, &live, &combined, &records, &texts);
+    match suffix_start {
+        Some(start) => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
+                .execute(params![session_id, start as i64])?;
+            for (seq, record) in records.iter().enumerate().skip(start) {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+                .execute(params![session_id])?;
+            for (seq, record) in records.iter().enumerate() {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    owning_turns.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
@@ -7865,11 +10582,17 @@ mod update_performance_tests;
 #[cfg(test)]
 mod announcement_order_tests;
 #[cfg(test)]
+mod bounded_checkpoint_fastpath_tests;
+#[cfg(test)]
 mod bounded_checkpoint_tests;
+#[cfg(test)]
+mod checkpoint_merge_tests;
 #[cfg(test)]
 mod child_storage_tests;
 #[cfg(test)]
 mod compaction_integration_tests;
+#[cfg(test)]
+mod delegation_runs_tests;
 #[cfg(test)]
 mod delete_fast_path_tests;
 #[cfg(test)]
@@ -7877,7 +10600,11 @@ mod delete_options_tests;
 #[cfg(test)]
 mod delete_scope_tests;
 #[cfg(test)]
+mod deleted_context_checkpoint_tests;
+#[cfg(test)]
 mod fork_tests;
+#[cfg(test)]
+mod retained_proof_tests;
 #[cfg(test)]
 mod snapshot_bytes_perf_tests;
 
@@ -9634,6 +12361,82 @@ mod tests {
     }
 
     #[test]
+    fn delete_tail_from_refuses_physical_through_into_tail_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("keep1", "2026-01-01T00:00:00Z"),
+            ("tail1", "2026-01-01T00:00:01Z"),
+            ("tail2", "2026-01-01T00:00:02Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        // Legacy/source-less checkpoint whose only tail anchor is the
+        // physical `through_message_id`: no source, no logical anchor,
+        // first-kept before the cut. Its line is spliced into the file
+        // BEFORE the anchored row (out-of-order filing, as a legacy
+        // writer could leave it), so the physical divider offset sits
+        // before the cut and cannot mask the anchor check.
+        let record = CompactionRecord {
+            id: "cp-physical-thru".into(),
+            summary: "legacy physical through".into(),
+            first_kept_message_id: Some("keep1".into()),
+            through_message_id: "tail2".into(),
+            through_coord: None,
+            through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
+            tokens_before: 100,
+            usage: None,
+            retained_tail: None,
+            details: None,
+            provider_id: None,
+            model_id: None,
+            source: None,
+            created_at: "2026-01-01T00:00:03Z".into(),
+        };
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let owner = std::fs::read_to_string(&path).unwrap();
+        let checkpoint_line = format!(
+            "{{\"type\":\"compaction\",{}}}\n",
+            serde_json::to_string(&record)
+                .unwrap()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+        );
+        assert!(
+            owner.contains("\"id\":\"tail1\""),
+            "fixture owner must contain the anchored row:\n{owner}"
+        );
+        // Splice before the tail1 line specifically: rebuild by lines.
+        let mut rebuilt = String::new();
+        for line in owner.lines() {
+            if line.contains("\"tail1\"") && line.contains("\"type\":\"message\"") {
+                rebuilt.push_str(checkpoint_line.trim_end_matches('\n'));
+                rebuilt.push('\n');
+            }
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+        }
+        std::fs::write(&path, &rebuilt).unwrap();
+        // The spliced line simulates a legacy file written this way from
+        // the start; drop layout caches so the next read rescans it whole
+        // instead of trusting the append-only incremental layout.
+        transcripts::layout::invalidate(db.data_dir(), &session.id);
+        let before = file_and_index_state(&db, &session.id);
+
+        let error = delete_tail_from(&db, &session.id, "tail1").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CONFLICT: tail deletion crosses a compaction record"),
+            "physical through into the tail must refuse, got {error}"
+        );
+        assert_eq!(file_and_index_state(&db, &session.id), before);
+    }
+
+    #[test]
     fn delete_tail_from_refuses_a_protected_session_message_without_mutation() {
         let db = test_db();
         let session = create_session(&db, None, None, None, None, None).unwrap();
@@ -11323,6 +14126,8 @@ mod tests {
                     message_limit: Some(2),
                     content_limit: None,
                     announce_order: false,
+                    project_child_facts: false,
+                    delegation_runs: false,
                 },
             )
             .unwrap()
@@ -11357,6 +14162,8 @@ mod tests {
                 message_limit: Some(2),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11414,6 +14221,8 @@ mod tests {
                 message_limit: Some(2),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11438,6 +14247,8 @@ mod tests {
                     message_limit: Some(2),
                     content_limit: None,
                     announce_order: false,
+                    project_child_facts: false,
+                    delegation_runs: false,
                 },
             )
             .unwrap()
@@ -11488,6 +14299,8 @@ mod tests {
                 message_limit: Some(4),
                 content_limit: None,
                 announce_order: false,
+                project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()
@@ -11551,6 +14364,8 @@ mod tests {
                 message_limit: Some(1),
                 content_limit: Some(128),
                 announce_order: false,
+                project_child_facts: false,
+                delegation_runs: false,
             },
         )
         .unwrap()

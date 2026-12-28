@@ -1,7 +1,7 @@
 # Open Questions
 
 > Updated for baseline `0.4.16` (custom global UI font).
-> Frozen decisions live in [decisions-log.md](decisions-log.md); resolved
+> Recorded decisions live in [decisions-log.md](decisions-log.md); resolved
 > items move there instead of lingering here.
 
 ## Recently resolved (see decisions-log)
@@ -48,6 +48,6 @@
 
 ## Decision rules
 
-- Frozen decisions go to `decisions-log.md` (D-entries)
+- Recorded decisions go to `decisions-log.md` (D-entries)
 - Architecture boundary changes require an ADR
 - Non-blocking polish stays here until implementation nears

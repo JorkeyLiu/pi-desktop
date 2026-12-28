@@ -9,6 +9,7 @@ register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
 
 const {
   ROUTE_LOCAL,
+  LOCAL_CAPABILITY_CHANNELS,
   createBackendRouter,
   makeRemoteSessionId,
   parseRemoteSessionId,
@@ -84,6 +85,33 @@ test("route surfaces a backend failure to the caller", async () => {
     },
   });
   await assert.rejects(() => router.route("session.get", [remote]), /host gone/);
+});
+
+test("statistics channel routes local with no backend so its handler can answer unsupported", async () => {
+  assert.ok(LOCAL_CAPABILITY_CHANNELS.has("pi-desktop/session/statistics"));
+  const router = createBackendRouter();
+  const remote = makeRemoteSessionId("h", "s");
+  // No backend registered at all: the statistics handler must still be the
+  // one to answer `{supported:false}` for a remote id, not a routing error.
+  assert.equal(
+    await router.route("pi-desktop/session/statistics", [{ id: remote, messageBefore: 1 }]),
+    ROUTE_LOCAL,
+  );
+  // Even with a backend that handles other channels, statistics stays local
+  // (the remote host is never asked for a capability it does not serve here).
+  router.registerBackend(remote, {
+    handles: (channel) => channel === "session.get",
+    invoke: async () => { throw new Error("remote statistics must not be invoked"); },
+  });
+  assert.equal(
+    await router.route("pi-desktop/session/statistics", [{ id: remote, messageBefore: 1 }]),
+    ROUTE_LOCAL,
+  );
+  // Malformed remote ids still fail closed before the capability bypass.
+  await assert.rejects(
+    router.route("pi-desktop/session/statistics", [{ id: "remote:broken", messageBefore: 1 }]),
+    { errorCode: "INVALID_ARGUMENT" },
+  );
 });
 
 test("malformed remote identifiers cannot fall through to local handlers", async () => {

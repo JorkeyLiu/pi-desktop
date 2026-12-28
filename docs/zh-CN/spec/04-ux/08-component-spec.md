@@ -1383,6 +1383,7 @@ row 而不是在转录本中添加树镶边。
   新摘要的估算成本；估算生效时面板同时标明该数值为重建后的估算。该估算从持久检查点
   链在会话打开时读取，因此重载后仍保留，直到出现更新的提供商测量。记录仍为每次压缩
   绘制一行（D203）。
+  检查器打开、本地会话保留窗口不在首条物理行开始时，早期计时历史经 `sessionGetStatistics`（`pi-desktop/session/statistics`）以保留窗口物理起点为 `messageBefore` 读取一次，返回行经既有 `sumSessionTiming` 折叠恰一次，主机的 `startsWithBoundary` 作为与实时窗口 seam-aware 合并时的前缀 seam 应用。boundary token 是 durable 窗口首行 id，由 API 在 durable `session.get` 响应尚未与 live 行合并时读取并沿窗口保存，绝不取 `state.messages[0]`；仅支持本地会话最新物理窗口，不用于 announceOrder rank scopes。锚不匹配时主机以 `1008` / `STALE_BOUNDARY` 失败，为可见错误状态、不回退。受支持消费者把返回行持有在当前打开面板生命周期内的 active read-only rows model 中：不写入中央 store、不加入旧 16-entry 跨会话计时缓存，关闭面板或切换会话即清空。prefix 统计与当前 live 窗口按 canonical 消息 id 合并（keep-last 置首槽），经既有 JS 折叠一次。保留的旧 live 窗口与 prefix 合法重叠：live 行最新值胜、计时/用量只计一次——重叠不是错误、不是双算。host 响应内部的重复 id 仍是校验层协议错误（host 保证 canonical id），不进入折叠。显式 unsupported 保留既有 legacy totals 与 pager cache 不变；真实错误仅显示实时窗口数值并带 partial marker。本轮合计与整会话累计均按上述 canonical 折叠，包括修正后的重复 id 值：主 id 跨 1000 条原始物理行重复只计一次，旧 pager 因其跨页 seam 可能双计——该差异是已知修正、不保留旧 bug，不声称与旧 pager 全字段 bit parity。
 - 面板保留一个连贯的动作页脚，为当前可见会话提供两个独立控件——重建上下文与撤销重建。
   两个页脚控件都不出现在聊天流或重建行中。获准的例外是已完成助手回合操作栏上的按消息
   锚定入口：**在此处重建上下文**是一个直接操作，而不是菜单——它不要求确认，也不

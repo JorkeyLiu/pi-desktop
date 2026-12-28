@@ -3,6 +3,10 @@ fn malformed_same_key_line_without_message_is_preserved_by_fold() {
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
     seed_bulky_superseded(dir.path(), &base, 34, 256 * 1024);
+    // Settle async maintenance first: the raw append below bypasses the
+    // shared write guard every production writer takes, so it must not
+    // race a publish.
+    drain_maintenance_for_tests();
     // Malformed: names the same key/session/schema but lacks message+svas.
     let path = snapshot_path(dir.path(), "s1").unwrap();
     let malformed = r#"{"type":"snapshot","schema":1,"sessionId":"s1","callId":"call-1","delegationId":"delegate-1"}"#;
@@ -14,6 +18,7 @@ fn malformed_same_key_line_without_message_is_preserved_by_fold() {
     reset_cache_for_tests();
     // Drive enough further accepted turns that a fold certainly fires.
     seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    drain_maintenance_for_tests();
     let raw = fs::read_to_string(&path).unwrap();
     assert!(
         raw.contains(malformed),
@@ -63,6 +68,7 @@ fn foreign_bytes_are_not_counted_as_obsolete() {
     let progress2 = bulky_progress("turn-1-live", 256 * 1024);
     let started = std::time::Instant::now();
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress2);
+    drain_maintenance_for_tests();
     eprintln!("plain-append (no fold): {:?}", started.elapsed());
     let raw = fs::read_to_string(&path).unwrap();
     assert!(raw.contains(&foreign), "foreign line preserved");
@@ -96,16 +102,20 @@ fn foreign_bytes_are_not_counted_as_obsolete() {
 
 #[test]
 fn failed_fold_backs_off_without_rebuilding_cache_each_append() {
+    let _cache = ScopedTestCache::install();
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
-    let path = snapshot_path(dir.path(), "s1").unwrap();
-    // Occupy the fold temp path for the whole seeding: every fold fails
-    // at creation, the appends stay durable append-only, and the cache
-    // must be retained with a backoff floor instead of being rebuilt.
-    let tmp = path.with_extension("snapshots.tmp");
-    fs::create_dir(tmp.parent().unwrap()).ok();
-    fs::create_dir(&tmp).unwrap();
+    // Fail every fold stage during seeding: the appends stay durable
+    // append-only, and the cache must be retained with a backoff floor
+    // instead of being rebuilt.
+    let _hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 48, 256 * 1024);
+    drain_maintenance_for_tests();
     let cache_state = |dir: &Path| {
         with_cache(dir, "s1", |cache| {
             (
@@ -134,6 +144,7 @@ fn failed_fold_backs_off_without_rebuilding_cache_each_append() {
     for turn in 0..3 {
         let progress = bulky_progress(&format!("backoff-{turn}"), 256 * 1024);
         assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+        drain_maintenance_for_tests();
     }
     let (obsolete2, next2, _, _) = cache_state(dir.path());
     assert!(
@@ -146,14 +157,15 @@ fn failed_fold_backs_off_without_rebuilding_cache_each_append() {
     );
     assert!(obsolete2 > obsolete1, "obsolete accounting kept advancing");
     assert_eq!(snapshot_line_count(dir.path(), "s1"), lines_before + 3);
-    // Once the temp path is free and obsolete growth crosses the floor,
-    // the fold does retry and converges the file.
-    let _ = fs::remove_dir(&tmp);
+    // Once staging succeeds again and obsolete growth crosses the
+    // floor, the fold does retry and converges the file.
+    drop(_hooks);
     let mut converged = false;
     for turn in 0..40 {
         let progress = bulky_progress(&format!("after-{turn}"), 256 * 1024);
         let started = std::time::Instant::now();
         assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+        drain_maintenance_for_tests();
         eprintln!("retry-append turn={turn}: {:?}", started.elapsed());
         if snapshot_line_count(dir.path(), "s1") <= 10 {
             converged = true;
@@ -245,34 +257,39 @@ fn superseded_tracking_releases_past_the_scan_ceiling_and_recovers() {
             .starts_with("big-139"),
         "latest-per-key read survives ceiling overflow"
     );
-    let (overflowed, superseded_len, obsolete, _next) = with_cache(dir.path(), "s1", |cache| {
+    // Scalar accounting has no ceiling: obsolete is exact, derived
+    // from the latest spans alone, and grows past 32 MiB. Live bytes
+    // are the span sum; obsolete needs no second accepted scalar.
+    let (obsolete, live) = with_cache(dir.path(), "s1", |cache| {
         (
-            cache.superseded_overflowed,
-            cache.superseded.len(),
             cache.obsolete_bytes_total,
-            cache.next_fold_obsolete,
+            cache.spans.values().map(|&(_, _, len, _)| len).sum::<u64>(),
         )
     })
     .unwrap();
-    assert!(overflowed, "tracking must stop past the scan ceiling");
-    assert_eq!(
-        superseded_len, 0,
-        "superseded set released past the ceiling"
+    assert!(
+        obsolete > COMPACT_MAX_SCAN_BYTES,
+        "obsolete scalar tracks past the former ceiling: {obsolete}"
     );
-    assert_eq!(obsolete, 0, "obsolete accounting released past the ceiling");
-    // Further appends stay untracked but readable.
+    assert!(
+        live > 0 && live < 1024 * 1024,
+        "one newest live line remains: {live}"
+    );
+    // Further appends stay tracked (scalar) and readable.
     let started = std::time::Instant::now();
     let progress = bulky_progress("big-live", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+    drain_maintenance_for_tests();
     eprintln!("overflowed-append: {:?}", started.elapsed());
     assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "big-live");
-    let (overflowed2, superseded2) = with_cache(dir.path(), "s1", |cache| {
-        (cache.superseded_overflowed, cache.superseded.len())
-    })
-    .unwrap();
+    let obsolete2 =
+        with_cache(dir.path(), "s1", |cache| cache.obsolete_bytes_total).unwrap();
     assert!(
-        overflowed2 && superseded2 == 0,
-        "still untracked past the ceiling"
+        // The fold above may have converged the file (obsolete reset by
+        // reload); either way accounting is live, never wedged at 0
+        // with a >ceiling file.
+        obsolete2 == 0 || obsolete2 > COMPACT_MAX_SCAN_BYTES,
+        "accounting stays exact past the ceiling: {obsolete2}"
     );
     // Cache rebuild for a fresh small file (the old sidecar is discarded,
     // as a transcript rewrite ending in discard would) restores tracking.
@@ -285,21 +302,11 @@ fn superseded_tracking_releases_past_the_scan_ceiling_and_recovers() {
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress2);
     let progress3 = bulky_progress("small-again-2", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress3);
-    let (overflowed3, superseded3, obsolete3) = with_cache(dir.path(), "s1", |cache| {
-        (
-            cache.superseded_overflowed,
-            cache.superseded.len(),
-            cache.obsolete_bytes_total,
-        )
-    })
-    .unwrap();
+    let obsolete3 =
+        with_cache(dir.path(), "s1", |cache| cache.obsolete_bytes_total).unwrap();
     assert!(
-        !overflowed3,
-        "tracking resumes after identity rebuild under the ceiling"
-    );
-    assert!(
-        superseded3 >= 1 && obsolete3 > 0,
-        "superseded tracking resumed: {superseded3}/{obsolete3}"
+        obsolete3 > 0,
+        "superseded accounting resumes after identity rebuild: {obsolete3}"
     );
 }
 

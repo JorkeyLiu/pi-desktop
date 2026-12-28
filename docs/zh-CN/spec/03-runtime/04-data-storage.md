@@ -188,6 +188,17 @@ commit 不会删除历史审查证据。
   对重复的消息 ID 去重并保留最后一条。
 - 转录本文件是用户数据：仅在删除其会话时删除，
   绝不会被年龄或孤儿横扫（与 `scratch/` 不同）。
+```jsonl
+{"type":"child_ref","v":1,"gen":<u64>,"pay":"<sha256hex>","off":<u64>,"len":<u64>,"id":"<msg id>","role":"tool","toolName":"Read","isError":false,"parentToolCallId":"<call id>","delegationId":"<opt>","resume":"<opt>","toolArgs":<read tools only>,"hasContent":true,"hasThinking":false,"readResultLineCount":<read tools only>,"announceOrder":<opt>,"contextAnchor":<opt>,"createdAt":"…","meta":{…}}
+```
+
+**有界最新 `main` 事实读取的 pack 预规划。** 英文版 §2.1「Delegated histories: compact references and the owner payload pack」规定：子行以 `child_ref` 引用代替内联行，完整行体存放在 owner-scoped 的 append-only pack 代中，引用以 `(gen, off, len, pay)` 定位帧，保留行读取时逐帧校验 SHA-256 与 id 并失败关闭。`projectChildFacts` 显示投影只在合格路径上（字面 `true`、`historyScope` 为 `{kind:"main"}`、`messageLimit` 为正、无 `messageBefore`/`messageAround`/`announceOrder`、非 canonical）在 pack 反序列化之前规划省略：同一份 `child_facts` 策略同时处理物化行（旧路径）与被省略的 pack 行，按页内顺序折叠，`childRunFacts` 形状与胜出者选择一致。新的 `child_ref` 行携带紧凑的可选事实提示（`childFactsHint`，同一引用版本 1 的增量字段，旧读取方忽略它、无此字段的旧记录照常解出为无提示并完整物化），由 `build_ref` 在打包时从完整记录经同一 `record_to_ui` 转换派生一次，且只对可精确证明的单块类别形状盖戳：普通可省略子形状（assistant 文本/thinking、普通命名 `tool`、`user` steering）、至多一块 thinking、内容定义块之前至多一块 text、非 `tool` 行不得携带 `tool_call` 块，排除委派起始/结构化委派行及超大保留值（agent 名 >128 字符，或 usage accounting >16 键、键 >64 字符、序列化值 >256 字节）。提示只携带事实规则的纯函数原语（role、首个 agent 名、未裁剪的 has-content/has-thinking 结论、未裁剪的内容/thinking 字符长度、error 是否存在、有效子 assistant 时的 valid usage）以及引用自身的身份字段（id、父调用、嵌套父级 lineage）。不存在进程全局或持久化缓存：提示是引用行上的持久证据，重启后仍在，提示出现前的行只是没有提示。盖戳提示的帧本身在正文之前携带额外顶层字段 `childFactsHintBind`：用既有 SHA-256 工具（无新密码学）对帧 id、引用父调用、嵌套父级的存在与取值（缺失与空字符串不同）及规范提示做域分隔、长度前缀编码。bind 在帧字节内，故既有 `pay` 覆盖它；把提示复制到旧的无戳帧上无 bind 可匹配。从未命名该字段的旧读取方在反序列化时忽略它，新写帧对旧读取方照常可读；该字段永不出现在已服务的消息中，也不进入以记录值（非帧字节）计算的前缀摘要投影。无提示的帧保持无戳。规划器只从 layout 读取这些字段（layout 在扫描时索引每条引用的帧定位、id、父级、嵌套标志与提示；磁盘 layout 缓存格式 7 携带同一批字段，旧缓存自动失效）。pack 候选行只有在 layout 证明页内父级为页内唯一、非嵌套的精确 `Task` 调用（`functions.Task`/`subagent` 等别名在 layout 中不可见，其 pack 子行永不规划，走旧折叠）、该行无嵌套父级 lineage、携带提示、且其 id 在页内 pack 行中只出现一次（重复 id 保持 keep-last 去重语义，任何副本都不省略）时才被规划；随后按读取的 `contentLimit` 由存储长度重新裁剪结论，与物化路径一致。**完整性按每次读取校验——没有 prime、没有缓存信任。** 规划本身不做 pack IO；校验确实读取每一个被省略的帧，但对合格行反序列化零条 pack 记录。投影读取在折叠前用该行自己的引用逐帧校验每一个被省略的帧——pack 存在且非 symlink、帧 SHA-256 等于 `pay`、帧顶层 id 等于引用 id、且引用带提示时帧的 `childFactsHintBind` 等于由该引用 id、父级、嵌套 lineage 与提示重算的 bind（有界深度一探测，不反序列化行体）——任一失败都像已解析行的损坏帧一样失败关闭：此前成功读取之后的帧体篡改、被改动的 `pay`/`off`/`len`、外国帧或 owner id 不符、仅改提示的篡改（usage、首个 agent 名或内容/thinking/error 结论）、父级篡改、或把提示移植到无戳帧都报错，永不折叠外来事实，也没有重新物化该省略行的第二通道回退。规划未省略的行（无提示的旧引用、不合格/不支持形状、多块行、嵌套行、别名/重复父级、重复 id）与从前一样完整解析反序列化。唯一修复情形是同一 id 跨被省略 pack 行与已服务内联行重复：该行单独由定向读取物化并撤销其省略，以保持 keep-last 去重。`runtimeProjection` 冷运行时读取不走此路径，保持不变，仍解析它保留的每一帧。
+
+**可选委派运行记录（ADR 0362）。** 对 06-host-rpc-protocol §4 `session.get` 的两种 `delegationRuns: true` 读取形状（最新有界 `main` 显示读取，须经渲染器空闲门；以及普通无界 `runtimeProjection` 冷启动读取），受支持的历史可由新增、持久、自校验的每 `Task` 调用执行记录服务：记录关联既有 `callId`/`delegationId`/resume/嵌套身份，不新建会话或实体 id，不重写既有转录、`child_ref` 行或 pack（它们仍是规范物理正文权威）。这是对上文「不引入第二持久索引」与 ADR 0359 §7 推迟持久摘要的唯一狭窄取代，仅限该可选 opt-in。受支持历史的运行记录读取不做 pack IO、不做逐子行规划；缺失或不支持的旧数据走精确旧路径（是否真正由运行记录服务以响应回显 `delegationRuns: true` 为准，06 §4）；记录存在但无效则失败关闭，绝不空回退。该读取不打开子行正文，故仅正文的 pack 损坏推迟到真正访问正文的规范/详情/子行读取时检出；完整、详情与 resume 读取保持完整校验。记录重启后追加安全：重启后的真实追加——包括同 id `Task` 结算快照刷新与迟到的子行追加——必须安全更新或失效受影响记录，绝不服务已被取代的事实或最终行。落盘格式细节见下段（schema 2，已实现；验收与实测成本另行进行，不主张基准结果）。本节不新增数据库迁移，schema v28 门保持不变。
+
+**保留帧聚合证明（retained proof，仅限普通显式 scoped `turn`/`after` 拼接）。** 证明可由发布转录的 rewrite funnel 建立（写发布时由记录序列化成帧并从同一记录派生索引列），也可由严格显式 scoped `turn`/`after` 准备建立，普通读取路径不播种证明；无证明命中时严格准备在验证前捕获精确来源键（owner 身份/长度/mtime + 每代 pack 戳）并逐帧校验保留帧，末端来源戳复验通过后即在原键下建立证明（`store_digest_with_captured_key`），在任何 commit 之前——即使该 commit 永不发生，证明仍精确指向未变的原始来源；commit 成功后才把相同摘要按重命名后来源键重新登记。各登记均须重捕仍等于验证前捕获的键。命中者可登记为有界聚合证明：仅存摘要（精确来源戳：owner 身份/长度/mtime + 每代 pack 戳；有序 packed ref 摘要 `(id, gen, off, len, pay)`；派生索引列摘要），不留帧正文、不复制子历史、永不落盘。命中需三者全等且提交前以存储索引列复核（内联幸存行同遍逐行比较）；缺证、过期、超界或任一不符都走原严格逐帧校验（哈希+严格形状/列解码）不变。已接受的可见性边界：无关保留帧仅正文同长度损坏且引用与文件戳不变时，证明命中拼接不检出（不服务也不改动该正文），该行在下一次真正读取/resume/物化时失败关闭——即该无关子历史的损坏检出由拼接时延至真正访问时；这不是篡改防护，引用篡改、戳移动、重打包、追加都会失配而走严格路径。tail 拼接、legacy ids-only 删除与 `revision` 删除不因此放宽（幸存为空的 revision 拼接保留其侧车排除，且无侧车时仍逐帧严格校验、无证明命中）。删除选项菜单的光投影只对所有来源一致证明为非 `Task` 的 pack 行预筛跳帧，packed `Task` 行永不预筛，身份缺失或不一致一律读帧并由既有覆盖校验决定，可观察菜单答案不变。
+
+**格式具体化（schema 4，域 `pi-desktop.delegation-runs.v4`，已实现；schema 3 与更早均为 Stale）。** 每会话两文件（symlink 全路径围栏）：`<id>.delegation-runs.head`（一行 JSON、自付、含 `sessionId` 与代号、最后原子发布）指向 session+gen 作用域的 `.gen<N>.snap`（头行+每运行一行，整文件由 head 快照 hash/len 绑定）。没有 tail/日志：子行追加与 Task 快照结算不向运行文件写入任何内容。快照仅在需要它的 opted-in 读取时构建一次（缺失、栅栏过期、或本次读取需要的调用未终局时）：于 session write lock、snapshot write guard 与 per-session build lock 下，对本次需要的已结算调用以有界批次从 canonical layout + pack + snapshot overlay 折叠（`ensure_runs`），重查 live owner stamp、pack 代与 layout 范围后整快照作为一代发布（快照 temp+同步+重命名、目录同步、head temp+同步+重命名、目录同步、删上一代）；head 重命名前崩溃则旧 head+代保持权威，未被引用的新快照留待下次构建覆盖。每记录另有 `taskBind` 绑定 Task 行三元身份；head 绑定覆盖消息数、pack 代与 owner 栅栏 `ownerStamp=identity|len|mtime_ns|ctime_ns`（等长须精确匹配，否则 Stale）。保留最终 assistant 行上限 256KiB，超限该运行不合格走旧路径（不截断入记录）；快照序列化由写入方界定于 64MiB 加载上限内（超预算运行降级为 slim 终局不合格记录或省略，永不发布不可读状态，头行本身超限则不发布、先前快照保持权威）；`readFiles` 按 distinct 目标总字节界定（64MiB 全局上限、保序去重、哈希集查找，无文件数量上限，如 276 条短路径仍合格，超字节界则不合格走旧路径、绝不截断列表）；既有调用记为不合格（PREEXISTING）。栅栏过期重建时，仅当 stamp/pack 代门通过且运行的一份有序 `coveredDigest` 与从 fresh layout 一趟重算的摘要仍精确一致（每条已覆盖条目哈希 index/id/gen/off/len/pay/nested/kind/hint，域分离且长度定界；Task 行在覆盖数内、该调用无新增子行）才复用既有运行而不读 pack——无关追加（如新 Task B）不丢弃可证稳定的 Task A，重复打开 A 不重读 pack；引用有变、内联子行或旧 schema 一律重折叠/旧路径回退，绝不信任已变更引用。每记录恰携一份紧凑 `coveredDigest`（64 位十六进制）而非每子行一份已存引用，故快照占用按调用固定、不随已覆盖子行数增长（23,406 条合成夹具原先有 22,068 条冗余覆盖条目占 7.535 MB 快照的 95.6%）。摘要于折叠时由已验记录构建，仅在对 append 后缀复验先前子集时从 fresh layout 重算；无关追加不读 pack。携带旧逐子行 `coveredChildren` 列表的更早未发布 sidecar 仍可读：加载时在内存中由其条目重建等价摘要（内联列表重建为无摘要并重折叠），列表不再写入。不升 schema：owner/DB schema 与 v28 门不变。发布前按折叠走查前捕获的 stamp/pack 代复验，不采纳并发突变。build/delete/invalidate 共用按键哈希的固定条纹锁（同 key 必同条纹、恒定加锁，含 delete；每操作仅取一条条纹且在 session write lock 与 snapshot guard 之后，无锁序反转）。记录另携缩短后回显 `delegationRunHistory` 所需每调用元数据（06 §4）：含保留最终行的直接子行 distinct `childCount`、按运行时 `extractReadFiles` 规则的 `readFiles`/`readLineCount`（仅读工具、保序去重、`details.agent` 权威）、`lastRowAt` 为全部子行 epoch-ms `createdAt` 最大值（非最后追加行）。栅栏过期与无效分治：栅栏不符绝不服务陈旧快照，opted-in 读取于锁下从 live 源重建一次并服务新视图（走查期间源移动则放弃发布、该次走旧路径）；present v4 head 下校验和/bind/覆盖/symlink 任一失败失败关闭（先验校验和后查栅栏）。schema 2 中间日志格式、schema 3 与 schema 1 均为 Stale（永不服务，下次构建整代替换），>4 硬错误。Canonical 子行 frame 在折叠时校验（frame id 对 ref、记录 parent 对调用、无 nested/structural 误归属、已 stamps 的 hint 须与派生 hint 一致，无 hint 的 v2 ref 由派生 hint 折叠）；结算可经 snapshot sidecar overlay 到达。已结算调用变为 eligible 或终局不合格（只记一次，重访零 pack IO）；仍活跃、重复、分发被拒（无 delegation id）或含糊的调用保持旧路径。不修改 owner/pack/snapshots。会话删除/owner 重写迁移/fork 替换随 owner 删除全部运行文件（head 优先、于 per-session build lock 下，构建中任务不能复活已删文件），`ownerStamp` 为第二道防线。写入成本：每子行追加零额外 sync；每次 opted-in 构建一次快照发布。兼容性：新增同级文件不改变 schema 门；含运行文件的配置档在旧构建/降级下的行为不主张，备份/复制/迁移路径须随 owner 文件携带或删除运行文件。本节不新增迁移，v28 门不变。
 
 ## 3. 连接引导
 
@@ -851,11 +862,16 @@ meta.agentName?: string         // the definition name, e.g. "code-reviewer"
 已恢复的委派呈现。从未有过旁侧文件的会话读取行为与之前完全相同。不涉及 SQLite 表，若引入表
 则需要迁移及其自身测试。
 
+但有一条路径有意不是这种重写。以证明方式确认安全的普通显式范围 `turn`/`after` 纯丢弃（§5 拼接）同时保留内联 `Task` 启动行的原始字节，及其精确 `(callId, delegationId)` 对上已有的被接受覆盖：它不把覆盖折进 owner 文件，也不机会性地裁剪旁侧文件，因此已结算报告不会被复制进启动行，也不会被重写；有效行读取照常应用保留的覆盖，没有报告丢失。完整、legacy 与回退重写保持上文的折叠并裁剪行为；必需的单消息编辑仍会遗忘其条目；被丢弃启动行的条目按上文修订语义保留；会话删除仍会销毁整个旁侧文件。这一路径不改变旁侧文件或转写格式、缓存、公共 API 或迁移。追加触发的收敛与该裁剪分开：被取代量是每条缓存条目一个直接跟踪的 O(1) 标量（完全被接受的 schema-1 行取代同键上一现存行时，加上该上一现存行的长度；外国、畸形、新 schema 与撕裂字节从不计入；不存在第二个被接受字节总量，触发中的现存量取计划时刻的现存 span 之和），没有文件大小上限，也没有会溢出的逐更新区间集合；追加持久化后若该标量至少 8 MiB、达到折叠失败退避下限且至少为现存字节的一半，只为其会话排队合并后的后台维护并立即返回，绝不同步折叠。单个进程级维护工作线程在所有锁之外暂存：计划范围内不属于同键最新区间的本会话完整 schema-1 行被丢弃，其余每个字节（现存、外国、畸形、新 schema、无效 UTF-8、计划之后追加的、撕裂尾行）逐字复制；发布只短暂持有共享写守卫，用从钉住源句柄取得的源戳（文件身份、长度、mtime/ctime）复验，暂存期间仅增长的尾部至多 8 MiB 时逐字嫁接，其余源变化在锁外以新计划重暂存，每轮至多三次过期重暂存后重新排队。一次维护轮次最多成功发布一次：纯无增长发布（暂存期间无追加且暂存源中无计划后字节）结束本轮，且只在可确证精确时原地重基常驻缓存条目（其身份与完整长度仍描述暂存源、每个现存 span 长度不变地映射到发布文件中的对应范围，全部先证明后变更；内容、计费与撕裂尾行分类逐字保留、被取代量在新文件中清零、退避下限清除；任一不符则不触碰条目，回退保守失效——下次访问冷加载），因此无增长折叠不会重解析自己刚发布的文件，除非该证明失败；有嫁接的发布（暂存期间有增长或暂存源已有计划后字节）保守失效条目、发布这一次后结束本轮，并把该会话重新排到队列尾部（已排队会话先行，轮次期间排队的追加合并进同一尾部条目），因此有限突发即使在最后一个追加返回后仍按每轮一次发布逐轮收敛；冷的超大旁侧文件在首个合格更新时与热文件一样收敛。唯一的仅追加例外是文件身份不可用、无法安全排除删除后重建别名时，该轮不交换也不紧循环重试。失败只警告并保留解析缓存，须等被取代字节再增加 8 MiB 才重试；主机关机时在请求任务排空后有界排空已排队维护，嫁接让出或过期耗尽所排的轮次续作即使关机已开始仍被接受并随既有工作排空（新的外部排队仍拒绝），超时未排完的队列丢弃并记录错误、不挂起关机；已完成的工作不留下暂存临时文件或标记。暂存临时文件带有 `.stage-lock` 标记文件，暂存方全程持有其排他锁且先于临时文件可见地创建并锁定，崩溃孤儿只在其标记锁空闲时由之后该会话一次真有折叠计划的轮次（先算计划，无工作的任务不扫描整个 sessions 目录）或其丢弃在锁下回收，活动暂存永不删除；平台拒绝文件锁时跳过该暂存而不是盲删，其残留可能留到会话暂存被其他方式清除为止。
+
 ### 4.8 messages_fts — 全文搜索
 
 跨记录的全局搜索（WorkBuddy-基准搜索、命令
 调色板）。 Trigram 分词器涵盖 CJK 和子字符串匹配；查询更短
 超过 3 个字符在 `messages.text` 上回退到 `LIKE`。
+桌面会话发现（`search.sessions`）在按会话分页之前计数每条匹配的已索引 user/assistant 消息，排除 `deleted_at` 已设置的会话；标题/项目匹配与正文计数分开处理。FTS 查询是带引号的字面量，所有候选都由主机所有的 Unicode 小写字面量谓词核验；短查询与非 ASCII 大小写映射直接走该谓词，既保留标题搜索行为，也使消息检索与渲染器高亮一致。`%`、`_`、引号与反斜杠都是字面文本。片段包围匹配处（包括短 CJK 查询），而不是总取消息开头。上下文导航按物理 JSONL 位置解析稳定 ID，显示规范 JSONL 文本，不修改 SQLite 或实时转写缓存。见 [ADR session-content-search](../../../adr/session-content-search.md)。
+
+公共搜索永远看不到只存在快照旁侧条目里的 `Task` 结算，两个搜索界面都不读旁侧文件。发现（`search.sessions`）的计数、分页与片段都来自 user/assistant 行上已索引的 `messages.text`；`Task` 工具行不存索引文本（`record_index_text` 对 `tool` 为 `None`），因此只存在于旁侧文本里的报告从构造上就不可搜索。上下文（`search.context`）按物理 JSONL 位置解析稳定 ID 并投影原始窗口，不应用快照覆盖：它从一行里提供的每个字段（`id`、`role`、`created_at`、`tool_name` 以及来自 `record_index_text` 的 `content`）对 `Task` 行都是覆盖不变的 —— 被接受的快照只替换已改变工具调用块的 `result`/`text`，而工具行的索引文本恒为 `None`，因此其 `content` 无论有无覆盖都为空。应用覆盖只会让每个上下文窗口白白付一次整旁侧文件读取。有效行仍可在暴露结果详情的普通会话读取上获得；上一条/下一条匹配导航跟随已索引文本（§5，过期的 turn outbox 重放）。
 
 ```sql
 CREATE VIRTUAL TABLE messages_fts USING fts5(
@@ -1127,7 +1143,7 @@ CREATE INDEX idx_notifications_unread
 |---|---|---|
 | 接受提示 | 附加用户消息行 | `last_seq` 分配（返回）+索引行+触摸 `sessions.updated_at`；然后插入 `turns(running)` |
 | assistant/tool 消息结束 | 附加消息行；id 匹配时移除进行中检查点 | 校验可选 `turnId` 属于本会话；过期/缺失时记录警告并置空关联，仍写入索引并更新时间 |
-| 过期 turn 下的 outbox 重放 | 将同一消息 id 的现有转录行更新为最新快照，不再追加新行 | 在单个事务中按转录顺序重建去重后的消息索引和 `last_seq`，仅保留有效的本会话 turn 关联；FTS 触发器保持同步 |
+| 过期 turn 下的 outbox 重放 | 将同一消息 id 的现有转录行更新为最新快照，不再追加新行 —— 例外：已存行已携带被接受快照覆盖的 `Task` 行：重放记录是旁侧证据，其结算可能只活在旁侧条目里（纯丢弃所有权，§4.7b），因此该修复不写任何转写行、不遗忘任何条目，有效行在下方回填索引。无覆盖的行保留重放修复 | 在单个事务中按转录顺序重建去重后的消息索引和 `last_seq`，仅保留有效的本会话 turn 关联；FTS 触发器保持同步。该重建索引的是有效（覆盖后）行，因此被修复的 `Task` 结算成为索引行，而不把旁侧条目折走 |
 | 流式回复检查点（`session.saveInflightMessage`，D299） | 原子替换 `<id>.inflight.json`；空消息或已索引的 id 为空操作 | — |
 | 上下文检查点（`session.appendCompaction`） | 在其引用的消息边界之后附加类型化检查点行 | —（检查点是不可搜索的转录本内容） |
 | 工具成功（Write/Edit） | — | upsert `artifacts` + `audit_log` 行，与结果持久化相同的 tx |
@@ -1136,7 +1152,7 @@ CREATE INDEX idx_notifications_unread
 | plan/goal 批准 | 验证不可变工件 path/hash/size | 原子地解析 `plan_approvals`，更新 `sessions.mode` 和显式 `permission_mode`，并设置 `execution_state = 'queued'`； reject/expiry 保持合约模式 |
 | 转录本截断/重试/编辑 (`session.truncateFrom`) | 主机拥有的后缀截断：中止残留 running 回合，归档被丢弃的重新生成尾巴，原子前缀重写（临时+重命名）；只保留边界仍然存在的检查点 | 经 `replace_messages` 的 single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；删除进行中检查点 |
 | 无应答智能停止 (`session.replaceMessages`) | 原子记录重写（临时+重命名）；只保留边界仍然存在的检查点 | single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`； smart Stop 仅将其结构化输入框快照保留在渲染器内存中 |
-| 按 id 删除消息 (`session.deleteMessages`，D673) | 主机拥有的有界删除：在 RPC 锁内读取规范转录本并定位目标；目标是用户行时，选中该行直到下一条用户行之前（其他角色只选自身）；选中范围内只要有行携带受保护的协作 `session_message`，整段以 `PERMISSION_DENIED` 拒绝；随后原子记录重写（临时+重命名），并为这次删除丢弃的重新生成家族存档；只保留边界仍然存在的检查点 | 经与 `replace_messages` 相同的 single tx 主体：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；转录本快照不经过 JSON-RPC |
+| 按 id 删除消息 (`session.deleteMessages`，D673) | 主机拥有的有界删除：在 RPC 锁内读取规范转录本并定位目标；目标是用户行时，选中该行直到下一条用户行之前（其他角色只选自身）；选中范围内只要有行携带受保护的协作 `session_message`，整段以 `PERMISSION_DENIED` 拒绝；随后原子记录重写（临时+重命名），并为这次删除丢弃的重新生成家族存档；只保留边界仍然存在的检查点 | 经与 `replace_messages` 相同的 single tx 主体：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；转录本快照不经过 JSON-RPC。显式 scoped `turn`/`after` 拼接可复用进程内聚合保留证明（见 §2.1），tail 与 legacy 不放宽 |
 | 无应答智能停止的物理切尾 (`session.deleteTailFrom`) | 主机拥有的字节截断：从转录布局解析首个待撤消息的物理偏移，就地截断文件（`set_len` + `sync_all`）并使布局缓存失效；锚点不存在返回 `NOT_FOUND`，尾巴含压缩记录、带 source 的检查点依赖被删行、快照覆盖改变尾行或存在进行中检查点时返回 `CONFLICT` | single tx：按物理 id 删除尾段索引行（`messages_fts` 的 AFTER DELETE 触发器清理 trigram 行），用幸存行数重置 `last_seq`，更新 `sessions.updated_at`；开销与幸存前缀长度无关，智能停止遇到拒绝时回退到 `session.replaceMessages` 重写 |
 
 | 会话分叉 (`session.fork`) | 使用重新映射的 message/tool-call id 编写新的转录本； copy/remap 仅当包含其边界时才为检查点 | single tx：克隆会话配置，插入子索引行，设置`last_seq`；失败时删除子文件 |
@@ -1164,6 +1180,7 @@ outbox 排空。渲染器侧的停止绝不重写已有已开始回复的转录
 先前的检查点具有权威性，而不是创建仅内存状态。
 文件追加后索引提交失败时，转录文件仍是权威来源；后续重写，或携带过期 turn 引用的
 未索引 outbox 消息重放，会修复其派生索引。重复 id 按 keep-last 规则去重。
+该修复感知覆盖：已存 `Task` 行已携带被接受快照覆盖时，重放是旁侧证据，其结算可能只活在旁侧条目里，因此修复完全跳过转写行重写（那会遗忘该条目），只从有效行回填索引；无覆盖的行保留上文的重放修复。
 
 渲染器打开一个会话时并不需要整个 JSONL 文件。它的 `session.get` 请求可以
 指定一个从零开始、不含上界的 `messageBefore`，一个正数 `messageLimit`，以及
@@ -1356,7 +1373,7 @@ UI投影损失
    直到最后一个 fsync 消息行都完好无损；撕裂的尾线是
    读取时跳过
 4. 在文件追加和索引提交之间杀死-9：消息仍然呈现
-   重启后；搜索只会错过它，直到下一次抄本重写为止
+   重启后；搜索只会错过它，直到下一次转写重写或未索引重放修复回填（以该方式修复的 `Task` 结算索引其有效覆盖行，旁侧条目保持不变）为止
 5. 打开 v7 之前的数据库将其存档为 `pi.sqlite.v6.bak` 并启动
    新鲜的 v7 文件；重新打开新文件就是简单的打开
 6. 计划任务 CRUD + 运行历史记录仅通过主机 RPC 往返

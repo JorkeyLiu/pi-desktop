@@ -1,5 +1,5 @@
 import { addThroughputTotals } from "@pi-desktop/shared";
-import type { GenerationThroughputTotals, MessageUsage, UiMessage } from "@pi-desktop/shared";
+import type { GenerationThroughputTotals, MessageUsage, SessionGetStatisticsResult, SessionTimingStatsRow, UiMessage } from "@pi-desktop/shared";
 import { sumOwnSessionThroughput } from "./generation-throughput";
 import {
   foldUsageRows,
@@ -35,7 +35,19 @@ export type SessionTimingPage = {
 export type SessionTiming = {
   elapsedMs: number;
   modelResponseMs: number;
+  hasModelResponse: boolean;
   modelResponsePercent?: number;
+};
+
+/**
+ * Authoritative model-response figure from an already-computed single fold
+ * (the statistics path): when supplied, `calculateSessionTiming` reports
+ * it verbatim instead of re-summing live rows, so the timing contract and
+ * the breakdown can never disagree over the prefix.
+ */
+export type ComputedModelResponse = {
+  modelResponseMs: number;
+  hasModelResponse: boolean;
 };
 
 export type SessionTimingTotals = {
@@ -398,6 +410,232 @@ export async function loadEarlierSessionTiming(
   return foldPages();
 }
 
+/** A backend that cannot serve session statistics at all (explicit unsupported). */
+export class StatisticsUnavailableError extends Error {
+  constructor(message = "Session statistics are unavailable on this backend") {
+    super(message);
+    this.name = "StatisticsUnavailableError";
+  }
+}
+
+export type SessionStatisticsPage = SessionGetStatisticsResult;
+
+export type SessionTimingLoader = {
+  readPage: (options: {
+    messageBefore: number;
+    messageLimit: number;
+    contentLimit: number;
+  }) => Promise<SessionTimingPage | null>;
+  readStatistics?: (
+    messageBefore: number,
+    boundaryMessageId?: string,
+  ) => Promise<SessionStatisticsPage>;
+};
+
+export class InvalidSessionStatisticsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidSessionStatisticsError";
+  }
+}
+
+function invalidStatisticsResponse(reason: string): InvalidSessionStatisticsError {
+  return new InvalidSessionStatisticsError(`invalid session statistics response: ${reason}`);
+}
+
+const STATISTICS_ROW_KEYS = new Set<string>([
+  "id",
+  "role",
+  "status",
+  "createdAt",
+  "responseDurationMs",
+  "providerWaitMs",
+  "modelStreamDurationMs",
+  "toolStatus",
+  "toolCompletedAt",
+  "toolDurationMs",
+  "parentToolCallId",
+  "nestedParentToolCallId",
+  "throughput",
+  "usage",
+]);
+
+/**
+ * Validate one host statistics envelope against the frozen required shape
+ * and strip unknown optional row fields. The host guarantees canonical ids
+ * are unique (keep-last content at the first slot), so a repeated id — or a
+ * missing/non-string required `id`/`role`/`createdAt`, a non-boolean
+ * `startsWithBoundary`, or a `rows` that is neither an array nor null — is a
+ * protocol error here, never a row to drop, synthesize, or clamp. An empty
+ * string id remains canonical-legal. Returns clean rows with only known
+ * keys, values carried exactly as received.
+ */
+export function validateSessionStatisticsResponse(
+  response: unknown,
+): SessionGetStatisticsResult {
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    throw invalidStatisticsResponse("envelope is not an object");
+  }
+  const envelope = response as Record<string, unknown>;
+  if (envelope.supported === false) return { supported: false };
+  if (envelope.supported !== true) {
+    throw invalidStatisticsResponse("supported must be a boolean");
+  }
+  if (typeof envelope.startsWithBoundary !== "boolean") {
+    throw invalidStatisticsResponse("startsWithBoundary must be a boolean");
+  }
+  if (envelope.rows === null) {
+    return {
+      supported: true,
+      rows: null,
+      startsWithBoundary: envelope.startsWithBoundary,
+    };
+  }
+  if (!Array.isArray(envelope.rows)) {
+    throw invalidStatisticsResponse("rows must be an array or null");
+  }
+  const seenIds = new Set<string>();
+  const rows: SessionTimingStatsRow[] = [];
+  for (const rawRow of envelope.rows) {
+    if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) {
+      throw invalidStatisticsResponse("row is not an object");
+    }
+    const record = rawRow as Record<string, unknown>;
+    const { id, role, createdAt } = record;
+    if (typeof id !== "string") {
+      throw invalidStatisticsResponse("row id must be a string");
+    }
+    if (seenIds.has(id)) {
+      throw invalidStatisticsResponse(`duplicate row id ${JSON.stringify(id)}`);
+    }
+    seenIds.add(id);
+    if (typeof role !== "string" || !role) {
+      throw invalidStatisticsResponse("row role must be a non-empty string");
+    }
+    if (typeof createdAt !== "string") {
+      throw invalidStatisticsResponse("row createdAt must be a string");
+    }
+    const row: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (STATISTICS_ROW_KEYS.has(key) && value !== undefined) row[key] = value;
+    }
+    rows.push(row as SessionTimingStatsRow);
+  }
+  return { supported: true, rows, startsWithBoundary: envelope.startsWithBoundary };
+}
+
+/**
+ * Fold one validated statistics prefix exactly once, through the same JS
+ * folds the paged path uses. No deduplication happens here: canonical id
+ * uniqueness is the host's guarantee, enforced by
+ * `validateSessionStatisticsResponse` before this runs.
+ */
+export function mergeSessionTimingSequences(
+  prefixRows: readonly SessionTimingStatsRow[],
+  liveMessages: readonly UiMessage[],
+): SessionTimingMessage[] {
+  const liveById = new Map<string, UiMessage>();
+  for (const message of liveMessages) liveById.set(message.id, message);
+  const seen = new Set<string>();
+  const merged: SessionTimingMessage[] = [];
+  const push = (row: SessionTimingMessage) => {
+    if (seen.has(row.id)) return;
+    seen.add(row.id);
+    // The live copy wins at the prefix slot: a retained older live row that
+    // also sits in the physical prefix must fold once, with its current
+    // facts, never as two rows across the seam.
+    merged.push(liveById.get(row.id) ?? row);
+  };
+  for (const row of prefixRows) push(row);
+  for (const row of liveMessages) push(row);
+  return merged;
+}
+
+/**
+ * Fold the host prefix together with the current live window as ONE
+ * chronological sequence through the same `sumSessionTiming` pass the
+ * paged path uses per window — never a prefix totals fold merged with a
+ * live totals fold, which would lose the user-turn boundary at the seam
+ * and double-count any row present on both sides. The host's seam is the
+ * full physical prefix's first row; the merged sequence's own first row
+ * may differ (a live-only row folded ahead of the prefix rows, or a
+ * boundary row carrying no timing facts), so the returned seam wins.
+ */
+export function foldSessionTimingStatisticsWithLive(
+  rows: readonly SessionTimingStatsRow[],
+  liveMessages: readonly UiMessage[],
+  startsWithBoundary: boolean,
+  now = Date.now(),
+): SessionTimingTotals {
+  const totals = sumSessionTiming(mergeSessionTimingSequences(rows, liveMessages), now);
+  totals.usageSelection = {
+    ...totals.usageSelection,
+    startsWithBoundary,
+  };
+  return totals;
+}
+
+/**
+ * What one earlier-history load resolved to. The statistics arm carries the
+ * validated narrow rows (the caller's active model, folded against the
+ * live window on every render, never cached across sessions); the legacy
+ * arm carries the paged fold's totals, the only arm the cross-session
+ * cache may keep.
+ */
+export type EarlierSessionTimingLoad =
+  | { kind: "statistics"; rows: SessionTimingStatsRow[]; startsWithBoundary: boolean }
+  | { kind: "legacy"; totals: SessionTimingTotals };
+
+/**
+ * Load earlier timing in one statistics request when the backend supports
+ * it, falling back to the legacy 1000/256 pager only on an explicit
+ * unsupported answer. Every other failure (malformed response, decode, IO,
+ * permission, timeout, and a supported `rows: null` for an unknown session)
+ * propagates to the caller's error state — never a silent fallback. An
+ * abort arriving while the statistics request is in flight discards its
+ * result, mirroring the pager's partial-fold return.
+ */
+export async function loadEarlierSessionTimingWithStatistics(
+  messageBefore: number,
+  readStatistics: (
+    messageBefore: number,
+    boundaryMessageId?: string,
+  ) => Promise<SessionStatisticsPage>,
+  readPage: SessionTimingLoader["readPage"],
+  signal?: AbortSignal,
+  boundaryMessageId?: string,
+): Promise<EarlierSessionTimingLoad> {
+  const discarded = (): EarlierSessionTimingLoad => ({
+    kind: "legacy",
+    totals: sumSessionTiming([]),
+  });
+  if (signal?.aborted) return discarded();
+  let statistics: SessionStatisticsPage;
+  try {
+    statistics = validateSessionStatisticsResponse(
+      await readStatistics(messageBefore, boundaryMessageId),
+    );
+  } catch (error) {
+    if (signal?.aborted) return discarded();
+    if (error instanceof StatisticsUnavailableError) {
+      return { kind: "legacy", totals: await loadEarlierSessionTiming(messageBefore, readPage, signal) };
+    }
+    throw error;
+  }
+  if (signal?.aborted) return discarded();
+  if (!statistics.supported) {
+    return { kind: "legacy", totals: await loadEarlierSessionTiming(messageBefore, readPage, signal) };
+  }
+  if (!statistics.rows) {
+    throw new Error("Session timing history is unavailable");
+  }
+  return {
+    kind: "statistics",
+    rows: statistics.rows,
+    startsWithBoundary: statistics.startsWithBoundary,
+  };
+}
+
 export function calculateSessionTiming({
   createdAt,
   updatedAt,
@@ -406,6 +644,7 @@ export function calculateSessionTiming({
   now,
   earlierModelResponseMs = 0,
   activeModelRequestStartedAt,
+  computedModelResponse,
 }: {
   createdAt: string;
   updatedAt: string;
@@ -414,6 +653,7 @@ export function calculateSessionTiming({
   now: number;
   earlierModelResponseMs?: number;
   activeModelRequestStartedAt?: number;
+  computedModelResponse?: ComputedModelResponse;
 }): SessionTiming | undefined {
   const startedAt = Date.parse(createdAt);
   if (!Number.isFinite(startedAt)) return undefined;
@@ -442,14 +682,19 @@ export function calculateSessionTiming({
     Number.isFinite(activeStartedAt)
       ? Math.max(0, now - activeStartedAt)
       : 0;
-  const modelResponseMs =
-    Math.max(0, earlierModelResponseMs) +
-    sumModelResponseDuration(messages) +
-    activeModelResponseMs;
+  const modelResponseMs = computedModelResponse
+    ? Math.max(0, computedModelResponse.modelResponseMs)
+    : Math.max(0, earlierModelResponseMs) +
+      sumModelResponseDuration(messages) +
+      activeModelResponseMs;
+  const hasModelResponse = computedModelResponse
+    ? computedModelResponse.hasModelResponse
+    : modelResponseMs > 0;
 
   return {
     elapsedMs,
     modelResponseMs,
+    hasModelResponse,
     modelResponsePercent:
       elapsedMs > 0 ? Math.round((modelResponseMs / elapsedMs) * 100) : undefined,
   };

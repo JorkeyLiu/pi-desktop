@@ -803,32 +803,6 @@ async fn session_get_context_state_invalid_latest_exposes_previous() {
     );
 }
 
-fn framed_handoff(generation: i64, payload: &str) -> Value {
-    json!([{
-        "role": "user",
-        "content": format!(
-            "[main-session handoff {generation}] Your earlier working history in this session was replaced by a message-flow rebuild plus the handoff below, which you wrote. Continue from the handoff and do not redo what it records as done.\n\n{payload}"
-        ),
-        "timestamp": 1
-    }])
-}
-
-async fn append_checkpoint_full(
-    state: &Arc<Mutex<AppState>>,
-    tx: &mpsc::UnboundedSender<String>,
-    id: &str,
-    compaction: Value,
-) {
-    handle_request(
-        state.clone(),
-        "session.appendCompaction",
-        json!({"sessionId": id, "compaction": compaction}),
-        tx.clone(),
-    )
-    .await
-    .unwrap();
-}
-
 async fn get_handoff_summary(
     state: &Arc<Mutex<AppState>>,
     tx: &mpsc::UnboundedSender<String>,
@@ -1702,4 +1676,173 @@ async fn session_get_handoff_summary_delegate_wait_gen2_full_live_mark() {
     ] {
         assert_eq!(get_handoff_summary(&state, &tx, params).await, Value::Null);
     }
+}
+
+fn framed_handoff(generation: i64, payload: &str) -> Value {
+    json!([{
+        "role": "user",
+        "content": format!(
+            "[main-session handoff {generation}] Your earlier working history in this session was replaced by a message-flow rebuild plus the handoff below, which you wrote. Continue from the handoff and do not redo what it records as done.\n\n{payload}"
+        ),
+        "timestamp": 1
+    }])
+}
+
+async fn append_checkpoint_full(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+    compaction: Value,
+) {
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({"sessionId": id, "compaction": compaction}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+}
+
+/// `session.getCompactionSource` must capture coherently under the state
+/// lock, then do all pure finish/serialization work outside it. With the
+/// finish parked at the test gate this proves, deterministically:
+/// - a real same-session append completes while the finish is parked,
+///   plus a `session.getSummary` for a different session;
+/// - the in-flight response still equals the pre-append baseline (it is
+///   anchored to the captured coherent line, not a re-read);
+/// - a later read sees the appended row.
+/// All gate waits are bounded (capacity-1 channels, `recv_timeout`)
+/// so a failure or a dropped test future cannot hang the test binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_source_finish_does_not_hold_state_lock() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+    // A second session in the same project, used only to prove
+    // cross-session reads stay live while this session's finish is parked.
+    let other = handle_request(
+        state.clone(),
+        "session.create",
+        json!({"projectPath": path}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let other_id = other["session"]["id"].as_str().unwrap().to_string();
+
+    let before = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone()}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(before["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(before["source"]["throughMessageId"], "u2");
+    assert!(
+        before["source"]["prefixDigest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-main-v1:"),
+        "{before}"
+    );
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    crate::sessions::arm_compaction_finish_gate(crate::sessions::CompactionFinishGate {
+        session_id: id.clone(),
+        entered_tx: Arc::new(entered_tx),
+        release_rx: Arc::new(std::sync::Mutex::new(release_rx)),
+    });
+
+    let slow_state = state.clone();
+    let slow_id = id.clone();
+    let slow_tx = tx.clone();
+    let slow = tokio::spawn(async move {
+        handle_request(
+            slow_state,
+            "session.getCompactionSource",
+            json!({"sessionId": slow_id}),
+            slow_tx,
+        )
+        .await
+    });
+    // The finish is parked inside the gate; the capture has released the
+    // state lock by now. Bounded wait: never hang the test binary.
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("compaction-source finish never reached the gate");
+
+    // A real same-session append and a different session's summary both
+    // complete while the in-flight finish is parked (state lock not held
+    // across it).
+    let append_result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        append_user(&state, &tx, &id, "u3", "third"),
+    )
+    .await;
+    let summary_future = handle_request(
+        state.clone(),
+        "session.getSummary",
+        json!({"id": other_id.clone()}),
+        tx.clone(),
+    );
+    let summary_result =
+        tokio::time::timeout(std::time::Duration::from_secs(15), summary_future).await;
+    release_tx.send(()).unwrap();
+
+    let after = slow.await.unwrap().unwrap();
+    append_result
+        .expect("same-session append timed out while finish parked: state lock leaked into finish");
+    let summary = summary_result
+        .expect(
+            "other-session session.getSummary timed out: compaction-source finish held the state lock",
+        )
+        .unwrap();
+    assert_eq!(summary["session"]["id"], other_id);
+    assert_eq!(
+        after, before,
+        "in-flight response must equal the pre-append capture, not a re-read"
+    );
+
+    // A fresh read after the gate sees the row appended during the finish.
+    let later = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone()}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let later_ids: Vec<&str> = later["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(later_ids, ["u1", "u2", "u3"]);
+    assert_eq!(later["source"]["throughMessageId"], "u3");
+
+    // Missing/invalid params and unknown-session semantics are unchanged.
+    let err = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({}),
+        tx.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, 1002);
+    let err = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": "no-such-session"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, 1007);
 }

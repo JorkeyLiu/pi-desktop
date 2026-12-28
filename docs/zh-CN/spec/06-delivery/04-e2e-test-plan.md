@@ -800,6 +800,94 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
   desktop 4496 通过／4 跳过、shared 1382、i18n 32、`pnpm lint` 与 desktop 类型检查通过。
   （英文源的 E2E-207a 记录的是委派尾部落在主窗口内的旧契约，已由本条取代，仅作历史证据保留。）
 
+#### E2E-207j：独立委派运行记录服务最新主视图与冷启动读取
+
+- **先决条件**：构建已实现可选的 `session.get` 契约（`delegationRuns: true`，ADR 0362），
+  覆盖 Host、渲染器与运行时；使用隔离的配置／数据目录。规范子引用与包仍是正文权威；
+  运行记录是增量记录，不替换任何历史。
+- **步骤**：
+  1) 最新本地主视图显示与展开：以
+  `PI_SCOPED_DELEGATION_RUNS=1 node scripts/e2e-scoped-history-real-host.mjs`
+  从侧边栏打开一个普通的已结算 `Task` 会话。首次打开的单一有界最新 `main` 读取
+  （`projectChildFacts: true`，仅限空闲本地会话）携带 `delegationRuns: true`，
+  不存在缺少该标记的重复读取。展开 `Task` 卡片：委派面板与一次直接的作用域
+  委派读取（两者都不携带该可选标记）仍权威地返回原始子行。
+  2) 运行时启动与权威作用域注水：以 `runtimeProjection: true` +
+  `delegationRuns: true` 冷启动。对被缩短链的恢复，只经回显门控的作用域委派
+  获取注水。
+  3) 拒绝与回退：分别对旧 Host、不合格的读取形状、过期的源栅栏，以及存在但
+  无效的记录／畸形的 `delegationRunHistory` 重复上述检查。并比较两种基准夹具
+  形状（第 4 步）。
+  4) 基准：对 `producer` 与 `canonical` 两种夹具运行
+  `scripts/e2e-heavy-session-main-compare.mjs`，按字面响应标记判定。
+  5) 超大旁侧文件的收敛（真实 Host RPC）：运行
+  `node scripts/e2e/task-snapshot-groupcross.mjs`（最小 CLI：仅
+  `--host-bin=<path>`、`--out=<result.json>`、`--keep`；退出码
+  0 通过／1 失败／2 用法、前置条件或磁盘下限）。固定场景种入
+  32 个无关 `Task` 键，其现存快照集合超过旧的 32 MiB 扫描上限
+  （最后一个键保持运行），冷重启 Host 后向该仍在运行的目标
+  追加 200 次被接受的运行更新并结算，其后只有普通追加；然后
+  不再发出任何 RPC，等待磁盘上达到有界条件，并要求该条件在
+  两次冷重启之前与之后都成立，每次重启时目标、每个未受影响
+  的键与普通消息的有效状态精确一致，且在最终重启的 Host 关机后检定无工作线程暂存临时文件／标记
+  残留（唯一命名的暂存模板及其 `.stage-lock` 标记；Host 存活时的
+  暂存文件只记录、不判定；持久的 `.snapshots.lock` 是预期存在，
+  永不计为残留）。
+- **预期**：主视图显示带确切既有 `childRunFacts` 语义（页内上限）的已结算
+  `Task` 卡片，没有独立的非终局子行；展开时仍返回每一原始子行。冷启动回答
+  仅在运行记录路径实际服务该读取时才回显 `delegationRuns: true`，保留父级时间
+  顺序与结构性 `Task`／`TaskWait` 系列行，保留每个子代理含原始
+  content／thinking／usage 的终局助手行，并完全省略普通子行闲聊，而不是以
+  空壳形式发出。`delegationRunHistory` 为每个被缩短的调用携带一条记录
+  （`childCount`、`readFiles`、`readLineCount`、`lastRowAt` 按
+  `03-runtime/06-host-rpc-protocol.md` 的既定语义）；作用域获取失败、
+  `session: null` 或作用域回显不匹配都是硬错误，绝不降级为残缺种子。
+  回显缺失或非字面值（旧 Host、不合格形状、记录缺失／不受支持，或源栅栏过期
+  —— 整会话回退到遗留读取，绝不服务过期事实，也绝不以空记录集重新播种）产生
+  与既有路径完全一致的回答，单独使用任一既有标记不改变行为。存在但无效的
+  记录使读取失败关闭，不提供空回退；仅正文的包损坏由真正打开正文的规范／
+  详情／恢复访问发现，而不是由运行记录读取发现。已回显回答上畸形、缺失或
+  调用 id 重复的 `delegationRunHistory` 会拒绝独立启动。在基准中，
+  `optimized` 要求字面标记 `delegationRuns: true`；已请求但无标记的候选是
+  报告的旧 Host 回退，绝不判定为等价；有标记的候选则按其故意省略契约对照
+  完整预言机（oracle）判定，作用域恢复对 `producer` 与 `canonical` 都必须
+  完整返回被省略的行。超大旁侧文件一步的收敛只体现在磁盘上：
+  结算追加之后不再需要任何 RPC；两次必测度量（重启前与重启后，
+  不以或条件互相救援）下，权威流式解析零错误、每一行都是该
+  会话完整的 schema-1 行、每个种入键对仍现存，且死字节残留低于
+  写入方触发条件（死字节 < 8 MiB 或死字节*2 < 现存字节）；
+  追加延迟、重启读取与磁盘字节只记录进结果 JSON，从不断言。
+  关机后仍存在的暂存临时文件／标记使该运行失败；持久的
+  `.snapshots.lock` 是预期存在，永不作为残留被判定。
+- **链接规格**：`03-runtime/06-host-rpc-protocol.md`（`session.get`）、
+  `03-runtime/04-data-storage.md` §2.1、ADR 0362、ADR 0359、ADR 0335
+- **接受**：C（会话打开与委派显示）、F（持久性与冷启动恢复）、Quality
+  （有界读取；基准耗时是报告的测量值，不是阈值）
+- **里程碑**：M5
+- **覆盖**：`crates/host-core/src/sessions/delegation_runs_tests.rs`
+  （`cargo test -p host-core delegation_runs`）；
+  `apps/desktop/test/scoped-history-main-transcript.test.mjs`、
+  `apps/desktop/test/history-scope-forward.test.mjs` 与
+  `apps/desktop/test/subagent-child-run-facts.test.mjs`；
+  `packages/shared/src/session-history.test.ts`（字面回显、畸形历史拒绝）；
+  `packages/agent-runtime/src/runtime-projection-resume.test.ts` 与
+  `packages/agent-runtime/src/delegation-history-fetch.test.ts`（启动种子与
+  作用域注水）；上述真机旅程；以及上述对比工具与
+  `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`；
+  超大旁侧文件一步另覆盖
+  `crates/host-core/src/transcripts_snapshots_tests/maintenance.rs`
+  （越过旧上限的超大与冷缓存收敛、嫁接／重暂存、每轮一次发布的
+  无增长缓存重基而不自重解析、嫁接让出与两会话公平顺序、暂存后
+  排队的追加不丢失、关机开始后续作仍被接受并排空、无工作任务不
+  做孤儿扫描、崩溃孤儿暂存回收、丢弃回收、工作线程 spawn 失败与
+  panic 隔离、身份不可用拒绝）、`node --test scripts/e2e/task-snapshot-groupcross.test.mjs`
+  （纯模型：触发边界、界判定、行分类、有效状态精确检查、最小
+  CLI），以及真实 Host 场景本身
+  `node scripts/e2e/task-snapshot-groupcross.mjs`。
+- **状态**：已记录；仅为验收标准——此处不声称任何运行结果。崩溃恢复前缀处理、
+  删除／重写／fork 清理、含运行文件的配置在旧构建上的行为，以及测得的成本
+  均不作声称（ADR 0362「Implementation status and remaining facts」）。
+
 #### E2E-207g：委派标签翻一段连续窗口，没有行数上限
 
 - **先决条件**：在本地 500 行分页策略下足够多次翻页的委派链 —— 渲染夹具的 3500 行链（七页，到链首需
@@ -6288,6 +6376,9 @@ eleven-tool-round desktop paths are verified by
 | C / E / F / 品质 — 统一上下文重建：最新最终化回答及此前历史按消息流折叠、未答尾部按任务流处理（遗留 ID 保留） | E2E-REBUILD-message-flow-user-path |
 | C / F / 品质 — 重建后切换会话时的窗口化检查点可见性 | E2E-REBUILD-switch-session-after-rebuild |
 | C / E / F / 品质 —— 按消息锚定的上下文重建（锚点后缀保持原始） | E2E-REBUILD-anchored-user-path |
+| C / E / F / 品质 —— 排队中的非锚定重建在接受时冻结其安全前缀（冻结后缀保持原始） | E2E-REBUILD-queued-nonanchored-freeze-user-path |
+| C / E / F / 品质 —— 忙碌（排队）重建分隔线跟随逻辑冻结切分，实时 / 重载 / 重启 | E2E-REBUILD-busy-divider-user-path |
+| C / E / 品质 —— 交接摘要请求看见完整工具文本与直属任务上下文 | E2E-HANDOFF-summary-request-input |
 
 `US-UI-*` 视觉场景（§UI shell 视觉场景）追踪到
 [决策日志 §D](/zh-CN/spec/08-meta/decisions-log) 中的法典平价决策
@@ -10474,3 +10565,180 @@ PI_DESKTOP_HOST_BIN=target/debug/pi-desktop-host-core \
   含持久化元数据与实时提示的 `@path` 恢复用例）覆盖；真实 DOM 的 UI 夹具在更早运行中已
   通过，本次未重跑，因为该修订只改变运行时测量来源与投影规则，不改变渲染标签逻辑。
 - **历史记录：** 上方 PASS 记录早于本修订，按原样保留。
+
+## E2E-PACKED-CHILD-FACTS：有界最新 `main` 的 `projectChildFacts` 读取的 pack 预规划（spec 03-runtime §04 §2.1 / §06 §4）
+
+夹具是合成的 schema-v2 会话（owner `child_ref` 行 +
+`sessions/<id>.children.gen<N>.pack` 帧），建在隔离的临时数据目录中；
+无真实提供商、无运行中的用户应用、无 `verify:ui:*`。
+（owner `child_ref` 行 + `sessions/<id>.children.gen<N>.pack` 帧），建在
+隔离的临时数据目录中；无真实提供商、无运行中的用户应用、无
+`verify:ui:*`。受测的可观察契约仅为差分：对同一合格请求
+（`projectChildFacts: true`、`historyScope: { kind: "main" }`、正数
+`messageLimit`、无 `messageBefore`/`messageAround`/`announceOrder`），
+pack 预规划路径与旧的先物化折叠必须给出完全相同的 `session.get` JSON
+回答（行、顺序、`childRunFacts`、`mainDisplayProjection`、
+`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`、压缩记录）。
+新引用在打包时盖戳一个紧凑的可选提示，带提示的帧本身还携带一个覆盖
+该提示及该行 id、父级与嵌套 lineage 的 `childFactsHintBind`（由帧校验和
+`pay` 覆盖）；无提示的旧引用及其未盖戳帧照常物化，因此该差分对不同
+年代的语料都成立。规划不做 pack IO，也不保留 prime 或缓存信任：每次
+读取仍读取并校验每个被省略的帧（SHA-256 + id + 提示绑定），同时对
+合格行做到零个 pack 记录反序列化。
+
+### E2E-PACKED-CHILD-FACTS-differential-json
+
+- **设置：** 一个合格的父 `Task` 调用，带一串打包子行，覆盖：普通助手
+  文本/thinking 行、`user` steering 行、普通命名 `tool` 行、usage 有效的
+  助手行（占用 > 0）与 usage 无效的行、error 行、附件/不支持形状行、
+  仍在流式输出的行、多块行（两个 thinking 块；另有内容定义块之前有两个
+  text 块）、携带 `tool_call` 块的非 `tool` 行、嵌套父行
+  （`meta.nestedParentToolCallId`，包括空字符串拼写）、重复父级 /
+  在 layout 中不可见的别名
+  （`functions.Task`）父行，以及页内重复的消息 id。
+- **比较：** (a) 旧回答 —— 同一请求但关掉 `projectChildFacts`，物化每一个
+  被选中的帧并折叠已服务的行；(b) pack 预规划回答 —— 同一请求但打开
+  该标志。
+- **断言：** 序列化回答深度相等（包括 `firstAgentName` / `latestUsage`
+  的胜出者及其页内顺序）；当且仅当至少省略了一行时才出现
+  `mainDisplayProjection: "childRunFacts"`；每个被省略行的帧都在该次
+  读取按其引用校验（SHA-256 + id + 提示绑定），故伪造提示不能改变
+  回答；不支持、多块、嵌套（包括空字符串 `nestedParentToolCallId`）、
+  别名父行、重复 id 与未知父行在两个回答中都以物化形式服务，并按
+  keep-last 去重语义折叠；嵌套行本身保持完整服务；带 `contentLimit`
+  时，两个路径上的封顶存在性判定一致；不合格形状（任何非字面量标志
+  值、`messageBefore`、`messageAround`、`announceOrder`、`delegation`
+  作用域、无作用域读取）返回确切的旧回答且不带投影判别符。
+
+### E2E-PACKED-CHILD-FACTS-pack-frame-count-scaling
+
+- **设置：** N = 0、1、100、1,000 与 10,000 个打包子行的页，同一被保留的
+  `Task` 父级，另有超出页跨度的同一父级页外打包子行。（宿主级 Rust 测试
+  已覆盖 100/1,000/10,000 的差分与零反序列化计数。）
+- **测量：** 一次合格 `projectChildFacts` 读取期间读取的 pack 帧数与完整
+  pack 帧反序列化次数（宿主测试插桩：
+  `crates/host-core/src/transcripts.rs` 中的
+  `read_stats::pack_frames_read` / `pack_record_deserializes`）—— 以计数
+  报告，绝不作墙钟时间主张。
+- **断言：** 规划本身不做 pack IO。页内合格带提示帧贡献帧读取（SHA-256
+  + id + 提示绑定校验，经同一 `pack_frames_read` 计数）但反序列化次数
+  为**零** —— 包括首次读取，无 prime、无缓存信任。页内被保留、不合格、
+  多块、无提示与别名父行的帧仍被读取、校验并反序列化；页外子行永不被
+  读取、永不聚合（事实只来自页跨度内的行）。期望是合格帧的*反序列化*
+  为零，不是零 IO：每个被省略帧都在该次读取被读取并校验。帧/反序列化
+  计数不得随页外打包子行数量增长。
+
+### E2E-PACKED-CHILD-FACTS-ref-lifecycle
+
+- **写入器盖戳：** 经宿主写入器对一个打包子行做
+  append/rewrite/splice/migrate；新引用携带其提示、其帧携带匹配的
+  `childFactsHintBind`，后续任意进程中的首次合格读取都省略其行体
+  （该行反序列化 0 次）且差分回答不变。覆盖的写入器：子行 append、
+  splice append、完整 rewrite、首次使用迁移/重打包、数据搬迁重建。
+- **旧引用：** 从引用行删去提示字段（或使用提示出现前的语料）：该行
+  物化并按旧路径确切折叠，与带提示行同页共存。把提示拷到旧的未盖戳帧
+  上则不折叠（见损坏场景）。
+- **已盖戳帧、普通读取方：** 已盖戳帧对从不提及绑定的读取方仍反序列化
+  为完全相同的普通记录；绑定永不到达被服务的记录或摘要投影。
+- **重启：** 在同一数据目录上终止并重启宿主进程；提示在引用行上、绑定
+  在帧内（不在进程内存中），故重启后加载的新写引用仍在不反序列化的
+  情况下被省略。不得出现单独的提示文件或缓存产物。
+- **layout 缓存：** layout 磁盘缓存被存入又读回（格式 7）后，提示、id、
+  嵌套标志与 Task 嵌套标志在往返中存活；7 之前的缓存未命中并重新扫描。
+
+### E2E-PACKED-CHILD-FACTS-corruption-fails-closed
+
+每个分支都必须在被投影的读取本身上失败关闭地报错 —— 没有任何回退会
+服务未修复的省略：
+
+- **先有一次读取后的行体篡改：** 在一次成功的投影读取之后，不改变 owner
+  引用（`pay`/`off`/`len`）而翻转某个带提示打包帧行体内的字节。下一次
+  合格读取校验该帧（SHA-256 + id + 提示绑定）且必须报错；对同一行的
+  完整读取以同样方式报错。不服务把部分转录冒充完整的回答。
+- **引用篡改：** 改动 owner 引用中的 `pay`、`off` 或 `len`（或将其指向
+  外来/损坏帧）。每条读取路径 —— 投影、保留与完整 —— 都必须校验失败并
+  报错；投影读取不得把提示折叠到外来字节上。
+- **owner id 篡改：** 就地改动 owner 引用的 `id`。投影读取把帧 id 与引用
+  id 比对、由该引用重算期望绑定并报错。
+- **仅提示篡改：** 只改 owner 提示（usage、首个 agent 名、内容/thinking/
+  error 判定，或父级）而帧不动，即使此前已有一次校验成功的读取。帧上
+  盖戳的 `childFactsHintBind` 不再等于由被改提示加该引用 id、父级与嵌套
+  lineage 重算的绑定，故每次投影读取都失败关闭地报错；没有 prime 或
+  缓存信任可回退。
+- **把提示移植到未盖戳帧：** 把提示拷到其旧帧不带 `childFactsHintBind`
+  的引用上（或从已盖戳帧剥掉绑定）。投影读取找不到匹配绑定并报错；
+  同一行去掉该提示后仍照常物化。
+- **保留/不支持形状的失败关闭：** 损坏一个被该页保留的帧（不支持形状、
+  多块行、别名/嵌套父行，或无作用域/完整读取上的任何行），并断言读取
+  报错（哈希/id 不符），且不把任何部分转录当作完整转录服务。
+- **缺失/符号链接 pack：** 删去某带提示行所属的 pack 代，或以符号链接
+  替换它；投影读取确切地像已解析读取那样报错。
+
+**宿主级覆盖：** `crates/host-core/src/sessions/history_scope_tests.rs` 中的
+`child_facts_*` Rust 测试（`cargo test -p host-core child_facts`）覆盖差分/
+零反序列化、缩放、append、rewrite 重打包、旧引用/重启、owner 损坏、重复
+id、嵌套与 contentLimit 行为，另有绑定测试
+`child_facts_hint_only_tamper_fails_closed_on_every_read`、
+`child_facts_hint_transplanted_to_unstamped_frame_fails_closed`、
+`child_facts_empty_nested_parent_never_folds` 与
+`child_facts_stamped_frame_reads_as_plain_record`。规划本身不做 pack IO，
+每个被省略的帧都在该次读取上接受 SHA-256 + id + 提示绑定的校验；这就是
+上方已接受的边界。
+
+## E2E-RETAINED-PROOF：scoped turn/after 拼接的聚合保留证明（03-runtime §04 §2.1/§5，ADR session-storage-delegated-histories 补充）
+
+含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用进程内聚合保留证明而不重读保留帧。证明仅覆盖摘要（精确来源戳、有序 packed ref、派生索引列），永不落盘；证明由本进程内发布重写或严格显式 scoped 准备建立（普通读取路径不播种）：严格准备在末端来源戳复验通过后、任何 commit 之前即在原始来源键下建立摘要——即使该 commit 永不发生，证明仍指向未变的原始来源；commit 成功后按重命名后键重新登记。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
+
+### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames（热证明跳过保留帧）
+
+- **前提：** 首回合带 packed 子历史、其后有普通回合的转录；证明已热（本进程发布重写生产，或先前严格 scoped 准备建立并在其成功 commit 时重新登记）。
+- **动作：** 对后一回合做显式 scoped `"turn"` 删除（在另一份夹具副本上另做 `"after"`）。
+- **断言：** 删除成功且 scoped 答案精确；无关保留子历史零 pack 字节/帧读取；pack 文件逐字节不变；其后真正读取精确服务该保留子历史。拼接后源上的第二次连续 scoped 删除以重登记证明复用，仍零保留帧读取。
+
+### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict（冷证明与失配回退严格路径）
+
+- **冷进程：** 无活证明（新进程或缓存被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功；严格准备在末端来源戳复验通过后（commit 之前）即在原始来源键下建立证明，其成功 commit 再按重命名后键重新登记供下次删除复用。证明仅进程内：磁盘上不得出现证明形状的工件，重启回到冷路径。
+- **引用篡改：** 改钉保留引用的载荷哈希（或移动 pack 代）：证明失配，严格校验裁决，删除拒绝且不修改 owner 与 pack。
+- **哈希合法畸形帧：** 损坏保留帧正文并把引用哈希改钉到损坏字节：证明失配（ref 身份移动），严格形状校验恰如完整反序列化般拒绝；该行真正读取同样失败关闭。
+- **竞态源移动：** 在严格准备暂停时移动来源戳：不为移动后的源建立证明，拼接失配而重试/回退锁定路径；其后对活源的删除重新严格校验。
+
+### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection（仅正文损坏的延迟检出）
+
+- **前提：** 证明已热；同长度就地损坏一个保留帧正文，不改钉其引用、保留文件戳。
+- **动作：** 不触及该保留子历史的普通显式 scoped `"turn"`/`"after"` 删除。
+- **断言：** 删除基于证明推进且不读该无关帧——该子历史的损坏可见性由拼接时移至其下一次真正访问，本场景只断言这一移动，不作更强主张（不主张防篡改）。该保留行不被拼接服务陈旧内容、也不被改动，其后真正读取失败关闭。
+
+### E2E-RETAINED-PROOF-index-drift-refuses-and-reseats（索引漂移拒绝并重座）
+
+- **前提：** 热证明下，分别漂移保留 packed 幸存行与内联幸存行存储的索引列（`text`）。
+- **断言：** 证明命中拼接在列摘要复核时拒绝（内联漂移同遍逐行比较，永不被 packed 命中掩盖），不重命名任何文件，全量 reseat 把漂移行修复为精确幸存文本，scoped 答案不变。
+
+### E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter（作用域限制与菜单预筛）
+
+- **tail / legacy：** 证明已热时，tail 拼接（`session.deleteTailFrom`）与 legacy ids-only 删除仍走严格逐帧校验（保留帧被读）；证明仅限普通显式 scoped `turn`/`after`。带非空快照侧车的幸存为空 `"revision"` 切除仍保持排除，不因证明放宽；**无侧车**的幸存为空 `"revision"` 切除同样逐帧严格校验保留 packed 帧（帧被读、无保留证明命中）——`revision` 删除无论有无侧车都不因证明放宽。
+- **非空侧车：** 保留内联 `Task` 启动行上的生产者形状覆盖在 `"turn"` 拼接时就地保留、保留 packed 帧零读取 —— 保留内联原始启动字节与既有的精确 `(callId, delegationId)` 侧车条目在发布后都不变（不折进 owner、不机会性裁剪，因此已结算报告不会被复制也不会被重写），有效行读取仍从保留的覆盖返回该已结算报告；垃圾/外国会话侧车行不接受任何覆盖，不强制读帧；packed 保留 `Task` 行永不走覆盖无关捷径。被拒绝（declined）的情形仍经完整重写漏斗物化，由该漏斗把有效保留快照折进 owner 并修剪其已决条目。
+- **删除选项菜单：** `session.deleteMessageOptions` 对 packed 行只跳过所有来源一致证明为非 `Task` 的帧（ref、layout task 索引与索引行 role/toolName 一致）；packed `Task` 行与任何身份缺失/不一致都读帧并由既有覆盖校验决定，各情形下可观察菜单答案与完整结果一致。
+
+#### E2E-SESSION-public-search-ignores-sidecar-settlement-text
+
+- **范围**：以证明方式确认安全的普通显式范围 `turn`/`after` 纯丢弃之后，只存在于快照旁侧条目里的 `Task` 结算在公共搜索中的行为，以及该行的未索引重放修复（03-runtime §04 §4.7b/§4.8/§5；ADR session-storage-delegated-histories）。与证明丢弃本身保留启动字节与旁侧条目的 `E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter`（非空侧车）配套。
+- **前提**：会话首回合启动一个 `Task`，其原始 owner 行仍读作 `running`，结算（`completed` 加一段相异的报告短语）只活在被接受的精确 `(callId, delegationId)` 侧车条目里；对后续回合的以证明方式确认安全的 `turn` 丢弃已经执行，原始 owner 仍携带着 running 启动行。丢弃之后追加一条携带着唯一标记的真实已索引 user 行，随后向旁侧文件注入数千行畸形行加一行无效 UTF-8，并让覆盖缓存保持冷状态。
+- **步骤**：1）对只存在于结算中的报告短语和真实标记分别运行发现（`search.sessions`）与 legacy 消息搜索（`search.query`）。2）对真实命中调用 `search.context`。3）删除该 `Task` 行的 `messages` 索引条目以模拟索引插入失败，再以过期/不存在的 turn id 重放原始 running 启动行，并再次读取会话与旁侧文件。
+- **预期**：两个搜索界面都不会浮现只存在于结算中的短语 —— `Task` 工具行不存索引文本，因此它从构造上不可搜索 —— 而真实标记在两个界面上都带真实片段命中。上下文提供不应用快照覆盖的原始窗口：窗口顺序即转写顺序，`Task` 行提供的字段（`role`、`toolName`、`created_at`）即原始启动行值，`content` 为空，没有一行包含结算短语，上一条/下一条匹配 ID 只跟随已索引文本。两个界面都不扫描旁侧文件（全扫描计数不动、畸形行不报错），也不重写它。重放之后，修复不写转写行、不遗忘任何旁侧条目（旁侧字节与身份保持不变，热与冷读取都是 `completed`），索引由有效覆盖行回填；无覆盖的行保留普通重放修复。结算本身只在暴露结果详情的普通会话读取上可观察。
+- **覆盖**：主机级 Rust 测试 `search_context_and_public_search_ignore_sidecar_settlement_text` 与 `unindexed_replay_repair_keeps_settlement_after_pure_discard`（`crates/host-core/src/sessions/child_storage_tests.rs`）；纯丢弃保留本身由上文保留证明作用域场景覆盖。
+- **链接规格**：`03-runtime/04-data-storage.md`（§4.7b、§4.8、§5）、`03-runtime/06-host-rpc-protocol.md`（搜索）、ADR session-storage-delegated-histories、ADR session-content-search。
+- **状态**：主机级单元已覆盖；完整渲染旅程为草稿（仅在明确要求时运行）。
+- **准备期结算竞态：** 在拼接证明内部（戳已捕获、尚未复验时）暂停准备，同时经生产者接口（producer seam）为一条保留的 running 启动行落入结算。移动后的旁侧戳以 `Retry` 拒绝陈旧提交：没有丢弃、没有折叠，owner 仍是 running 启动行，竞态落入的结算成为其报告的唯一副本。随后从移动后的源重新准备，丢弃合法应用，启动字节与旁侧文件逐字节不变，冷读取仍能提供该结算。由 `scoped_splice_settlement_race_retries_and_retained_settlement_survives` 覆盖。
+- **双重修订恢复：** 经生产者接口两次恢复同一 running 启动行变体，两次都结算且不复活。第一次恢复把旁侧结算折进恢复后的 owner 并修剪其条目（owner 行此后是唯一副本）；第二次恢复先把当前已结算的 live 分支归档进它自己的变体再恢复，产生同样的已结算可见行，没有条目可供复活。两次恢复之间对 `Task` 行的显式编辑永久获胜，永不被折叠覆盖。由 `double_revision_restore_of_running_launch_settles_twice_without_resurrection` 覆盖。
+
+#### E2E-STATISTICS-early-rows-narrow-read：检查器早期行统计使用一次狭窄读取
+
+- **范围：** 仅本地受支持会话；`03-runtime/06-host-rpc-protocol.md` 与 `03-runtime/01-ipc-protocol.md` 中的 `session.getStatistics` 主机合同与 `sessionGetStatistics`（`pi-desktop/session/statistics`）Electron seam，以及 `04-ux/08-component-spec.md` / `04-ux/09-interaction-patterns.md` 的检查器行为。
+- **前提：** 一个本地会话，其早期 own 行落在保留转录窗口之外，并有一份对同一物理前缀手工核对的预期折叠；layout 中同时存在一个巨大且损坏的 packed 委派子行载荷与一个已安装检查点。
+- **步骤：** 1）打开上下文用量检查器并计数读取。2）把每个显示数值与预期折叠逐项对比。3）在损坏 packed 子行/检查点夹具就位时再次打开。4）直接发送无效参数与未知会话 id。5）延迟统计回答，然后关闭面板、切换会话，并乱序投递回答。6）在 native id、remote id 与旧主机上重复。7）在提供了 `boundaryMessageId` 的延迟读取期间重写或删除前缀，再投递回答。8）打开一个保留的较旧实时窗口与早期前缀合法重叠、且重叠内共享同一消息 id 的会话。9）在投影尝试之间扰动 owner 源。
+- **预期：** 打开时对早期行恰好发出一次狭窄统计请求，且对这些行零次旧 1000/256 pager 请求；主机不打开 pack 帧、不读 snapshots/checkpoints，且不返回消息正文。整会话累计数值（按操作去重的用量、计时行、throughput）与预期折叠精确一致。**本轮合计**是最新一条已报告用量的 own 父回合在全部请求上的用量总和，包括历史 seam 早期一侧的请求，受支持折叠给出该整回合数值。一个主 id 在 1000 条原始物理行中重复出现时只计一次（canonical keep-last、位于首个槽位）；旧 pager 可能对该行双计，且不主张与旧 pager 每字段 bit 对齐——受支持路径的修正值即验收值，legacy 回退保留其原算法不变；整会话累计总量在两条路径上均不变。无效的 `id`/`messageBefore`（缺失、负数、非整数）为 `INVALID_PARAMS`。受支持路径的 `rows: null`（未知会话）、畸形信封、未知的 `unsupportedReason`、主机响应内部的重复行 id（校验层协议错误；主机保证 canonical id）以及其他一切主机错误——I/O、解码、鉴权、参数、stale——均为错误状态（仅显示实时窗口数值），绝不被静默替换为 legacy 数值。关闭后、切换会话后或卸载后送达的结果被丢弃、不会为已离开的会话缓存，乱序迟到回答不会覆盖当前会话，活动只读 rows 仅在打开面板生命周期内持有。native/remote id、仅回答确切 `-32601` + `NOT_FOUND` 配对的旧主机，以及主机恰好返回 `{unsupportedReason: 'ambiguousMessageIdentity' | 'legacyPackedIdentity' | 'unstableSource'}`（信封无其他内容）时，主进程精确映射为显式不支持并保留旧 pager；旧主机的其他错误或未知 reason 回答保持可见。packed 跨 owner 冲突为 `ambiguousMessageIdentity`；身份无法证明的 legacy packed ref 为 `legacyPackedIdentity`；缺失 own id 与坏 JSON 仍为真实错误、不回退。owner 源扰动下主机至多做两次投影尝试（初次 + 一次重试），随后释放 gate 并返回 `unstableSource`；外层请求预算不构成持续重算许可。提供了 `boundaryMessageId` 的读取不会把重写/删除后的前缀与陈旧实时窗口混算：该类重写/删除后带锚读取以可见的 `1008` / `STALE_BOUNDARY` 错误失败、不回退旧 pager；无锚（`boundaryMessageId` 缺失或 `null`）时边界与此前一样钳制，空字符串锚合法并按普通字符串校验。持久锚是 durable `session.get` 响应在实时行合并前首行的 id、随窗口携带——绝非当前实时列表首行。保留的较旧实时窗口与前缀合法重叠时，前缀 rows 与当前实时 rows 按 canonical id 合并（keep-last、位于首个槽位）：实时最新值胜，计时与用量恰计一次，重叠不是错误——与主机响应内部重复 id 仍为协议错误不同。成本回归：热 layout 上同步读取计数与 packed 子行数量无关（packed ref 只贡献 layout id、零 pack 正文字节）；冷 layout metadata 扫描仍可能为 O(owner 文件字节)，故不为冷路径主张 CPU 与子行数无关。旧 inline 子行当前仅由正确性路径读取以抽取身份/metadata 做跨 owner 检查——正文不物化、不返回——本情景不为 inline 子行主张零正文读取。仅 snapshot/子 pack 版本变化不使统计答案失效（owner 文件指纹 + 会话 summary）。
+- **上层实际已验证（最终 commit）：** 检查器正常 Electron 路径（一次狭窄读取、零次旧 pager get、数值与预期折叠一致）与窗口外样本的非零 duration/throughput 数值均已实际运行；见 `docs/performance/session-independence-activation-statistics-evidence.md` §4。其余特殊情形——损坏 pack/检查点夹具、延迟/乱序投递下的关闭/切换/卸载丢弃、native/remote/旧主机回退映射、渲染器实时重叠合并、延迟读取期间 anchor 重写/删除、owner 扰动至 `unstableSource`（含恰两次投影尝试且 gate 释放）——本轮**未**以渲染 Electron 情形运行，仅由 `crates/host-core/src/rpc/session_statistics.rs` 的主机单元测试覆盖（Electron 层 NOT RUN）。golden 累计 2.01M/1M 仅为测量比例示例，不是固定 fixture 的精确验收值；验收标准为与实际所用 fixture 的预期折叠相等。
+- **链接规格：** `03-runtime/06-host-rpc-protocol.md`（`session.getStatistics`）、`03-runtime/01-ipc-protocol.md`（`session/statistics`）、`04-ux/08-component-spec.md`（上下文检查器）、`04-ux/09-interaction-patterns.md`（上下文检查点生命周期）。
+- **覆盖：** `crates/host-core/src/rpc/session_statistics.rs` 的主机单元测试覆盖线缆合同与投影。被测源 `3883604426e1f114c235120184ef3d85eb76fbd4` 下，下述主机边界脚本通过、正常检查器 Electron 路径完成（见上性能证据记录），所列 Electron 特殊情形仍为 NOT RUN——不为其主张任何 runner 结果。
+- **主机边界脚本（独立层级，不构成本情景完整 PASS）：** `scripts/e2e-session-statistics.mjs` 在临时数据目录中通过真实 NDJSON RPC 驱动已构建的 Host 二进制（仅经公开 `session.create`/`session.appendMessage` 播种；无桌面窗口、Electron、provider 或网络），以 `PI_DESKTOP_HOST_BIN=target/release/pi-desktop-host-core` 与 `node scripts/e2e-session-statistics.mjs` 运行；需要由被测源码构建的 Host 二进制（`pnpm build:host`）与已构建的 shared 包（`pnpm build:js`）；未设 `PI_DESKTOP_HOST_BIN` 时，`scripts/e2e/host.mjs` 的解析器会尝试 `target/debug/pi-desktop-host-core`。其检查仅覆盖 Host 前缀投影：`zero-prefix`、`early-window-boundary`、`assistant-fields`、`valid-anchor`、`tool-fields`、`clamp-and-child-filter`、`stale-anchors`、`null-anchor`、`unknown-session`、`invalid-params`、`child-first-no-boundary`，并断言每份回答均不含正文标记与禁用行键。脚本 PASS 仅为其打印名称 `E2E-SESSION-STATISTICS` 下的主机边界结果。正常渲染路径已如上完成；Electron 特殊情形（损坏 pack/检查点夹具、延迟/乱序投递下的关闭/切换/卸载丢弃、native/remote/旧主机回退映射、渲染器实时重叠合并、延迟读取期间 anchor 重写/删除、owner 扰动至 `unstableSource`）在 Electron 层仍为 NOT RUN，由主机单元测试覆盖。跨 owner 重复 id（`ambiguousMessageIdentity`）、`legacyPackedIdentity` 与扰动裁决无法经脚本公开播种构造，由 `crates/host-core/src/rpc/session_statistics.rs` 的主机单元测试覆盖。
+- **状态：PARTIAL——主机边界 PASS 与正常 Electron 路径已完成；Electron 特殊情形 NOT RUN。** 记录运行：被测源 `3883604426e1f114c235120184ef3d85eb76fbd4`（干净）；旅程 A/B 基线 `905e30c8a788296af0997f7683da8851c8eae13b`，Host `73a5893d59a91676ce37f55dcc02ac20b0b8d12d0b9eb1644eb176e0e0f23fd3`，main `1c68c3e7c6abd834b55c59486eb49412705352735d06c57268dfe4474c638e9c`；E2E 套件：`scripts/e2e-session-statistics.mjs`（PASS）、`scripts/e2e-transcript-cache.mjs`（PASS）、scratch 旅程/统计 runner（正常检查器路径 PASS，见性能证据记录）；结果：主机与正常路径 PASS、特殊情形 NOT RUN；环境：darwin arm64、Node `v24.12.0`、隔离 profile/data/project 副本、仅 loopback fixture provider。

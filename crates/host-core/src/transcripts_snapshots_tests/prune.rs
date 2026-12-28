@@ -118,6 +118,7 @@ fn rewrite_benchmark_append_vs_prune_logical_io_and_latency() {
         assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
         plain.push(t.elapsed());
     }
+    drain_maintenance_for_tests();
     let newest = seed_raw_bulky(dir.path(), "s1", "bench", 40, 256 * 1024);
     let raw_len = snapshot_file_len(dir.path(), "s1");
     let retain = HashSet::from([index_key("call-1", "delegate-1")]);
@@ -288,6 +289,7 @@ fn cleanup_preserves_invalid_utf8_and_unknown_rows_through_fold_prune_and_forget
     reset_cache_for_tests();
     let final_progress = bulky_progress("turn-final", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    drain_maintenance_for_tests();
     let raw = fs::read(&path).unwrap();
     assert!(
         retained(&raw),

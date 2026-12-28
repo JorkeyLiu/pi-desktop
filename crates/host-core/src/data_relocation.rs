@@ -334,8 +334,12 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
             let reference = child_pack::parse_ref_line(line_text)?;
             let meta = reference.meta_index();
             let record = pack_reader.read_record(&meta, &reference.id)?;
-            let original_frame: Value = serde_json::from_str(&pack_reader.read_frame_bytes(&meta)?)
-                .context("parse relocation child frame")?;
+            let mut original_frame: Value =
+                serde_json::from_str(&pack_reader.read_frame_bytes(&meta)?)
+                    .context("parse relocation child frame")?;
+            if let Some(object) = original_frame.as_object_mut() {
+                object.remove(child_pack::HINT_BIND_KEY);
+            }
             let mut frame_value = tagged_value("message", serde_json::to_value(&record)?);
             let structured_changed = roots.structured(&mut frame_value);
             let remapped: MessageRecord = serde_json::from_value(frame_value.clone())?;
@@ -343,7 +347,8 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
             if structured_changed || frame_value != original_frame {
                 changed = true;
             }
-            let frame = frame_value.to_string();
+            let child_pack::PreparedPackFrame { frame, hint } =
+                child_pack::prepare_frame_value(&remapped, &mut frame_value)?;
             pack_writer.write_all(frame.as_bytes())?;
             let rebuilt = child_pack::build_ref(
                 &remapped,
@@ -351,6 +356,7 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
                 pack_off,
                 frame.len() as u64,
                 &child_pack::sha256_hex(frame.as_bytes()),
+                hint,
             );
             pack_off = pack_off
                 .checked_add(frame.len() as u64)

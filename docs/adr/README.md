@@ -34,6 +34,7 @@ Each ADR includes:
 | scheduled-desktop-automations | [Desktop automation scheduling](scheduled-desktop-automations.md) | Accepted for implementation |
 | subagent-model-fallback | [Ordered subagent model fallback](subagent-model-fallback.md) | Accepted for implementation |
 | subagent-model-opt-in | [Separate Subagent Model Opt-In from Definition Pins](subagent-model-opt-in.md) | Accepted for implementation |
+| subagent-runtime-owned-tool-identity | [Runtime-owned execution identity for subagent tool calls](subagent-runtime-owned-tool-identity.md) | Accepted for implementation (related ADR 0062, ADR 0089, ADR 0357) |
 | 0001 | Use Electron as the desktop shell | Accepted |
 | 0002 | Use the pi Agent Harness as the kernel | Accepted |
 | 0003 | Hybrid runtime — Rust host core + Node pi agent sidecar | Superseded in part |
@@ -270,7 +271,7 @@ Each ADR includes:
 | 0232 | Keep macOS DMG opening guidance text-only | Superseded for macOS distribution by 0309 |
 | 0233 | Renderer-owned multi-folder project creation | Accepted (amends ADR 0011 / ADR 0016) |
 | 0234 | Keep project memory host-owned and path-scoped | Accepted |
-| 0235 | Preserve domain facades and enforce architecture budgets | Accepted |
+| 0235 | Preserve domain facades and enforce architecture budgets | Accepted (source-size gates/allowlist retired; see ADR amendment) |
 | 0236 | Restore archived projects when session import adds a bound session | Accepted |
 | 0237 | Keep Session Orchestration in an Official Plugin | Accepted |
 | 0238 | Prioritize MainChat in the three-column shell | Accepted (amends ADR 0226) |
@@ -304,7 +305,7 @@ Each ADR includes:
 | 0260 | [Plugin runtime theme APIs and sidebar image token](0260-plugin-runtime-theme-apis.md) | Accepted for implementation |
 | 0265 | [Priority block and row actions for the Host-owned turn queue](0265-turn-queue-priority-block-and-row-actions.md) | Accepted for implementation (D429; amends ADR 0213 / 0118) |
 | session-content-search | [Discover sessions by indexed message text](session-content-search.md) | Accepted |
-| session-storage-delegated-histories | [Independent delegated histories in the owner transcript](session-storage-delegated-histories.md) | Accepted |
+| session-storage-delegated-histories | [Independent delegated histories in the owner transcript](session-storage-delegated-histories.md) | Accepted ("no second persisted index" clause superseded in part by ADR 0362 for the `delegationRuns` opt-in only) |
 | transcript-reading-ownership | [Share renderer history and search views](transcript-reading-ownership.md) | Accepted |
 | 0266 | [Plugin fs roots follow the calling session](0266-plugin-fs-root-follows-the-calling-session.md) | Accepted (D093) |
 | tray-session-shortcuts | [Bounded session navigation in the native tray](tray-session-shortcuts.md) | Accepted (amends ADR 0078; issue #293) |
@@ -327,7 +328,7 @@ Each ADR includes:
 | 0283 | [Remote MCP server OAuth 2.1 authentication](0283-remote-mcp-oauth.md) | Accepted |
 | 0284 | [Headless runtime boundary in `packages/host-runtime`](0284-headless-runtime-boundary.md) | Accepted for implementation (D447; ADR 0205 R2 prerequisite) |
 | 0285 | [`RACP-WS` transport in `packages/racp`](0285-racp-ws-transport.md) | Accepted for implementation (D448; ADR 0205 R2) |
-| 0286 | [Remote-host desktop kernel](0286-remote-host-desktop-kernel.md) | Accepted for implementation (D449; ADR 0205 R2) |
+| 0286 | [Remote-host desktop kernel](0286-remote-host-desktop-kernel.md) | Accepted for implementation (D449; ADR 0205 R2; 1500-LOC pin retired, see ADR amendment) |
 | 0287 | [Host-rendered plugin scenic Settings surfaces](0287-host-rendered-plugin-scenic-settings-surfaces.md) | Accepted for implementation |
 | 0288 | [Package-local theme assets remain available](0288-package-local-theme-assets.md) | Accepted for implementation (amends ADR 0255) |
 | 0289 | [Signed macOS GitHub Releases and in-app update delivery](0289-signed-macos-github-releases.md) | Accepted (D450; amends ADR 0022 / 0145 / 0191 / 0204 / D078) |
@@ -408,5 +409,7 @@ Each ADR includes:
 | 0356 | [Main-session auto self-handoff — the model hands off, the runtime installs the message-flow rebuild](0356-main-session-auto-self-handoff.md) | Superseded by ADR 0357 |
 | 0357 | [Runtime-owned handoff — an isolated summary request replaces the model-called handoff tool](0357-runtime-owned-handoff-summary.md) | Accepted for implementation (supersedes ADR 0356; narrow exception to ADR 0355) |
 | 0358 | [Retire explicit delegate termination — passive text ends the delegate](0358-retire-explicit-delegate-termination.md) | Accepted (user-approved retirement; removal present uncommitted in the runtime-owned-handoff worktree, landing validation pending) |
-| 0359 | [Bounded MAIN display reads carry per-call child facts, not cold child rows](0359-bounded-main-display-reads.md) | Accepted — implemented in candidate, not shipped (caller-approved compatible contract; opt-in latest bounded MAIN display read via `projectChildFacts` omits eligible cold child rows and carries `childRunFacts` on retained `Task` rows, extending ADR 0335 §11; integration/performance acceptance and operations/capacity validation pending) |
+| 0359 | [Bounded MAIN display reads carry per-call child facts, not cold child rows](0359-bounded-main-display-reads.md) | Accepted — implemented in candidate, not shipped (caller-approved compatible contract; opt-in latest bounded MAIN display read via `projectChildFacts` omits eligible cold child rows and carries `childRunFacts` on retained `Task` rows, extending ADR 0335 §11; §7's deferred persisted summary superseded in part by ADR 0362 for the `delegationRuns` opt-in only; integration/performance acceptance and operations/capacity validation pending) |
 | 0360 | [Handoff observability — a live activity event and a narrow per-checkpoint summary read](0360-handoff-observability.md) | Accepted — implemented and verified by final run `f382…` (all six E2E suites PASS; see ADR/E2E record) (additive `handoff_activity` event with per-operation identity and real generation/attempt/terminal truth; additive `mainHandoff` mark identity; internal `session.getHandoffSummary` / `pi-desktop/session/get-handoff-summary` per-checkpoint read answering null or exact identity + validated text; no plugin allowlist; thresholds, retries, installs, undo, and persisted formats unchanged) |
+| 0361 | [Narrow session statistics read for earlier rows; bounded checkpoints stay main-v1-gated](0361-narrow-session-statistics-read.md) | Accepted for implementation (additive `session.getStatistics` prefix read + `sessionGetStatistics` IPC; local-only capability routing with explicit unsupported fallback to the unchanged 1000/256 pager, real failures never fall back; bounded-checkpoint fast path only for all-`sha256-main-v1` chains proven equivalent to the full-line oracle, otherwise declines to it; no benchmark or parity claim) |
+| 0362 | [Opt-in durable delegation run records as the bounded-read authority](0362-opt-in-delegation-run-records.md) | Accepted — schema-2 format implemented in `transcripts/delegation_runs.rs` (acceptance measured separately, no benchmark claimed) (additive per-`Task`-call self-verified head/snapshot/tail records linked to existing `callId`/`delegationId`/resume/nested identities serve `delegationRuns: true` on the idle-gated latest bounded `main` read and the unbounded `runtimeProjection` cold-start read, echoing iff actually used; no pack I/O or per-child planning on supported histories, legacy otherwise incl. stale-fence/pre-existing fallback, invalid records fail closed; supersedes ADR 0359 §7 deferral and the delegated-histories "no second persisted index" clause in part, for this opt-in only) |

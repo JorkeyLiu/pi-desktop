@@ -1,0 +1,715 @@
+//! Scoped turn/after deletion over retained packed sub-histories: the
+//! aggregate retained proof (see `transcripts::retained_proof`) must let
+//! an ordinary delete skip reading retained packed frames it cannot
+//! affect, while every evidence failure keeps the strict verification —
+//! and the strict path keeps refusing what the proof path would never
+//! have served. Synthetic fixtures only; no real session is read.
+
+use super::*;
+use serde_json::json;
+
+fn test_db() -> crate::db::test_support::TestDb {
+    crate::db::test_support::TestDb::new()
+}
+
+fn ui(value: Value) -> UiMessage {
+    serde_json::from_value(value).unwrap()
+}
+
+fn ts(index: usize) -> String {
+    format!(
+        "2026-10-11T{:02}:{:02}:{:02}.000Z",
+        (index / 3600) % 24,
+        (index / 60) % 60,
+        index % 60
+    )
+}
+
+fn user_message(id: &str, text: &str, index: usize) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "user", "content": text, "createdAt": ts(index),
+    }))
+}
+
+fn assistant_message(id: &str, text: &str, index: usize) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "assistant", "content": text, "createdAt": ts(index),
+    }))
+}
+
+fn child_message(id: &str, text: &str, index: usize, parent: &str) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "assistant", "content": text, "createdAt": ts(index),
+        "parentToolCallId": parent,
+    }))
+}
+
+fn task_message(
+    id: &str,
+    call_id: &str,
+    delegation_id: &str,
+    index: usize,
+    status: &str,
+) -> UiMessage {
+    ui(json!({
+        "id": id, "role": "tool", "content": "", "createdAt": ts(index),
+        "toolName": "Task", "toolCallId": call_id,
+        "toolResult": {"details": {
+            "delegationId": delegation_id, "status": status, "result": "completed",
+        }},
+    }))
+}
+
+/// One retained packed child (turn 1), then two ordinary turns: deleting
+/// turn 2 or everything after it must decide without touching the pack.
+fn retained_fixture() -> Vec<UiMessage> {
+    vec![
+        user_message("u1", "root ask", 0),
+        task_message("task1", "call-1", "del-1", 1, "completed"),
+        child_message("child1", "retained child body", 2, "call-1"),
+        user_message("u2", "second ask", 3),
+        assistant_message("a2", "second answer", 4),
+        user_message("u3", "third ask", 5),
+        assistant_message("a3", "third answer", 6),
+    ]
+}
+
+fn seeded(db: &Database) -> String {
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    replace_messages(db, &session.id, &retained_fixture()).unwrap();
+    session.id
+}
+
+fn detail_ids(db: &Database, session_id: &str) -> Vec<String> {
+    get_session(db, session_id)
+        .unwrap()
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+fn owner_and_pack(db: &Database, session_id: &str) -> (String, Vec<u8>, std::path::PathBuf) {
+    let owner_path = transcripts::transcript_path(db.data_dir(), session_id).unwrap();
+    let owner = std::fs::read_to_string(&owner_path).unwrap();
+    let gens = transcripts::child_pack::list_gens(db.data_dir(), session_id);
+    assert_eq!(gens.len(), 1, "fixture packs into one generation");
+    let pack = transcripts::child_pack::pack_path(db.data_dir(), session_id, gens[0]).unwrap();
+    let bytes = std::fs::read(&pack).unwrap();
+    (owner, bytes, pack)
+}
+
+fn child1_ref(owner: &str) -> transcripts::child_pack::ChildRef {
+    let line = owner
+        .lines()
+        .find(|l| l.contains("child1"))
+        .expect("child_ref line for child1");
+    transcripts::child_pack::parse_ref_line(line).unwrap()
+}
+
+#[test]
+fn after_delete_skips_retained_packed_frames_and_keeps_body_readable() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (_, pack_before, pack) = owner_and_pack(&db, &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("after"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "retained packed frames were read for an unrelated after-delete"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    assert_eq!(std::fs::read(&pack).unwrap(), pack_before, "pack mutated");
+
+    // The retained sub-history is still served exactly, on a later true read.
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u2", "a2"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+    assert_eq!(result.kept_count, 5);
+    assert_eq!(result.last_seq, 5);
+}
+
+#[test]
+fn turn_delete_with_nonempty_running_task_snapshot_skips_packed_frames() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    // Turn 1: a still-running Task launch (inline) with one packed child.
+    // A nonempty accepted snapshot sidecar exists for its pair, but the
+    // overlay is producer-shaped over the launch row only — the retained
+    // packed child is completely unrelated to it.
+    let mut messages = retained_fixture();
+    messages[1] = task_message("task1", "call-1", "del-1", 1, "running");
+    replace_messages(&db, &session_id, &messages).unwrap();
+
+    // File the accepted snapshot through the production accept path.
+    let preimage = TranscriptPreimage::read(&db, &session_id).unwrap();
+    let live = preimage.live_records(&db, &session_id).unwrap();
+    let launch = live.iter().find(|r| r.id == "task1").unwrap().clone();
+    let mut snapshot = launch.clone();
+    if let Some(block) = snapshot
+        .blocks
+        .as_array_mut()
+        .and_then(|blocks| blocks.iter_mut().find(|b| b["type"] == "tool_call"))
+    {
+        block["result"]["details"]["status"] = json!("completed");
+        block["result"]["text"] = json!("settled report");
+    }
+    transcripts::snapshots::accept(db.data_dir(), &session_id, &launch, &snapshot, &ts(99))
+        .unwrap();
+    let sidecar = db
+        .data_dir()
+        .join(format!("sessions/{session_id}.snapshots.jsonl"));
+    assert!(
+        std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) > 0,
+        "fixture sidecar must be nonempty"
+    );
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "packed child frame was read despite a proven irrelevant snapshot"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn proof_ref_tamper_falls_back_to_strict_verification_and_refuses() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, pack_before, pack) = owner_and_pack(&db, &session_id);
+    let reference = child1_ref(&owner);
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    // Re-pin the ref to a different (still well-shaped) payload hash: the
+    // aggregate proof no longer matches the current refs, so the strict
+    // hash verification decides — and refuses, without mutation.
+    let tampered = owner.replace(&reference.pay, &"0".repeat(64));
+    assert_ne!(tampered, owner);
+    std::fs::write(&owner_path, &tampered).unwrap();
+
+    transcripts::read_stats::reset();
+    let outcome = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None);
+    assert!(outcome.is_err(), "tampered ref was accepted: {outcome:?}");
+    assert_eq!(std::fs::read(&pack).unwrap(), pack_before, "pack mutated");
+    assert_eq!(
+        std::fs::read_to_string(&owner_path).unwrap(),
+        tampered,
+        "owner mutated on refusal"
+    );
+}
+
+#[test]
+fn in_place_frame_corruption_with_valid_hash_falls_back_and_refuses() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, bytes, pack) = owner_and_pack(&db, &session_id);
+    let reference = child1_ref(&owner);
+    let meta = reference.meta_index();
+    // Same length, different body, ref hash re-pinned to the corrupted
+    // body: only strict shape validation can catch this. The aggregate
+    // proof must miss (the ref identity moved), and the strict path must
+    // refuse exactly as before this proof existed.
+    let bad_head = br#"{"type":"message","id":"child1","role":123,"blocks":[],"pad":""#;
+    let bad_tail = br#"","createdAt":"2026-10-11T00:00:02.000Z"}"#;
+    let pad_len = (meta.len as usize)
+        .checked_sub(bad_head.len() + bad_tail.len())
+        .expect("frame long enough for the malformed shape");
+    let mut bad = Vec::with_capacity(meta.len as usize);
+    bad.extend_from_slice(bad_head);
+    bad.resize(bad_head.len() + pad_len, b'x');
+    bad.extend_from_slice(bad_tail);
+    assert_eq!(bad.len() as u64, meta.len);
+    let mut rebuilt = Vec::new();
+    rebuilt.extend_from_slice(&bytes[..meta.off as usize]);
+    rebuilt.extend_from_slice(&bad);
+    rebuilt.extend_from_slice(&bytes[(meta.off + meta.len) as usize..]);
+    assert_eq!(
+        rebuilt.len(),
+        bytes.len(),
+        "same-length corruption required"
+    );
+    std::fs::write(&pack, &rebuilt).unwrap();
+    let new_pay = transcripts::child_pack::sha256_hex(&bad);
+    let owner_after = owner.replace(&meta.pay, &new_pay);
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    std::fs::write(&owner_path, &owner_after).unwrap();
+
+    let outcome = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None);
+    assert!(
+        outcome.is_err(),
+        "hash-valid malformed retained frame was accepted: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&pack).unwrap(),
+        rebuilt,
+        "pack mutated on refusal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&owner_path).unwrap(),
+        owner_after,
+        "owner mutated on refusal"
+    );
+    // And the retained row itself still fails closed on a true read.
+    assert!(get_session(&db, &session_id).is_err());
+}
+
+#[test]
+fn body_only_corruption_is_detected_at_true_read_after_proven_delete() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, bytes, pack) = owner_and_pack(&db, &session_id);
+    let reference = child1_ref(&owner);
+    // Corrupt the body in place, same length, WITHOUT re-pinning the ref:
+    // this is the accepted delayed-detection boundary — the frames the
+    // delete covers are completely unrelated, so the delete proceeds on
+    // the proof over the refs, and the retained row fails closed when it
+    // is actually read.
+    let meta = reference.meta_index();
+    let mut corrupted = bytes.clone();
+    let start = (meta.off as usize) + 10;
+    corrupted[start] = if corrupted[start] == b'X' { b'Y' } else { b'X' };
+    let mtime = std::fs::metadata(&pack).unwrap().modified().unwrap();
+    std::fs::write(&pack, &corrupted).unwrap();
+    // Restore the stamp: this is exactly the mtime-preserving in-place
+    // edit the proof boundary names. (An edit that moves mtime misses
+    // the proof and takes the strict path, as the tamper tests prove.)
+    std::fs::File::options()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let _ = owner;
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "body-only corruption must not force rereading unrelated frames"
+    );
+    // True read of the retained row fails closed; nothing is served stale.
+    assert!(
+        get_session(&db, &session_id).is_err(),
+        "corrupted retained body was served after the proven delete"
+    );
+}
+
+#[test]
+fn index_column_drift_refuses_proof_path_and_full_reseat_repairs() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Drift the stored index text of the retained packed row: the proof's
+    // columns digest no longer matches the stored rows, so the splice
+    // must refuse and the full reseat path repairs the index instead of
+    // silently keeping the drift.
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted text' WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("retained child body"));
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+}
+
+#[test]
+fn proof_is_reused_across_consecutive_scoped_deletes() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::read_stats::reset();
+    delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(transcripts::read_stats::pack_bytes_read(), 0);
+    // Second consecutive scoped delete over the spliced source: the proof
+    // was re-registered under the post-rename key at commit.
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "second delete re-read retained frames instead of reusing the proof"
+    );
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}
+
+#[test]
+fn proof_covers_more_than_22068_packed_rows() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    let session_id = session.id.clone();
+    // 22069 packed child rows under 40 delegations (plus Task launches):
+    // past the largest known delegation scale. The aggregate bound is on
+    // evidence bytes, not row count, so the proof must still apply.
+    let mut messages = vec![user_message("u1", "root ask", 0)];
+    let mut index = 1usize;
+    for delegation in 0..40 {
+        let call_id = format!("call-{delegation}");
+        let delegation_id = format!("del-{delegation}");
+        messages.push(task_message(
+            &format!("task-{delegation}"),
+            &call_id,
+            &delegation_id,
+            index,
+            "completed",
+        ));
+        index += 1;
+        let children = if delegation == 0 {
+            22069 - 39 * 551
+        } else {
+            551
+        };
+        for child in 0..children {
+            let n = delegation * 1000 + child;
+            messages.push(child_message(
+                &format!("child-{n}"),
+                "body",
+                index % 86_400,
+                &call_id,
+            ));
+            index += 1;
+        }
+    }
+    messages.push(user_message("u2", "second ask", index));
+    messages.push(assistant_message("a2", "second answer", index + 1));
+    replace_messages(&db, &session_id, &messages).unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "aggregate proof did not cover a >22068-row retained history"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+}
+
+#[test]
+fn first_delete_after_cold_proof_verifies_strictly_then_reuses() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Simulate a cold process (e.g. right after a restart, before any
+    // publishing write or whole-history read seeded the proof): the first
+    // delete pays the strict per-frame verification, and establishes the
+    // proof for the next one.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "cold proof must fall back to strict verification exactly once"
+    );
+    assert!(
+        transcripts::read_stats::pack_bytes_read() > 0,
+        "strict fallback must have read the retained frame"
+    );
+
+    // The owner changed under the rename and the sidecar prune path ran;
+    // the proof was re-registered under the post-rename key, so the next
+    // delete reuses it at zero frame reads.
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "proof was not reusable after the first splice renamed the owner"
+    );
+}
+
+#[test]
+fn foreign_and_garbage_sidecar_lines_do_not_block_the_shortcut() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // A nonempty sidecar holding only garbage and a foreign session's
+    // accepted-shaped line: the overlay cache accepts neither, so no
+    // Task row is overlayable and the packed frames stay unread.
+    let sidecar = db
+        .data_dir()
+        .join(format!("sessions/{session_id}.snapshots.jsonl"));
+    std::fs::write(
+        &sidecar,
+        "not json at all\n{\"schema\":1,\"sessionId\":\"someone-else\",\"savedAt\":\"2026-10-11T00:00:00.000Z\",\"callId\":\"call-1\",\"delegationId\":\"del-1\",\"message\":{}}\n",
+    )
+    .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "foreign/garbage sidecar lines wrongly forced a frame read"
+    );
+}
+
+#[test]
+fn inline_only_column_drift_is_not_masked_by_packed_proof() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Drift ONLY an inline survivor's stored text. The packed proof must
+    // not mask inline drift: the splice refuses and the full reseat
+    // repairs the inline row exactly as it would without any proof.
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted inline' WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+        )
+        .unwrap();
+
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("root ask"),
+        "inline drift survived behind a packed proof hit"
+    );
+}
+
+#[test]
+fn packed_drift_refuses_proof_and_strict_recovers() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Drift the packed survivor's stored text: the single-pass check must
+    // refuse (digest mismatch), fall back to strict+reseat, and repair.
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted packed' WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert!(
+        transcripts::read_stats::pack_frames_read() > 0,
+        "packed drift did not take the strict path"
+    );
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("retained child body"));
+}
+
+#[test]
+fn proof_store_with_stale_captured_key_never_plants() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, _bytes, _pack) = owner_and_pack(&db, &session_id);
+    let reference = child1_ref(&owner);
+    let meta = reference.meta_index();
+    // Capture the key, then move the source (pack length changes). A store
+    // carrying the pre-move key must refuse to cache; a store that
+    // re-captures unconditionally would plant a proof for a source whose
+    // frames were never verified in this state.
+    let captured = transcripts::retained_proof::capture_key(db.data_dir(), &session_id)
+        .expect("capturable key");
+    let pack_path = transcripts::child_pack::pack_path(
+        db.data_dir(),
+        &session_id,
+        transcripts::child_pack::list_gens(db.data_dir(), &session_id)[0],
+    )
+    .unwrap();
+    let mut grown = std::fs::read(&pack_path).unwrap();
+    grown.push(b'x');
+    std::fs::write(&pack_path, &grown).unwrap();
+
+    let columns = std::collections::HashMap::from([(
+        meta.id.clone(),
+        transcripts::child_pack::IndexColumns {
+            role: "assistant".into(),
+            tool_name: None,
+            is_error: false,
+            text: Some("retained child body".into()),
+            created_at_ms: 0,
+            streaming: 0,
+        },
+    )]);
+    let columns_digest_value = {
+        use sha2::Digest as _;
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        for (id, cols) in &columns {
+            transcripts::retained_proof::update_columns_digest(&mut hasher, id, cols);
+        }
+        hasher.finalize().into()
+    };
+    transcripts::retained_proof::store_digest_with_captured_key(
+        db.data_dir(),
+        &session_id,
+        std::slice::from_ref(&meta),
+        transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta)),
+        columns_digest_value,
+        &captured,
+    );
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_none(),
+        "proof planted under a key captured before the source moved"
+    );
+}
+
+#[test]
+fn raced_source_move_during_strict_verify_plants_no_proof() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Cold proof: the first delete must take the strict loop, where the
+    // deterministic gate pauses after the frame verifies.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    transcripts::arm_splice_prep_gate(&session_id, entered_tx, release_rx);
+
+    let data2 = db.data_dir().to_path_buf();
+    let sid2 = session_id.clone();
+    // The releaser thread moves the source stamp after the gate is
+    // entered, then releases the paused preparation. (The delete itself
+    // runs on this thread: `Database` is not `Send`, and the gate is
+    // process-global, so the pause binds correctly either way.)
+    let releaser = std::thread::spawn(move || {
+        let _ = entered_rx.recv();
+        let owner_path = transcripts::transcript_path(&data2, &sid2).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&owner_path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let _ = release_tx.send(());
+    });
+    let raced = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None);
+    releaser.join().expect("releaser thread panicked");
+    // The stamp moved under preparation: the splice proof must miss
+    // (Stale) and the caller falls back — the delete still succeeds via
+    // the strict/full path, never from a stale splice nor an error.
+    assert!(raced.is_ok(), "raced delete failed outright: {raced:?}");
+
+    // The raced preparation planted nothing under its pre-move key: a
+    // following delete proceeds correctly (the fallback funnel above
+    // legitimately established a fresh proof from records it wrote), and
+    // a tampered ref still refuses rather than being served by any
+    // stale plant.
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}
+
+#[test]
+fn revision_delete_never_uses_or_plants_the_retained_proof() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Make u2 a single-variant revision family: its only variant is the
+    // live branch, so the revision plan is splice-eligible (no stored
+    // survivor variant to materialize) with packed child1 as a survivor.
+    let mut live_root = user_message("u2", "second ask", 3);
+    live_root.revision_root_id = Some("u2".to_string());
+    live_root.revision_count = Some(1);
+    live_root.active_revision = Some(1);
+    let live_branch = vec![
+        live_root.clone(),
+        assistant_message("a2", "second answer", 4),
+    ];
+    save_message_revision(&db, &session_id, "u2", &live_branch, true).unwrap();
+    // The stored live row must carry the family stamp for the plan's
+    // current-revision resolution; reseat it through the funnel (which
+    // also re-seeds the proof over the unchanged retained child).
+    let mut rows = retained_fixture();
+    rows[3] = live_root;
+    replace_messages(&db, &session_id, &rows).unwrap();
+
+    let (_, pack_before, _) = owner_and_pack(&db, &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("revision"), Some(1)).unwrap();
+    // A revision discard runs from the anchor to the end of the
+    // transcript, so u3/a3 go with the u2 family.
+    assert_eq!(result.deleted_ids, vec!["u2", "a2", "u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        pack_before.len(),
+        "revision deletion must strict-verify retained packed frames, never reuse the proof"
+    );
+
+    // The revision preparation/commit must not have planted a proof
+    // either: after forgetting the funnel-seeded proof and appending a
+    // fresh turn, a following scoped turn delete still pays the strict
+    // verification of the retained child frame.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    append_message(&db, &session_id, &user_message("u4", "fourth ask", 7), None).unwrap();
+    append_message(
+        &db,
+        &session_id,
+        &assistant_message("a4", "fourth answer", 8),
+        None,
+    )
+    .unwrap();
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u4", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u4", "a4"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        pack_before.len(),
+        "revision preparation planted a retained proof"
+    );
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}

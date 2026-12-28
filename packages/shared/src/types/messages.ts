@@ -222,6 +222,46 @@ export type CanonicalPosition = { anchor: number; local: number };
 
 /** Durable assistant-response finality; see `UiMessage.responseFinality`. */
 export type ResponseFinality = "non_final" | "final";
+
+/**
+ * One own-session timing-statistics row: the durable timing/usage facts of a
+ * physical transcript row, without content or blocks. Served by the host's
+ * `session.getStatistics` prefix read and folded in the renderer through the
+ * existing session-timing folds; the host never aggregates.
+ */
+export type SessionTimingStatsRow = Pick<
+  UiMessage,
+  | "id"
+  | "role"
+  | "status"
+  | "createdAt"
+  | "responseDurationMs"
+  | "providerWaitMs"
+  | "modelStreamDurationMs"
+  | "toolStatus"
+  | "toolCompletedAt"
+  | "toolDurationMs"
+  | "parentToolCallId"
+  | "nestedParentToolCallId"
+  | "throughput"
+  | "usage"
+>;
+
+/**
+ * Renderer envelope for `sessionGetStatistics`. `supported: false` marks a
+ * backend that cannot serve the statistics capability (remote/native, or a
+ * local host predating `session.getStatistics`); the renderer then keeps its
+ * legacy paged read. `rows: null` on a supported answer means the host does
+ * not know the session — an error state, never a fallback signal.
+ */
+export type SessionGetStatisticsResult =
+  | { supported: false }
+  | {
+      supported: true;
+      rows: SessionTimingStatsRow[] | null;
+      /** Whether the full physical prefix's first row began a turn segment. */
+      startsWithBoundary: boolean;
+    };
 export type UiMessage = {
   id: string;
   role: UiMessageRole;

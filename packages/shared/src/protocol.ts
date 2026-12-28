@@ -161,6 +161,8 @@ export const IPC = {
      * body; see `SessionGetHandoffSummaryRequest`. */
     sessionGetHandoffSummary: "pi-desktop/session/get-handoff-summary",
     sessionGet: "pi-desktop/session/get",
+    /** Own-row timing statistics prefix for one session; see SessionTimingStatsRow. */
+    sessionGetStatistics: "pi-desktop/session/statistics",
     sessionCollaboration: "pi-desktop/session/collaboration",
     /** Validate and select a durable session from a reviewed host operation. */
     sessionOpen: "pi-desktop/session/open",

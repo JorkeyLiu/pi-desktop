@@ -1,11 +1,11 @@
-# PI-Desktop 基线冻结
+# PI-Desktop 基线
 
 > **翻译说明：** 本页是与 [英文源规格](/spec/00-baseline) 一一对应的机器辅助翻译。代码、协议字段和标识符保持原文；如翻译与英文源事实有歧义，以英文版本为准。
 
 
 - 基线版本：`0.4.21`
 - 日期：`2026-10-04`
-- 状态：`Frozen for implementation details (Plan checkpoint artifact + approval/execution startup fence + protocol v11 + schema v15 + host-owned plugin session import/read/update/delete P0/P1 + selectable shell catalog + icon-free composer prompt row + turn-boundary context checkpoint compaction + session-scoped work panel + pi-owned model metadata + provider/runtime safety + M5 hardening + settings IA + project archive + sidebar organization + app update delivery + three-platform release + Extensions page density and theme-readable actions + custom global UI font)`
+- 状态：`已记录的基线决策（Plan checkpoint artifact + approval/execution startup fence + protocol v11 + schema v15 + host-owned plugin session import/read/update/delete P0/P1 + selectable shell catalog + icon-free composer prompt row + turn-boundary context checkpoint compaction + session-scoped work panel + pi-owned model metadata + provider/runtime safety + M5 hardening + settings IA + project archive + sidebar organization + app update delivery + three-platform release + Extensions page density and theme-readable actions + custom global UI font)`
 - 语言政策：**英语优先**
 - 后端策略：**Rust 主机核心 + pi 代理 sidecar**
 
@@ -94,7 +94,7 @@
 > 内嵌在各自的设置页面中；会话导入继续通过现有插件 API 提供
 >（D645 / ADR 0319）。
 
-## 冻结的决定
+## 已记录的基线决策
 
 1.产品名称：**PI-Desktop**
 2. 桌面外壳：**Electron**
@@ -189,8 +189,7 @@
 
 ## 交货状态
 
-**M6 — Plan** 针对这些冻结于 2026 年 8 月 5 日实施并接受
-详细信息：
+**M6 — Plan** 针对这些已记录的细节于 2026 年 8 月 5 日实施并接受：
 
 1.共享Plan/session/shell合约和协议v9
 2. schema v10 迁移、不可变计划工件和 `plan_approvals`
@@ -201,6 +200,6 @@
 6. 重点迁移、策略、流式传输、超时、恢复和渲染
    EN/zh-CN验证
 
-冻结协议仍为 v9，存储架构仍为 v10。未来的变化
+协议仍为 v9，存储架构仍为 v10。未来的变化
 必须保留自动化 M6 场景 E2E-104 到 E2E-117 或更新
-变更合同前的相关决定记录。
+变更合同前的相关决策记录。

@@ -10,6 +10,7 @@
 // and writes are drained incrementally by the runner and analyzed in
 // grace-bounded pending batches living in the runner, not here.
 import { statSync } from "node:fs";
+import { measureSessionPersistedBytes } from "./heavy-session-persisted-bytes.mjs";
 import { join } from "node:path";
 
 import { MAX_LATE_SEEN_CHUNK_IDENTITIES, lateSeenChunkIdentityOf, statsOf, uncoveredChunkIdentityOf } from "./heavy-session-product-recorder.mjs";
@@ -352,15 +353,36 @@ export function summarizeWindows(acc) {
     }));
 }
 
-/** Bounded native transcript byte stats (sizes only, never parsed here). */
+/**
+ * Bounded native persisted byte stats (sizes only; the owner is stream-
+ * scanned for child_ref generations, bodies are never retained).
+ * Compatibility: `nativeTranscriptBytes` keeps its pre-v2 meaning (owner
+ * `<id>.jsonl` ONLY) and `nativeLayoutBytes` is unchanged. Post-v2 the
+ * delegated child bodies live in `<id>.children.gen<N>.pack` siblings, so
+ * the owner field alone understates a delegated session; the additive
+ * fields below carry the split (see heavy-session-persisted-bytes.mjs for
+ * the one accounting rule): `nativeSnapshotsBytes` (snapshots companion,
+ * null when absent), `nativeChildPackBytes` (packs the current owner
+ * actually references; null when a referenced pack is missing),
+ * `nativeStaleChildPackBytes` (unreferenced on-disk generations, never in
+ * any total), `nativePersistedBytes` (owner + snapshots + relevant packs;
+ * null when incomplete) and `nativePersistedKnownBytes` (sum over known
+ * components). Missing owner/dataDir yields nulls, never fabricated zeros.
+ */
 export function nativeByteStats(dataDir, sessionId, statFn = statSync) {
-  const sizeOf = (name) => {
-    if (!dataDir || !sessionId) return null;
-    try { return statFn(join(dataDir, "sessions", name)).size; } catch { return null; }
-  };
+  const m = measureSessionPersistedBytes(dataDir, sessionId, { statFn });
   return {
-    nativeTranscriptBytes: sizeOf(`${sessionId}.jsonl`),
-    nativeLayoutBytes: sizeOf(`${sessionId}.jsonl.layout`),
+    nativeTranscriptBytes: m.nativeTranscriptBytes,
+    nativeLayoutBytes: m.nativeLayoutBytes,
+    nativeSnapshotsBytes: m.nativeSnapshotsBytes,
+    nativeChildPackBytes: m.nativeChildPackBytes,
+    nativeStaleChildPackBytes: m.nativeStaleChildPackBytes,
+    nativePersistedBytes: m.nativePersistedBytes,
+    nativePersistedKnownBytes: m.nativePersistedKnownBytes,
+    childRefCount: m.childRefCount,
+    referencedChildPackGens: m.referencedChildPackGens,
+    staleChildPackGens: m.staleChildPackGens,
+    missingChildPackGens: m.missingChildPackGens,
   };
 }
 
@@ -376,8 +398,17 @@ export function buildPollSnapshot({ atMs, turn = null, host = null, hostError = 
     atMs,
     turn,
     hostMessageCount: host?.messageCount ?? null,
+    // Owner-only field (pre-v2 meaning preserved) beside the v2 split:
+    // snapshots companion, relevant child packs, stale packs, and the
+    // owner+snapshots+relevant total (null when a referenced pack is
+    // missing; known-bytes is then the honest partial sum).
     nativeTranscriptBytes: host?.nativeTranscriptBytes ?? null,
     nativeLayoutBytes: host?.nativeLayoutBytes ?? null,
+    nativeSnapshotsBytes: host?.nativeSnapshotsBytes ?? null,
+    nativeChildPackBytes: host?.nativeChildPackBytes ?? null,
+    nativeStaleChildPackBytes: host?.nativeStaleChildPackBytes ?? null,
+    nativePersistedBytes: host?.nativePersistedBytes ?? null,
+    nativePersistedKnownBytes: host?.nativePersistedKnownBytes ?? null,
     hostError: hostError ? String(hostError).slice(0, 400) : null,
     fixtureWrites: fixtureStats?.writes ?? null,
     fixtureWriteBytes: fixtureStats?.bytes ?? null,
@@ -396,6 +427,11 @@ export function diffSnapshots(before, after) {
   return {
     hostMessageCount: delta(before?.hostMessageCount, after?.hostMessageCount),
     nativeTranscriptBytes: delta(before?.nativeTranscriptBytes, after?.nativeTranscriptBytes),
+    nativeSnapshotsBytes: delta(before?.nativeSnapshotsBytes, after?.nativeSnapshotsBytes),
+    nativeChildPackBytes: delta(before?.nativeChildPackBytes, after?.nativeChildPackBytes),
+    nativeStaleChildPackBytes: delta(before?.nativeStaleChildPackBytes, after?.nativeStaleChildPackBytes),
+    nativePersistedBytes: delta(before?.nativePersistedBytes, after?.nativePersistedBytes),
+    nativePersistedKnownBytes: delta(before?.nativePersistedKnownBytes, after?.nativePersistedKnownBytes),
     fixtureWrites: delta(before?.fixtureWrites, after?.fixtureWrites),
     fixtureWriteBytes: delta(before?.fixtureWriteBytes, after?.fixtureWriteBytes),
     fixtureRequests: delta(before?.fixtureRequests, after?.fixtureRequests),
@@ -1128,8 +1164,8 @@ export function summarizeSustainedRun({
       withHostSummary: snapshotsWithHost,
       pollErrorSnapshots,
       windowsMissingHostSummary: windowsMissingHost,
-      baseline: baseline ? { atMs: baseline.atMs, hostMessageCount: baseline.hostMessageCount, nativeTranscriptBytes: baseline.nativeTranscriptBytes, basis: "pre-prompt" } : null,
-      terminal: terminal ? { atMs: terminal.atMs, hostMessageCount: terminal.hostMessageCount, nativeTranscriptBytes: terminal.nativeTranscriptBytes, basis: "post-idle/settle" } : null,
+      baseline: baseline ? { atMs: baseline.atMs, hostMessageCount: baseline.hostMessageCount, nativeTranscriptBytes: baseline.nativeTranscriptBytes, nativeSnapshotsBytes: baseline.nativeSnapshotsBytes ?? null, nativeChildPackBytes: baseline.nativeChildPackBytes ?? null, nativeStaleChildPackBytes: baseline.nativeStaleChildPackBytes ?? null, nativePersistedBytes: baseline.nativePersistedBytes ?? null, nativePersistedKnownBytes: baseline.nativePersistedKnownBytes ?? null, basis: "pre-prompt" } : null,
+      terminal: terminal ? { atMs: terminal.atMs, hostMessageCount: terminal.hostMessageCount, nativeTranscriptBytes: terminal.nativeTranscriptBytes, nativeSnapshotsBytes: terminal.nativeSnapshotsBytes ?? null, nativeChildPackBytes: terminal.nativeChildPackBytes ?? null, nativeStaleChildPackBytes: terminal.nativeStaleChildPackBytes ?? null, nativePersistedBytes: terminal.nativePersistedBytes ?? null, nativePersistedKnownBytes: terminal.nativePersistedKnownBytes ?? null, basis: "post-idle/settle" } : null,
     },
     actualGrowth: growth
       ? { ...growth, basis: "run-total: pre-prompt baseline snapshot -> post-idle/settle terminal snapshot (Host messageCount + native bytes + fixture counters, actual)" }

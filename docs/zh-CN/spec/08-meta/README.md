@@ -5,5 +5,5 @@
 
 | 医生 | 描述 |
 |---|---|
-| [决策-log.md](/zh-CN/spec/08-meta/decisions-log) | 冻结细节决策 |
+| [决策-log.md](/zh-CN/spec/08-meta/decisions-log) | 已记录的细节决策 |
 | [开放问题.md](/zh-CN/spec/08-meta/open-questions) | 剩余的非阻塞问题 |

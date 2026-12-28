@@ -18,6 +18,7 @@ import * as historyScopeForward from "../electron/main/ipc/history-scope-forward
 import { ErrorCodes } from "../../../packages/shared/src/errors.ts";
 import { IPC, IPC_WHITELIST } from "../../../packages/shared/src/protocol.ts";
 import { createAnnouncementAllocator } from "../../../packages/shared/src/announcement-order.ts";
+const backendRouterModule = await import("../electron/main/remote/backend-router.ts");
 
 function load(relative, imports) {
   const file = new URL(relative, import.meta.url);
@@ -59,6 +60,8 @@ function harness() {
     "./history-scope-forward": historyScopeForward,
     "../services/session-collaboration": { readSessionCollaboration: async () => ({}) },
     "../bootstrap/remote-hosts.js": { getActiveRemoteHostsBoot: () => null },
+"../remote/backend-router": backendRouterModule,
+"../remote/backend-router.js": backendRouterModule,
     "../services/session-search": { searchSessionsAcrossSources: async () => ({}) },
 
   });

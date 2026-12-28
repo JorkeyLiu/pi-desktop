@@ -76,13 +76,14 @@
 
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { OPERATION_ORDER } from "./heavy-session-product-config.mjs";
 import { awaitCheckpoint, MANUAL_HYBRID_REBUILD_MODE } from "./taskflow-harness.mjs";
 import { waitFor } from "./wait.mjs";
 import { createPagedTranscriptReader, createRowDigestFramer, digestsDuringVisit } from "./heavy-session-paged-read.mjs";
 import { createForkMetadataCollector, createStreamedForkComparator } from "./heavy-session-fork-compare.mjs";
+import { childPackGenerationsFromNames, createChildRefCollector } from "./heavy-session-persisted-bytes.mjs";
 
 export { OPERATION_ORDER };
 
@@ -146,9 +147,9 @@ function byteLength(value) {
 //     the UiMessage top-level `toolCallId` projection of the reminted
 //     block value): reminted consistently across the transcript
 //     -> first-appearance index. `parentToolCallId`/
-//     `nestedParentToolCallId` are record meta the clone leaves
-//     verbatim, so they stay literal (proven against the retained
-//     smoke store: 378/378 identical).
+//     `nestedParentToolCallId` remap only when they name a local
+//     producer in the same transcript; external parents stay
+//     literal. See heavy-session-fork-compare.mjs for the rule.
 //   - `modelSystem.beforeMessageId/afterMessageId`: remapped via the row
 //     map, or removed when unmapped (host behavior)  -> `<msg:i>` / dropped-key record
 //   - meta `revisionRootId`/`revisionCount`/`activeRevision`: stripped by
@@ -220,7 +221,7 @@ function statIdentity(s) {
   return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}`;
 }
 
-async function hashEvidenceFile(path, name, hash) {
+async function hashEvidenceFile(path, name, hash, onChunk = null) {
   const before = await stat(path).catch((e) => { if (e?.code === "ENOENT") return null; throw e; });
   if (!before) return { name, present: false, bytes: 0 };
   const handle = await open(path, "r");
@@ -238,7 +239,11 @@ async function hashEvidenceFile(path, name, hash) {
     for (;;) {
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, bytes);
       if (bytesRead === 0) break;
-      hash.update(buffer.subarray(0, bytesRead));
+      const chunk = buffer.subarray(0, bytesRead);
+      hash.update(chunk);
+      // Same-pass observer (child_ref collector for the owner): sees the
+      // exact bytes hashed, in order, with no second read of the file.
+      if (onChunk) onChunk(chunk);
       bytes += bytesRead;
     }
     const afterFd = await handle.stat();
@@ -261,31 +266,118 @@ async function hashEvidenceFile(path, name, hash) {
 
 /**
  * Bounded streaming evidence over the exact files the Host serves as
- * content for one session: `<id>.jsonl` (messages + compaction records
- * inline; TranscriptPreimage::read) overlaid by `<id>.snapshots.jsonl`
- * (append-only late Task snapshots; snapshots::overlay). The revisions
- * companion is archived branches, not served live content, and the
- * inflight checkpoint is never read by the sidecar — neither is part
- * of the served bytes, so neither belongs in this fingerprint.
+ * content for one session: `<id>.jsonl` (top-level messages + compaction
+ * records inline plus compact `child_ref` lines; TranscriptPreimage::read)
+ * overlaid by `<id>.snapshots.jsonl` (append-only late Task snapshots;
+ * snapshots::overlay), plus the child-pack generations the CURRENT owner
+ * actually references (`<id>.children.gen<N>.pack` for each gen named by a
+ * child_ref in the owner just hashed). Since transcript v2 the delegated
+ * child bodies live in those packs, so an owner-only fingerprint stayed
+ * stable while served child bytes changed underneath it — the blind spot
+ * this reader closes. Generations present on disk but referenced by no
+ * current child_ref are stale/superseded bytes the host no longer serves:
+ * they are listed on the result (`staleChildPackGens`) but never hashed
+ * into the fingerprint and never counted as served bytes.
+ *
+ * A referenced generation whose pack file is missing is an incomplete
+ * served set: the read throws `EVIDENCE_INCOMPLETE` so settle/paged-read
+ * callers treat it as unstable (never a settled fingerprint over partial
+ * content), matching the host's own fail-closed missing-frame behavior.
+ * Concurrency inside one read: the relevant generation set comes from a
+ * `createChildRefCollector` fed the SAME async chunks as they are hashed
+ * (single owner pass — no synchronous second read of the owner, so the
+ * generation set can never describe different bytes than the fingerprint
+ * covers, and no sync scan blocks the poll loop). Each pack then streams
+ * with the same stat/open/read/re-stat torn checks as the owner; a
+ * generation published or reclaimed mid-pass therefore either lands in
+ * the hashed set with its final identity or tears/fails the read — there
+ * is no cached generation list.
+ *
+ * The revisions companion is archived branches, not served live content,
+ * and the inflight checkpoint is never read by the sidecar — neither is
+ * part of the served bytes, so neither belongs in this fingerprint.
  * Streams in fixed chunks: O(file bytes) time, O(chunk) memory, no
  * whole-file buffer, no CDP transfer. A rename-replace, append, or
  * in-place rewrite during/after the read changes identity or bytes
  * and is reported torn/replaced so the caller treats it as unstable.
  * Reads only a caller-supplied isolated synthetic data dir.
+ *
+ * Result shape (additive; `files` keeps transcript/snapshots first, in
+ * that order, then one `child-pack-gen<N>` entry per relevant generation
+ * ascending, then one `stale-child-pack-gen<N>` presence entry per stale
+ * generation — stale entries are listed with bytes/identity for audit but
+ * their content is NOT hashed): { sha256, files, childPackBytes,
+ * staleChildPackBytes, persistedBytes, referencedChildPackGens,
+ * staleChildPackGens } where childPackBytes sums relevant pack files and
+ * persistedBytes = owner-present bytes + snapshots-present bytes +
+ * childPackBytes. The pre-v2 shape (transcript+snapshots only) is exactly
+ * the gen-less case: same names, same hash input order, same digest for
+ * identical owner/snapshot bytes.
  */
 export function sessionEvidenceReader(dataDir, sessionId) {
   const dir = join(dataDir, "sessions");
-  const files = [
-    { name: "transcript", path: join(dir, `${sessionId}.jsonl`) },
-    { name: "snapshots", path: join(dir, `${sessionId}.snapshots.jsonl`) },
-  ];
   return async function readEvidence() {
     const hash = createHash("sha256");
     const seen = [];
-    for (const file of files) {
-      seen.push(await hashEvidenceFile(file.path, file.name, hash));
+    const transcriptPath = join(dir, `${sessionId}.jsonl`);
+    // Single owner pass: the collector observes exactly the chunks hashed
+    // below. (Audit fix: this replaces a second, synchronous
+    // scanOwnerChildRefs pass that re-read the owner after hashing it —
+    // a concurrent rewrite between the passes could pair a fingerprint
+    // of one owner revision with the pack generations of another.)
+    const childRefs = createChildRefCollector();
+    const transcript = await hashEvidenceFile(transcriptPath, "transcript", hash, (chunk) => childRefs.push(chunk));
+    const { gens: referencedGens } = childRefs.finish();
+    seen.push(transcript);
+    seen.push(await hashEvidenceFile(join(dir, `${sessionId}.snapshots.jsonl`), "snapshots", hash));
+    let present = [];
+    try {
+      present = childPackGenerationsFromNames(await readdir(dir), sessionId);
+    } catch {
+      present = [];
     }
-    return { sha256: hash.digest("hex"), files: seen };
+    const presentByGen = new Map(present.map((p) => [p.gen, p.name]));
+    // Relevant generations are the ones derived during the owner hash
+    // pass above, never from the directory listing alone: the listing
+    // only supplies the stale audit set. A missing owner fed the
+    // collector zero chunks, so it scans as no refs (transcript entry
+    // already records present:false) — a pack-only session can never
+    // settle as evidence over child bytes alone.
+    let childPackBytes = 0;
+    for (const gen of referencedGens) {
+      const name = presentByGen.get(gen);
+      const entry = name
+        ? await hashEvidenceFile(join(dir, name), `child-pack-gen${gen}`, hash)
+        : { name: `child-pack-gen${gen}`, present: false, bytes: 0 };
+      seen.push(entry);
+      if (!entry.present) {
+        const e = new Error(`evidence incomplete: owner references child pack gen${gen} but ${name ?? `${sessionId}.children.gen${gen}.pack`} is missing`);
+        e.code = "EVIDENCE_INCOMPLETE";
+        throw e;
+      }
+      childPackBytes += entry.bytes;
+    }
+    let staleChildPackBytes = 0;
+    const staleGens = [];
+    for (const p of present) {
+      if (referencedGens.includes(p.gen)) continue;
+      staleGens.push(p.gen);
+      const size = (await stat(join(dir, p.name)).catch(() => null))?.size ?? 0;
+      staleChildPackBytes += size;
+      seen.push({ name: `stale-child-pack-gen${p.gen}`, present: true, bytes: size, stale: true });
+    }
+    const persistedBytes = seen
+      .filter((f) => f.present && !f.stale)
+      .reduce((sum, f) => sum + f.bytes, 0);
+    return {
+      sha256: hash.digest("hex"),
+      files: seen,
+      childPackBytes,
+      staleChildPackBytes,
+      persistedBytes,
+      referencedChildPackGens: referencedGens,
+      staleChildPackGens: staleGens,
+    };
   };
 }
 
@@ -295,7 +387,9 @@ export function sessionEvidenceReader(dataDir, sessionId) {
  *     executingDelegationIds present and empty (absent = UNKNOWN
  *     authority, fail closed: never assumed empty), and
  * (2) a streamed evidence fingerprint (supplied reader over the
- *     persisted transcript+snapshot files) unchanged across
+ *     persisted transcript+snapshot+relevant-child-pack files; a torn or
+ *     incomplete read — e.g. a referenced pack generation missing —
+ *     throws and resets the window) unchanged across
  *     stabilityMs. Any torn/replaced evidence read, status change,
  *     or fingerprint change resets the window. Count/tail summary
  *     fields ride along as cheap observables only — they are NOT the

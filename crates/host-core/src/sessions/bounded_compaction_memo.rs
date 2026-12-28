@@ -21,13 +21,28 @@
 //!
 //! Soundness notes:
 //!
-//! * Overlay: the memo is only *stored* when no raw row carries a
-//!   running Task status (see [`overlay_may_change_records`], a
-//!   conservative superset of the rows `snapshots::overlay` can change).
-//!   With no such row the overlay is a no-op for every row regardless of
-//!   the sidecar, and the file digest pins the raw rows, so a hit cannot
-//!   observe a different overlay outcome. Sessions with a running Task
-//!   simply never memoize.
+//! * Overlay: the slow branch is stored only when no raw row carries
+//!   a running Task status (see [`overlay_may_change_records`], a
+//!   conservative superset of the rows `snapshots::overlay` can
+//!   change); the fast path probes its parent slice only, which
+//!   bounds what its answer was computed from. With no running row in
+//!   the probed slice the overlay is a no-op for every contributing
+//!   row regardless of the sidecar, and the file digest pins the raw
+//!   rows, so a hit cannot observe a different overlay outcome. A
+//!   running parent Task row never memoizes on either path.
+//! * Layout: the key fingerprints the layout arrays, in one of two
+//!   disjoint domains selected by the caller BEFORE the memo runs
+//!   (see [`FingerprintMode`]). Pages whose edges are packed-child
+//!   rows can never take the parent-projection fast path, so their
+//!   oracle answers fingerprint only what the oracle itself consumes
+//!   (`file_len`, `compaction_offsets`) - the pre-fast-path key -
+//!   while pages that may take the fast path fingerprint every array
+//!   its reprojection reads (offsets, coordinates, row shape), so a
+//!   changed layout object misses even when the file digest matches.
+//!   The mode is an explicit key field and a distinct hash domain, so
+//!   an oracle-domain entry can never serve a main-domain lookup (or
+//!   the reverse); the streamed-digest double-check is identical in
+//!   both domains.
 //! * Retention: at most [`MAX_ENTRIES`] entries process-wide, each at
 //!   most [`MAX_RECORDS_PER_ENTRY`] records and about
 //!   [`MAX_RESULT_BYTES`] of serialized content (estimated without
@@ -72,12 +87,40 @@ const MAX_ID_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 512;
 const STREAM_CHUNK: usize = 64 * 1024;
 
+/// Which layout-fingerprint domain a memo key lives in, decided by
+/// the caller from the page edges before the memo runs.
+///
+/// * `OracleLight` - the page is bounded by packed-child rows, so
+///   the parent-projection fast path is guaranteed to decline and
+///   the answer always comes from the full-line oracle. The
+///   fingerprint covers only what that oracle consumes from the
+///   layout (`file_len`, `compaction_offsets`): the key shape the
+///   memo had before the fast path existed. The oracle derives all
+///   coordinates from the records it re-reads, and the caller's
+///   page selection is captured by the page span and carried digest
+///   already in the key, so no other layout array can shape the
+///   stored answer.
+/// * `MainFull` - the page may take the fast path, whose
+///   reprojection reads the layout's coordinate and shape arrays.
+///   The fingerprint covers every such array.
+///
+/// The modes are disjoint by construction (distinct key field and
+/// distinct hash domain below), so neither domain can ever hit an
+/// entry stored by the other; the file-digest double-check applies
+/// unchanged in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FingerprintMode {
+    OracleLight,
+    MainFull,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
     data_dir: String,
     session_id: String,
     file_digest: [u8; 32],
     file_len: u64,
+    fingerprint_mode: FingerprintMode,
     layout_fingerprint: [u8; 32],
     page_first: String,
     page_last: String,
@@ -110,6 +153,23 @@ fn memo_state() -> &'static Mutex<MemoState> {
 /// running row anywhere in the raw chain (even one dedupe would drop)
 /// makes the caller decline to store. Callers pass the raw physical
 /// records (`preimage.records`), before dedupe and overlay.
+///
+/// The fast path (`bounded_checkpoint`) applies this same probe to the
+/// parent slice only, and that is sound for the same reason the slice
+/// itself is: the memo key pins the owner file's streamed digest but
+/// never the snapshot sidecar, so an overlay outcome can change a
+/// retained answer only if it can change a row the answer was computed
+/// from. On the fast path those are exactly the parent rows: the gate
+/// admits no packed id from the parent set, child rows are filtered
+/// out of every main proof, and placement reaches only gate-checked
+/// ids - so a running CHILD row's overlay cannot shape the admitted
+/// answer, and the fast path may both compute and retain it. The slow
+/// path, which judges the raw full line, retains neither shape. A
+/// running PARENT row (the same row in the fast path's slice) blocks
+/// retention on both paths but never the fresh computation. The
+/// golden main-v1 shape (settled parents - running children are the
+/// steady state while delegations run) therefore keeps the fast path
+/// and its memo under either reading.
 pub(crate) fn overlay_may_change_records(records: &[MessageRecord]) -> bool {
     records.iter().any(|record| {
         let Some(block) = record
@@ -167,17 +227,98 @@ fn hash_u64s(hasher: &mut Sha256, values: &[u64]) {
     }
 }
 
-/// Fingerprint of the layout inputs the slow branch actually consumes:
-/// `file_len` (bounds the indexed divider read) and `compaction_offsets`
-/// (chain-length check and divider line selection). All other layout
-/// arrays feed caller-side selection or the pre-branch fast path, whose
-/// effects are captured by the carried digest and by branch selection
-/// itself; reprojection derives from the digest-pinned raw records.
-fn layout_fingerprint(layout: &TranscriptLayout) -> [u8; 32] {
+/// Fingerprint of every layout input either bounded branch consumes.
+///
+/// `file_len` and `compaction_offsets` bound the indexed divider read
+/// and the chain-length check. The coordinate arrays (`message_announce`,
+/// `message_anchor`, `effective_coords`) and the shape arrays
+/// (`top_level`, `message_parent`, `parent_call_ids`, `message_child`)
+/// are included because the fast path reprojects from them and the
+/// slow path's caller-side page selection reads them: a layout whose
+/// coordinates or row shape differ must never hit an entry computed
+/// under different coordinates, even at the same file length and
+/// digest. (The streamed file digest already pins the bytes those
+/// arrays were scanned from; the fingerprint additionally pins the
+/// caller's layout object itself, which page selection consumed before
+/// the digest was taken.) Arrays no bounded branch reads
+/// (`task_calls`, `max_effective`, `coord_walk`) stay out, exactly as
+/// before.
+fn layout_fingerprint(layout: &TranscriptLayout, mode: FingerprintMode) -> [u8; 32] {
     let mut hasher = Sha256::new();
+    // Domain separation is inside the hash as well as in the key:
+    // even a (hypothetical) collision of the mode field could not
+    // make the two fingerprints compare equal.
+    hasher.update(match mode {
+        FingerprintMode::OracleLight => b"bounded-memo/oracle-light-v1" as &[u8],
+        FingerprintMode::MainFull => b"bounded-memo/main-full-v1",
+    });
     hasher.update(layout.file_len.to_le_bytes());
     hash_u64s(&mut hasher, &layout.compaction_offsets);
+    if mode == FingerprintMode::MainFull {
+        hash_i64s(&mut hasher, &layout.message_announce);
+        hash_i64s(&mut hasher, &layout.message_anchor);
+        hash_i64s(&mut hasher, &layout.effective_coords);
+        hash_usizes(&mut hasher, &layout.top_level);
+        hash_opt_u32s(&mut hasher, &layout.message_parent);
+        hash_strings(&mut hasher, &layout.parent_call_ids);
+        hash_child_refs(&mut hasher, &layout.message_child);
+    }
     hasher.finalize().into()
+}
+
+fn hash_i64s(hasher: &mut Sha256, values: &[i64]) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for value in values {
+        hasher.update(value.to_le_bytes());
+    }
+}
+
+fn hash_usizes(hasher: &mut Sha256, values: &[usize]) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for value in values {
+        hasher.update((*value as u64).to_le_bytes());
+    }
+}
+
+fn hash_opt_u32s(hasher: &mut Sha256, values: &[Option<u32>]) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for value in values {
+        match value {
+            None => hasher.update([0u8]),
+            Some(index) => {
+                hasher.update([1u8]);
+                hasher.update(index.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn hash_strings(hasher: &mut Sha256, values: &[String]) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for value in values {
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+}
+
+fn hash_child_refs(
+    hasher: &mut Sha256,
+    values: &[Option<crate::transcripts::child_pack::ChildRefMeta>],
+) {
+    hasher.update((values.len() as u64).to_le_bytes());
+    for value in values {
+        match value {
+            None => hasher.update([0u8]),
+            Some(meta) => {
+                hasher.update([1u8]);
+                // The meta is the layout's record of the owner line:
+                // bind every field the scan derived from it.
+                let bytes = serde_json::to_vec(meta).unwrap_or_default();
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+        }
+    }
 }
 
 /// Digest of the exact carried set; `None` (bypass) when it cannot be
@@ -263,6 +404,7 @@ pub(crate) fn bounded_window_compactions_cached(
     data_dir: &Path,
     session_id: &str,
     layout: &TranscriptLayout,
+    mode: FingerprintMode,
     page: (&str, &str),
     carried: &[CompactionRecord],
     compute: impl FnOnce() -> Result<(Vec<CompactionRecord>, bool)>,
@@ -272,6 +414,7 @@ pub(crate) fn bounded_window_compactions_cached(
         data_dir,
         session_id,
         layout,
+        mode,
         page,
         carried,
         compute,
@@ -298,16 +441,18 @@ fn invalidate_session_with(state: &Mutex<MemoState>, data_dir: &Path, session_id
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bounded_window_compactions_cached_with(
     state: &Mutex<MemoState>,
     data_dir: &Path,
     session_id: &str,
     layout: &TranscriptLayout,
+    mode: FingerprintMode,
     page: (&str, &str),
     carried: &[CompactionRecord],
     compute: impl FnOnce() -> Result<(Vec<CompactionRecord>, bool)>,
 ) -> Result<Vec<CompactionRecord>> {
-    let key = memo_key(data_dir, session_id, layout, page, carried);
+    let key = memo_key(data_dir, session_id, layout, mode, page, carried);
     let Some(key) = key else {
         // Unkeyable within bounds: behave exactly like the slow path.
         return compute().map(|(records, _)| records);
@@ -333,6 +478,7 @@ fn memo_key(
     data_dir: &Path,
     session_id: &str,
     layout: &TranscriptLayout,
+    mode: FingerprintMode,
     page: (&str, &str),
     carried: &[CompactionRecord],
 ) -> Option<MemoKey> {
@@ -356,7 +502,8 @@ fn memo_key(
         session_id: session_id.to_string(),
         file_digest,
         file_len: layout.file_len,
-        layout_fingerprint: layout_fingerprint(layout),
+        fingerprint_mode: mode,
+        layout_fingerprint: layout_fingerprint(layout, mode),
         page_first: page.0.to_string(),
         page_last: page.1.to_string(),
         carried_digest: carried_digest(carried)?,
@@ -491,6 +638,7 @@ mod tests {
             dir.path(),
             "s1",
             &layout,
+            FingerprintMode::MainFull,
             ("m1", "m2"),
             &[],
             count_compute(&calls, expected.clone(), true),
@@ -501,6 +649,7 @@ mod tests {
             dir.path(),
             "s1",
             &layout,
+            FingerprintMode::MainFull,
             ("m1", "m2"),
             &[],
             count_compute(&calls, vec![compaction("other", "no")], true),
@@ -529,6 +678,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 page,
                 carried,
                 count_compute(&calls, vec![compaction("c1", "s")], true),
@@ -557,6 +707,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![compaction("c1", "s")], true),
@@ -602,6 +753,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![], true),
@@ -650,6 +802,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![compaction("c1", "s")], false),
@@ -671,6 +824,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, big.clone(), true),
@@ -692,6 +846,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", page_last),
                 &[],
                 count_compute(&calls, vec![], true),
@@ -722,6 +877,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 || -> Result<(Vec<CompactionRecord>, bool)> {
@@ -749,6 +905,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![], true),
@@ -768,6 +925,7 @@ mod tests {
                 dir.path(),
                 "s1",
                 layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![], true),
@@ -777,13 +935,68 @@ mod tests {
 
         run(&layout);
         assert_eq!(calls.get(), 1);
-        // Arrays the slow branch never reads are not part of the key:
-        // a layout differing only there still hits.
+        // Arrays neither branch reads for the answer (message_offsets
+        // is re-derived from the digest-pinned bytes on every read;
+        // max_effective/task_calls/coord_walk only seed future appends)
+        // are not part of the key: a layout differing only there hits.
         layout.message_offsets = vec![42];
-        layout.message_announce = vec![99];
-        layout.effective_coords = vec![99];
+        layout.max_effective = 99;
         run(&layout);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn consumed_layout_arrays_miss() {
+        let state = Mutex::new(MemoState::default());
+        let (dir, mut layout) = fixture(&["{\"id\":\"m1\"}"]);
+        let calls = Cell::new(0);
+        let run = |layout: &TranscriptLayout| {
+            bounded_window_compactions_cached_with(
+                &state,
+                dir.path(),
+                "s1",
+                layout,
+                FingerprintMode::MainFull,
+                ("m1", "m2"),
+                &[],
+                count_compute(&calls, vec![], true),
+            )
+            .unwrap()
+        };
+
+        run(&layout);
+        assert_eq!(calls.get(), 1);
+        // Every array a bounded branch reads to place or reproject a
+        // divider is fingerprinted: mutating any one (even to a value
+        // already mutated before it) must miss. Mutations accumulate,
+        // so each step differs from the last stored key in exactly the
+        // newly mutated array as well.
+        layout.message_announce = vec![99];
+        run(&layout);
+        assert_eq!(calls.get(), 2);
+        layout.effective_coords = vec![99];
+        run(&layout);
+        assert_eq!(calls.get(), 3);
+        layout.message_anchor = vec![9];
+        run(&layout);
+        assert_eq!(calls.get(), 4);
+        layout.top_level = vec![];
+        run(&layout);
+        assert_eq!(calls.get(), 5);
+        layout.message_parent = vec![Some(0)];
+        run(&layout);
+        assert_eq!(calls.get(), 6);
+        layout.parent_call_ids = vec!["call-x".to_string()];
+        run(&layout);
+        assert_eq!(calls.get(), 7);
+        // Empty vs one inline row: same length-free distinction the
+        // fast path's packed/inline classification reads.
+        layout.message_child = vec![None];
+        run(&layout);
+        assert_eq!(calls.get(), 8);
+        layout.compaction_offsets = vec![0];
+        run(&layout);
+        assert_eq!(calls.get(), 9);
     }
 
     #[test]
@@ -797,6 +1010,7 @@ mod tests {
                 dir.path(),
                 session,
                 &layout,
+                FingerprintMode::MainFull,
                 ("m1", "m2"),
                 &[],
                 count_compute(&calls, vec![], true),
@@ -822,5 +1036,61 @@ mod tests {
         assert_eq!(calls.get(), 3, "invalidated session must recompute");
         run("s2");
         assert_eq!(calls.get(), 3, "other session must stay warm");
+    }
+
+    #[test]
+    fn oracle_light_domain_ignores_fast_path_arrays_and_never_crosses() {
+        // The lightweight oracle domain (pages whose packed-child
+        // edges guarantee the fast path declines) fingerprints only
+        // what the oracle consumes from the layout. Mutating every
+        // fast-path-only array must still hit there, while the same
+        // mutations miss in MainFull - and the two domains never
+        // serve each other's entries.
+        let state = Mutex::new(MemoState::default());
+        let (dir, mut layout) = fixture(&["{\"id\":\"m1\"}"]);
+        let calls = Cell::new(0);
+        let run = |mode: FingerprintMode, layout: &TranscriptLayout| {
+            bounded_window_compactions_cached_with(
+                &state,
+                dir.path(),
+                "s1",
+                layout,
+                mode,
+                ("m1", "m2"),
+                &[],
+                count_compute(&calls, vec![], true),
+            )
+            .unwrap()
+        };
+
+        run(FingerprintMode::OracleLight, &layout);
+        assert_eq!(calls.get(), 1);
+        // Every array the fast path reads (and the light domain must
+        // not fingerprint) mutated at once: still a hit.
+        layout.message_announce = vec![99];
+        layout.message_anchor = vec![9];
+        layout.effective_coords = vec![99];
+        layout.top_level = vec![];
+        layout.message_parent = vec![Some(0)];
+        layout.parent_call_ids = vec!["call-x".to_string()];
+        layout.message_child = vec![None];
+        run(FingerprintMode::OracleLight, &layout);
+        assert_eq!(calls.get(), 1, "oracle domain must ignore fast-path arrays");
+        // The same layout under MainFull is a different domain: miss,
+        // then warm under its own full fingerprint.
+        run(FingerprintMode::MainFull, &layout);
+        assert_eq!(calls.get(), 2, "domains must not cross-serve");
+        run(FingerprintMode::MainFull, &layout);
+        assert_eq!(calls.get(), 2);
+        // And back in the light domain the entry is still the
+        // light-fingerprinted one.
+        run(FingerprintMode::OracleLight, &layout);
+        assert_eq!(calls.get(), 2);
+        // compaction_offsets is consumed by the oracle itself (its
+        // chain-length check and divider reads): mutating it misses
+        // in the light domain too.
+        layout.compaction_offsets = vec![0];
+        run(FingerprintMode::OracleLight, &layout);
+        assert_eq!(calls.get(), 3);
     }
 }

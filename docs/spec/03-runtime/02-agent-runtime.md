@@ -696,7 +696,15 @@ view resolution alike, and on dispose — while an append already made
 is never rolled back: the outcome reports the installed checkpoint as
 persisted. An idle immediate rebuild may use live-fallback (the live
 snapshot plus a rebuild-only durable-user overlay inside the
-transaction view, never a hidden global overlay); a queued drain and
+transaction view, never a hidden global overlay); when the capture that
+transaction took provably describes that same live snapshot — identical
+checkpoint-chain sequence, identical boundary, and identical
+after-baseline row ids as the synchronous live read — the rebuild files
+with the capture's own source proof and its in-force base, so the host
+verifies the prefix it already verified for the capture. Any mismatch,
+an anchored plan, and an undo keep the prior source-less filing at the
+live boundary; anchored and legacy boundaries remain source-less (the
+known in-flight gap is unchanged). A queued drain and
 a handoff install are durable-required, phrased entirely against the
 capture. Install contracts differ by owner under the shared protocol:
 manual operations emit compaction events (a cancelled manual rebuild
@@ -2682,6 +2690,64 @@ child tool rows are marked shells — never omitted, so indices and pairing
 are unchanged. The runtime never persists a shelled row, and no other
 `session.get` call site sends the flag; an older host answers the legacy
 full read.
+
+The independent delegation-run path is opt-in on the same single cold-boot
+read: `delegationRuns: true` is honoured only alongside an eligible
+`runtimeProjection: true` (the sidecar cold boot above) or an eligible
+`projectChildFacts: true` (a bounded latest main display read;
+`delegationRunsForRead`). A bare or non-literal `delegationRuns`, and any
+scoped, windowed, ordered, or content-limited shape, drops the flag. When
+honoured the host answers from the independent path and echoes
+`SessionDetail.delegationRuns: true` — the literal only; absent, `false`,
+or any other value means the legacy answer above, shells included. An
+older host that predates the flag ignores it and answers legacy. The echo
+counts only when the caller opted in: an unsolicited or malformed echo on
+a read that never asked for the independent path is legacy, so an older
+`runtimeProjection` consumer can never mistake it for a seed whose
+omitted rows must be fetched on resume. Display is unchanged: the
+bounded latest main read still carries the existing `ChildRunFacts`
+shape per retained `Task` row, with no new display shape.
+
+Under the independent path the boot seed keeps main rows, structural
+`Task`/`TaskWait` rows including nested ones, and the recovery-critical
+final assistant row per `Task` call — the rows delegation recovery reads
+as report evidence — and may omit every other child row entirely: no
+shells are left behind, so shell detection alone cannot prove the seed
+complete. Every chain rebuilt from such a seed is therefore marked
+pending-hydration at boot (`historyFromIndependentDelegationRuns`).
+Resuming a pending chain always lazy-fetches its authoritative scoped
+chain first — even when the projected run holds zero child rows, and
+even after live appends have landed on top of the seed — and membership
+clears only after a validated fetch merges shell-free; a failed or
+partial fetch keeps the chain pending, refuses that resume, and retries
+on the next one. Live rows are never overwritten by the merge and never
+leak into the parent context, canonical surfaces, or compaction.
+
+The echo alone is not a complete independent answer. On the independent
+runtime response the host also sends `delegationRunHistory`: one entry
+per independently shortened call (`DelegationRunHistorySummary`:
+`callId`, the DISTINCT direct-child count replay would serve,
+`readFiles`, `readLineCount`, and `lastRowAt` in epoch ms) — eligible
+only for fully attributable calls. The runtime seeds each chain's read
+statistics and recovery timestamps from these summaries exactly as the
+legacy shell seed did, across every call of a multi-call chain and
+before any fetch. An opted-in echo whose summaries are absent or
+malformed (`delegationRunHistoryForDetail`) refuses the independent
+bootstrap outright — the caller never accepts a partial independent
+seed; no summary is ever required of a legacy or older-host answer.
+Pending clears only when the validated fetch meets each shortened
+call's floor: at least the expected distinct child ids attributed to
+that call, with every boot-retained row id still so attributed, and
+every fetched row for the call carrying the chain's recorded agent
+identity. A count-matching answer attributed to the wrong agent or
+call is refused before merging and never relabelled; the resume
+retries on the next attempt. Later valid rows beyond the floor are
+permitted, a genuine zero-record call passes with none, and mixed
+legacy calls carry no floor and are not double-counted. Fetched rows
+merge verbatim at their own call's anchor. An empty summary set
+while omissions are claimed, or a summary naming an unknown call,
+refuses the independent bootstrap; a compaction record accounts for
+summary calls whose rows compaction has already retired.
 
 Bodies the compact seed lacks are hydrated lazily, only when a consumer
 needs them: `Task(resume)` seeding (the primary path, including

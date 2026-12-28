@@ -688,6 +688,7 @@
   在面板打开时显示；计数和摘要成本位于紧凑的模型/工具摘要下方，
   不再添加解释性文案。
 
+- 超长转录在检查器打开时用一次狭窄的 `session.getStatistics` 读取早期 own 行统计，行只持有在当前打开面板生命周期内的 active read-only rows model 中（不写中央 store、不进旧跨会话计时缓存，关闭/切换即清空）。boundary token 为 durable 响应合并前取得的窗口首行 id 并沿窗口保存——仅本地最新物理窗口，不用于 announceOrder rank scopes；锚不匹配以 `1008` / `STALE_BOUNDARY` 失败、不回退，无锚时钳制。prefix 与 live 按 canonical id 合并（keep-last 置首槽）：保留的旧 live 与 prefix 合法重叠，live 最新值胜、计时/用量只计一次。显式 unsupported（remote、native、旧主机确切 `-32601` + `NOT_FOUND` 配对，或恰 `ambiguousMessageIdentity` / `legacyPackedIdentity` / `unstableSource` 之一）保留 legacy totals 与 pager cache；其余失败（未知会话、畸形信封、host 响应内重复 id、stale boundary）为仅实时窗口的错误状态，关闭/切换/卸载丢弃结果。
 ## 4. 长内容折叠/展开
 
 ### 4. 1 崩溃阈值

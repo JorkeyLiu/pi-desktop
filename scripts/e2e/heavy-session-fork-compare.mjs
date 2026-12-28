@@ -15,9 +15,15 @@
 //     the UiMessage top-level `toolCallId` projection of the reminted
 //     block value): reminted consistently across the transcript
 //     -> first-appearance index. `parentToolCallId`/
-//     `nestedParentToolCallId` are record meta the clone leaves
-//     verbatim, so they stay literal (proven against the retained
-//     smoke store: 378/378 identical).
+//     `nestedParentToolCallId` naming a LOCAL producer (an id that
+//     appears as a `callId`/`toolCallId` in this same transcript) are
+//     remapped onto that producer's fork id (host
+//     `clone_records_for_fork`); a parent id with no local producer
+//     (external/truncated-away) stays literal, byte for byte. Locality
+//     is decided per side from that side's producer set, so a stale
+//     source id leaked into the fork, a rewiring onto the wrong fork
+//     producer, or aliasing two source parents onto one fork id all
+//     canonicalize differently and fail — never silently pass.
 //   - `modelSystem.beforeMessageId/afterMessageId`: remapped via the row
 //     map, or removed when unmapped (host behavior)  -> `<msg:i>` / dropped-key record
 //   - meta `revisionRootId`/`revisionCount`/`activeRevision`: stripped by
@@ -38,7 +44,52 @@
 import { createHash } from "node:crypto";
 
 export const TOOL_CALL_ID_KEYS = ["callId", "toolCallId"];
+export const PARENT_TOOL_CALL_ID_KEYS = ["parentToolCallId", "nestedParentToolCallId"];
 export const REVISION_META_KEYS = ["revisionRootId", "revisionCount", "activeRevision"];
+
+/**
+ * The real source->fork tool-call mapping, derived positionally (host
+ * `collect_tool_call_ids` order is a HashMap, so first-appearance order
+ * on each side is the only stable correspondence — the same one
+ * `buildForkMaps` uses). Returns `{ sourceToFork, forkToSource,
+ * localSourceParents, externalSourceParents }` where the parent sets
+ * classify every `parentToolCallId`/`nestedParentToolCallId` value in
+ * the source by whether a producer row in the source carries it.
+ * `oneToOne` is false when two distinct source producers map onto one
+ * fork id (or vice versa) — an aliasing the host never produces.
+ */
+export function buildToolCallCorrespondence(sourceMessages, childMessages) {
+  const { sourceToolCallIdMap, childToolCallIdMap } = buildForkMaps(sourceMessages, childMessages);
+  const sourceIdsByPlaceholder = new Map(
+    [...sourceToolCallIdMap.entries()].map(([id, placeholder]) => [placeholder, id]),
+  );
+  const sourceToFork = new Map();
+  const forkToSource = new Map();
+  let oneToOne = sourceToolCallIdMap.size === childToolCallIdMap.size;
+  for (const [childId, placeholder] of childToolCallIdMap.entries()) {
+    const sourceId = sourceIdsByPlaceholder.get(placeholder);
+    if (sourceId === undefined) { oneToOne = false; continue; }
+    if (forkToSource.has(childId)) oneToOne = false;
+    sourceToFork.set(sourceId, childId);
+    forkToSource.set(childId, sourceId);
+  }
+  const localSourceParents = new Set();
+  const externalSourceParents = new Set();
+  const scanParent = (value) => {
+    if (Array.isArray(value)) { value.forEach(scanParent); return; }
+    if (value && typeof value === "object") {
+      for (const [key, v] of Object.entries(value)) {
+        if (PARENT_TOOL_CALL_ID_KEYS.includes(key) && typeof v === "string") {
+          (sourceToolCallIdMap.has(v) ? localSourceParents : externalSourceParents).add(v);
+        } else {
+          scanParent(v);
+        }
+      }
+    }
+  };
+  sourceMessages.forEach((row) => scanParent(row));
+  return { sourceToFork, forkToSource, oneToOne, localSourceParents, externalSourceParents };
+}
 
 export function buildForkMaps(sourceMessages, childMessages) {
   const messageIdMap = new Map();
@@ -86,6 +137,18 @@ export function canonicalizeForkValue(value, ctx) {
     for (const [key, v] of Object.entries(value)) {
       if (TOOL_CALL_ID_KEYS.includes(key) && typeof v === "string") {
         out[key] = ctx.toolCallIdMap.get(v) ?? `<tool-unmapped:${v}>`;
+      } else if (
+        PARENT_TOOL_CALL_ID_KEYS.includes(key) &&
+        typeof v === "string" &&
+        ctx.toolCallIdMap.has(v)
+      ) {
+        // Local parent: name the producer positionally. An external
+        // parent (no producer on this side) falls through below and
+        // stays literal — so a fork that leaks the stale source id
+        // for a local parent keeps that literal string while the
+        // source side names `<tool:N>`, and equality fails.
+        out[key] = ctx.toolCallIdMap.get(v);
+        ctx.notes.parentToolCallIdsRemapped += 1;
       } else {
         out[key] = canonicalizeForkValue(v, ctx);
       }
@@ -103,6 +166,20 @@ export function canonicalizeForkMessage(row, index, ctx) {
       // Top-level projection of the reminted block callId (host
       // clone_records_for_fork remints block `callId`/`toolCallId`).
       out.toolCallId = ctx.toolCallIdMap.get(value) ?? `<tool-unmapped:${value}>`;
+      continue;
+    }
+    if (PARENT_TOOL_CALL_ID_KEYS.includes(key) && typeof value === "string") {
+      // Top-level parent projection of the record meta (UiMessage
+      // fields). Local producers (present in this side's tool map)
+      // name positionally; external parents stay literal. Nested
+      // occurrences (e.g. under `meta`) take the same rule in
+      // canonicalizeForkValue.
+      if (ctx.toolCallIdMap.has(value)) {
+        out[key] = ctx.toolCallIdMap.get(value);
+        ctx.notes.parentToolCallIdsRemapped += 1;
+      } else {
+        out[key] = value;
+      }
       continue;
     }
     if (key === "modelSystem" && value && typeof value === "object") {
@@ -180,7 +257,7 @@ export function canonicalForkTranscript({ sourceMessages, childMessages, sourceC
   }
   const makeCtx = (toolCallIdMap, resolveMessageIndex) => ({
     messageIdMap, toolCallIdMap, childIndexById, pathRewrites, resolveMessageIndex,
-    notes: { droppedKeys: [], droppedProvenCompactions: 0, pathRewrites: 0 },
+    notes: { droppedKeys: [], droppedProvenCompactions: 0, pathRewrites: 0, parentToolCallIdsRemapped: 0 },
   });
   const sourceCtx = makeCtx(sourceToolCallIdMap, (id) => childIndexById.get(messageIdMap.get(id)));
   const childCtx = makeCtx(childToolCallIdMap, (id) => childIndexById.get(id));
@@ -205,6 +282,7 @@ export function canonicalForkTranscript({ sourceMessages, childMessages, sourceC
       child: childCtx.notes,
       messageIdsReminted: messageIdMap.size,
       toolCallIdsReminted: sourceToolCallIdMap.size,
+      parentToolCallIdsRemapped: sourceCtx.notes.parentToolCallIdsRemapped,
       pathRewrites: pathRewrites.map(([from, to]) => ({ from, to })),
     },
   };
@@ -234,7 +312,7 @@ export function canonicalForkTranscript({ sourceMessages, childMessages, sourceC
 // ---------------------------------------------------------------------------
 
 function noteBucket() {
-  return { droppedKeys: [], droppedProvenCompactions: 0, pathRewrites: 0 };
+  return { droppedKeys: [], droppedProvenCompactions: 0, pathRewrites: 0, parentToolCallIdsRemapped: 0 };
 }
 
 export function forkPathRewrites(sourceSessionId, childSessionId) {
@@ -377,6 +455,7 @@ export function createStreamedForkComparator({ sourceIds, childIds, sourceToolCa
         child: childNotes,
         messageIdsReminted: messageIdMap.size,
         toolCallIdsReminted: sourceToolCallIdMap.size,
+        parentToolCallIdsRemapped: sourceNotes.parentToolCallIdsRemapped,
         pathRewrites: pathRewrites.map(([from, to]) => ({ from, to })),
       },
     };

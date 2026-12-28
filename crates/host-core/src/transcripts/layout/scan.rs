@@ -32,6 +32,7 @@ pub(super) fn scan_current_file(data_dir: &Path, session_id: &str) -> Result<Tra
 /// with a bounded byte scan; only Task rows are decoded.
 struct MessageProbe {
     parent_call_id: Option<String>,
+    nested_parent: bool,
     announce_order: Option<i64>,
     context_anchor: Option<i64>,
     task: Option<ProbedTask>,
@@ -139,6 +140,7 @@ fn probe_top_level_number(line: &str, marker: &str) -> Option<i64> {
 
 fn probe_message(line: &str) -> MessageProbe {
     let parent_call_id = probe_string(line, "\"parentToolCallId\":");
+    let nested_parent = line.contains("\"nestedParentToolCallId\":\"");
     let task = line
         .contains("\"toolName\":\"Task\"")
         .then(|| {
@@ -178,6 +180,7 @@ fn probe_message(line: &str) -> MessageProbe {
         .flatten();
     MessageProbe {
         parent_call_id,
+        nested_parent,
         announce_order: probe_top_level_number(line, "\"announceOrder\":")
             .filter(|order| *order > 0),
         context_anchor: probe_top_level_number(line, "\"contextAnchor\":")
@@ -247,6 +250,7 @@ pub(super) fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<T
                             call_id,
                             delegation_id: task.delegation_id,
                             resume: task.resume,
+                            nested_parent: probe.nested_parent,
                         });
                     }
                 }
@@ -273,6 +277,7 @@ pub(super) fn scan_layout(path: &Path, mut layout: TranscriptLayout) -> Result<T
                                     call_id: call_id.clone(),
                                     delegation_id: reference.delegation_id.clone(),
                                     resume: reference.resume.clone(),
+                                    nested_parent: reference.nested_parent_tool_call_id.is_some(),
                                 })
                             })
                             .flatten(),

@@ -82,6 +82,10 @@ function fakeHost() {
     createError: undefined as unknown,
     persistError: undefined as unknown,
     onCapture: undefined as (() => void) | undefined,
+    /** A fully formed capture the fake serves verbatim instead of its default drain capture. */
+    captureOverride: undefined as CompactionCapture | undefined,
+    createdInputs: [] as Array<{ source?: unknown; base?: unknown; throughMessageId: string }>,
+    persistCaptures: [] as Array<CompactionCapture | undefined>,
   };
   const sliceAfter = (window: Window, entryId: string | undefined): Window => {
     const sliced = (from: number): Window => ({
@@ -128,6 +132,7 @@ function fakeHost() {
     capture: async () => {
       state.onCapture?.();
       if (state.captureError !== undefined) throw state.captureError;
+      if (state.captureOverride) return { ok: true, capture: state.captureOverride };
       const capture: CompactionCapture = {
         entries: [],
         messages: [...state.drain.messages],
@@ -138,6 +143,11 @@ function fakeHost() {
     },
     createCheckpoint: (input) => {
       if (state.createError !== undefined) throw state.createError;
+      state.createdInputs.push({
+        source: input.source,
+        base: input.base,
+        throughMessageId: input.throughMessageId,
+      });
       const record = {
         id: `cp-${state.created.length + 1}`,
         summary: input.summary,
@@ -154,8 +164,9 @@ function fakeHost() {
     },
     // Mirrors the runtime persist step: the success end is emitted by the
     // persist itself, exactly once, before it reports "persisted".
-    persistCheckpoint: async (checkpoint, strategy) => {
+    persistCheckpoint: async (checkpoint, strategy, capture) => {
       if (state.persistError !== undefined) throw state.persistError;
+      state.persistCaptures.push(capture);
       state.persisted.push(checkpoint);
       state.events.push({
         type: "compaction_end",
@@ -458,5 +469,271 @@ describe("settlement guards around unexpected failures", () => {
     expect(state.failures).toEqual([]);
     expect(state.created).toEqual([]);
     expect(state.persisted).toEqual([]);
+  });
+});
+
+describe("idle live-fallback rebuild carries the capture proof only when aligned", () => {
+  const durableRow = (id: string, text: string) =>
+    ({
+      id,
+      role: "user",
+      content: text,
+      createdAt: "2026-07-28T00:00:00Z",
+      status: "complete",
+    }) as unknown as CompactionCapture["snapshot"] extends { messages: (infer M)[] } | undefined ? M : never;
+
+  const record = (
+    id: string,
+    throughMessageId: string,
+    details: Record<string, unknown>,
+  ): ContextCompactionRecord =>
+    ({
+      id,
+      summary: `summary-${id}`,
+      throughMessageId,
+      tokensBefore: 10,
+      retainedTail: [],
+      details,
+      providerId: "local",
+      modelId: "local-model",
+      createdAt: "2026-07-28T00:00:00Z",
+    }) as unknown as ContextCompactionRecord;
+
+  /** A hand-built capture over `rows`, mirroring captureFromSnapshot's shape. */
+  function captureOver(
+    rows: Array<[string, AgentMessage]>,
+    input: {
+      throughMessageId: string;
+      source?: CompactionCapture["source"];
+      base?: ContextCompactionRecord;
+      compactions?: ContextCompactionRecord[];
+    },
+  ): CompactionCapture {
+    const baseWindow = windowOf(rows);
+    const slice = (entryId: string | undefined): Window => {
+      if (entryId === undefined) return baseWindow;
+      const index = (baseWindow.ids ?? []).indexOf(entryId);
+      return index < 0
+        ? { found: false, messages: [], ids: [], imageReferences: [] }
+        : {
+            found: true,
+            messages: baseWindow.messages.slice(index + 1),
+            ids: (baseWindow.ids ?? []).slice(index + 1),
+            imageReferences: baseWindow.messages.slice(index + 1).map(() => undefined),
+          };
+    };
+    return {
+      snapshot: {
+        messages: rows.map(([id]) => durableRow(id, id)),
+        compactions: input.compactions ?? [],
+        source: input.source ?? null,
+      },
+      entries: [],
+      messages: baseWindow.messages,
+      throughMessageId: input.throughMessageId,
+      ...(input.source ? { source: input.source } : {}),
+      ...(input.base ? { base: input.base } : {}),
+      boundaryOrdinal: rows.findIndex(([id]) => id === input.throughMessageId) + 1,
+      windowAfter: (entryId) => slice(entryId),
+    };
+  }
+
+  const alignedSource = {
+    throughMessageId: "a1",
+    prefixDigest: "sha256:aligned",
+    baseCheckpointId: null,
+  };
+
+  it("stamps the capture source (and passes the capture) when chain, boundary and window all align", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const capture = captureOver(ROWS, {
+      throughMessageId: "a1",
+      source: alignedSource,
+      compactions: [],
+    });
+    state.captureOverride = capture;
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs).toHaveLength(1);
+    expect(state.createdInputs[0]).toMatchObject({
+      throughMessageId: "a1",
+      source: alignedSource,
+    });
+    expect(state.createdInputs[0]!.base).toBeUndefined();
+    expect(state.persistCaptures).toEqual([capture]);
+  });
+
+  it("stamps when the in-force base is a prior rebuild, not the live compaction baseline", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const baseline = record("s1", "u0", { strategy: "summary", generation: 1 });
+    const priorRebuild = record("r1", "u1", {
+      strategy: "task_flow",
+      generation: 2,
+      rebuildMode: "hybrid",
+    });
+    state.chain = [baseline, priorRebuild];
+    state.live = windowOf([
+      ["u0", user("before compaction")],
+      ["u1", user("first question")],
+      ["a1", assistantText("first answer")],
+    ]);
+    const capture = captureOver(
+      [
+        ["u0", user("before compaction")],
+        ["u1", user("first question")],
+        ["a1", assistantText("first answer")],
+      ],
+      {
+        throughMessageId: "a1",
+        source: { ...alignedSource, baseCheckpointId: "r1" },
+        base: priorRebuild,
+        compactions: [baseline, priorRebuild],
+      },
+    );
+    state.captureOverride = capture;
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs[0]?.source).toEqual({
+      ...alignedSource,
+      baseCheckpointId: "r1",
+    });
+    expect((state.createdInputs[0]?.base as ContextCompactionRecord | undefined)?.id).toBe("r1");
+    expect(state.persistCaptures).toEqual([capture]);
+  });
+
+  it("aligns against the synchronous live read, not rows appended during the capture", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const capture = captureOver(ROWS, {
+      throughMessageId: "a1",
+      source: alignedSource,
+      compactions: [],
+    });
+    state.captureOverride = capture;
+    // A row lands on the live line while the capture is in flight. The
+    // transaction phrases against its synchronous snapshot, so the proof
+    // still aligns with that snapshot and files at its boundary; the new
+    // row stays outside this checkpoint, exactly as it would against the
+    // capture in a durable-required transaction.
+    state.onCapture = () => {
+      state.live = windowOf([...ROWS, ["z9", user("arrived during capture")]]);
+    };
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs[0]).toMatchObject({
+      throughMessageId: "a1",
+      source: alignedSource,
+    });
+    expect(state.persistCaptures).toEqual([capture]);
+  });
+
+  it("files source-less at the live boundary when the capture through differs", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    state.captureOverride = captureOver(ROWS, {
+      throughMessageId: "u1",
+      source: { ...alignedSource, throughMessageId: "u1" },
+      compactions: [],
+    });
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "a1" });
+    expect(state.createdInputs[0]!.source).toBeUndefined();
+    expect(state.persistCaptures).toEqual([undefined]);
+  });
+
+  it("files source-less when the capture chain differs from the live chain", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const foreign = record("sX", "u1", { strategy: "summary", generation: 1 });
+    state.captureOverride = captureOver(ROWS, {
+      throughMessageId: "a1",
+      source: { ...alignedSource, baseCheckpointId: "sX" },
+      base: foreign,
+      compactions: [foreign],
+    });
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs[0]!.source).toBeUndefined();
+    expect(state.createdInputs[0]!.base).toBeUndefined();
+    expect(state.persistCaptures).toEqual([undefined]);
+  });
+
+  it("files source-less when the capture window ids differ from the live window", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    state.captureOverride = captureOver(
+      [
+        ["u1", user("first question")],
+        ["aX", assistantText("different answer")],
+      ],
+      { throughMessageId: "a1", source: alignedSource, compactions: [] },
+    );
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+
+    expect(state.createdInputs[0]!.source).toBeUndefined();
+    expect(state.persistCaptures).toEqual([undefined]);
+  });
+
+  it("keeps an anchored idle rebuild exactly as before (no capture attached)", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    state.captureOverride = captureOver(ROWS, {
+      throughMessageId: "a1",
+      source: alignedSource,
+      compactions: [],
+    });
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow", "u1")).toBe(true);
+
+    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "u1" });
+    expect(state.createdInputs[0]!.source).toBeUndefined();
+    expect(state.persistCaptures).toEqual([undefined]);
+  });
+
+  it("keeps an idle undo exactly as before (no capture attached)", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const baseline = record("s1", "u0", { strategy: "summary", generation: 1 });
+    const priorRebuild = record("r1", "u1", {
+      strategy: "task_flow",
+      generation: 2,
+      rebuildMode: "hybrid",
+    });
+    state.chain = [baseline, priorRebuild];
+    const rows: Array<[string, AgentMessage]> = [
+      ["u0", user("before compaction")],
+      ["u1", user("first question")],
+      ["a1", assistantText("first answer")],
+    ];
+    state.live = windowOf(rows);
+    state.captureOverride = captureOver(rows, {
+      throughMessageId: "a1",
+      source: { ...alignedSource, baseCheckpointId: "r1" },
+      base: priorRebuild,
+      compactions: [baseline, priorRebuild],
+    });
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("undo")).toBe(true);
+
+    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "a1" });
+    expect(state.createdInputs[0]!.source).toBeUndefined();
+    expect(state.persistCaptures).toEqual([undefined]);
   });
 });

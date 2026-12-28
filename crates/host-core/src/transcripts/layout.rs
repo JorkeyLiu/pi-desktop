@@ -62,6 +62,11 @@ pub(crate) struct TaskCallIndex {
     pub(crate) call_id: String,
     pub(crate) delegation_id: Option<String>,
     pub(crate) resume: Option<String>,
+    /// Whether this Task row's record meta carries a
+    /// `nestedParentToolCallId` (the row descends from a nested lineage).
+    /// A bounded facts read needs this for exact-Task rows it may keep;
+    /// for inline rows it is probed from the meta at scan time.
+    pub(crate) nested_parent: bool,
 }
 
 /// Physical layout of one transcript file: the byte offset of every message

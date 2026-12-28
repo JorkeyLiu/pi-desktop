@@ -1250,6 +1250,140 @@ the affected suites. Otherwise the recorded result stands. Report each command,
 result, tested source, and any relevant environment limitation; never claim an
 unexecuted suite passed.
 
+### Node test process lifecycle (subprocess contract, no Electron)
+
+- **Preconditions**: POSIX host (macOS verified; Linux same process-group
+  path) for the lease guarantees; on `win32` the owner is a direct
+  pass-through only (below). No live app, no
+  Electron, no installs: the existing host Node/pnpm environment is reused
+  and fixtures are generated in temp directories.
+- **Scenario**: supported Node test commands run through the bounded
+  owner `node scripts/run-node-tests.mjs [--timeout-ms=N]
+  [--kill-after-ms=N] [--] <args>` (`scripts/run-node-tests.mjs` +
+  independent supervisor `scripts/run-node-tests-supervisor.mjs`, IPC
+  linked). The supervisor spawns the runner in its own process group
+  under a pid+start-time PGID lease adopted by continuity (verified
+  member present, lease never observed empty, or one-shot runner-close
+  adoption consumed by the first successful post-close inventory and never
+  overriding an observed-empty lease; inventory is tri-state
+  unknown/empty/present so present-but-unadopted is never treated as
+  empty),
+  enforces a finite monotonic wall budget (default 30 min;
+  `--timeout-ms` / `PI_NODE_TEST_TIMEOUT_MS`, SIGTERM grace
+  `--kill-after-ms` / `PI_NODE_TEST_KILL_AFTER_MS`, default 3 s; timers
+  above 2^31-1 ms and present-but-invalid env values are refused with
+  exit 2 before launch) on its own timer, and terminates only
+  individually re-verified pids of that leased group (graceful SIGTERM,
+  then SIGKILL; never a blind `-pgid` signal from supervisor or owner)
+  on budget expiry, signal cancel (SIGINT/SIGTERM/SIGHUP), owner IPC
+  loss (owner SIGKILL), owner SIGSTOP (budget still fires), direct
+  parent-loss of the owner CLI, or runner exit with leftover group
+  members. Inventory failure is distinguished from an empty group
+  (bounded retries, then fail-closed re-verified-known-pid cleanup
+  only). It never signals by process name or process-table heuristic
+  and never signals a PGID after a successful inventory observed it
+  empty. Runner stdout/stderr and exit result are preserved
+  (no `--test-force-exit` masking); timeout/parent-loss = 124, signal
+  cancel/runner signal = `128+signum`, invalid config = 2 (every
+  platform). On `win32` there is no supervisor or process-group lease:
+  the owner directly spawns `process.execPath` with the forwarded test
+  args (`stdio: "inherit"`, `shell: false`, `detached: false`,
+  `NODE_TEST_CONTEXT` stripped), preserves the child's exit code (or
+  `128+signum` where a signal is reported), and forwards
+  SIGINT/SIGTERM/SIGHUP once to that direct child, a repeat forcing only
+  the owned direct child. Steady state on POSIX is targeted, not
+  whole-table: the 250 ms interval re-checks only the leader plus
+  already-known lease pids (`ps -o pid=,pgid=,lstart= -p <ids>`, chunked
+  at 64; BSD ps and procps both accept `-o`/`-p`, and `ps -g` is never
+  used), so the recurring cost is O(leader + known) instead of enumerating
+  every process four times a second. A targeted unknown or
+  pid/pgid/start mismatch stays `unknown` and fail-closed (no pruning,
+  never `empty`, never a signal); whole-table inventory with its bounded
+  retries is reserved for the initial refresh, runner close, and
+  termination/final sweeps, and each signal still re-verifies its single
+  pid immediately beforehand.
+- **Expected**: `pnpm test:resource-lifecycle` (which includes
+  `scripts/tests/run-node-tests.test.mjs`) passes deterministic
+  real-process scenarios — portable success/failure/arbitrary-exit (42)/
+  `NODE_TEST_CONTEXT`-stripping forwarding plus pre-launch config (these
+  portable tests run on win32 through the pass-through and on POSIX
+  through the supervisor; the POSIX lease scenarios below skip on win32
+  and the win32 branch is pinned by a portable source-invariant test),
+  invalid-env / timer-overflow refusal, runner SIGKILL reap (137),
+  owner SIGKILL reap, SIGINT (130)/SIGTERM (143)/SIGHUP (129) cancel,
+  wall timeout of a TERM-ignoring worker with descendants (124),
+  owner SIGSTOP budget independence, direct parent-loss, and
+  runner-exits-with-long-lived-same-group-child reap — with exact
+  owner/supervisor/runner/test-child/grandchild pids asserted gone (a
+  supervisor exited under a SIGSTOPed owner is a zombie until reaped,
+  checked explicitly). The suite's baseline characterization proves the
+  same fixture orphans under bare `node --test` when its runner is
+  SIGKILLed. `pnpm test:e2e:heavy-session-product:test` (now including
+  the 48-test `heavy-session-product-operations` pure suite) passes
+  through the adopted public entrypoint.
+- **Limitations**: on `win32` the pass-through has no orphan/leftover
+  reap, no enforced wall budget or kill-after grace (both still validated,
+  exit 2 when invalid), no parent-loss detection, and signal forwarding
+  reaches only the direct child; a targeted steady-state scan discovers
+  no new pids, so a between-ticks child is adopted only by the next
+  whole-table decision-point scan (initial, runner close,
+  termination/final). Supervisor SIGKILL (or all owners killed) cannot be
+  survived by design; descendants that daemonize/`setsid` leave the lease
+  intentionally; uninterruptible-sleep processes can delay but not
+  unbound termination; residual TOCTOU between per-pid re-verification
+  and kill (and pgid reuse wholly inside one poll/close window) is
+  narrowed by per-pid-only signalling and documented in
+  `scripts/README.md`, not eliminated. `scripts/e2e/wait.mjs` deadlines
+  are out of scope.
+- **Evidence record (§16.1)**: Tested source = final uncommitted
+  candidate on `jorkey/fix/test-process-lifecycle` @
+  `a37398a9a959c53a01a331486c2a3c7841b92924` plus the follow-up diff
+  (Windows terminal pass-through fix and targeted steady-state `ps`
+  optimization: `scripts/run-node-tests.mjs`,
+  `scripts/run-node-tests-supervisor.mjs`,
+  `scripts/tests/run-node-tests.test.mjs`, `scripts/README.md`, and
+  this record; no executable change follows this record).
+  Base = `a37398a9a959c53a01a331486c2a3c7841b92924` (the committed
+  lifecycle owner/supervisor before this follow-up; its parent
+  `b73379116` remains the pre-fix baseline-probe base below).
+  E2E suites (exact commands, run on the final tree above):
+  `node scripts/run-node-tests.mjs --test scripts/tests/run-node-tests.test.mjs`;
+  `pnpm test:resource-lifecycle`;
+  `node scripts/run-node-tests.mjs --test scripts/e2e/heavy-session-product-operations.test.mjs`;
+  `pnpm test:e2e:heavy-session-product:test`; plus
+  `node --check` on the three changed JS files. Result: PASS (exit 0)
+  — lifecycle suite 23/23 via the owner and 67/67 for
+  `pnpm test:resource-lifecycle` (including deterministic
+  source-invariant tests for one-shot / never-override-observed-empty
+  close adoption, tri-state inventory, the owner's derived SIGKILL
+  fallback bound of kill-after + 90 s — exceeding the supervisor's
+  ~kill-after + 54 s worst-case cleanup phases — the win32 direct
+  pass-through branch, and the targeted known-pid steady-state `ps`
+  scan with full scans and per-pid re-verification preserved at every
+  decision point; plus portable success/failure/arbitrary-exit (42) /
+  `NODE_TEST_CONTEXT`-stripping forwarding and a behavioural
+  TERM-ignoring cancel test); heavy operations 48/48 via the owner;
+  public heavy product test entry 209/209 via
+  `pnpm test:e2e:heavy-session-product:test`; `node --check` clean on
+  `scripts/run-node-tests.mjs`, `scripts/run-node-tests-supervisor.mjs`,
+  and `scripts/tests/run-node-tests.test.mjs`; post-run process scan
+  shows no leaked owner/supervisor/runner/fixture processes.
+  Environment: macOS Darwin arm64, Node v24.12.0, existing host
+  toolchain reused, no install, no live app/Electron. Not exercised
+  here: a real Windows host (the win32 branch is pinned by the
+  portable source-invariant test above, per Limitations) and a Linux
+  host (`ps -o`/`-p` form is shared BSD/procps syntax only).
+  Pre-fix baseline (scratch probe at `b73379116`): heavy 48 passed in
+  8.5 s normally; runner SIGKILL orphaned the test child (heartbeats
+  2→17 after reparenting); `--test-timeout=1500` left runner+child
+  alive past 12 s. The historical ~348% CPU orphans' cause remains
+  **unproven** — the probe proves the orphaning mechanism, not the
+  historical event, and cannot explain CPU spinning.
+- **Specs linked**: `scripts/README.md` § Node test process lifecycle;
+  `docs/performance/session-operation-isolation-evidence.md` (historical
+  record, cause unproven).
+- **Status**: Automated (subprocess contract; no Electron/`verify:ui`).
+
 ## E2E Failure Policy
 
 A failed required E2E blocks declaring the change delivered until the failure
@@ -2749,6 +2883,149 @@ root: `node scripts/e2e-scoped-history-real-host.mjs` (default journey plus the
 `PI_SCOPED_LARGE_PAYLOAD=1` candidate above) against the built tree, with
 the reload step driven through the harness's own fresh-window open; the
 perf profile's `agent.getStatus` elapsed records the restore roundtrip.
+
+#### E2E-207j: Independent delegation run records serve latest-main and cold-boot reads
+
+- **Preconditions**: A build implementing the opt-in `session.get` contract
+  (`delegationRuns: true`, ADR 0362) in Host, renderer, and runtime; an isolated
+  profile/data directory. The canonical child references and packs remain the
+  body authority; run records are additive and replace no history.
+- **Steps**:
+  1) Latest local main display and expansion: with
+  `PI_SCOPED_DELEGATION_RUNS=1 node scripts/e2e-scoped-history-real-host.mjs`,
+  open an ordinary settled `Task` session from the sidebar. The single first-open
+  bounded latest-`main` read (`projectChildFacts: true`, idle local session only)
+  carries `delegationRuns: true`, with no flag-absent re-read. Expand the `Task`
+  card: the delegation panel and a direct delegation-scoped host read — neither
+  carrying the opt-in — return the original child rows authoritatively.
+  2) Runtime boot and authoritative scoped hydration: cold-boot with
+  `runtimeProjection: true` + `delegationRuns: true`. On resume of a shortened
+  chain, hydrate only through the echo-gated scoped delegation fetch.
+  3) Refusals and fallback: repeat against an older host, an ineligible read
+  shape, a stale source fence, and present-but-invalid records / malformed
+  `delegationRunHistory`. Compare both benchmark fixture shapes (step 4).
+  4) Benchmarks: run `scripts/e2e-heavy-session-main-compare.mjs` over the
+  `producer` and `canonical` fixtures, judging the literal response marker.
+  5) Operation isolation (actual RPC dispatch): pause session A's
+  opted-in fold in flight, then through real `session.get` /
+  `session.appendMessage` dispatch complete session B's plain get, B's
+  `delegationRuns: true` get, B's append, and a same-session A append
+  before releasing A; repeat with an A edit (child splice or canonical
+  `Task` parent replacement) and with A deleted during the fold; and
+  re-read A opted-in once a ready snapshot exists; and with four
+  competing same-session A reads queued while A's leader is parked,
+  an unrelated opted-in B read still completes before release (the
+  queued followers hold no global permit), including cancelling one
+  queued follower and confirming a later fresh A read completes.
+  6) Oversized sidecar convergence (real Host RPC): run
+  `node scripts/e2e/task-snapshot-groupcross.mjs` (minimal CLI:
+  `--host-bin=<path>`, `--out=<result.json>`, `--keep` only; exits
+  0 pass / 1 fail / 2 usage, precondition, or disk-floor). The fixed
+  scenario seeds 32 unrelated `Task` keys whose live snapshot set
+  exceeds the former 32 MiB scan ceiling (the last key left running),
+  cold-restarts the Host, then appends 200 accepted running updates
+  to that still-running target and settles it, followed only by
+  ordinary appends. It then waits — with no further RPC — for the
+  on-disk bounded condition and requires that condition both before
+  and after two cold restarts, with exact effective state for the
+  target, every unaffected key, and the ordinary messages at each
+  restart, and — asserted only after that final Host has shut down —
+  no worker stage temp/marker left behind (unique
+  `<sessionId>.snapshots.tmp.tmp…` temps and their `.stage-lock`
+  markers); stage files seen while a Host is still live are recorded,
+  never asserted, and the persistent `.snapshots.lock` is expected
+  and never counted as a leftover.
+- **Expected**: The main view shows the settled `Task` card with the exact
+  existing `childRunFacts` semantics (page-local caps) and no standalone
+  non-final child rows; expansion still returns every original child row. The
+  cold-boot answer echoes `delegationRuns: true` only when a run-record path
+  actually served it, preserves parent chronology and structural
+  `Task`/`TaskWait`-family rows, keeps each child's final assistant row with its
+  original content/thinking/usage, and omits ordinary child chatter entirely
+  rather than as shells. `delegationRunHistory` carries one entry per shortened
+  call (`childCount`, `readFiles`, `readLineCount`, `lastRowAt` under the
+  governed semantics in `03-runtime/06-host-rpc-protocol.md`); a failed scoped
+  fetch, `session: null`, or scope-echo mismatch is a hard error, never a
+  degraded seed. An absent or non-literal echo (older host, ineligible shape,
+  missing/unsupported records, or a stale fence — whole-session legacy fallback,
+  never stale facts and never an empty re-seed) yields the exact legacy answer,
+  and neither existing flag alone changes behaviour. Present-but-invalid records
+  fail the read closed with no empty fallback; body-only pack corruption is
+  caught at the canonical/detail/resume access that opens the body, not by the
+  run-record read. A malformed, absent, or duplicate-call
+  `delegationRunHistory` on an echoed answer refuses the independent bootstrap.
+  While A's fold is paused, B's plain get, B's opted-in get, B's append,
+  and the same-session A append all complete — the paused fold holds
+  neither the global RPC `AppState` lock nor the root `.snapshots.lock`
+  guard (that guard is taken only in the short final
+  session → snapshot-guard → build-stripe publication window). A's
+  completed answer is coherent under one source epoch (whole-response
+  retry/rebuild reflecting the completed append, or the exact legacy
+  answer for that read), never a torn mix of a pre-append page with
+  post-append run records. Two same-session synchronous builders
+  singleflight: the follower waits holding no global/session lock and
+  reloads the winner's generation; on the delegated RPC path,
+  same-session followers instead queue awaitably in per-session
+  admission before the shared four-permit global bound (capture
+  fresh after admission), so four competing A reads cannot starve
+  B, and a cancelled queued follower wedges neither the session
+  gate nor the global permits; a blocking finish still running at request
+  timeout may complete a current-epoch publication, never stale
+  facts. An edit or delete during the fold publishes no stale records
+  and resurrects no deleted files; the next read is rebuilt or legacy.
+  A repeat opted-in read over a ready snapshot enters no fold and
+  returns the same answer.
+  In the benchmarks, `optimized` requires the literal `delegationRuns: true`
+  marker; a requested-but-unmarked candidate is the reported old-host fallback
+  and is never judged equivalent, while the marked candidate is judged against
+  the full oracle under its intentional-omission contract, with scoped recovery
+  returning the omitted rows in full for both `producer` and `canonical`.
+  For step 6, convergence is on disk with no further RPC after the
+  settled append: at both required measures (before and after the
+  restarts, no OR rescue) the streamed authoritative parse has zero
+  parse errors, every line is a complete schema-1 line for the
+  session, every seeded pair is still present live, and dead residue
+  is below the writer trigger (dead < 8 MiB OR dead*2 < live);
+  append latencies, restart gets, and disk bytes are recorded in the
+  result JSON, never asserted. A worker stage temp/marker still
+  present after shutdown fails the run; the persistent
+  `.snapshots.lock` is expected and is never targeted as residue.
+- **Specs linked**: `03-runtime/06-host-rpc-protocol.md` (`session.get`),
+  `03-runtime/04-data-storage.md` §2.1, ADR 0362, ADR 0359, ADR 0335
+- **Acceptance**: C (session open and delegation display), F (persistence and
+  cold-boot recovery), Quality (bounded reads; benchmark timings are reported
+  measurements, not thresholds)
+- **Milestone**: M5
+- **Coverage**: `crates/host-core/src/sessions/delegation_runs_tests.rs`;
+  `crates/host-core/src/rpc/session_get.rs` (two-stage admission:
+  same-session followers consume no global permit, cancelled waiter
+  releases the session gate);
+  `crates/host-core/src/rpc/runtime_projection_tests.rs` (actual-RPC
+  paused-fold isolation and repeat-read-no-fold scenarios, step 5);
+  (`cargo test -p host-core delegation_runs`); `apps/desktop/test/scoped-history-main-transcript.test.mjs`,
+  `apps/desktop/test/history-scope-forward.test.mjs`, and
+  `apps/desktop/test/subagent-child-run-facts.test.mjs`;
+  `packages/shared/src/session-history.test.ts` (literal echo, malformed history
+  refusal); `packages/agent-runtime/src/runtime-projection-resume.test.ts` and
+  `packages/agent-runtime/src/delegation-history-fetch.test.ts` (boot seed and
+  scoped hydration); the real-host journey above; and the compare harness above
+  with `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`;
+  for step 6, `crates/host-core/src/transcripts_snapshots_tests/maintenance.rs`
+  (oversized and cold-cache convergence past the former ceiling,
+  graft/restage, one publication per turn with no-growth cache rebase
+  instead of self-reparse, graft yield and two-session fairness order,
+  append queued after stage not lost, continuation accepted and drained
+  after shutdown begins, no-work jobs without an orphan scan,
+  crash-orphan stage reaping, discard reaping, worker spawn-failure and
+  panic isolation, unavailable-identity refusal),
+  `node --test scripts/e2e/task-snapshot-groupcross.test.mjs` (pure
+  model: trigger edges, bound evaluation, line classification, exact
+  effective-state checks, minimal CLI), and the real-Host scenario
+  itself, `node scripts/e2e/task-snapshot-groupcross.mjs`.
+- **Status**: Documented; acceptance only — no run result is claimed here.
+  Crash-recovery prefix handling, delete/rewrite/fork cleanup, older-build
+  behaviour on a profile containing run files, and measured costs are not
+  claimed (ADR 0362, “Implementation status and remaining facts”).
 
 #### E2E-207g: A delegate tab pages one continuous window, ceiling-free
 
@@ -7738,6 +8015,76 @@ window; opening a normal panel afterward must still work.
   assistant-variant trigger label and an assistant delete-after button
   in rendered history), core delete suites 59/59 PASS,
   `transcript-summary` 11/11 PASS.
+- **Checkpoint-covered turn delete (session I) — red/green cross-layer
+  regression**: the separate suites above each miss one seam — a delete
+  that removes a turn a durable checkpoint's payload still covers, when
+  that checkpoint is *source-less*. A sourced checkpoint is
+  proof-invalidated by the delete rewrite itself, but an anchored
+  rebuild files source-less by construction (its boundary is not the
+  capture's own tail), so its anchors name surviving rows only: the
+  proof anchor precedes the drop and the through anchor survives it,
+  and anchor resolution alone cannot see the covered payload. The
+  runner now seeds a dedicated small session I (keep / target / later
+  turns, every assistant positively finalized, distinctive markers),
+  drives the rendered anchored-rebuild action on the later turn's reply
+  ("Rebuild context here", through the store's pending-rebuild
+  registration — never a raw channel invoke), and proves
+  non-vacuously BEFORE any delete that the installed active checkpoint
+  is exactly that shape: the applied mark, the served active record and
+  the filed owner-file record all file through the later assistant row
+  (`del-i-a3`), the filed record carries no `source`, and its filed
+  retained tail carries both target markers plus both retained turns'
+  user markers. The rendered scoped delete (`Delete this turn`,
+  confirmation-guarded, with the cancel probe) then removes the covered
+  middle turn. The covering checkpoint must be retired — no longer the
+  session's active compaction and absent from its compaction family —
+  in the same launch, in the canonical transcript, and after relaunch.
+  The first turn after relaunch is sent with no intervening rebuild and
+  must reach the loopback fixture as exactly one request carrying both
+  retained turns and neither deleted marker, with zero intervening
+  `compaction_end` events. One run proves the whole chain; a checkpoint
+  that never covered the target fails the pre-delete proof instead of
+  passing vacuously. Tested source: head
+  `c8a7e8ed6f2aff9071a98ab325e6b649df3baa22`, base
+  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`, per the
+  runner), 1 worktree status entry at green-run start (the modified
+  runner itself; this documentation record was written after both runs
+  and no executable source changed afterward), `out/main/index.js`
+  `sha256`
+  `715556486a667fd94041ec1991fcfb684d2c578d90164537ca2e38fa31f1ff41`,
+  `out/renderer/index.html` `sha256`
+  `f51608b1cbb85b4de0d84ce6db4630ecc8e9d0e9c1e097f9dd56e89bc56bc0b0`.
+  E2E suites / Result: `node scripts/e2e-transcript-delete.mjs` under
+  `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1
+  PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1` — green PASS (exit 0) against
+  the release `target/release/pi-desktop-host-core` built from the
+  tested head (`sha256`
+  `b2db5576159af143238402ca2e9ac53fe14d8f157414f76c8384a92107d5c492`),
+  with session I evidence `sourceLess: true`, filed/served retained
+  tails of 7 entries covering both target markers and both retained
+  user markers, retirement `true` same-launch / canonical /
+  after-relaunch, and `checkpointFirstTurnAfterRestart` =
+  `{requestsForFirstTurn: 1, retainedMarkersPresent: true,
+  deletedMarkersAbsent: true, interveningCompactionEnds: 0}`; every
+  pre-existing phase also passed in the same run, including the
+  revision phase (`deleted-current-version-2/2`) and the Task-snapshot
+  phase (sidecar preserved byte-exact through the delete and presented
+  after restart). The identical runner against a freshly built release
+  host from `910e9b3ba92ac0b4ef4a0dee8f00984c1727dc04` (`sha256`
+  `44bd85768ee4fe4dff645500332035acb170987003b2062c1585e6389ec771b8`,
+  selected through `PI_DESKTOP_HOST_BIN` so seeding and the app's
+  spawned host are the old binary, on fresh isolated data) FAILs
+  (exit 1) at exactly the new assertion — `session I: the covering
+  checkpoint is retired by the scoped delete` with the covering
+  checkpoint still active (`retired: false`) — while the pre-delete
+  coverage proof passed identically (`sourceLess: true`, both target
+  markers covered), so the red isolates the host retirement rule, not
+  harness setup. Environment (both runs): node v24.12.0, darwin-arm64,
+  Electron 43.6.0, one built Desktop (hidden window) with real preload
+  IPC, loopback fixture only, small synthetic data in isolated
+  temporary data/profile/project trees, no `verify:ui:*`, no user
+  instance, profile, or real history.
+
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and
@@ -20808,6 +21155,54 @@ plugin-form fixtures in an isolated temporary directory at runtime.
 - **Status**: Draft; Rust and renderer unit regressions cover the data/query
   boundaries. Full rendered E2E requires an explicitly authorized run.
 
+#### E2E-SESSION-public-search-ignores-sidecar-settlement-text
+
+- **Scope**: Public search behavior for a `Task` settlement held only in its
+  snapshot sidecar entry after a proven safe ordinary scoped `turn`/`after`
+  pure discard, plus the unindexed-replay repair of that row (03-runtime
+  §04 §4.7b/§4.8/§5; ADR session-storage-delegated-histories). Pairs with
+  `E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter` (nonempty sidecar),
+  which proves the discard itself preserves the launch bytes and sidecar entry.
+- **Preconditions**: A session whose first turn launches a `Task` whose raw
+  owner line still reads `running` and whose settlement (`completed` with a
+  distinct report phrase) lives only in the accepted exact-`(callId,
+  delegationId)` sidecar entry; the proven safe `turn` discard of a later
+  turn has already run, so the raw owner still carries the running launch.
+  A genuine indexed user row carrying a unique marker is appended after the
+  discard, and the sidecar is then fuzzed with thousands of malformed lines
+  plus an invalid-UTF-8 line, with the overlay cache cold.
+- **Steps**: 1) Run discovery (`search.sessions`) and legacy message search
+  (`search.query`) for the settlement-only report phrase and for the genuine
+  marker. 2) Call `search.context` around the genuine hit. 3) Delete the
+  `Task` row's `messages` index entry to simulate the failed index insert,
+  then replay the raw running launch with a stale/nonexistent turn id, and
+  read the session and sidecar again.
+- **Expected**: Neither search surface surfaces the settlement-only phrase —
+  the `Task` tool row stores no index text, so it is unsearchable by
+  construction — while the genuine marker hits on both surfaces with a real
+  snippet. The context serves the raw window with no snapshot overlay:
+  window order is transcript order, the `Task` row's served fields (`role`,
+  `toolName`, `createdAt`) are its raw launch values and `content` is empty,
+  no served row contains the settlement phrase, and previous/next match IDs
+  follow indexed text only. Neither surface scans the sidecar (the full-scan
+  counter does not move, malformed lines do not error) or rewrites it. After
+  the replay, the repair writes no transcript line and forgets no sidecar
+  entry (sidecar bytes and identity intact, warm and cold reads both
+  `completed`), the index reseats from the effective overlaid row, and a row
+  without an overlay keeps the ordinary replay repair. The settlement itself
+  remains observable only on the ordinary session read that exposes result
+  details.
+- **Coverage**: Host-level Rust tests
+  `search_context_and_public_search_ignore_sidecar_settlement_text` and
+  `unindexed_replay_repair_keeps_settlement_after_pure_discard`
+  (`crates/host-core/src/sessions/child_storage_tests.rs`); the pure-discard
+  preservation itself is covered by the retained-proof scope scenario above.
+- **Specs linked**: `03-runtime/04-data-storage.md` (§4.7b, §4.8, §5),
+  `03-runtime/06-host-rpc-protocol.md` (Search), ADR
+  session-storage-delegated-histories, ADR session-content-search.
+- **Status**: Unit-covered at host level; full rendered journey Draft
+  (run only when explicitly requested).
+
 ### MCP market scenarios (`pnpm test:e2e:mcp-market`, headless protocol-level)
 
 | ID | Scenario | Verification |
@@ -25072,3 +25467,442 @@ counted nor freed by eviction. Detail and source anchors:
   61,440 chars, SHA-256 + marker). Figures are estimates/serialized
   sizes, not RSS. This record covers this retention probe only; it
   does not claim the heavy-session interaction suites passed.
+## E2E-PACKED-CHILD-FACTS: pre-pack planning for the bounded latest-`main` `projectChildFacts` read (spec 03-runtime §04 §2.1 / §06 §4)
+
+Fixtures are synthetic schema-v2 sessions (owner `child_ref` lines +
+`sessions/<id>.children.gen<N>.pack` frames) built in an isolated
+temporary data dir; no real provider, no running user app, no
+`verify:ui:*`.
+`child_ref` lines + `sessions/<id>.children.gen<N>.pack` frames) built
+in an isolated temporary data dir; no real provider, no running user
+app, no `verify:ui:*`. The observable contract under test is
+differential only: the pre-pack path and the legacy materialize-first
+fold must produce the identical `session.get` JSON answer (rows,
+order, `childRunFacts`, `mainDisplayProjection`,
+`messageStart`/`messageEnd`/`hasMoreBefore`/`hasMoreAfter`,
+compactions) for the same eligible request (`projectChildFacts: true`,
+`historyScope: { kind: "main" }`, positive `messageLimit`, no
+`messageBefore`/`messageAround`/`announceOrder`). New refs carry a
+compact optional hint stamped at pack time, and the hinted frame
+itself carries a `childFactsHintBind` over the hint plus that row's
+id, parent, and nested lineage (covered by the frame `pay` checksum);
+older refs without a hint — and their unstamped frames — materialize
+normally, so the differential holds across corpus ages. Planning does
+no pack IO and keeps no prime or cached trust: every read still reads
+and verifies each omitted frame (SHA-256 + id + hint bind) while
+deserializing zero packed records for eligible rows.
+
+### E2E-PACKED-CHILD-FACTS-differential-json
+
+- **Setup:** one eligible parent `Task` call with a run of packed child
+  rows covering: ordinary assistant text/thinking rows, a `user`
+  steering row, an ordinary named `tool` row, a valid-usage assistant
+  row (occupancy > 0) and an invalid-usage one, an error row, an
+  attachment/unsupported-shape row, a still-streaming row, a
+  multi-block row (two thinking blocks; and separately two text blocks
+  ahead of the content-defining block), a non-`tool` row carrying a
+  `tool_call` block, a nested-parent row
+  (`meta.nestedParentToolCallId`, including the empty-string spelling),
+  a duplicated-parent /
+  layout-invisible alias (`functions.Task`) parent, and a duplicated
+  message id inside the page.
+- **Compare:** (a) legacy answer — same request with
+  `projectChildFacts` off, materializing every selected frame and
+  folding served rows; (b) pre-pack answer — same request with the
+  flag on.
+- **Assert:** serialized answers are deep-equal (including
+  `firstAgentName` / `latestUsage` winners and their page order);
+  `mainDisplayProjection: "childRunFacts"` is present iff at least one
+  row was omitted; every omitted row's frame was verified on that read
+  (SHA-256 + id + hint bind against its ref), so a forged hint cannot
+  change the answer; unsupported, multi-block, nested (including an
+  empty-string `nestedParentToolCallId`), aliased-parent, duplicated-id
+  and unknown-parent rows are served materialized and fold with
+  keep-last dedupe semantics on both answers; the nested row itself
+  stays served full; with a `contentLimit`, capped presence verdicts
+  match on both paths; ineligible shapes (any non-literal flag value,
+  `messageBefore`, `messageAround`, `announceOrder`, `delegation`
+  scope, unscoped read) return the exact legacy answer with no
+  projection discriminant.
+
+### E2E-PACKED-CHILD-FACTS-pack-frame-count-scaling
+
+- **Setup:** pages with N = 0, 1, 100, 1,000 and 10,000 packed child
+  rows for one retained `Task` parent, plus off-page packed children of
+  the same parent beyond the page span. (Host-level Rust tests cover
+  the same parent beyond the page span. (Host-level Rust tests cover
+  the 100/1,000/10,000 differential and the zero-deserialization count.)
+- **Measure:** pack frames read and full pack-frame deserializations
+  during one eligible `projectChildFacts` read (host test
+  instrumentation: `read_stats::pack_frames_read` /
+  `pack_record_deserializes` in `crates/host-core/src/transcripts.rs`)
+  — reported as counts, never as a wall-clock claim.
+- **Assert:** planning itself does no pack IO. Eligible hinted frames
+  on the page contribute frame reads (SHA-256 + id + hint-bind
+  verification, through the same `pack_frames_read` counter) but
+  **zero** deserializations on the pre-pack path — including on the
+  first read, with no prime or cached trust. Retained, ineligible,
+  multi-block, hintless and aliased-parent frames on the page are
+  still read, verified and deserialized; off-page children are never
+  read and never aggregated (facts come from page-span rows only).
+  Expectations are zero eligible *deserializations*, not zero IO:
+  every omitted frame is read and verified on that read. Frame/
+  deserialize counts must not grow with off-page packed-child count.
+
+### E2E-PACKED-CHILD-FACTS-ref-lifecycle
+
+- **Writer-stamped:** append/rewrite/splice/migrate a packed child
+  through the host writer; the new ref carries its hint and its frame
+  carries the matching `childFactsHintBind`, and the first eligible
+  read in any later process omits its body (0 deserializations for it)
+  with the differential answer unchanged. Covered writers: child
+  append, splice append, full rewrite, first-use migration/repack,
+  data-relocation rebuild.
+- **Older refs:** remove the hint field from a ref line (or use a
+  pre-hint corpus): the row materializes and folds exactly as the
+  legacy path, in the same page as hinted rows. A hint copied onto an
+  older unstamped frame does not fold (see corruption scenarios).
+- **Stamped frame, plain reader:** a stamped frame still deserializes
+  as the identical plain record for readers that never name the bind;
+  the bind never reaches the served record or the digest projection.
+- **Restart:** terminate and restart the host process on the same data
+  dir; hints are on the ref lines and binds inside the frames (never
+  in process memory), so newly written refs loaded after restart still
+  omit without deserializing. No separate hint file or cache artifact
+  may appear.
+- **Layout cache:** after the layout disk cache is stored and reloaded
+  (format 7), hints, ids, nested flags and Task nested flags survive
+  the round trip; a pre-7 cache misses and rescans.
+
+### E2E-PACKED-CHILD-FACTS-corruption-fails-closed
+
+Every arm must error fail-closed on the projected read itself — there
+is no fallback that serves an unrepaired omission:
+
+- **Body tamper after a prior read:** flip bytes inside a hinted packed
+  frame's body without changing its owner reference (`pay`/`off`/`len`)
+  after a successful projected read. The next eligible read verifies
+  the frame (SHA-256 + id + hint bind), must error, and a full read of
+  the same row errors identically. No partial-as-complete transcript
+  is served.
+- **Reference tamper:** change `pay`, `off`, or `len` in the owner
+  reference (or point it at a foreign/corrupt frame). Every read path
+  — projected, retained, and full — must fail verification and error;
+  a projected read must not fold the hint over foreign bytes.
+- **Owner-id tamper:** change the owner ref's `id` in place. The
+  projected read compares the frame id against the ref id, recomputes
+  the expected bind from that ref, and errors.
+- **Hint-only tamper:** edit only the owner hint (usage, first-agent
+  name, content/thinking/error verdicts, or parent) while leaving the
+  frame untouched, even after a prior verified read. The frame's
+  stamped `childFactsHintBind` no longer matches the bind recomputed
+  from the edited hint plus this ref's id, parent, and nested lineage,
+  so every projected read errors fail-closed; there is no prime or
+  cached trust to fall back on.
+- **Hint transplant to an unstamped frame:** copy a hint onto a ref
+  whose older frame carries no `childFactsHintBind` (or strip the bind
+  from a stamped frame). The projected read finds no matching bind and
+  errors; the same row without the hint still materializes normally.
+- **Retained/unsupported fail-closed:** corrupt a frame that the page
+  retains (unsupported shape, multi-block, aliased/nested parent, or
+  any row on an unscoped/full read) and assert the read errors
+  (hash/id mismatch) with no partial transcript served as complete.
+- **Missing/symlink pack:** remove the pack generation or replace it
+  with a symlink for a hinted row; the projected read errors exactly
+  like a resolved read.
+
+**Host coverage:** the `child_facts_*` Rust tests in
+`crates/host-core/src/sessions/history_scope_tests.rs`
+(`cargo test -p host-core child_facts`) cover the differential /
+zero-deserialization, scaling, append, rewrite-repack, old-ref/restart,
+owner-corruption, duplicate-id, nested, and content-limit behavior,
+plus the binding tests
+`child_facts_hint_only_tamper_fails_closed_on_every_read`,
+`child_facts_hint_transplanted_to_unstamped_frame_fails_closed`,
+`child_facts_empty_nested_parent_never_folds`, and
+`child_facts_stamped_frame_reads_as_plain_record`. Planning does no
+pack IO, and every omitted frame gets its SHA-256 + id + hint-bind
+verification on the read itself; that is the accepted boundary above.
+
+## E2E-RETAINED-PROOF: aggregate retained proof for scoped turn/after splices (spec 03-runtime §04 §2.1/§5, ADR session-storage-delegated-histories supplement)
+
+Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
+with retained packed child sub-histories may reuse an in-process
+aggregate retained proof instead of re-reading the retained frames. The
+proof covers digests only (exact source stamp, ordered packed refs,
+derived index columns), is never persisted, and proofs are established
+by a publishing rewrite in this process or by a strict explicit
+`turn`/`after` preparation (no ordinary read path seeds one): strict
+preparation establishes the digests under the original source key once
+its end-of-preparation stamp recheck passes, before any commit — even
+if that commit never happens the proof still points at the original
+unchanged source — and a successful commit re-registers them under the
+post-rename key. Host-level Rust tests
+in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
+behavior below with test-only read counters (`pack_bytes_read` /
+`pack_frames_read`); frame counts are reported as counts, never as
+wall-clock claims, and no volatile bound value is asserted here.
+
+### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames
+
+- **Setup:** a transcript whose first turn carries a packed child
+  sub-history, followed by further ordinary turns; the proof is warm
+  (produced by a publishing rewrite in this process, or established by
+  an earlier strict scoped preparation and re-registered at its
+  successful commit).
+- **Act:** explicit scoped `"turn"` delete of a later turn, and (on a
+  fresh copy of the fixture) explicit scoped `"after"`.
+- **Assert:** the delete succeeds with the exact scoped answer; zero
+  retained pack bytes/frames are read for the unrelated retained
+  sub-history; the pack file is byte-unchanged; a later true read serves
+  the retained sub-history exactly. A second consecutive scoped delete
+  over the spliced source reuses the re-registered proof at zero
+  retained frame reads.
+
+### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict
+
+- **Cold process:** with no live proof (fresh process or dropped cache)
+  the first scoped delete pays the strict per-frame hash+shape
+  verification (retained frames are read), succeeds identically; the
+  preparation establishes the proof under the original source key once
+  its end-of-preparation stamp recheck passes (before commit), and the
+  successful commit re-registers it under the post-rename key for the
+  next delete. The
+  proof is in-process only: nothing proof-shaped may appear on disk, and a restart returns
+  to the cold path.
+- **Reference tamper:** re-pin a retained ref's payload hash (or move a
+  pack generation): the proof misses, strict verification decides, and
+  the delete refuses without mutating the owner or the pack.
+- **Hash-valid malformed frame:** corrupt a retained frame's body and
+  re-pin its ref hash to the corrupted bytes: the proof misses (the ref
+  identity moved) and strict shape validation refuses exactly as full
+  deserialization would; a true read of the row fails closed identically.
+- **Raced source move:** move the source stamp while a strict
+  preparation is paused: no proof is planted for the moved source, the
+  splice misses to retry/fallback locked, and the next delete over the
+  live source verifies strictly again.
+
+### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection
+
+- **Setup:** warm proof; corrupt one retained frame body in place at the
+  same length, without re-pinning its ref, preserving the file stamp.
+- **Act:** an ordinary explicit scoped `"turn"`/`"after"` delete that
+  does not touch that retained sub-history.
+- **Assert:** the delete proceeds on the proof without reading the
+  unrelated frame — corruption visibility for that sub-history moves
+  from splice time to its next true access, and this scenario asserts
+  exactly that move, nothing stronger (no tamper-protection claim). The
+  retained row is neither served stale nor altered by the splice, and a
+  later true read of it fails closed.
+
+### E2E-RETAINED-PROOF-index-drift-refuses-and-reseats
+
+- **Setup:** drift a stored index column (`text`) of a retained packed
+  survivor, and separately of an inline survivor, under a warm proof.
+- **Assert:** the proof-hit splice refuses on the columns-digest check
+  (inline drift is compared row by row in the same pass and is never
+  masked by a packed hit), nothing is renamed, and the full reseat
+  repairs the drifted row to the exact surviving text with the scoped
+  answer unchanged.
+
+### E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter
+
+- **Tail / legacy:** with a warm proof, a tail splice
+  (`session.deleteTailFrom`) and a legacy ids-only delete still run the
+  strict per-frame verification (retained frames are read); the proof is
+  reserved for ordinary explicit scoped `turn`/`after`. A survivor-empty
+  `"revision"` cut with a nonempty snapshot sidecar keeps its exclusion
+  and is not widened by the proof. A survivor-empty `"revision"` cut
+  with **no** snapshot sidecar likewise still verifies every retained
+  packed frame strictly (retained frames are read, no retained-proof
+  hit): revision deletions are never widened by the proof, with or
+  without a sidecar.
+- **Nonempty sidecar:** a producer-shaped overlay over a retained inline
+  `Task` launch is preserved in place under a `"turn"` splice with zero
+  retained packed-frame reads — the retained inline raw launch bytes and
+  the existing accepted exact-`(callId, delegationId)` sidecar entry are
+  both unchanged after the publish (no fold into the owner, no
+  opportunistic prune, so the settled report is neither duplicated nor
+  rewritten), and an effective read still returns the settled report
+  from the preserved overlay; garbage/foreign-session sidecar lines
+  accept no overlay and do not force frame reads; a packed retained
+  `Task` row never takes the overlay-irrelevant shortcut. The declined
+  case still materializes through the full rewrite funnel, which folds
+  the effective kept snapshot into the owner and prunes its decided
+  entry.
+- **Delete-options menu:** `session.deleteMessageOptions` over packed
+  rows skips frames only for rows proven non-`Task` by every source
+  (ref, layout task index, and indexed role/tool name all agree); packed
+  `Task` rows and any missing/disagreeing identity read the frame and
+  let the existing overlay validation decide, with the observable menu
+  answer identical to the full result in every case.
+- **Settlement race during preparation:** preparation is paused inside the
+  splice proof (after its stamp was captured, before it is rechecked) while
+  a settlement for a retained running launch is filed through the producer
+  seam. The moved sidecar stamp refuses the stale commit (`Retry`): nothing
+  is discarded or folded, the owner still holds the running launch, and the
+  raced settlement is the sole copy of its report. Re-preparing from the
+  moved source then applies the discard legitimately with the launch bytes
+  and sidecar byte-identical, and cold reads still serve the settlement.
+  Covered by `scoped_splice_settlement_race_retries_and_retained_settlement_survives`.
+- **Double revision restore:** restoring the same running-launch variant
+  twice through the producer seam settles twice without resurrection. The
+  first restore folds the sidecar settlement into the restored owner and
+  prunes its entry (the owner line is then the sole copy); the second restore
+  archives that settled live branch into its own variant first and restores
+  it again, producing the same settled visible row with no entry left to
+  resurrect. An explicit edit of the `Task` row between restorations wins
+  permanently and is never folded back over. Covered by
+  `double_revision_restore_of_running_launch_settles_twice_without_resurrection`.
+
+#### E2E-STATISTICS-early-rows-narrow-read: Inspector earlier-row statistics use one narrow read
+
+- **Scope:** Local supported sessions only; the `session.getStatistics` host
+  contract and `sessionGetStatistics` (`pi-desktop/session/statistics`)
+  Electron seam in `03-runtime/06-host-rpc-protocol.md` and
+  `03-runtime/01-ipc-protocol.md`, and the inspector behaviour in
+  `04-ux/08-component-spec.md` / `04-ux/09-interaction-patterns.md`.
+- **Preconditions:** A local session whose earlier own rows fall outside the
+  retained transcript window, with a hand-checked expected fold over the
+  same physical prefix; a huge and a corrupt packed delegation child payload
+  and an installed checkpoint also present in the layout.
+- **Steps:** 1) Open the context usage inspector and count the reads.
+  2) Compare every displayed figure against the expected fold.
+  3) Open it again with the corrupt packed child/checkpoint fixture in place.
+  4) Send invalid parameters and an unknown session id directly.
+  5) Delay the statistics answer, then close the panel, switch sessions,
+  and deliver answers out of order. 6) Repeat on a native id, a remote id,
+  and an older host.
+  7) During a delayed read that supplied `boundaryMessageId`, rewrite or
+  delete the prefix, then deliver the answer. 8) Open a session whose
+  retained older live window legitimately overlaps the earlier prefix,
+  sharing one message id across the overlap. 9) Churn the owner source
+  between projection attempts.
+- **Expected:** Opening issues exactly one narrow statistics request for the
+  earlier rows and zero legacy 1000/256 pager requests for them; the host
+  does not open pack frames or read snapshots/checkpoints and returns no
+  message body. Whole-session cumulative figures (operation-deduped usage,
+  timing rows, throughput) equal the expected fold exactly. `This turn` is
+  the summed usage of the latest usage-bearing own parent turn across all
+  of its requests, including requests on the earlier side of the history
+  seam, and the supported fold yields that whole-turn figure. A main id
+  repeated across 1000 raw physical lines counts exactly once (canonical
+  keep-last at the first slot); the legacy pager may double-count such a
+  row, and parity with the legacy pager is not claimed for every field —
+  the corrected supported value is the acceptance value, while the legacy
+  fallback keeps its previous algorithm unchanged. Whole-session cumulative
+  totals are unchanged either way.
+  Invalid `id`/`messageBefore` (missing, negative, non-integer) is
+  `INVALID_PARAMS`. A supported `rows: null` (unknown session), a malformed
+  envelope, an unknown `unsupportedReason`, a duplicate row id inside the
+  host response (a protocol error at validation; the host guarantees
+  canonical ids), and every other host error — I/O, decode, auth, params,
+  stale — are error states showing live-window figures only, never silently
+  replaced by legacy figures. A result delivered after close, after a session
+  switch, or after unmount is discarded and never cached for the session the
+  user left; an out-of-order late answer never overwrites the current session,
+  and the active read-only rows are held only for the open panel's lifetime.
+  Native/remote ids, an older host answering only the exact `-32601` +
+  `NOT_FOUND` pair, and a host answer of exactly
+  `{unsupportedReason: 'ambiguousMessageIdentity' | 'legacyPackedIdentity' | 'unstableSource'}`
+  (nothing else in the envelope) map in the main process to explicit
+  unsupported and keep the legacy pager; any other older-host error or
+  unknown-reason answer stays visible. Packed cross-owner conflicts are
+  `ambiguousMessageIdentity`; a legacy packed ref whose identity cannot be
+  proven is `legacyPackedIdentity`; missing own id and bad JSON remain real
+  errors with no fallback. Under owner-source churn the host makes at most
+  two projection attempts (initial plus one retry), then releases the gate
+  and returns `unstableSource`; the outer request budget is not permission
+  to keep recomputing.
+  A read that supplied `boundaryMessageId` never mixes a rewritten/deleted
+  prefix with the stale live window: after such a rewrite/delete the anchored
+  read fails with the visible `1008` / `STALE_BOUNDARY` error and no
+  legacy-pager fallback. Without an anchor (`boundaryMessageId` absent or
+  `null`) the boundary clamps as before; an empty-string anchor is legal and
+  is validated like any other string. The durable anchor is the first row id
+  of the durable `session.get` response before live rows merge, carried with
+  the window — never the current live list's first row. Where the retained
+  older live window legitimately overlaps the prefix, the prefix rows and
+  current live rows merge by canonical id with keep-last at the first slot:
+  the live newest value wins, timing and usage are counted exactly once, and
+  the overlap is not an error — unlike a duplicate id inside the host
+  response itself, which remains a protocol error. Cost regression: on a
+  hot layout, the synchronous read counter is independent of the packed
+  child count (packed refs contribute layout id only, zero pack-body
+  bytes); a cold layout metadata scan may still cost O(owner-file bytes),
+  so no CPU-independent-of-child-count claim is made for the cold path.
+  Legacy inline child rows are read by the current correctness path only
+  to extract identity/metadata for the cross-ownership check — their
+  bodies are never materialised or returned — so this scenario makes no
+  zero-child-body claim for inline children. Snapshot/child-pack version
+  changes alone do not invalidate the statistics answer (owner-file
+  fingerprint plus session summary).
+- **Upper-layer verification actually completed at the final pin:**
+  the inspector's normal Electron path (one narrow read, zero legacy
+  pager gets, figures matching the expected fold) and the
+  nonzero duration/throughput figures on the window-outside sample
+  were exercised; see
+  `docs/performance/session-independence-activation-statistics-evidence.md`
+  §4. The remaining special cases — corrupt pack/checkpoint fixture,
+  delayed/out-of-order delivery with close/switch/unmount discard,
+  native/remote/older-host fallback mapping, renderer live-overlap
+  merge, anchor rewrite/delete during a delayed read, and owner churn
+  to `unstableSource` (including exactly two projection attempts and
+  a freed gate) — were **not** run as rendered Electron cases in this
+  round and remain covered only by Host unit tests in
+  `crates/host-core/src/rpc/session_statistics.rs` (NOT RUN at the
+  Electron layer). Golden cumulative figures of 2.01M/1M are a
+  measured-ratio example only — they are not a fixed-fixture exact
+  acceptance value; acceptance is equality with the expected fold
+  computed for the fixture actually used.
+- **Linked specs:** `03-runtime/06-host-rpc-protocol.md`
+  (`session.getStatistics`), `03-runtime/01-ipc-protocol.md`
+  (`session/statistics`), `04-ux/08-component-spec.md` (context inspector),
+  `04-ux/09-interaction-patterns.md` (context checkpoint lifecycle).
+- **Coverage:** Host unit tests in `crates/host-core/src/rpc/session_statistics.rs`
+  cover the wire contract and projection. At tested source
+  `3883604426e1f114c235120184ef3d85eb76fbd4` the Host-boundary script
+  below passed, the normal inspector Electron path completed (see the
+  performance evidence record above), and the Electron special cases
+  listed there remain NOT RUN — no runner result is claimed for them.
+- **Host-boundary script (separate layer, not this scenario's full
+  PASS):**
+  `scripts/e2e-session-statistics.mjs` drives the built Host binary over
+  its real NDJSON RPC against a temporary data directory (seeded only
+  via public `session.create`/`session.appendMessage`; no Desktop
+  window, Electron, provider, or network). Run it with
+  `PI_DESKTOP_HOST_BIN=target/release/pi-desktop-host-core` and
+  `node scripts/e2e-session-statistics.mjs`. It requires a Host binary
+  built from the tested source (`pnpm build:host`) and built shared
+  packages (`pnpm build:js`); with `PI_DESKTOP_HOST_BIN` unset the
+  resolver in `scripts/e2e/host.mjs` tries
+  `target/debug/pi-desktop-host-core`. Its checks cover the Host
+  prefix projection only: `zero-prefix`, `early-window-boundary`,
+  `assistant-fields`, `valid-anchor`, `tool-fields`,
+  `clamp-and-child-filter`, `stale-anchors`, `null-anchor`,
+  `unknown-session`, `invalid-params`, and `child-first-no-boundary`,
+  with body markers and forbidden row keys asserted absent on every
+  answer. A PASS from this script is a Host-boundary result under its
+  printed name `E2E-SESSION-STATISTICS` only. The normal rendered path
+  is completed as above; the Electron special cases (corrupt
+  pack/checkpoint fixtures, delayed/out-of-order delivery with
+  close/switch/unmount discard, native/remote/older-host fallback
+  mapping, renderer live-overlap merge, anchor rewrite/delete during
+  a delayed read, and owner churn to `unstableSource`) remain NOT RUN
+  at the Electron layer and are covered by Host unit tests. The
+  cross-owner duplicate-id (`ambiguousMessageIdentity`),
+  `legacyPackedIdentity`, and churn verdicts are not constructible
+  through the script's public seeding and stay covered by Host unit
+  tests in `crates/host-core/src/rpc/session_statistics.rs`.
+- **Status: PARTIAL — Host boundary PASS and normal Electron path
+  completed; Electron special cases NOT RUN.** Recorded run:
+  Tested source `3883604426e1f114c235120184ef3d85eb76fbd4` (clean);
+  Base `905e30c8a788296af0997f7683da8851c8eae13b` for the journey
+  A/B, Host `73a5893d59a91676ce37f55dcc02ac20b0b8d12d0b9eb1644eb176e0e0f23fd3`,
+  main `1c68c3e7c6abd834b55c59486eb49412705352735d06c57268dfe4474c638e9c`;
+  E2E suites: `scripts/e2e-session-statistics.mjs` (PASS),
+  `scripts/e2e-transcript-cache.mjs` (PASS), scratch journey/statistics
+  runners (normal inspector path PASS; see the performance evidence
+  record); Result: Host and normal-path PASS, special cases NOT RUN;
+  Environment: darwin arm64, Node `v24.12.0`, isolated
+  profile/data/project copies, loopback fixture provider only.

@@ -474,10 +474,30 @@ to later refresh and inference; the vendor picker does not collect them.
   cursors and compaction records are identical to the non-opted-in page.
   `childRunFacts` is a display-only fence: the RPC writers reject any row
   carrying it (including a forged marker on an ordinary row), and
-  `ui_to_record` never persists it. Stage one bounds the wire and renderer
-  working set only; the Host may still parse the full span while deriving
-  facts. An older Host ignores the unknown field and answers the legacy
-  full span, which the renderer detects by the absent discriminant.
+  `ui_to_record` never persists it. Internally the Host plans
+  packed-child omissions before pack deserialization on this eligible
+  path (one shared `child_facts` policy for the legacy
+  materialize-first fold and the pre-pack path, folded together in page
+  order; see [04-data-storage](04-data-storage.md) §2.1, "Pre-pack
+  planning for the bounded latest-`main` facts read"). New `child_ref`
+  lines carry a compact optional hint (additive, same ref version;
+  older records without it materialize normally), derived at pack time
+  for provably single-block-category shapes only. This changes no wire
+  field, cursor, count, or eligibility rule above: the answer is
+  byte-identical to the legacy fold and `mainDisplayProjection:
+  "childRunFacts"` still appears only when a row was actually omitted.
+  Every row the plan cannot prove (no hint, ineligible or unsupported
+  shape, multi-block row, non-`tool` row carrying a `tool_call` block,
+  oversized agent/usage values, nested/duplicated/aliased parent,
+  duplicated id) is served full and folded by the legacy path. Every
+  omitted frame is verified on that same read (SHA-256 + id + hint bind
+  against its ref, fail-closed — corruption after a prior read, a
+  tampered ref or hint, a transplanted hint, or an owner-id mismatch
+  errors instead of folding), so the hint never
+  behind the read. `runtimeProjection` below is unaffected and still
+  resolves every frame it retains. An older Host ignores the unknown
+  field and answers the legacy full span, which the renderer detects by
+  the absent discriminant.
   `session.get` also accepts `runtimeProjection: true` (ADR
   session-storage-delegated-histories), the sidecar cold-start opt-in. It is
   honoured only on the ordinary unbounded, unscoped read — literal boolean
@@ -508,6 +528,110 @@ to later refresh and inference; the vendor picker does not collect them.
   04-data-storage §2.1/§7). Lazy completion of a chain the
   runtime actually resumes uses the existing unbounded `delegation`
   `historyScope` read (§ above), never this flag.
+  `session.get` also accepts `delegationRuns: true` (ADR 0362), the
+  opt-in run-record authority. It is honoured on exactly two shapes:
+  (a) the bounded latest `main` display read — literal `true`,
+  `historyScope` `{ kind: "main" }`, positive `messageLimit`, no
+  `messageBefore`/`messageAround`/`announceOrder` — sent only behind
+  the renderer idle gate (the renderer sends it only while the session
+  is idle); and (b) the ordinary unbounded cold-start read — literal
+  `true` with `runtimeProjection: true` and no `historyScope`, no
+  `messageLimit`/`messageBefore`/`messageAround`, no effective
+  `contentLimit`. Every other shape ignores the flag and returns the
+  exact legacy answer; either existing flag alone
+  (`projectChildFacts`, `runtimeProjection`) keeps its behaviour above
+  exactly, including its integrity rules. The answer echoes
+  `delegationRuns: true` iff a run-record path actually served the
+  read; an absent echo means a legacy result, whatever was requested,
+  and an older Host's absent echo is detected the same way. No protocol
+  version bump. On shape (a) the display is the exact existing
+  `childRunFacts` semantics above, sourced from the per-call records
+  with page-local caps (facts for the calls on the returned page only,
+  never aggregated off-page), the same display-only fence, and
+  identical physical coordinates, cursors, and compaction records. On
+  shape (b) the answer preserves parent chronology and the original
+  structural `Task`/`TaskWait`-family rows, and each child's final
+  assistant recovery row including its original content/thinking/
+  usage, while ordinary child chatter is omitted entirely — not shipped
+  as shells, so counts on this shape reflect the omission. The cold
+  answer on this shape (only when the run-record path served it) also
+  echoes `delegationRunHistory?: Array<{ callId: string; childCount:
+  number; readFiles: string[]; readLineCount: number; lastRowAt?:
+  number }>`, one entry per independently shortened `Task` call:
+  `childCount` is the distinct directly-owned child count including the
+  retained final row; the agent name is the seed's when it matches, else
+  the record fallback; `readFiles`/`readLineCount` follow the runtime
+  `extractReadFiles` semantics exactly (read tools
+  `Read`/`Glob`/`Grep`/`BrowserPreview` only, targets deduplicated
+  preserving order, line count by that rule, `details.agent`
+  authoritative); `lastRowAt` is the numeric maximum epoch-ms across
+  all children (not last-appended; TS `createdAt` units), omitted when
+  none is valid. Display reads are unchanged by this field. For a
+  supported history neither shape does pack I/O or per-child planning;
+  missing or unsupported old data takes the exact legacy path.
+  Present-but-invalid records fail the read closed (no empty fallback);
+  body-only pack corruption is deferred to the canonical/detail/child
+  access that opens the body, while full, detail, and resume reads keep
+  full integrity. Resume completion stays lazy: the runtime performs
+  the existing scoped `delegation` fetch based on the
+  `delegationRuns: true` echo in the cold answer (no echo, legacy resume
+  path), and a failed fetch, `session: null`, or scope-echo mismatch
+  remains a hard error for that resume. Records are additive and
+  append-safe across restart: child appends and same-id settlement-snapshot
+  refreshes write nothing to the run files — the fence moves and the next
+  opted-in read rebuilds once from the live source, so superseded facts or
+  final rows are never served (04-data-storage §2.1). The on-disk format is
+  schema 4 (domain `pi-desktop.delegation-runs.v4`; session+generation-scoped
+  head/snapshot published last as one generation, the head self-paying and
+  carrying `sessionId` and the generation, per-record Task binds, and the
+  `ownerStamp = identity|len|mtime_ns|ctime_ns` source fence — at equal
+  length an exact stamp is required, otherwise `Stale`; retained final
+  assistant rows are capped at 256 KiB with larger runs falling back to
+  legacy, snapshots are writer-bounded to the 64 MiB loader maximum (over-budget
+  runs demote to a slim ineligible record or are omitted — never an unreadable
+  published snapshot), and `readFiles` is bounded by total distinct-target bytes
+  (64 MiB global max, no file-count cap) — format and limits in 04-data-storage §2.1). A crash before the
+  head rename keeps the previous head+generation authoritative. A
+  schema-2 interim (journal-format), schema-3, or schema-1 record set is `Stale`
+  (never served, replaced wholesale by the next build); a schema newer
+  than 4 is a hard error. On an opted-in read, settled pre-existing
+  v2/imported calls fold into the one built snapshot under the session
+  write lock, the snapshot guard, and the per-session build lock (one
+  locked generation publish after a live-source recheck; invalid fails
+  closed; still-active, duplicate, dispatch-refused (no delegation id),
+  or ambiguous calls keep the legacy answer — see 04 §2.1). A stale source
+  fence never serves the stale snapshot: the opted-in read rebuilds from
+  the live source, or serves legacy if the walk aborts; a prior run whose
+  one ordered `coveredDigest` still matches the digest recomputed from the
+  fresh layout is reused without re-reading its
+  pack, so an unrelated append does not force a full re-read of stable calls. While any
+  checksum, bind, coverage, or symlink failure under a present v4 head
+  fails closed, session delete, owner rewrite/migration, and fork
+  replacement remove the run files with the owner under the build lock
+  (the `ownerStamp` fence is the second defence). Write cost is zero
+  extra syncs per child append; one snapshot publish per opted-in build;
+  no measured cold-boot/append figure is claimed, acceptance is tracked
+  separately, and no older-build/downgrade behaviour on a profile
+  containing run files is promised. Admission for the delegated finish
+  is bounded in two awaitable stages inside the ordinary 135 s request
+  budget, both taken before any capture: a per-session stage admits at
+  most one heavy finish per session, and only then does the request
+  consume one of at most four shared global heavy-finish permits
+  across sessions, carried into the blocking finish. Same-session
+  followers therefore queue holding no global permit, blocking thread,
+  state lock, or transcript copy, so one busy session cannot exhaust
+  the global bound and delay unrelated sessions; the summary/source
+  capture is taken fresh after both admissions, and a timed-out or
+  dropped waiter leaves its queue without wedging the session. On the display shape, composition is
+  per call: calls the records serve take their facts from the records and
+  every other call on the page folds exactly as the non-opted-in read
+  does, so a mixed settled+running page equals the legacy page (ids and
+  facts) with the echo on when at least one call was served. On the cold
+  shape, `delegationRunHistory` carries one entry only per call that was
+  actually shortened and whose served Task row carries a replayable chain
+  identity (a non-empty delegation id and a persisted agent identity,
+  chained through any resume edge the runtime rebuild would follow); a
+  dispatch-refused Task with no delegation id never emits a summary.
 - `session.announceSeed({ id })` — additive read of the next first-announcement
   coordinate for a session. It returns `{ seed }`, one greater than the largest
   effective canonical coordinate (the host's per-run remap on a mixed
@@ -556,6 +680,98 @@ to later refresh and inference; the vendor picker does not collect them.
   metadata failure included) takes the full scan.
   `session.getSummary` itself never reads the transcript and gains no
   compaction field. Additive; no protocol version bump.
+- `session.getStatistics({ id, messageBefore, boundaryMessageId? })` — narrow
+  prefix read for the context usage inspector's earlier own rows, served
+  without transferring message bodies. `id` and `messageBefore` are both
+  mandatory: `id` a string and `messageBefore` a non-negative integer
+  physical message-line exclusive boundary, selecting the prefix
+  `[0, messageBefore)` clamped to the layout's message count; any other
+  shape is `INVALID_PARAMS` (1002). An optional third field,
+  `boundaryMessageId`, anchors the boundary: a string (the empty string is
+  a legal value), or `null`/absent, which the host treats as absent; any
+  other type is `INVALID_PARAMS`. The durable boundary token is read by
+  the API from the first row of the durable `session.get` response, before
+  live rows are merged, and is carried along the window — never derived
+  from `state.messages[0]`. When the token is supplied, the Host verifies
+  that the physical row at index `messageBefore` exists and its id matches
+  the anchor; on mismatch or absence it fails with the exact stale code
+  `1008` / `STALE_BOUNDARY`, which surfaces as a visible error state at
+  the renderer with no fallback to the legacy pager. Without an anchor the
+  boundary simply clamps. This prevents a prefix rewritten or deleted
+  during the read from being mixed with a stale live window. The token is
+  supported for local sessions' latest physical window only; announce-order
+  rank scopes do not use it.
+  It returns either the success shape, unchanged,
+  `{ rows: StatsRow[] | null, startsWithBoundary: boolean }`, or exactly
+  `{ unsupportedReason: "ambiguousMessageIdentity" | "legacyPackedIdentity"
+  | "unstableSource" }` and nothing else — a defined
+  unsupported-read-representation answer, not a generic error.
+  An unknown session answers `rows: null` with `startsWithBoundary: false`;
+  on the supported path that is an error state at the renderer (live window
+  only), never a fallback signal.
+  `createdAt`; the optional fields are `status`, `responseDurationMs`,
+  `modelStreamDurationMs`, `throughput`, and `usage`, plus — for `tool`
+  rows, from the first `tool_call` block — `toolStatus`, `toolCompletedAt`,
+  and `toolDurationMs`. Conversion mirrors `record_to_ui` field-for-field
+  over this subset (meta status/usage/durations/`throughput`, first-block
+  tool fields); `providerWaitMs` is never synthesised, and no body/`blocks`,
+  checkpoint, snapshot, or child-payload content crosses the boundary.
+  Within the prefix the canonical dedupe applies: one stats row per own
+  message id, keep-last content at the first slot. A main id duplicated
+  across 1000 raw physical lines is therefore counted exactly once — the
+  legacy pager may double-count such a row, and the new correct value
+  deliberately does not preserve that legacy bug. No claim of full-field
+  bit parity with the legacy pager is made. Ownership mirrors the JS
+  truth: a row is nested when `parentToolCallId` or
+  `nestedParentToolCallId` is a non-empty string; an empty string or a
+  non-string value mirrors an absent field and stays own. Supported cost
+  boundary: packed child rows are classified from the layout's `child_ref`
+  identity alone — the owner line is not read, the pack frame is never
+  opened, and no pack body is read (zero pack-body bytes). Legacy inline
+  child rows are not in the layout, so the current correctness path reads
+  those inline lines inside the prefix only to extract identity/metadata
+  for the cross-ownership check; it never materialises or returns their
+  bodies, and no zero-child-body claim is made for inline children.
+  Identity that cannot be proven safely is a defined unsupported
+  representation, not a generic error: a message id appearing as both an
+  own row and a child row inside the prefix answers
+  `unsupportedReason: "ambiguousMessageIdentity"`; a legacy packed ref
+  whose identity cannot be proven answers
+  `unsupportedReason: "legacyPackedIdentity"`. A missing own id or bad
+  JSON on a candidate line remains a real error (`INTERNAL`). Snapshots
+  and checkpoints are not read: a Task snapshot overlay copies only the
+  launch row's first `tool_call` result/text, so every projected field is
+  identical with or without the overlay. `startsWithBoundary` reports
+  whether the canonical sequence's first physical row is an own
+  `user`/`system` row (the survivor after dedupe), and the renderer
+  applies it as the seam of the folded prefix. Capture is brief, the
+  own-row projection runs off the global lock, and the result is
+  revalidated against an owner-file fingerprint plus the session summary
+  before serving — snapshot or child-pack version changes alone do not
+  invalidate the statistics answer. Owner changes allow at most two
+  projection attempts (initial plus one retry); after the second attempt
+  the gate is released and the answer is
+  `unsupportedReason: "unstableSource"`. The outer 135 s budget bounds the
+  request; it does not permit recomputation until that budget expires.
+  Aggregation stays the single existing JavaScript fold (`sumSessionTiming`);
+  the Host only projects fields. On the local Electron seam,
+  `sessionGetStatistics` (`pi-desktop/session/statistics`) answers
+  `{ supported: true, rows, startsWithBoundary }`, or an explicit
+  `{ supported: false }` for remote and native ids. Main maps the host
+  answer exactly: success passes through unchanged; exactly
+  `{ unsupportedReason: "ambiguousMessageIdentity" }`,
+  `{ unsupportedReason: "legacyPackedIdentity" }`, or
+  `{ unsupportedReason: "unstableSource" }` maps to `{ supported: false }`;
+  an older local host converts only on the exact `-32601` + `NOT_FOUND`
+  pair. An unknown reason, a malformed envelope, an IO/decode/permission/
+  timeout failure, invalid parameters, and the `STALE_BOUNDARY` stale
+  error never convert and never fall back — they surface to the renderer's
+  error state. Only the explicit unsupported answer falls back to the
+  legacy 1000/256 pager, unchanged. A duplicate row id inside a host
+  response is a protocol error at validation (the host guarantees
+  canonical ids); it never reaches the fold.
+  Additive read; no protocol version bump and no change to the frozen
+  process model.
 - `session.getCompactionSource` — sidecar-only read of the durable input the
   next model-context checkpoint is derived from. It returns `{ messages,
   compactions, source }`: `messages` is the persisted logical transcript in

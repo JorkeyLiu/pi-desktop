@@ -1,8 +1,8 @@
-# PI-Desktop Baseline Freeze
+# PI-Desktop Baseline
 
 - Baseline Version: `0.4.22`
 - Date: `2026-10-08`
-- Status: `Frozen for implementation details (indefinite local permission approvals + Plan checkpoint artifact + approval/execution startup fence + protocol v11 + schema v16 + host-owned plugin session import/read/update/delete P0/P1 + selectable shell catalog + icon-free composer prompt row + turn-boundary context checkpoint compaction + session-scoped work panel + edge-specific work-panel/chat resize ownership + models.dev chat model catalog + provider/runtime safety + M5 hardening + settings IA + project archive + sidebar organization + app update delivery + three-platform release + Extensions page density and theme-readable actions + custom global UI font + ChatGPT-style logical project groups + categorized plugin providers in Add Service)`
+- Status: `Recorded baseline decisions (indefinite local permission approvals + Plan checkpoint artifact + approval/execution startup fence + protocol v11 + schema v16 + host-owned plugin session import/read/update/delete P0/P1 + selectable shell catalog + icon-free composer prompt row + turn-boundary context checkpoint compaction + session-scoped work panel + edge-specific work-panel/chat resize ownership + models.dev chat model catalog + provider/runtime safety + M5 hardening + settings IA + project archive + sidebar organization + app update delivery + three-platform release + Extensions page density and theme-readable actions + custom global UI font + ChatGPT-style logical project groups + categorized plugin providers in Add Service)`
 - Language policy: **English-first**
 - Backend policy: **Rust host core + pi agent sidecar**
 
@@ -125,7 +125,7 @@
 > while Gateway and browser access stay unscheduled. None of them changes the
 > current exclusion.
 
-## Frozen Decisions
+## Recorded Baseline Decisions
 
 1. Product name: **PI-Desktop**
 2. Desktop shell: **Electron**
@@ -206,7 +206,7 @@
 
 ## Delivery Status
 
-**M6 — Plan** was implemented and accepted on 2026-08-05 against these frozen
+**M6 — Plan** was implemented and accepted on 2026-08-05 against these recorded
 details:
 
 1. shared Plan/session/shell contracts and protocol v10

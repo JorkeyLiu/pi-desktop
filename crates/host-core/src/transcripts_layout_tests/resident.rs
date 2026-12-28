@@ -101,6 +101,7 @@ fn append_publish_through_session_layout_reuses_captured_charge_cow_and_sole_own
         call_id,
         delegation_id: Some(delegation_id),
         resume: None,
+        nested_parent: false,
     });
     base.message_offsets.reserve(8);
     let seeded_heap = prefix_heap(&base);
@@ -400,6 +401,7 @@ fn estimated_bytes_charges_run_coords_vec_storage_and_heap_without_double_count(
         call_id,
         delegation_id: Some(delegation_id),
         resume: Some(resume),
+        nested_parent: false,
     });
     let tasks_after = layout.task_calls.capacity();
     assert_eq!(
@@ -431,6 +433,7 @@ fn estimated_bytes_from_captured_base_charges_only_the_appended_delta() {
             call_id: sized_string(7),
             delegation_id: Some(sized_string(9)),
             resume: None,
+        nested_parent: false,
         });
         if extra_task {
             layout.file_len += 10;
@@ -439,6 +442,7 @@ fn estimated_bytes_from_captured_base_charges_only_the_appended_delta() {
                 call_id: sized_string(4),
                 delegation_id: None,
                 resume: Some(sized_string(6)),
+        nested_parent: false,
             });
         }
         layout

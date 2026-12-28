@@ -3,12 +3,12 @@
 > **翻译说明：** 本页是与 [英文源规格](/spec/README) 一一对应的机器辅助翻译。代码、协议字段和标识符保持原文；如翻译与英文源事实有歧义，以英文版本为准。
 
 
-> 冻结基线：`0.4.16` · 当前应用版本线：`0.13.3`
+> 基线：`0.4.16` · 当前应用版本线：`0.13.3`
 > 更新：`2026-09-05`
 > 语言： **英语优先**
 > 堆栈：Electron + **Rust 主机核心** + pi Agent 线束 + 用户可安装的插件
 
-基线是一个冻结的决策工件，而不是每个的完整列表
+基线是一个已记录的决策工件，而不是每个的完整列表
 当前应用程序中的功能。当前的实现添加了 Goal 合约，
 独立 MCP/Skills/Subagents、插件市场和启动器流程、会话
 导入、计划任务和下一轮输入框配置。主机线材
@@ -19,8 +19,8 @@
 | 医生 | 描述 |
 |---|---|
 | [NAV.md](/zh-CN/spec/NAV) | 单页完整导航 |
-| [00-基线.md](/zh-CN/spec/00-baseline) | 冻结基线 |
-| [08-meta/decisions-log.md](/zh-CN/spec/08-meta/decisions-log) | 冻结细节决策 |
+| [00-基线.md](/zh-CN/spec/00-baseline) | 基线（已记录的决策） |
+| [08-meta/decisions-log.md](/zh-CN/spec/08-meta/decisions-log) | 已记录的细节决策 |
 | [01-product/00-overview.md](/zh-CN/spec/01-product/00-overview) | 概述 |
 | [01-product/01-product-scope.md](/zh-CN/spec/01-product/01-product-scope) | 目前的产品范围和运营模式 |
 | [02-architecture/01-architecture.md](/zh-CN/spec/02-architecture/01-architecture) | 建筑 |
@@ -79,7 +79,7 @@ docs/spec/
 5.`07-plugins/10-plugin-devex.md`
 6.`examples/plugins/hello`
 
-## 冻结的决定（短）
+## 已记录的基线决策（短）
 
 1.Electron外壳
 2. 英文优先的product/docs

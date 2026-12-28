@@ -194,7 +194,16 @@ currently validates the physical span against the layout and may still
 parse full child rows while deriving facts (`read_transcript_indices_with_layout`
 + per-row display conversion). Host-side span skipping is a separate,
 measured question and is not planned by default here; no new DB truth or
-index persistence is proposed to chase it.
+index persistence is proposed to chase it. (Pre-pack planning update:
+eligible rows on this one read may now be omitted from a compact hint
+stamped on their existing `child_ref` line at pack time, without
+deserializing their pack frames; every omitted frame is still read and
+SHA-256 + id + hint-bind verified fail-closed on that read (planning
+does no pack IO; verification reads each omitted frame but
+deserializes zero packed records for eligible rows), and every row the hint
+cannot prove still parses full. The hint is a derived display fact on
+the existing ref line — no DB truth, index, or persisted copy of facts
+is introduced, and no retained row's parsing is skipped.)
 
 ## Completion criteria (testable, for any implementation)
 
@@ -288,8 +297,10 @@ Limitations unchanged by this status: integration and performance
 acceptance are pending (the remaining "Open issues" above are not closed
 by implementation alone), operations/capacity validation is pending and
 not passing, §2's `latestUsage.operations[]` carries no byte bound, and
-§7's Host-parse limitation still applies — stage one bounds the wire and
-the renderer working set, not Host span parsing. Closing the fork and
+§7's Host-parse limitation still applies as qualified there — stage one
+bounds the wire and the renderer working set; only deserialization of
+verified, hint-proven omitted rows is skipped, never retained-row
+parsing. Closing the fork and
 capture-scene test blockers recorded in the performance docs changed no
 production files. Final operation/capacity results, when the concurrent
 validation completes, belong in those docs — not retroactively here.

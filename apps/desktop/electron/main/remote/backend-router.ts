@@ -17,6 +17,18 @@
 /** Sentinel telling the caller to run the existing local handler unchanged. */
 export const ROUTE_LOCAL = Symbol("pi-desktop.route-local");
 
+/**
+ * Channels whose local handler is the capability answer itself for remote
+ * sessions: `session/statistics` reports `{supported:false}` for a remote id
+ * instead of failing closed, so the renderer keeps its legacy paged read.
+ * The handler owns the remote check; the router only lets the call reach it.
+ * Keep this list to capabilities with that explicit unsupported envelope —
+ * never a generic swallow for unhandled channels.
+ */
+export const LOCAL_CAPABILITY_CHANNELS: ReadonlySet<string> = new Set([
+  "pi-desktop/session/statistics",
+]);
+
 /** Namespaced-id prefix for sessions owned by a remote host. */
 const REMOTE_PREFIX = "remote:";
 
@@ -169,6 +181,7 @@ export function createBackendRouter(options: BackendRouterOptions = {}): Backend
       if (!parseRemoteSessionId(sessionId)) {
         throw Object.assign(new Error("malformed remote session id"), { errorCode: "INVALID_ARGUMENT" });
       }
+      if (LOCAL_CAPABILITY_CHANNELS.has(channel)) return ROUTE_LOCAL;
       const backend = sessionBackends.get(sessionId);
       if (!backend) {
         throw Object.assign(new Error("remote session is disconnected"), { errorCode: "AGENT_UNAVAILABLE" });

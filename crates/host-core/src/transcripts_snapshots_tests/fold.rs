@@ -46,6 +46,7 @@ fn append_triggered_fold_converges_superseded_lines_and_keeps_the_newest() {
     // for the record; correctness asserts stay exact below.
     let started = std::time::Instant::now();
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    drain_maintenance_for_tests();
     eprintln!(
         "fold-convergence: before={before_len}B/{before_lines}L after={}B/{}L final-append={:?}",
         snapshot_file_len(dir.path(), "s1"),
@@ -82,6 +83,8 @@ fn fold_preserves_unknown_foreign_and_torn_lines_verbatim() {
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
     seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    // Settle async maintenance before the raw unlocked appends below.
+    drain_maintenance_for_tests();
 
     // Foreign-session and newer-schema lines are data this build cannot
     // judge: a fold must copy them back byte for byte, never drop them
@@ -124,6 +127,7 @@ fn fold_preserves_unknown_foreign_and_torn_lines_verbatim() {
 
     let final_progress = bulky_progress("turn-final", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    drain_maintenance_for_tests();
 
     let raw = fs::read_to_string(&path).unwrap();
     assert!(raw.contains(&foreign), "foreign line must survive verbatim");
@@ -190,18 +194,20 @@ fn accept_queues_on_the_shared_lock_instead_of_appending_unprotected() {
 
 #[test]
 fn a_failed_fold_tmp_creation_leaves_the_append_intact() {
+    let _cache = ScopedTestCache::install();
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
+    // Inject a stage failure for the whole seeding: folds fail (and
+    // back off) while every append stays durable and append-only.
+    let _hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage_for: None,
+        after_stage: None,
+        panic_fold_for: None,
+    });
     seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
-    let path = snapshot_path(dir.path(), "s1").unwrap();
+    drain_maintenance_for_tests();
     let before_lines = snapshot_line_count(dir.path(), "s1");
-
-    // Occupy the fold's temp path with a directory so its create fails
-    // after the append is already durable: accept still succeeds (the
-    // append is the authority), the sidecar keeps every line, and no
-    // partial replacement is swapped in.
-    let tmp = path.with_extension("snapshots.tmp");
-    fs::create_dir(&tmp).unwrap();
     let progress = bulky_progress("turn-failfold", 256 * 1024);
     let result = accept(
         dir.path(),
@@ -214,12 +220,23 @@ fn a_failed_fold_tmp_creation_leaves_the_append_intact() {
         result.is_ok(),
         "append durability must not depend on the fold"
     );
+    drain_maintenance_for_tests();
     assert_eq!(snapshot_line_count(dir.path(), "s1"), before_lines + 1);
     assert_eq!(
         overlay_one(dir.path(), &base).blocks[0]["text"],
         "turn-failfold"
     );
-    let _ = fs::remove_dir(&tmp);
+    assert!(
+        fold_retry_floor_for_tests(dir.path(), "s1").is_some(),
+        "failed fold must record backoff"
+    );
+    // No stage temp or marker may leak on the failure path.
+    let leftovers: Vec<_> = fs::read_dir(crate::transcripts::base_dir(dir.path()))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("snapshots.tmp.tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "stage leftovers: {leftovers:?}");
 }
 
 #[test]
@@ -229,6 +246,7 @@ fn explicit_edit_and_rewrite_still_win_over_a_folded_sidecar() {
     seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
     let final_progress = bulky_progress("turn-final", 256 * 1024);
     assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    drain_maintenance_for_tests();
     assert!(
         snapshot_line_count(dir.path(), "s1") <= 10,
         "the seeded run must have converged through amortized folds"

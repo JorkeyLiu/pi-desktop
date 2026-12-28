@@ -2,6 +2,9 @@ mod config_sync_rpc;
 mod remote_tools;
 mod scheduled_rpc;
 mod scheduled_tools;
+mod session_get;
+mod session_mutate;
+mod session_statistics;
 mod todos;
 mod window_corner_rpc;
 mod worktree_rpc;
@@ -466,6 +469,10 @@ pub async fn serve(state: Arc<Mutex<AppState>>) -> Result<()> {
             tracing::warn!(error = %error, "RPC request task failed during shutdown");
         }
     }
+    // Snapshot maintenance: no request tasks or AppState lock held here,
+    // so draining the worker cannot deadlock against a session/snapshot
+    // guard; queued folds finish (or back off) before we return.
+    transcripts::snapshots::drain_snapshot_maintenance();
     drop(tx);
     if !writer_done {
         input_error = match tokio::time::timeout(STDOUT_WRITER_SHUTDOWN, writer_done_rx).await {
@@ -1896,6 +1903,31 @@ fn parse_capability_target(
         .map_err(|error| capability_err(error.to_string()))
 }
 
+/// Admission bound for `session.getCompactionSource` finishes.
+///
+/// The handler acquires a permit *before* the coherent capture and moves it
+/// into the blocking closure, so at most this many heavyweight captures
+/// (each holding a full owned transcript copy plus its serialization) can
+/// exist at once. Excess requests wait in the async semaphore queue holding
+/// no transcript copy; if the serve-loop request budget times out or the
+/// future is dropped, the waiter is cancelled without ever capturing, and
+/// permits already inside the closure are returned when the (unavoidable,
+/// already-queued) blocking work finishes. This trades a small amount of
+/// tail latency under burst load for a hard bound on copies in memory:
+/// 4 permits x one capture each, regardless of how many timed-out or
+/// retried requests pile up, instead of unbounded `spawn_blocking` queues
+/// each retaining a full transcript.
+const COMPACTION_SOURCE_MAX_IN_FLIGHT: usize = 4;
+
+static COMPACTION_SOURCE_SEMAPHORE: std::sync::OnceLock<Arc<Semaphore>> =
+    std::sync::OnceLock::new();
+
+fn compaction_source_semaphore() -> Arc<Semaphore> {
+    COMPACTION_SOURCE_SEMAPHORE
+        .get_or_init(|| Arc::new(Semaphore::new(COMPACTION_SOURCE_MAX_IN_FLIGHT)))
+        .clone()
+}
+
 async fn handle_request(
     state: Arc<Mutex<AppState>>,
     method: &str,
@@ -3078,19 +3110,50 @@ async fn handle_request(
                 && message_around.is_none()
                 && content_limit.is_none()
                 && !announce_order;
-            let st = state.lock().await;
+            // Opt-in delegation runs, literal `true` only, honoured
+            // beside an eligible companion shape: the bounded MAIN
+            // latest page (`project_child_facts` eligibility above) or
+            // the unbounded runtime cold-start shape. Every other shape
+            // ignores the flag and keeps the legacy answer exactly; the
+            // sessions layer echoes `delegationRuns` only when a
+            // run-record path actually served the read.
+            let delegation_runs_requested =
+                matches!(params.get("delegationRuns"), Some(Value::Bool(true)))
+                    && (project_child_facts || runtime_projection);
             let read_options = sessions::SessionReadOptions {
                 message_around,
                 message_before,
                 message_limit,
                 content_limit,
                 announce_order,
+                project_child_facts,
+                delegation_runs: delegation_runs_requested,
             };
+            // Eligible opted-in delegation-runs reads run their fold and
+            // filesystem reads off the global state lock (see
+            // `session_get`); every other shape keeps the under-lock
+            // legacy path below exactly.
+            if delegation_runs_requested {
+                return session_get::delegated_session_get(
+                    state.clone(),
+                    id.to_string(),
+                    read_options,
+                    history_scope,
+                    runtime_projection,
+                    project_child_payloads,
+                )
+                .await;
+            }
+            let st = state.lock().await;
             let mut read_line_counts: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
             let mut session = if runtime_projection {
-                match sessions::runtime_projection::get_session_runtime_projection(&st.db, id)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                match sessions::runtime_projection::get_session_runtime_projection(
+                    &st.db,
+                    id,
+                    delegation_runs_requested,
+                )
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
                 {
                     Some(projected) => {
                         read_line_counts = projected.read_result_line_counts;
@@ -3113,14 +3176,10 @@ async fn handle_request(
                     sessions::redact_child_payloads(&mut detail.messages);
                 }
             }
-            if project_child_facts {
-                if let Some(detail) = session.as_mut() {
-                    if sessions::child_facts::apply_child_run_facts_projection(&mut detail.messages)
-                    {
-                        detail.main_display_projection = Some("childRunFacts".to_string());
-                    }
-                }
-            }
+            // Child-facts projection is applied inside the scoped read
+            // (packed omissions planned from the layout and verified
+            // without body deserialization, legacy fallback otherwise);
+            // nothing to apply here.
             let mut session = remote_tools::decorate_session(
                 &st.db,
                 serde_json::to_value(session)
@@ -3130,6 +3189,9 @@ async fn handle_request(
                 inject_read_result_line_counts(&mut session, &read_line_counts);
             }
             Ok(json!({ "session": session }))
+        }
+        "session.getStatistics" => {
+            session_statistics::serve_session_statistics(state.clone(), params).await
         }
         "session.getSummary" => {
             // Metadata-only read for internal callers that need the session
@@ -3235,12 +3297,45 @@ async fn handle_request(
             let session_id = params
                 .get("sessionId")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
-            let snapshot = sessions::compaction_source_snapshot(&st.db, session_id)
-                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                .ok_or_else(|| rpc_err(1007, "session not found", "NOT_FOUND"))?;
-            serde_json::to_value(snapshot).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?
+                .to_string();
+            // Bounded admission before capture: the permit is held
+            // outside the state lock, waiters carry no transcript copy, and
+            // a timed-out/dropped request cancels here without queueing a
+            // heavyweight finish. See COMPACTION_SOURCE_MAX_IN_FLIGHT.
+            let permit = compaction_source_semaphore()
+                .acquire_owned()
+                .await
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            // Coherent capture only under the state lock: existence and the
+            // durable reads whose rows, chain, and boundary must describe
+            // one state. The lock is released before any proof, projection,
+            // or serialization work, so a concurrent write or delete of this
+            // (or any other) session cannot wait on — or race — the pure
+            // finish below, and the response still anchors to exactly the
+            // line captured here.
+            let capture = {
+                let st = state.lock().await;
+                sessions::compaction_source_capture(&st.db, &session_id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            };
+            let Some(capture) = capture else {
+                return Err(rpc_err(1007, "session not found", "NOT_FOUND"));
+            };
+            // Pure finish (proof/digest resolution, checkpoint reprojection,
+            // UI projection) plus response serialization, off the async
+            // runtime and outside the state lock. A panic or cancellation
+            // in the blocking task surfaces as INTERNAL, never as a lock
+            // held across the await.
+            let value = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let snapshot = sessions::compaction_source_finish(capture)?;
+                serde_json::to_value(snapshot).map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            Ok(value)
         }
         "todos.get" => {
             let session_id = params
@@ -3461,10 +3556,12 @@ async fn handle_request(
                 .get("anchorMessageId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "anchorMessageId required", "INVALID_PARAMS"))?;
-            let st = state.lock().await;
-            let deleted = sessions::delete_tail_from(&st.db, session_id, anchor_message_id)
-                .map_err(session_collaboration_rpc_err)?;
-            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+            session_mutate::delete_tail_from(
+                state.clone(),
+                session_id.to_string(),
+                anchor_message_id.trim().to_string(),
+            )
+            .await
         }
         "session.deleteMessages" => {
             let session_id = params
@@ -3506,6 +3603,7 @@ async fn handle_request(
             let scope = params
                 .get("scope")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
                 .ok_or_else(|| rpc_err(1002, "scope required", "INVALID_PARAMS"))?;
             if !matches!(scope, "turn" | "after" | "revision") {
                 return Err(rpc_err(
@@ -3524,16 +3622,14 @@ async fn handle_request(
                     )
                 })?),
             };
-            let st = state.lock().await;
-            let deleted = sessions::delete_messages_scoped(
-                &st.db,
-                session_id,
-                message_id,
-                Some(scope),
+            session_mutate::delete_messages_scoped(
+                state.clone(),
+                session_id.to_string(),
+                message_id.trim().to_string(),
+                scope.to_string(),
                 expected_revision,
             )
-            .map_err(session_collaboration_rpc_err)?;
-            serde_json::to_value(deleted).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
+            .await
         }
         "session.deleteMessageOptions" => {
             let session_id = params

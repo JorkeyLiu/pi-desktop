@@ -12,7 +12,7 @@ import { fetchAgentCatalog } from "@pi-desktop/host-runtime";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
 import type { HostProcess } from "../host-process";
-import { ROUTE_LOCAL, type BackendRouter } from "../remote/backend-router";
+import { LOCAL_CAPABILITY_CHANNELS, ROUTE_LOCAL, type BackendRouter } from "../remote/backend-router";
 import { registerAgentExtensionIpc } from "../agent-extensions-ipc";
 import { readNpmPath, writeNpmPath } from "../npm-preferences";
 import { registerAgentIpc } from "./agent-ipc";
@@ -194,7 +194,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     ipcMain.handle(channel, async (_event, ...args) =>
       wrap(async () => {
         const router = getBackendRouter?.();
-        if (router) {
+        if (router && !LOCAL_CAPABILITY_CHANNELS.has(channel)) {
           const outcome = await router.route(channel, args);
           if (outcome !== ROUTE_LOCAL) return outcome.value;
         }

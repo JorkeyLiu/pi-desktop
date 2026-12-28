@@ -19,6 +19,8 @@ import {
   type SessionDeleteMessagesScope,
   type SessionDeleteTailFromResult,
   type AnnouncementHydrateRow,
+  type SessionGetStatisticsResult,
+  type SessionTimingStatsRow,
 } from "@pi-desktop/shared";
 import {
   convertSession,
@@ -36,7 +38,8 @@ import { readSessionCollaboration } from "../services/session-collaboration";
 import { searchSessionsAcrossSources } from "../services/session-search";
 import type { IpcRegistrar } from "./types";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts.js";
-import { historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
+import { parseRemoteSessionId } from "../remote/backend-router.js";
+import { delegationRunsForwarding, historyScopeForwarding, projectChildFactsForwarding, projectChildPayloadsForwarding } from "./history-scope-forward";
 
 type RuntimeSession = {
   id?: string;
@@ -156,6 +159,173 @@ function parseSessionDeleteMessageOptionsInput(input: unknown): {
     throw invalidMessageDelete("messageId required");
   }
   return { sessionId, messageId };
+}
+
+
+const SESSION_STATISTICS_ROW_KEYS = [
+  "id",
+  "role",
+  "status",
+  "createdAt",
+  "responseDurationMs",
+  "providerWaitMs",
+  "modelStreamDurationMs",
+  "toolStatus",
+  "toolCompletedAt",
+  "toolDurationMs",
+  "parentToolCallId",
+  "nestedParentToolCallId",
+  "throughput",
+  "usage",
+] as const;
+
+function invalidStatisticsResponse(reason: string): Error {
+  return Object.assign(new Error(`invalid session statistics response: ${reason}`), {
+    errorCode: ErrorCodes.INTERNAL,
+  });
+}
+
+/**
+ * Validate one host statistics result against the frozen required shape and
+ * project each row onto the known keys. The host guarantees canonical ids
+ * are unique (keep-last content at the first slot); a repeated id, a
+ * missing/non-string required `id`/`role`/`createdAt`, a non-boolean
+ * `startsWithBoundary`, or a `rows` that is neither an array nor null is a
+ * protocol error here — never dropped, synthesized, or coerced. Unknown
+ * optional fields are stripped; known values pass through unclamped. An
+ * empty string id remains canonical-legal.
+ */
+function validateHostSessionStatistics(result: unknown): {
+  rows: SessionTimingStatsRow[] | null;
+  startsWithBoundary: boolean;
+} {
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw invalidStatisticsResponse("result is not an object");
+  }
+  const envelope = result as Record<string, unknown>;
+  if (typeof envelope.startsWithBoundary !== "boolean") {
+    throw invalidStatisticsResponse("startsWithBoundary must be a boolean");
+  }
+  if (envelope.rows === null) {
+    return { rows: null, startsWithBoundary: envelope.startsWithBoundary };
+  }
+  if (!Array.isArray(envelope.rows)) {
+    throw invalidStatisticsResponse("rows must be an array or null");
+  }
+  const knownKeys = new Set<string>(SESSION_STATISTICS_ROW_KEYS);
+  const seenIds = new Set<string>();
+  const rows: SessionTimingStatsRow[] = [];
+  for (const rawRow of envelope.rows) {
+    if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) {
+      throw invalidStatisticsResponse("row is not an object");
+    }
+    const record = rawRow as Record<string, unknown>;
+    const { id, role, createdAt } = record;
+    if (typeof id !== "string") {
+      throw invalidStatisticsResponse("row id must be a string");
+    }
+    if (seenIds.has(id)) {
+      throw invalidStatisticsResponse(`duplicate row id ${JSON.stringify(id)}`);
+    }
+    seenIds.add(id);
+    if (typeof role !== "string" || !role) {
+      throw invalidStatisticsResponse("row role must be a non-empty string");
+    }
+    if (typeof createdAt !== "string") {
+      throw invalidStatisticsResponse("row createdAt must be a string");
+    }
+    const projected: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (knownKeys.has(key) && value !== undefined) projected[key] = value;
+    }
+    rows.push(projected as SessionTimingStatsRow);
+  }
+  return { rows, startsWithBoundary: envelope.startsWithBoundary };
+}
+
+/**
+ * The host's explicit unsupported answers for a prefix it cannot project
+ * faithfully: identity ambiguity, legacy packed identity, or a source that
+ * kept moving across projection attempts. Only these exact reasons (and
+ * only on a pure unsupported envelope) map to the renderer's
+ * `{ supported: false }`; anything else is a decode error, never fallback.
+ */
+const SESSION_STATISTICS_UNSUPPORTED_REASONS = new Set([
+  "ambiguousMessageIdentity",
+  "legacyPackedIdentity",
+  "unstableSource",
+]);
+
+function isUnsupportedStatisticsResult(result: unknown): boolean {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const envelope = result as Record<string, unknown>;
+  if (!SESSION_STATISTICS_UNSUPPORTED_REASONS.has(String(envelope.unsupportedReason))) {
+    return false;
+  }
+  // A known reason riding a normal/conflicting rows envelope is malformed,
+  // not unsupported: the caller must surface it as a decode error.
+  return envelope.rows === undefined && envelope.startsWithBoundary === undefined;
+}
+
+function hasUnsupportedReasonField(result: unknown): boolean {
+  return !!result && typeof result === "object" && !Array.isArray(result)
+    && "unsupportedReason" in result;
+}
+
+/** True only for the exact method-not-found pair an older local host returns. */
+function isStatisticsMethodNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { code?: unknown; errorCode?: unknown };
+  return record.code === -32601 && record.errorCode === "NOT_FOUND";
+}
+
+function invalidStatistics(reason: string): Error {
+  return Object.assign(new Error(reason), {
+    errorCode: ErrorCodes.INVALID_ARGUMENT,
+  });
+}
+
+/**
+ * Strict shape for `session.getStatistics`: exactly `{id, messageBefore}`
+ * plus the optional `boundaryMessageId` anchor, with `messageBefore` a
+ * required non-negative integer. The host clamps the exclusive physical
+ * boundary to the current physical total; when an anchor is present it
+ * must name the row at that boundary (an empty string is a real id).
+ */
+function parseSessionStatisticsInput(input: unknown): {
+  id: string;
+  messageBefore: number;
+  boundaryMessageId?: string;
+} {
+  const record = input && typeof input === "object"
+    ? input as Record<string, unknown>
+    : {};
+  for (const key of Object.keys(record)) {
+    if (key !== "id" && key !== "messageBefore" && key !== "boundaryMessageId") {
+      throw invalidStatistics(`unsupported session statistics field: ${key}`);
+    }
+  }
+  const id = record.id;
+  if (typeof id !== "string" || !id.trim()) {
+    throw invalidStatistics("session id required");
+  }
+  const messageBefore = record.messageBefore;
+  if (
+    typeof messageBefore !== "number" ||
+    !Number.isSafeInteger(messageBefore) ||
+    messageBefore < 0
+  ) {
+    throw invalidStatistics("messageBefore must be a non-negative integer");
+  }
+  const boundaryMessageId = record.boundaryMessageId;
+  if (boundaryMessageId !== undefined && typeof boundaryMessageId !== "string") {
+    throw invalidStatistics("boundaryMessageId must be a string");
+  }
+  return {
+    id: id.trim(),
+    messageBefore,
+    ...(boundaryMessageId === undefined ? {} : { boundaryMessageId }),
+  };
 }
 
 function importSelectionKey(value: unknown): string | null {
@@ -453,6 +623,10 @@ export function registerSessionIpc({
             projectChildPayloads?: unknown;
             /** Child-run-facts display projection; only a bounded latest main read forwards it. */
             projectChildFacts?: unknown;
+            /** Independent delegation records; only rides an eligible facts read. */
+            delegationRuns?: unknown;
+            /** Ignored here: the sidecar cold boot reaches the host via its own proxy, never IPC. */
+            runtimeProjection?: unknown;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -469,6 +643,8 @@ export function registerSessionIpc({
           announceOrder: _nativeAnnounceOrder,
           projectChildPayloads: _nativeProjectChildPayloads,
           projectChildFacts: _nativeProjectChildFacts,
+          delegationRuns: _nativeDelegationRuns,
+          runtimeProjection: _nativeRuntimeProjection,
           ...nativeRequest
         } = request;
         return sidecar.call("native.session.get", { id, ...nativeRequest });
@@ -538,6 +714,17 @@ export function registerSessionIpc({
           ...(request.announceOrder === true && historyScope.historyScope
             ? { announceOrder: true }
             : {}),
+          // `runtimeProjection` is never forwarded on this path: the
+          // sidecar cold-start read goes through its own host proxy.
+          ...delegationRunsForwarding({
+            delegationRuns: request.delegationRuns,
+            projectChildFacts: request.projectChildFacts,
+            historyScope: historyScope.historyScope,
+            messageLimit: request.messageLimit,
+            messageBefore: request.messageBefore,
+            messageAround: request.messageAround,
+            announceOrder: request.announceOrder,
+          }, "host"),
         }),
         sessionCapabilityContext(),
       ]);
@@ -555,6 +742,48 @@ export function registerSessionIpc({
       return result.session
         ? { ...result, session: enrichSession(result.session, providers, defaults) }
         : result;
+    },
+  );
+  handle(
+    IPC.invoke.sessionGetStatistics,
+    async (input: unknown): Promise<SessionGetStatisticsResult> => {
+      const { id, messageBefore, boundaryMessageId } = parseSessionStatisticsInput(input);
+      // Remote and native sessions have no local statistics capability: the
+      // renderer keeps its legacy paged read for those backends. This check
+      // sits in the handler (not the backend router) so the unsupported
+      // envelope is explicit data, never a swallowed routing failure. A
+      // malformed remote id still fails closed explicitly — the router
+      // bypass for this channel must never turn it into a quiet unsupported.
+      if (id.startsWith("remote:")) {
+        if (!parseRemoteSessionId(id)) {
+          throw invalidStatistics("malformed remote session id");
+        }
+        return { supported: false };
+      }
+      if (id.startsWith("native-pi:")) {
+        return { supported: false };
+      }
+      if (!host) throw new Error("host unavailable");
+      try {
+        const result = await host.call("session.getStatistics", {
+          id,
+          messageBefore,
+          // Forwarded only when the renderer anchored this window; a stale
+          // anchor surfaces as the host's explicit stale-boundary error.
+          ...(boundaryMessageId === undefined ? {} : { boundaryMessageId }),
+        });
+        if (isUnsupportedStatisticsResult(result)) return { supported: false };
+        if (hasUnsupportedReasonField(result)) {
+          throw invalidStatisticsResponse("conflicting or unknown unsupportedReason");
+        }
+        const validated = validateHostSessionStatistics(result);
+        return { supported: true, ...validated };
+      } catch (error) {
+        // Only an older local host's exact method-not-found pair converts to
+        // unsupported; decode, IO, permission, and timeout failures surface.
+        if (isStatisticsMethodNotFound(error)) return { supported: false };
+        throw error;
+      }
     },
   );
   handle(IPC.invoke.sessionCollaboration, async (input?: { sessionId?: unknown }) => {

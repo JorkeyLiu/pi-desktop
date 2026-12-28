@@ -16,9 +16,10 @@ import test from "node:test";
 
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { useAppStore } = await import("../src/stores/app-store.ts");
-const { api } = await import("../src/lib/api.ts");
+const { api, normalizeSessionHistoryReadOptions } = await import("../src/lib/api.ts");
 const { MAIN_HISTORY_SCOPE } = await import("@pi-desktop/shared");
 const { buildTranscriptEntries } = await import("../src/lib/assistant-turns.ts");
+const { findSubagentHistoryEntry } = await import("../src/lib/subagent-history.ts");
 
 const stamp = (index) => new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString();
 
@@ -679,4 +680,205 @@ test("a mixed reopen restores known full children and keeps the marker for genui
     true,
     "the marker stays set while a genuinely reduced row is committed",
   );
+});
+
+const mockIdleStatus = (t) =>
+  t.mock.method(api, "getStatus", async (sessionId) => ({
+    status: { sessionId, isRunning: false, pendingToolConfirmations: 0 },
+  }));
+
+test("an idle local open sends delegationRuns together with projectChildFacts", async (t) => {
+  const id = "topic-delegation-runs-idle-open";
+  seedStore(id);
+  mockIdleStatus(t);
+  const calls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    calls.push({ id: sessionId, options });
+    return mainPage(id, [assistantRow(1)], {
+      messageStart: 0,
+      messageEnd: 1,
+      messageCount: 1,
+      hasMoreBefore: false,
+      historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+
+  await useAppStore.getState().selectSession(id);
+  assert.equal(calls.length, 1, "the open is one bounded read");
+  assert.equal(calls[0].options.projectChildFacts, true, "the facts opt-in rides the open");
+  assert.equal(calls[0].options.delegationRuns, true, "delegationRuns rides the clamped facts opt-in");
+  assert.deepEqual(useAppStore.getState().messages.map((m) => m.id), ["a-1"], "the page commits");
+});
+
+test("a running or unknown-state open sends neither opt-in", async (t) => {
+  const runningId = "topic-delegation-runs-running";
+  seedStore(runningId);
+  useAppStore.setState({ runningSessions: { [runningId]: true } });
+  const runningCalls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    runningCalls.push({ id: sessionId, options });
+    return mainPage(runningId, [assistantRow(1)], {
+      messageStart: 0, messageEnd: 1, messageCount: 1, hasMoreBefore: false,
+      historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+  await useAppStore.getState().selectSession(runningId);
+  assert.equal(runningCalls[0].options.projectChildFacts, undefined, "running sessions get no facts opt-in");
+  assert.equal(runningCalls[0].options.delegationRuns, undefined, "running sessions get no delegationRuns");
+
+  const unknownId = "topic-delegation-runs-unknown";
+  seedStore(unknownId);
+  // The status restore answers nothing usable, so the run state stays
+  // unknown and the open must take the safe full read. A getStatus that
+  // resolves at all still beats the restore budget, so no timer is spent.
+  t.mock.method(api, "getStatus", async () => ({ status: undefined }));
+  const unknownCalls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    unknownCalls.push({ id: sessionId, options });
+    return mainPage(unknownId, [assistantRow(1)], {
+      messageStart: 0, messageEnd: 1, messageCount: 1, hasMoreBefore: false,
+      historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+  await useAppStore.getState().selectSession(unknownId);
+  assert.equal(unknownCalls[0].options.projectChildFacts, undefined, "unknown run state gets no facts opt-in");
+  assert.equal(unknownCalls[0].options.delegationRuns, undefined, "unknown run state gets no delegationRuns");
+});
+
+test("hover prefetch sends delegationRuns only for an idle local session", async (t) => {
+  const idleId = "topic-delegation-runs-prefetch-idle";
+  seedStore(idleId);
+  useAppStore.setState({ runningSessions: { [idleId]: false } });
+  const calls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    calls.push({ id: sessionId, options });
+    return mainPage(idleId, [assistantRow(1)], {
+      messageStart: 0, messageEnd: 1, messageCount: 1, hasMoreBefore: false,
+      historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+  await useAppStore.getState().prefetchSession(idleId);
+  assert.equal(calls[0].options.projectChildFacts, true, "prefetch carries the facts opt-in");
+  assert.equal(calls[0].options.delegationRuns, true, "prefetch carries delegationRuns with it");
+
+  for (const [label, id] of [["native", "native-pi:local-1"], ["remote", "remote:host-1:sess-1"]]) {
+    seedStore(id);
+    calls.length = 0;
+    await useAppStore.getState().prefetchSession(id);
+    assert.equal(calls[0].options.projectChildFacts, undefined, `${label} prefetch has no facts opt-in`);
+    assert.equal(calls[0].options.delegationRuns, undefined, `${label} prefetch has no delegationRuns`);
+  }
+});
+
+test("older paging and delegation detail reads never carry delegationRuns", async (t) => {
+  const id = "topic-delegation-runs-paging";
+  seedStore(id);
+  mockIdleStatus(t);
+  const calls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    calls.push({ id: sessionId, options });
+    if (options?.historyScope?.kind === "delegation") {
+      return mainPage(id, [childRow(10, "task-1"), childRow(11, "task-1")], {
+        messageStart: 10,
+        messageCount: 5000,
+        historyScope: options.historyScope,
+        historyContext: [taskRow(1)],
+      });
+    }
+    if (options?.messageBefore === undefined) {
+      return mainPage(id, [assistantRow(20)], {
+        messageStart: 20, messageEnd: 20, hasMoreBefore: true,
+        historyScope: MAIN_HISTORY_SCOPE,
+      });
+    }
+    return mainPage(id, [assistantRow(10), taskRow(11)], {
+      messageStart: 10, hasMoreBefore: false, historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+
+  await useAppStore.getState().selectSession(id);
+  await useAppStore.getState().loadTranscriptPage(id, "before");
+  const pageCall = calls.at(-1);
+  assert.equal(pageCall.options.messageBefore, 20, "the older page keeps its physical cursor");
+  assert.equal(pageCall.options.delegationRuns, undefined, "older pages never omit child rows");
+  assert.equal(pageCall.options.projectChildFacts, undefined, "older pages carry no facts opt-in");
+
+  await useAppStore.getState().ensureSubagentHistory({ sessionId: id, tabKey: "task-1" });
+  const detailCall = calls.find((call) => call.options?.historyScope?.kind === "delegation");
+  assert.ok(detailCall, "the delegation detail read happened");
+  assert.equal(detailCall.options.delegationRuns, undefined, "delegation detail reads never omit runs");
+  assert.equal(detailCall.options.projectChildFacts, undefined, "delegation detail reads carry no facts opt-in");
+  const entry = findSubagentHistoryEntry(useAppStore.getState().subagentHistory, id, "task-1");
+  assert.deepEqual(
+    entry?.messages.map((m) => m.id),
+    ["child-10", "child-11"],
+    "no delegation row is omitted from the delegation detail",
+  );
+});
+
+test("an older host answering without the delegationRuns echo commits the legacy span", async (t) => {
+  const id = "topic-delegation-runs-legacy-host";
+  seedStore(id);
+  mockIdleStatus(t);
+  const calls = [];
+  t.mock.method(api, "getSession", async (sessionId, options) => {
+    calls.push({ id: sessionId, options });
+    // Legacy answer: full span rows, no delegationRuns echo, no facts
+    // projection marker.
+    return mainPage(id, [userRow(1), taskRow(3), childRow(4, "task-3"), assistantRow(6)], {
+      messageStart: 0, messageEnd: 6, messageCount: 4, hasMoreBefore: false,
+      historyScope: MAIN_HISTORY_SCOPE,
+    });
+  });
+
+  await useAppStore.getState().selectSession(id);
+  assert.equal(calls[0].options.delegationRuns, true, "the app opted in");
+  const state = useAppStore.getState();
+  assert.deepEqual(
+    state.messages.map((m) => m.id),
+    ["u-1", "task-3", "child-4", "a-6"],
+    "the legacy full rows commit unchanged",
+  );
+  assert.equal(
+    state.sessionHistory[id]?.childRunFactsProjected,
+    undefined,
+    "a legacy answer leaves no facts-projected marker behind",
+  );
+});
+
+test("the API boundary keeps delegationRuns only on an eligible carrier read", () => {
+  const factsCarrier = {
+    delegationRuns: true,
+    projectChildFacts: true,
+    historyScope: MAIN_HISTORY_SCOPE,
+    messageLimit: 100,
+  };
+  assert.equal(
+    normalizeSessionHistoryReadOptions(factsCarrier).delegationRuns,
+    true,
+    "the facts carrier keeps delegationRuns",
+  );
+  // A `runtimeProjection` companion is not a carrier on the renderer path
+  // (the sidecar cold boot uses its own host proxy): even the exact
+  // cold-boot shape drops `delegationRuns`, and `runtimeProjection` itself
+  // never survives normalization — not via the input, not via the spread.
+  const dropped = [
+    { delegationRuns: true },
+    { delegationRuns: true, runtimeProjection: true },
+    { ...factsCarrier, delegationRuns: "true" },
+    { ...factsCarrier, historyScope: { kind: "delegation", id: "task-1" } },
+    { ...factsCarrier, messageBefore: 40 },
+    { ...factsCarrier, messageAround: "a-1" },
+    { ...factsCarrier, announceOrder: true },
+    { delegationRuns: true, projectChildPayloads: true, historyScope: MAIN_HISTORY_SCOPE, messageLimit: 100 },
+    { delegationRuns: true, runtimeProjection: true, contentLimit: 100 },
+  ];
+  for (const options of dropped) {
+    const normalized = normalizeSessionHistoryReadOptions(options);
+    assert.equal(normalized.delegationRuns, undefined, JSON.stringify(options));
+    assert.equal(normalized.runtimeProjection, undefined, `runtimeProjection stripped: ${JSON.stringify(options)}`);
+  }
+  const withRuntime = normalizeSessionHistoryReadOptions({ ...factsCarrier, runtimeProjection: true });
+  assert.equal(withRuntime.delegationRuns, true, "the facts carrier still carries delegationRuns beside a stray runtimeProjection");
+  assert.equal(withRuntime.runtimeProjection, undefined, "runtimeProjection never leaks through the spread");
 });

@@ -527,6 +527,61 @@ async fn runtime_projection_unknown_and_missing_id_contract() {
     }
 }
 
+/// The opted-in delegated path must preserve the unknown-id contract
+/// (`{session: null}`) on BOTH eligible shapes, not only on the legacy
+/// under-lock arm the test above exercises.
+#[tokio::test]
+async fn opted_in_unknown_id_both_shapes_return_null() {
+    let fixture = fixture();
+    for params in [
+        json!({ "id": "no-such-session", "runtimeProjection": true, "delegationRuns": true }),
+        json!({
+            "id": "no-such-session", "historyScope": { "kind": "main" },
+            "messageLimit": 10, "projectChildFacts": true, "delegationRuns": true
+        }),
+    ] {
+        let answer = get(&fixture, params).await;
+        assert_eq!(answer, json!({ "session": null }));
+    }
+}
+
+/// A genuine read error at an unchanged epoch (unreadable transcript
+/// file: a directory sits at its path, so every open/read fails while
+/// the metadata stamp the epoch capture reads stays constant; nothing
+/// is rewritten since capture) must surface as INTERNAL 1000 on BOTH
+/// opted-in shapes — before remote decoration, so it can never be
+/// masked as INVALID_PARAMS 1002, and never retried as epoch movement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opted_in_unreadable_transcript_unchanged_epoch_is_internal_1000() {
+    let fixture = fixture();
+    let id = fixture.session_id.clone();
+    let path = crate::transcripts::transcript_path(fixture._dir.path(), &id).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    for params in [
+        json!({ "id": id.clone(), "runtimeProjection": true, "delegationRuns": true }),
+        json!({
+            "id": id.clone(), "historyScope": { "kind": "main" },
+            "messageLimit": 10, "projectChildFacts": true, "delegationRuns": true
+        }),
+    ] {
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            handle_request(
+                fixture.state.clone(),
+                "session.get",
+                params,
+                fixture.tx.clone(),
+            ),
+        )
+        .await
+        .expect("unchanged-epoch unreadable read errors promptly, never retries")
+        .unwrap_err();
+        assert_eq!(err.code, 1000, "genuine read error stays INTERNAL: {err:?}");
+        assert_eq!(err.data.unwrap()["errorCode"], "INTERNAL");
+    }
+}
+
 /// Regression: the coords fast path must hold for a delegated
 /// session (children are physical rows too — zipping only the
 /// parent indexes guaranteed the full fallback), so a projected
@@ -639,4 +694,357 @@ async fn runtime_projection_delegated_cold_init_avoids_pack_read() {
     // reproduced from layout alone — no full pack read happened.
     assert_eq!(second["session"]["compactions"], legacy_compactions);
     assert_eq!(coords_of(&second), legacy_coords);
+}
+
+// ------------------------------------------------- fold concurrency (RPC)
+//
+// The delegation-runs fold gate parks session A's first opted-in read
+// inside the real fold. While parked, an unrelated session B get+append
+// and a same-session append must both complete through real
+// `handle_request` dispatch — the expensive first generation must not
+// hold the global AppState lock or any lock B needs.
+
+async fn make_second_session(fixture: &Fixture) -> String {
+    let st = fixture.state.lock().await;
+    let session = sessions::create_session(
+        &st.db,
+        Some("Second".into()),
+        Some("agent".into()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let id = session.id.clone();
+    sessions::append_message(
+        &st.db,
+        &id,
+        &ui(json!({
+            "id": "b-user", "role": "user", "content": "b",
+            "createdAt": "2026-10-11T00:00:07.000Z"
+        })),
+        None,
+    )
+    .unwrap();
+    id
+}
+
+fn append_params(session_id: &str, message_id: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "message": {
+            "id": message_id, "role": "user", "content": message_id,
+            "createdAt": "2026-10-11T00:00:08.000Z"
+        }
+    })
+}
+
+/// Drive session A into the gated fold, then prove B (get + append) and
+/// a same-session append complete through real RPC dispatch before the
+/// fold is released. Returns (A answer, both completed while parked).
+async fn fold_overlap(fixture: &Fixture, a_params: Value, b_id: String) -> (Value, bool) {
+    use crate::transcripts::delegation_runs::fold_gate as gate;
+    let dir = fixture._dir.path().to_path_buf();
+    let a_id = fixture.session_id.clone();
+    // Serialize parked-leader tests on the process-global permits.
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
+    let a_handle = tokio::spawn(handle_request(
+        fixture.state.clone(),
+        "session.get",
+        a_params,
+        fixture.tx.clone(),
+    ));
+    let entered = gate::wait_entered(&dir, &a_id, 1, std::time::Duration::from_secs(8));
+    let (state_b, tx_b, a_state, a_tx, a_id_append) = (
+        fixture.state.clone(),
+        fixture.tx.clone(),
+        fixture.state.clone(),
+        fixture.tx.clone(),
+        a_id.clone(),
+    );
+    let b_id_for_append = b_id.clone();
+    let both = tokio::spawn(async move {
+        let got = handle_request(
+            state_b.clone(),
+            "session.get",
+            json!({ "id": b_id }),
+            tx_b.clone(),
+        )
+        .await;
+        let appended = handle_request(
+            state_b,
+            "session.appendMessage",
+            append_params(&b_id_for_append, "b-late-user"),
+            tx_b,
+        )
+        .await;
+        let same_appended = handle_request(
+            a_state,
+            "session.appendMessage",
+            append_params(&a_id_append, "a-late-user"),
+            a_tx,
+        )
+        .await;
+        got.is_ok() && appended.is_ok() && same_appended.is_ok()
+    });
+    let completed_parked = entered
+        && tokio::time::timeout(std::time::Duration::from_secs(8), both)
+            .await
+            .map(|joined| joined.unwrap_or(false))
+            .unwrap_or(false);
+    armed_gate.open();
+    let answer = a_handle.await.unwrap().unwrap();
+    armed_gate.disarm();
+    (answer, completed_parked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_projection_fold_does_not_block_unrelated_session_rpc() {
+    let fixture = fixture();
+    let before = get(&fixture, json!({ "id": fixture.session_id.clone() })).await;
+    let before_count = before["session"]["messageCount"].as_i64().unwrap();
+    let b_id = make_second_session(&fixture).await;
+    let (answer, completed_parked) = fold_overlap(
+        &fixture,
+        json!({
+            "id": fixture.session_id.clone(),
+            "runtimeProjection": true, "delegationRuns": true
+        }),
+        b_id,
+    )
+    .await;
+    assert!(
+        completed_parked,
+        "unrelated B get+append and same-session append must complete while A is parked in the fold"
+    );
+    assert_coherent_after_same_session_append(&answer, before_count);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn display_fold_does_not_block_unrelated_session_rpc() {
+    let fixture = fixture();
+    let before = get(&fixture, json!({ "id": fixture.session_id.clone() })).await;
+    let before_count = before["session"]["messageCount"].as_i64().unwrap();
+    let b_id = make_second_session(&fixture).await;
+    let (answer, completed_parked) = fold_overlap(
+        &fixture,
+        json!({
+            "id": fixture.session_id.clone(),
+            "historyScope": {"kind": "main"}, "messageLimit": 10,
+            "projectChildFacts": true, "delegationRuns": true
+        }),
+        b_id,
+    )
+    .await;
+    assert!(
+        completed_parked,
+        "unrelated B get+append and same-session append must complete while A is parked in the fold"
+    );
+    assert_coherent_after_same_session_append(&answer, before_count);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_projection_repeat_read_enters_no_fold() {
+    let fixture = fixture();
+    let id = fixture.session_id.clone();
+    let params = json!({ "id": id, "runtimeProjection": true, "delegationRuns": true });
+    let first = get(&fixture, params.clone()).await;
+    assert_eq!(first["session"]["delegationRuns"], json!(true));
+    use crate::transcripts::delegation_runs::fold_gate as gate;
+    let dir = fixture._dir.path().to_path_buf();
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &id);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(8), get(&fixture, params))
+        .await
+        .expect("repeat read completes without entering the fold");
+    assert_eq!(gate::entered(&dir, &id), 0, "ready snapshot serves no fold");
+    armed_gate.disarm();
+    assert_eq!(second["session"]["delegationRuns"], json!(true));
+}
+
+/// The same-session append raced A's parked fold, so A's answer must be
+/// one coherent epoch: either entirely pre-append (count and page rows
+/// both pre-append) or entirely post-append — never a torn mix of a
+/// new page under an old summary (or the reverse). Run records served
+/// either way.
+fn assert_coherent_after_same_session_append(answer: &Value, before_count: i64) {
+    assert_eq!(answer["session"]["delegationRuns"], json!(true));
+    let late_present = message_ids(answer).contains(&"a-late-user");
+    let after_count = answer["session"]["messageCount"].as_i64();
+    assert_eq!(
+        late_present,
+        after_count == Some(before_count + 1),
+        "summary count and page rows must name the same epoch: count={after_count:?} before={before_count} late={late_present}"
+    );
+    assert!(
+        matches!(after_count, Some(c) if c == before_count || c == before_count + 1),
+        "count is a coherent epoch: {after_count:?} vs before {before_count}"
+    );
+}
+
+/// A second session carrying the same delegated shape as the fixture,
+/// so its first opted-in read owes a real cold fold of its own.
+async fn make_delegated_second_session(fixture: &Fixture) -> String {
+    let st = fixture.state.lock().await;
+    let session = sessions::create_session(
+        &st.db,
+        Some("Second delegated".into()),
+        Some("agent".into()),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let id = session.id.clone();
+    for message in [
+        ui(json!({
+            "id": "b-root-user", "role": "user", "content": "b root",
+            "createdAt": "2026-10-11T00:00:07.000Z"
+        })),
+        ui(json!({
+            "id": "b-task-msg", "role": "tool", "content": "",
+            "createdAt": "2026-10-11T00:00:08.000Z", "toolName": "Task", "toolCallId": "call-2",
+            "toolResult": {"details": {
+                "delegationId": "delegation-2", "status": "completed",
+                "result": "b task report"
+            }}
+        })),
+        ui(json!({
+            "id": "b-child-thought", "role": "assistant", "content": "b child final answer",
+            "thinking": "b child thinking", "createdAt": "2026-10-11T00:00:09.000Z",
+            "parentToolCallId": "call-2", "agentName": "worker"
+        })),
+        ui(json!({
+            "id": "b-tail-user", "role": "user", "content": "b tail",
+            "createdAt": "2026-10-11T00:00:10.000Z"
+        })),
+    ] {
+        sessions::append_message(&st.db, &id, &message, None).unwrap();
+    }
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fold_does_not_block_opted_in_cold_generation_for_other_session() {
+    use crate::transcripts::delegation_runs::fold_gate as gate;
+    let fixture = fixture();
+    let b_id = make_delegated_second_session(&fixture).await;
+    let dir = fixture._dir.path().to_path_buf();
+    let a_id = fixture.session_id.clone();
+    // Park A inside its first fold, keyed to A only.
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
+    let a_handle = tokio::spawn(handle_request(
+        fixture.state.clone(),
+        "session.get",
+        json!({ "id": a_id.clone(), "runtimeProjection": true, "delegationRuns": true }),
+        fixture.tx.clone(),
+    ));
+    let entered = gate::wait_entered(&dir, &a_id, 1, std::time::Duration::from_secs(8));
+    // B's own opted-in cold generation completes while A stays parked:
+    // the fold gate and admission are keyed per read, not global.
+    let b_answer = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        handle_request(
+            fixture.state.clone(),
+            "session.get",
+            json!({ "id": b_id.clone(), "runtimeProjection": true, "delegationRuns": true }),
+            fixture.tx.clone(),
+        ),
+    )
+    .await
+    .expect("B opted-in cold read completes while A is parked in its fold")
+    .unwrap();
+    armed_gate.open();
+    let a_answer = a_handle.await.unwrap().unwrap();
+    // Capture before disarm: it clears the entered counter for this key.
+    let a_entered = gate::entered(&dir, &a_id);
+    armed_gate.disarm();
+    assert!(entered, "A reached its fold gate");
+    assert_eq!(b_answer["session"]["delegationRuns"], json!(true));
+    assert_eq!(a_entered, 1, "only A's gated fold parked");
+    assert_eq!(a_answer["session"]["delegationRuns"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_fold_same_session_delete_returns_coherent_answer() {
+    use crate::transcripts::delegation_runs::fold_gate as gate;
+    let fixture = fixture();
+    let a_id = fixture.session_id.clone();
+    let before = get(&fixture, json!({ "id": a_id.clone() })).await;
+    let before_count = before["session"]["messageCount"].as_i64().unwrap();
+    let dir = fixture._dir.path().to_path_buf();
+    let _parked_leader = gate::parked_leader_lock().lock().await;
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &a_id);
+    let a_handle = tokio::spawn(handle_request(
+        fixture.state.clone(),
+        "session.get",
+        json!({ "id": a_id.clone(), "runtimeProjection": true, "delegationRuns": true }),
+        fixture.tx.clone(),
+    ));
+    let entered = gate::wait_entered(&dir, &a_id, 1, std::time::Duration::from_secs(8));
+    // Same-session delete completes while A is parked in the fold — it
+    // must not wait on the fold or the state lock the fold no longer
+    // holds. `deleteMessages` on the tail user row removes exactly that
+    // turn (it is the last row); `deleteTailFrom` cannot serve here
+    // because the fixture's compaction is anchored past the cut.
+    let deleted = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        handle_request(
+            fixture.state.clone(),
+            "session.deleteMessages",
+            json!({ "sessionId": a_id.clone(), "messageId": "tail-user" }),
+            fixture.tx.clone(),
+        ),
+    )
+    .await
+    .expect("same-session delete completes while A is parked in its fold")
+    .unwrap();
+    armed_gate.open();
+    let answer = a_handle.await.unwrap().unwrap();
+    armed_gate.disarm();
+    assert!(entered, "A reached its fold gate");
+    assert_eq!(deleted["ok"], json!(true));
+    assert_eq!(deleted["deletedIds"], json!(["tail-user"]));
+    // Coherent epoch: entirely pre-delete (tail row + pre count) or
+    // entirely post-delete (no tail row + decremented count), with run
+    // records served — never a torn page/run/summary mix. The delegated
+    // runtime page is the shortened form: parent rows only (the fixture
+    // Task row carries no agent identity, so no gated final is served
+    // and ordinary child chatter is omitted by design).
+    assert_eq!(answer["session"]["delegationRuns"], json!(true));
+    let ids = message_ids(&answer);
+    let tail_present = ids.contains(&"tail-user");
+    let after_count = answer["session"]["messageCount"].as_i64();
+    assert!(!ids.contains(&"child-thought"), "shortened page: {ids:?}");
+    assert!(
+        (tail_present
+            && after_count == Some(before_count)
+            && ids == ["root-user", "task-msg", "tail-user"])
+            || (!tail_present
+                && after_count == Some(before_count - 1)
+                && ids == ["root-user", "task-msg"]),
+        "summary and page must name the same epoch: ids={ids:?} count={after_count:?} before={before_count}"
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn display_repeat_read_enters_no_fold() {
+    let fixture = fixture();
+    let id = fixture.session_id.clone();
+    let params = json!({
+        "id": id, "historyScope": {"kind": "main"}, "messageLimit": 10,
+        "projectChildFacts": true, "delegationRuns": true
+    });
+    let first = get(&fixture, params.clone()).await;
+    assert_eq!(first["session"]["delegationRuns"], json!(true));
+    use crate::transcripts::delegation_runs::fold_gate as gate;
+    let dir = fixture._dir.path().to_path_buf();
+    let mut armed_gate = gate::ArmedGate::arm(&dir, &id);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(8), get(&fixture, params))
+        .await
+        .expect("repeat display read completes without entering the fold");
+    assert_eq!(gate::entered(&dir, &id), 0, "ready snapshot serves no fold");
+    armed_gate.disarm();
+    assert_eq!(second["session"]["delegationRuns"], json!(true));
+    assert_eq!(message_ids(&second), message_ids(&first));
 }

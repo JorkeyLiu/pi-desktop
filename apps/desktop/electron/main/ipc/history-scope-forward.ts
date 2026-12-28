@@ -80,3 +80,34 @@ export function projectChildFactsForwarding(
   if (backend !== "host") return {};
   return projectChildFactsForRead(request) ? { projectChildFacts: true } : {};
 }
+
+/**
+ * The independent-delegation-records opt-in a renderer IPC read may carry.
+ *
+ * It never rides alone and never widens the carrier's shape: on this path
+ * it forwards only alongside an eligible `projectChildFacts` on a bounded
+ * latest main read — the exact shape `projectChildFactsForwarding`
+ * forwards in the same request. A `runtimeProjection` field on an IPC read
+ * is not a carrier here: the runtime sidecar's cold-start load reaches the
+ * host through its own host proxy, never through renderer IPC, so any
+ * `runtimeProjection` arriving here is dropped with the rest of the
+ * unforwarded input. Only the local host honours the opt-in; native/remote
+ * drop it like every other opt-in, and an older host simply ignores the
+ * field and answers the legacy span.
+ */
+export function delegationRunsForwarding(
+  request: {
+    delegationRuns?: unknown;
+    projectChildFacts?: unknown;
+    historyScope?: unknown;
+    messageLimit?: unknown;
+    messageBefore?: unknown;
+    messageAround?: unknown;
+    announceOrder?: unknown;
+  },
+  backend: SessionHistoryBackend,
+): { delegationRuns?: true } {
+  if (backend !== "host") return {};
+  if (request.delegationRuns !== true) return {};
+  return projectChildFactsForRead(request) ? { delegationRuns: true } : {};
+}

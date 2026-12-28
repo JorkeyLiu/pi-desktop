@@ -5,8 +5,7 @@
 // The raw UiMessage rows pass through untouched; metadata assembly and
 // normalization remain owned by the Rust host -- this module never copies them.
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
-import { join } from "node:path";
+import { measureSessionPersistedBytes } from "./heavy-session-persisted-bytes.mjs";
 
 /**
  * Seed-request budget for `session.import` (test harness only).
@@ -166,38 +165,40 @@ export async function seedSessionRows({ call, sessionId, session, rows, budgetBy
 /**
  * Bounded post-seed verification (test harness only): one
  * `session.get { messageLimit: 1 }` read reports the summary `messageCount`
- * without materializing the whole transcript, plus the native transcript
- * file byte size when `dataDir` is known. Never pulls a full-size
+ * without materializing the whole transcript, plus native persisted
+ * byte sizes when `dataDir` is known. Never pulls a full-size
  * request/response for verification.
  */
 export async function verifySeededSession({ call, dataDir, sessionId, expectedRows }) {
   const detail = await call("session.get", { id: sessionId, messageLimit: 1 });
   const summary = detail?.session ?? detail;
   const messageCount = summary?.messageCount ?? null;
-  let nativeTranscriptBytes = null;
-  let nativeLayoutBytes = null;
-  if (dataDir && sessionId) {
-    try {
-      nativeTranscriptBytes = statSync(join(dataDir, "sessions", `${sessionId}.jsonl`)).size;
-    } catch {
-      nativeTranscriptBytes = null;
-    }
-    // Host-derived layout indexes/offsets for bounded reads are an
-    // implementation detail of the Rust owner (present only above its size
-    // threshold); record the file size as evidence, never parse it here.
-    try {
-      nativeLayoutBytes = statSync(join(dataDir, "sessions", `${sessionId}.jsonl.layout`)).size;
-    } catch {
-      nativeLayoutBytes = null;
-    }
-  }
+  // Native persisted sizes via the one v2-aware accounting rule
+  // (heavy-session-persisted-bytes.mjs). Compatibility: nativeTranscriptBytes
+  // keeps its exact pre-v2 meaning (owner `<id>.jsonl` ONLY) and
+  // nativeLayoutBytes is unchanged (the derived layout index, present only
+  // above the host's size threshold). Post-v2 delegated child bodies live
+  // in `<id>.children.gen<N>.pack` siblings the owner references via
+  // child_ref lines, so the additive fields carry that split:
+  // nativeSnapshotsBytes, nativeChildPackBytes (referenced packs only,
+  // null when a referenced pack is missing), nativeStaleChildPackBytes
+  // (unreferenced generations, never in a total), nativePersistedBytes
+  // (owner + snapshots + relevant packs; null when incomplete) and
+  // nativePersistedKnownBytes (sum over known components). Absent owner
+  // yields nulls, never fabricated zeros.
+  const persisted = measureSessionPersistedBytes(dataDir, sessionId);
   return {
     sessionId,
     messageCount,
     expectedRows: expectedRows ?? null,
     countMatches: expectedRows == null ? null : messageCount === expectedRows,
-    nativeTranscriptBytes,
-    nativeLayoutBytes,
-    verification: "session.get messageLimit=1 summary.messageCount + native transcript file size",
+    nativeTranscriptBytes: persisted.nativeTranscriptBytes,
+    nativeLayoutBytes: persisted.nativeLayoutBytes,
+    nativeSnapshotsBytes: persisted.nativeSnapshotsBytes,
+    nativeChildPackBytes: persisted.nativeChildPackBytes,
+    nativeStaleChildPackBytes: persisted.nativeStaleChildPackBytes,
+    nativePersistedBytes: persisted.nativePersistedBytes,
+    nativePersistedKnownBytes: persisted.nativePersistedKnownBytes,
+    verification: "session.get messageLimit=1 summary.messageCount + native persisted bytes (owner/snapshots/relevant child packs; see heavy-session-persisted-bytes.mjs)",
   };
 }

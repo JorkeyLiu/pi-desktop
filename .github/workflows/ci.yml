@@ -18,6 +18,8 @@ concurrency:
 
 jobs:
   js:
+    # Display name is a stable branch-protection check identifier; keep it
+    # unchanged even though the architecture-budget step was retired.
     name: JS build / typecheck / lint / architecture / test
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -47,11 +49,6 @@ jobs:
 
       - name: Lint
         run: pnpm lint
-
-      - name: Check architecture budgets
-        env:
-          ARCHITECTURE_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
-        run: node scripts/check-architecture.mjs
 
       - name: Unit-test the Pi patch checks
         run: node --test scripts/pi-patch-hash.test.mjs

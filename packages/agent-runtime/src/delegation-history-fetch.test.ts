@@ -11,12 +11,16 @@
 import { describe, expect, it, vi } from "vitest";
 import type { UiMessage } from "@pi-desktop/shared";
 import {
+  chainNeedsFullHistory,
   chainRowsNeedFullHistory,
   fetchFullDelegationRows,
   mergeFetchedDelegationRows,
+  validateFetchedDelegationCompleteness,
+  type ExpectedDelegationRun,
 } from "./delegation-history-fetch.js";
 import {
   extractReadFiles,
+  selectChainRows,
   type DelegationChain,
 } from "./delegation-history.js";
 
@@ -118,6 +122,32 @@ describe("chainRowsNeedFullHistory", () => {
     ];
     expect(chainRowsNeedFullHistory(full, chain())).toBe(false);
     expect(chainRowsNeedFullHistory([], chain())).toBe(false);
+  });
+});
+
+describe("chainNeedsFullHistory", () => {
+  it("fetches a pending independent-boot chain even with zero or full child rows", () => {
+    const pending = new Set(["del-1"]);
+    const noChildRows = [taskRow()];
+    const fullRows = [
+      taskRow(),
+      childToolRow("read-row", { toolResult: { content: [] } }),
+      childAssistant("a-1"),
+    ];
+    expect(chainNeedsFullHistory(noChildRows, chain(), pending)).toBe(true);
+    expect(chainNeedsFullHistory(fullRows, chain(), pending)).toBe(true);
+    expect(chainNeedsFullHistory([], chain(), pending)).toBe(true);
+  });
+
+  it("still fetches a non-pending chain only when a shell survives", () => {
+    const empty = new Set<string>();
+    const shelled = [taskRow(), projectedReadRow(), childAssistant("a-1")];
+    const full = [taskRow(), childAssistant("a-1")];
+    expect(chainNeedsFullHistory(shelled, chain(), empty)).toBe(true);
+    expect(chainNeedsFullHistory(full, chain(), empty)).toBe(false);
+    expect(
+      chainNeedsFullHistory(full, chain({ delegateSessionId: "other" }), new Set(["del-1"])),
+    ).toBe(false);
   });
 });
 
@@ -361,5 +391,182 @@ describe("mergeFetchedDelegationRows", () => {
       "read-2",
       "a-1",
     ]);
+  });
+
+/** A second chain call (`task-2`) in the same chain, for multi-call cases. */
+function taskRow2(id = "task-row-2"): UiMessage {
+  return {
+    ...taskRow(id),
+    toolCallId: "task-2",
+    toolResult: { details: { delegationId: "del-2", agent: "explorer", status: "completed" } },
+  };
+}
+
+function childOf(callId: string, id: string, second: number, agentName = "explorer"): UiMessage {
+  return {
+    id,
+    role: "assistant",
+    content: `body ${id}`,
+    createdAt: at(second),
+    status: "complete",
+    parentToolCallId: callId,
+    agentName,
+  };
+}
+
+const twoCallChain: DelegationChain = chain({
+  toolCallIds: ["task-1", "task-2"],
+  delegationIds: ["del-1", "del-2"],
+  latestDelegationId: "del-2",
+});
+
+describe("mergeFetchedDelegationRows chronology (independent multi-call seeds)", () => {
+  it("anchors each call's omitted rows after that call's own Task row, not the latest Task", () => {
+    // Retained rows: both Task rows + each call's final assistant. No other
+    // child rows in memory, so fetched rows have no fetched neighbour.
+    const transcript: UiMessage[] = [
+      taskRow(),
+      childOf("task-1", "a1-final", 3),
+      taskRow2(),
+      childOf("task-2", "a2-final", 6),
+    ];
+    const fetched = [
+      childOf("task-1", "a1-mid", 2),
+      childOf("task-1", "a1-final", 3),
+      childOf("task-2", "a2-mid", 5),
+      childOf("task-2", "a2-final", 6),
+    ];
+    mergeFetchedDelegationRows(transcript, fetched, twoCallChain);
+    expect(transcript.map((row) => row.id)).toEqual([
+      "task-row-1",
+      "a1-mid",
+      "a1-final",
+      "task-row-2",
+      "a2-mid",
+      "a2-final",
+    ]);
+  });
+
+  it("never relabels a fetched row's agentName during merge", () => {
+    const transcript: UiMessage[] = [taskRow(), childAssistant("a-1")];
+    const renamed = childOf("task-1", "a-renamed", 2, "Explorer (renamed)");
+    mergeFetchedDelegationRows(transcript, [renamed, childAssistant("a-1")], chain());
+    const landed = transcript.find((row) => row.id === "a-renamed");
+    expect(landed?.agentName).toBe("Explorer (renamed)");
+    expect(landed).toBe(renamed);
+    expect(selectChainRows(transcript, chain()).map((row) => row.id)).not.toContain("a-renamed");
+  });
+
+  it("never relabels a shell replacement's agentName during merge", () => {
+    const transcript: UiMessage[] = [taskRow(), projectedReadRow()];
+    const fetched = childToolRow("read-row", { agentName: "Explorer (renamed)" });
+    mergeFetchedDelegationRows(transcript, [fetched], chain());
+    expect(transcript[1]).toBe(fetched);
+    expect(transcript[1]?.agentName).toBe("Explorer (renamed)");
+  });
+});
+
+describe("validateFetchedDelegationCompleteness", () => {
+  const expected: ExpectedDelegationRun[] = [
+    { callId: "task-1", childCount: 3, retainedIds: ["a-final"] },
+    { callId: "task-2", childCount: 0, retainedIds: [] },
+  ];
+
+  it("accepts a complete fetch, including a genuine zero-record call", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+
+  it("refuses an empty fetch for a call that recorded children (B2)", () => {
+    expect(() =>
+      validateFetchedDelegationCompleteness([], expected),
+    ).toThrow(/incomplete|expected/);
+  });
+
+  it("refuses a partial fetch below the expected distinct count (B2)", () => {
+    const fetched = [childOf("task-1", "a-1", 2), childOf("task-1", "a-final", 4)];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).toThrow(/incomplete|expected/);
+  });
+
+  it("refuses when a known retained boot id is missing from the fetch (attribution)", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-other", 4),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).toThrow(/retained|missing/);
+  });
+
+  it("permits later valid new rows beyond the expected count", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+      childOf("task-1", "a-new-live", 9),
+      childOf("task-2", "b-new", 10),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+
+  it("counts distinct ids per call, ignoring duplicates and foreign calls", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+      childOf("task-9", "foreign", 3),
+    ];
+    expect(() =>
+      validateFetchedDelegationCompleteness(fetched, expected),
+    ).not.toThrow();
+  });
+
+  it("refuses a count-matching fetch whose rows carry a wrong agent identity, even with retained ids attributed", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2, "renamed-agent"),
+      childOf("task-1", "a-2", 3, "renamed-agent"),
+      childOf("task-1", "a-final", 4, "renamed-agent"),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/agent|misattributed/);
+  });
+
+  it("refuses when the retained id is attributed with the wrong agent identity", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4, "renamed-agent"),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/agent|misattributed/);
+  });
+
+  it("refuses a fetched row attributed to another call of this chain", () => {
+    const fetched = [
+      childOf("task-2", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).toThrow(/incomplete|expected|missing/);
+  });
+
+  it("accepts a correctly attributed fetch when the agent name is given", () => {
+    const fetched = [
+      childOf("task-1", "a-1", 2),
+      childOf("task-1", "a-2", 3),
+      childOf("task-1", "a-final", 4),
+    ];
+    expect(() => validateFetchedDelegationCompleteness(fetched, expected, "explorer")).not.toThrow();
+  });
   });
 });

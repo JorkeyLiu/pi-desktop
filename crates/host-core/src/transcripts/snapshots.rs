@@ -10,18 +10,45 @@
 //! accepted snapshot for the `(callId, delegationId)` pair it names.
 //!
 //! The sidecar is derived state, so it must never be the only copy of a
-//! settled report. Any rewrite therefore folds the accepted overlay of every
-//! `Task` row it keeps into the file it writes, and prunes that entry only
-//! after the new transcript is durable. A line this build cannot interpret —
+//! settled report — with one deliberate, narrow exception. An ordinary
+//! scoped discard (turn/after) is a pure discard: it copies every
+//! retained launch verbatim and neither folds its overlay into the
+//! owner nor prunes the entry, so for a retained running launch the
+//! sidecar entry is the sole copy of the settlement, by ownership
+//! design. That discard runs no rewrite at all, so nothing can be lost
+//! on that path; loss could only arise if a later rewrite dropped the
+//! overlay without folding it first, which is exactly what the rule
+//! below forbids. Any rewrite therefore folds the accepted overlay of
+//! every `Task` row it keeps into the file it writes — decided against
+//! the launch row it replaces, so an explicitly edited row keeps the
+//! caller's content and its entry is dropped instead of resurrecting
+//! over the edit — and prunes that entry only after the new transcript
+//! is durable. Recovery for the sole-copy window is therefore not a
+//! sidecar rescue: it is the rewrite funnel itself. The next rewrite
+//! that keeps the launch folds the entry into the owner before
+//! pruning it; a rewrite that drops the launch keeps the entry
+//! untouched for a revision copy that brings the same call back; an
+//! explicit edit forgets exactly its key. Until one of those happens,
+//! the transcript still names the launch and every ordinary read
+//! re-applies the entry, so the settlement stays visible. A line this
+//! build cannot interpret —
 //! a torn tail, another session, or a newer `schema` — is copied back verbatim
 //! instead of deleted, so a newer build still finds its data.
 //! Superseded schema-1 lines for a key are dead bytes once a newer accepted
-//! line for the same key exists. When those bytes reach a threshold, an
-//! append folds them away by streaming the sidecar once and atomically
-//! replacing it, dropping exactly the byte ranges recorded for superseded
-//! lines at read time — never editing a line in place, never re-deciding
-//! keep/drop by re-parsing, and copying every other line (including any
-//! torn tail) back verbatim. All sidecar writes — append, fold, rewrite,
+//! line for the same key exists. Their volume is one scalar derived from
+//! the reader's latest spans (complete accepted bytes minus live span
+//! bytes), so accounting is O(1) per update at any file size. When the
+//! scalar reaches 8 MiB and at least half the live bytes, a background
+//! maintenance worker (never the append itself) stages a folded copy
+//! outside every lock, drops complete schema-1 lines of this session
+//! that are not the latest range for their key, copies every other byte
+//! (foreign, malformed, newer-schema, invalid UTF-8, torn tail) verbatim,
+//! and publishes under the write guard with source-stamp revalidation —
+//! a bounded appended tail is grafted verbatim, any other change restages
+//! with a fresh plan. Appends queue coalesced maintenance and return; a
+//! finite burst converges even after its final append returned. Crash-
+//! orphaned stage temps carry a locked ownership marker and are reaped
+//! only when that lock is provably free. All sidecar writes — append, fold, rewrite,
 //! forget, discard — are serialized across processes by one shared,
 //! persistent lock file in the sessions directory (see
 //! [`snapshot_write_guard`]); a writer that cannot take it waits, and a
@@ -69,12 +96,14 @@ pub(crate) use rewrite::{forget, plan_rewrite, prune_after_rewrite, RewriteOverl
 
 use append::append_snapshot_line;
 use cache::with_cache;
+pub(crate) use fold::drain_snapshot_maintenance;
 use fold::maybe_fold_after_append;
-use lock::snapshot_write_guard;
+pub(crate) use lock::snapshot_write_guard;
 use record::{
-    checkpoint_generation, index_key, record_key, record_status, snapshot_equivalent,
-    snapshot_path, task_block, task_identity, SnapshotLine,
+    checkpoint_generation, index_key, record_key, snapshot_equivalent, task_block, task_identity,
+    SnapshotLine,
 };
+pub(crate) use record::{record_status, snapshot_path};
 
 // Test builds reach the child modules' helpers through this module, exactly
 // as they reached them when everything lived in one file.
@@ -91,7 +120,9 @@ use cache::{
 };
 #[cfg(test)]
 use fold::{
-    fold_plan, fold_superseded, COMPACT_MAX_SCAN_BYTES, COMPACT_MIN_OBSOLETE_BYTES,
+    create_stage, drain_maintenance_for_tests, fold_now_for_tests, fold_plan, install_fold_hooks,
+    isolated_worker_for_tests, reap_scan_count_for_tests, reap_stale_stages, stage_and_publish,
+    FoldHooksForTests, FoldOutcome, FoldPlan, COMPACT_MAX_SCAN_BYTES, COMPACT_MIN_OBSOLETE_BYTES,
     COMPACT_RETRY_INCREMENT_BYTES,
 };
 #[cfg(test)]
@@ -125,6 +156,112 @@ pub(crate) fn overlay(
             }
         }
     })
+}
+
+/// Whether the live overlay would change `record`: its exact pair is
+/// running and carries an accepted snapshot that is not already
+/// equivalent to the row. A settled row or a non-Task row never counts
+/// (the overlay skips both), and an equivalent snapshot changes
+/// nothing. This is the one-row form of [`overlay`]'s comparison,
+/// answered from the cache by pair lookup and one equivalence walk of
+/// the row at hand — no clone of the row, no serialization of either
+/// side for the comparison.
+pub(crate) fn snapshot_overlay_changed(
+    data_dir: &Path,
+    session_id: &str,
+    record: &MessageRecord,
+) -> Result<bool> {
+    if record_status(record) != Some("running") {
+        return Ok(false);
+    }
+    let Some(key) = record_key(record) else {
+        return Ok(false);
+    };
+    with_cache(data_dir, session_id, |cache| {
+        cache
+            .by_key
+            .get(&key)
+            .is_some_and(|snapshot| !snapshot_equivalent(record, snapshot))
+    })
+}
+
+/// Whether a settled (non-running) row still carries a differing accepted
+/// snapshot for its exact pair. The live overlay skips settled rows, but
+/// a full rewrite's plan folds a snapshot that matches the launch row —
+/// so a splice that copies the row verbatim must fall back for exactly
+/// this shape rather than diverge from the rewrite. An error means the
+/// caller must treat the snapshot as present (fall back).
+pub(crate) fn stale_snapshot_over_settled(
+    data_dir: &Path,
+    session_id: &str,
+    record: &MessageRecord,
+) -> Result<bool> {
+    if record_status(record) == Some("running") {
+        return Ok(false);
+    }
+    let Some(key) = record_key(record) else {
+        return Ok(false);
+    };
+    with_cache(data_dir, session_id, |cache| {
+        cache
+            .by_key
+            .get(&key)
+            .is_some_and(|snapshot| !snapshot_equivalent(record, snapshot))
+    })
+}
+
+/// Whether the accepted overlay cache holds an entry for each exact
+/// `(callId, delegationId)` pair, in candidate order.
+///
+/// Exact-pair membership only (the overlay itself fires on exact pairs;
+/// callers with weaker pair provenance must not rely on exact-pair
+/// absence alone).
+/// Computed inside one `with_cache` call by pair-key lookup; the
+/// resident key set is never copied out. An error means the caller must
+/// treat every pair as present.
+pub(crate) fn overlay_candidates_present(
+    data_dir: &Path,
+    session_id: &str,
+    candidates: &[(String, String)],
+) -> Result<Vec<bool>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_cache(data_dir, session_id, |cache| {
+        candidates
+            .iter()
+            .map(|(call_id, delegation_id)| {
+                cache
+                    .by_key
+                    .contains_key(&index_key(call_id, delegation_id))
+            })
+            .collect()
+    })
+}
+
+/// Test-only RAII handle owning an isolated snapshot-cache store for
+/// the installing thread (see the cache module's scoped test cache).
+/// Wrapped here so callers outside this module can prove warm-cache
+/// reuse without the cache module widening its own visibility.
+#[cfg(test)]
+pub(crate) struct ScopedTestOverlayCache {
+    // Held for its Drop side effect (restores the previous store).
+    #[allow(dead_code)]
+    inner: ScopedTestCache,
+}
+
+#[cfg(test)]
+impl ScopedTestOverlayCache {
+    pub(crate) fn install() -> Self {
+        Self {
+            inner: ScopedTestCache::install(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_full_scans_for_tests(data_dir: &Path, session_id: &str) -> u64 {
+    snapshot_cache_full_scans_for_tests(data_dir, session_id)
 }
 
 /// Whether this incoming Task snapshot may overlay `existing`. Mirrors the
@@ -245,11 +382,18 @@ pub(crate) fn accept(
         line,
     )
     .with_context(|| "append delegation snapshot")?;
+    // Settlement/progress snapshot appends write nothing to the
+    // delegation-run snapshot: it is rebuilt once on the next opted-in
+    // read whose wanted calls this settlement covers (the snapshot
+    // overlay is part of that fold). No per-settlement fsync here.
     // Fold this append into the cache so the next read parses only its line.
     with_cache(data_dir, session_id, |_| ())?;
-    // The append above is durable, so any fold below is cleanup only: it
-    // converges superseded lines when the cache spans show enough dead
-    // bytes, and its failure changes nothing the caller can observe.
+    // The append above is durable. Release the write guard before
+    // queueing maintenance: the fold stages and publishes on the worker,
+    // outside this lock, so the append never pays for — or blocks on —
+    // a whole-file rewrite, and a failure there changes nothing the
+    // caller can observe (it is recorded as backoff on the worker).
+    drop(_guard);
     maybe_fold_after_append(data_dir, session_id);
     Ok(())
 }

@@ -20,6 +20,21 @@
 //! file-shape mismatch, any line the light decode rejects, ambiguous turn
 //! ownership, a snapshot overlay that changes a relevant row's light
 //! fields, and a relevant window too large to retain for overlay validation.
+//!
+//! A packed child's frame body is retained only when a snapshot overlay
+//! could change that row. The overlay applies only to a running Task row,
+//! and a packed Task row's `(callId, delegationId)` pair has no derivation
+//! independent of the owner file (the `messages` index carries no
+//! call/delegation columns, and the ref pair is assembled by a looser rule
+//! than the overlay gate's), so Task rows are never prefiltered: their
+//! frames are read and the overlay validation below decides. Only a
+//! packed row proven non-Task is skipped, and only when every source
+//! agrees: the ref says non-Task, the layout task index never claimed the
+//! row, and the indexed `messages` row (loaded once per call in a single
+//! batch query, never per row, and only when a retained packed row
+//! actually needs the proof) agrees on role and tool name. Any missing,
+//! incomplete, or disagreeing identity reads the frame, exactly as before
+//! the prefilter existed.
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
@@ -45,18 +60,54 @@ const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static LIGHT_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACKED_FRAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACKED_FRAMES_SKIPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DB_IDENTITY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn reset_counters() {
     #[cfg(test)]
     {
         LIGHT_LINES.with(|counter| counter.set(0));
+        PACKED_FRAMES_READ.with(|counter| counter.set(0));
+        PACKED_FRAMES_SKIPPED.with(|counter| counter.set(0));
+        DB_IDENTITY_LOADS.with(|counter| counter.set(0));
     }
 }
 
 #[cfg(test)]
 pub(super) fn light_lines_parsed() -> usize {
     LIGHT_LINES.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn packed_frames_read() -> usize {
+    PACKED_FRAMES_READ.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn packed_frames_skipped() -> usize {
+    PACKED_FRAMES_SKIPPED.with(|counter| counter.get())
+}
+
+#[cfg(test)]
+pub(super) fn db_identity_loads() -> usize {
+    DB_IDENTITY_LOADS.with(|counter| counter.get())
+}
+
+fn count_db_identity_load() {
+    #[cfg(test)]
+    DB_IDENTITY_LOADS.with(|counter| counter.set(counter.get() + 1));
+}
+
+fn count_packed_frame_read() {
+    #[cfg(test)]
+    PACKED_FRAMES_READ.with(|counter| counter.set(counter.get() + 1));
+}
+
+fn count_packed_frame_skipped() {
+    #[cfg(test)]
+    PACKED_FRAMES_SKIPPED.with(|counter| counter.set(counter.get() + 1));
 }
 
 fn count_light_line() {
@@ -75,7 +126,7 @@ fn count_light_line() {
 #[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LightLine {
+pub(super) struct LightLine {
     #[serde(rename = "type", default)]
     kind: Option<String>,
     id: String,
@@ -96,27 +147,51 @@ struct LightLine {
 
 /// The light fields every delete-options decision reads, comparable across
 /// the streamed decode and a fully parsed record after snapshot overlay.
-#[derive(Debug, PartialEq)]
-struct LightProjection {
-    id: String,
-    role: String,
-    parent_present: bool,
-    nested_present: bool,
-    steering: Option<bool>,
-    session_message_present: bool,
-    revision_root_id: Option<String>,
-    active_revision: Option<i64>,
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LightProjection {
+    pub(super) id: String,
+    pub(super) role: String,
+    pub(super) parent_present: bool,
+    pub(super) nested_present: bool,
+    pub(super) steering: Option<bool>,
+    pub(super) session_message_present: bool,
+    pub(super) revision_root_id: Option<String>,
+    pub(super) active_revision: Option<i64>,
 }
 
-struct LightRow {
-    projection: LightProjection,
+/// Everything `resolve_packed_candidate` needs to prove a packed row
+/// non-Task without touching the frame, captured from the ref line and
+/// the layout meta at stream time. The indexed `messages` row and the
+/// layout task index are consulted only when the row is actually
+/// retained for overlay validation, so packed rows before the anchor,
+/// past the provisional boundary, or replaced by a duplicate outside
+/// the window never pay for either lookup.
+struct PackedCandidate {
+    index: usize,
+    tool_name: Option<String>,
+    meta_agrees: bool,
+}
+
+pub(super) struct LightRow {
+    pub(super) projection: LightProjection,
     /// Raw line, retained only for rows from the anchor slot onward so the
     /// snapshot overlay can be re-run over exactly the relevant window.
     line: Option<String>,
+    /// Proven non-Task irrelevance for a packed-child row (see
+    /// `PackedCandidate`): the snapshot overlay's Task-only gate cannot
+    /// reach it, so it needs no retained line. Inline rows and packed
+    /// Task rows are never marked. A packed candidate that was never
+    /// retained (it sits outside the streamed window) stays unmarked
+    /// with no line, so overlay validation falls back if a later
+    /// duplicate moves the final boundary over it.
+    overlay_irrelevant: bool,
+    /// Deferred proof obligation for a packed row, resolved only if the
+    /// row is retained for overlay validation. `None` for inline rows.
+    packed_candidate: Option<PackedCandidate>,
 }
 
 impl LightRow {
-    fn from_light_line(line: &LightLine) -> Self {
+    pub(super) fn from_light_line(line: &LightLine) -> Self {
         let meta_get = |key: &str| line.meta.as_ref().and_then(|meta| meta.get(key));
         Self {
             projection: LightProjection {
@@ -139,6 +214,8 @@ impl LightRow {
                 active_revision: meta_get("activeRevision").and_then(Value::as_i64),
             },
             line: None,
+            overlay_irrelevant: false,
+            packed_candidate: None,
         }
     }
 }
@@ -146,7 +223,7 @@ impl LightRow {
 /// The same projection taken from a fully parsed record, extracting meta
 /// fields exactly as `record_to_ui` does (missing or non-object meta reads
 /// as every field absent; `sessionMessage` counts by key presence).
-fn projection_from_record(record: &MessageRecord) -> LightProjection {
+pub(super) fn projection_from_record(record: &MessageRecord) -> LightProjection {
     let meta_get = |key: &str| record.meta.as_ref().and_then(|meta| meta.get(key));
     LightProjection {
         id: record.id.clone(),
@@ -172,7 +249,9 @@ fn projection_from_record(record: &MessageRecord) -> LightProjection {
 /// `projection_from_record` reads the resolved record's meta (the ref stores
 /// the original meta verbatim), so empty-string parentage semantics match
 /// the full-read oracle. The pack frame body is not touched.
-fn projection_from_child_ref(reference: &transcripts::child_pack::ChildRef) -> LightProjection {
+pub(super) fn projection_from_child_ref(
+    reference: &transcripts::child_pack::ChildRef,
+) -> LightProjection {
     let meta_get = |key: &str| reference.meta.as_ref().and_then(|meta| meta.get(key));
     LightProjection {
         id: reference.id.clone(),
@@ -192,13 +271,133 @@ fn projection_from_child_ref(reference: &transcripts::child_pack::ChildRef) -> L
     }
 }
 
+/// Indexed `(role, tool_name)` for every message of the session, loaded
+/// once per `try_delete_message_options` call in a single batch query
+/// (built lazily by `resolve_packed_candidate` on the first retained
+/// packed candidate that passes the free checks; a transcript whose
+/// packed children all sit outside the retained window, or are all
+/// settled by the free Task/meta checks, never pays for it). This is the one identity source the owner file
+/// cannot rewrite: the ref and the layout task index are both derived
+/// from those bytes, and the whole light projection already trusts the
+/// ref's meta for parentage/steering, so the prefilter additionally
+/// requires this independent agreement before skipping anything. The
+/// table carries no call/delegation columns, so it can never prove a
+/// Task pair — which is why Task rows are never prefiltered. Any
+/// failure reads as an empty map (nothing is proven, every frame of a
+/// packed row whose ref claims non-Task is read).
+fn load_db_identities(
+    db: &Database,
+    session_id: &str,
+) -> HashMap<String, (String, Option<String>)> {
+    count_db_identity_load();
+    let mut identities = HashMap::new();
+    let conn = db.conn();
+    let Ok(mut stmt) =
+        conn.prepare_cached("SELECT id, role, tool_name FROM messages WHERE session_id = ?1")
+    else {
+        return identities;
+    };
+    let Ok(rows) = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    }) else {
+        return identities;
+    };
+    for row in rows.flatten() {
+        identities.insert(row.0, (row.1, row.2));
+    }
+    identities
+}
+
+/// Lazily built proof caches for packed-child overlay irrelevance.
+/// Both maps are built at most once per `try_delete_message_options`
+/// call and only when a retained packed candidate actually reaches
+/// them: the layout task grouping is built from the in-memory layout
+/// (cheap), and the whole-session `messages` identities batch runs
+/// only when a candidate has passed the free ref/layout checks and
+/// no task entry claims its row. Packed rows outside the retained
+/// window never build either map.
+#[derive(Default)]
+struct PackedProofCaches {
+    /// Physical row -> task-entry count, grouped from `layout.task_calls()`.
+    task_counts_by_index: Option<HashMap<usize, usize>>,
+    db_identities: Option<HashMap<String, (String, Option<String>)>>,
+}
+
+/// Resolve a deferred packed candidate: prove it non-Task, hence
+/// unreachable by the snapshot overlay's Task-only gate. Proof needs
+/// every source to agree, never the ref alone:
+///
+/// - the indexed layout meta equals the ref identity captured at
+///   stream time (`meta_agrees`);
+/// - the ref says `toolName != "Task"`;
+/// - no layout task index entry claims this physical row;
+/// - the indexed `messages` row agrees on role and tool name.
+///
+/// The first two checks cost no database work and never build a
+/// cache. The task grouping is built from the in-memory layout only
+/// when they pass, and the whole-session identities batch loads only
+/// when no task entry claims the row. A packed Task row, a ref whose
+/// indexed row disagrees or is absent, or a row any task entry
+/// claims all return `false` and the frame is read. There is
+/// deliberately no Task-pair proof: the pair has no
+/// owner-file-independent derivation.
+fn resolve_packed_candidate(
+    candidate: &PackedCandidate,
+    id: &str,
+    role: &str,
+    caches: &mut PackedProofCaches,
+    layout: &transcripts::TranscriptLayout,
+    db: &Database,
+    session_id: &str,
+) -> bool {
+    if !candidate.meta_agrees {
+        return false;
+    }
+    if candidate.tool_name.as_deref() == Some("Task") {
+        return false;
+    }
+    if caches.task_counts_by_index.is_none() {
+        let mut grouped: HashMap<usize, usize> = HashMap::new();
+        for task in layout.task_calls() {
+            *grouped.entry(task.message_index).or_insert(0) += 1;
+        }
+        caches.task_counts_by_index = Some(grouped);
+    }
+    if caches
+        .task_counts_by_index
+        .as_ref()
+        .expect("built above")
+        .get(&candidate.index)
+        .is_some_and(|count| *count > 0)
+    {
+        return false;
+    }
+    if caches.db_identities.is_none() {
+        caches.db_identities = Some(load_db_identities(db, session_id));
+    }
+    caches
+        .db_identities
+        .as_ref()
+        .expect("built above")
+        .get(id)
+        .is_some_and(|(db_role, db_tool_name)| {
+            db_role == role && *db_tool_name == candidate.tool_name
+        })
+}
+
 /// The retained raw line for one row in the overlay-validation window.
 /// Outer `None` falls back to the full path. Inline rows retain their literal
 /// line; a packed-child row retains its resolved frame line (via the existing
 /// indexed transcript reader, the one transcripts resolver) re-serialized, so
-/// the snapshot overlay re-runs over the same record the full path sees. When
-/// no snapshot sidecar exists the overlay is a proven no-op, so a child row
-/// retains nothing and its frame is never read.
+/// the snapshot overlay re-runs over the same record the full path sees. A
+/// packed child proven non-Task (see `resolve_packed_candidate`)
+/// — including every such child when no snapshot sidecar exists —
+/// retains nothing and its frame is never read. Packed Task rows always
+/// reach this function and are read.
 fn retained_line(
     db: &Database,
     session_id: &str,
@@ -206,14 +405,16 @@ fn retained_line(
     index: usize,
     is_child: bool,
     raw_line: &str,
-    overlay_relevant: bool,
+    overlay_irrelevant: bool,
 ) -> Option<Option<String>> {
     if !is_child {
         return Some(Some(raw_line.to_string()));
     }
-    if !overlay_relevant {
+    if overlay_irrelevant {
+        count_packed_frame_skipped();
         return Some(None);
     }
+    count_packed_frame_read();
     let read = transcripts::read_transcript_indices_with_layout(
         db.data_dir(),
         session_id,
@@ -408,8 +609,24 @@ fn overlay_may_change_light(db: &Database, session_id: &str, rows: &[LightRow]) 
     if !snapshot_sidecar_nonempty(db, session_id) {
         return false;
     }
+    if rows.iter().all(|row| row.overlay_irrelevant) {
+        return false;
+    }
+    // A packed candidate that was never retained (it sat outside the
+    // streamed window, but a later duplicate moved the final boundary
+    // over it) was never proven and holds no line: the overlay may
+    // change it, so the caller falls back instead of guessing.
+    if rows
+        .iter()
+        .any(|row| !row.overlay_irrelevant && row.packed_candidate.is_some())
+    {
+        return true;
+    }
     let mut records: Vec<MessageRecord> = Vec::with_capacity(rows.len());
     for row in rows {
+        if row.overlay_irrelevant {
+            continue;
+        }
         let Some(line) = &row.line else {
             return true;
         };
@@ -421,9 +638,11 @@ fn overlay_may_change_light(db: &Database, session_id: &str, rows: &[LightRow]) 
     if transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records).is_err() {
         return true;
     }
+    // Records were built in row order with irrelevant rows skipped, so
+    // they zip exactly against the retained rows.
     records
         .iter()
-        .zip(rows)
+        .zip(rows.iter().filter(|row| !row.overlay_irrelevant))
         .any(|(record, row)| projection_from_record(record) != row.projection)
 }
 
@@ -538,7 +757,14 @@ pub(super) fn try_delete_message_options(
         return None;
     }
     let mut reader = OffsetReader::new(&path)?;
-    let overlay_relevant = snapshot_sidecar_nonempty(db, session_id);
+    // Proof caches for packed-child overlay irrelevance, built lazily
+    // by `resolve_packed_candidate` only when a packed row is actually
+    // retained for overlay validation (see `PackedProofCaches`):
+    // packed rows before the anchor, past the provisional boundary,
+    // or settled by the free ref/layout checks cost no task-grouping
+    // scan and no whole-session DB batch. An inline-only transcript
+    // builds neither.
+    let mut proof_caches = PackedProofCaches::default();
 
     let mut rows: Vec<LightRow> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -569,9 +795,22 @@ pub(super) fn try_delete_message_options(
             if reference.meta_index() != *meta {
                 return None;
             }
+            // Defer the proof: capture the candidate now, resolve it
+            // only if this row is retained below. Packed rows outside
+            // the retained window keep the candidate, which forces a
+            // fallback if a later duplicate moves the final relevant
+            // window over them (see `overlay_may_change_light`).
             LightRow {
                 projection: projection_from_child_ref(&reference),
                 line: None,
+                overlay_irrelevant: false,
+                packed_candidate: Some(PackedCandidate {
+                    index,
+                    tool_name: reference.tool_name.clone(),
+                    meta_agrees: meta.id == reference.id
+                        && meta.call_id == reference.call_id
+                        && meta.tool_name == reference.tool_name,
+                }),
             }
         } else {
             let light: LightLine = serde_json::from_str(reader.line.trim()).ok()?;
@@ -588,6 +827,17 @@ pub(super) fn try_delete_message_options(
             let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
                 && provisional_boundary.is_none_or(|boundary| slot <= boundary);
             if retain {
+                if let Some(candidate) = row.packed_candidate.take() {
+                    row.overlay_irrelevant = resolve_packed_candidate(
+                        &candidate,
+                        &row.projection.id,
+                        &row.projection.role,
+                        &mut proof_caches,
+                        &layout,
+                        db,
+                        session_id,
+                    );
+                }
                 let retained = retained_line(
                     db,
                     session_id,
@@ -595,7 +845,7 @@ pub(super) fn try_delete_message_options(
                     index,
                     is_child,
                     &reader.line,
-                    overlay_relevant,
+                    row.overlay_irrelevant,
                 )?;
                 if let Some(old) = &rows[slot].line {
                     retained_bytes -= old.len();
@@ -625,6 +875,17 @@ pub(super) fn try_delete_message_options(
         let retain = anchor_slot.is_some_and(|anchor| slot >= anchor)
             && provisional_boundary.is_none_or(|boundary| slot <= boundary);
         if retain {
+            if let Some(candidate) = row.packed_candidate.take() {
+                row.overlay_irrelevant = resolve_packed_candidate(
+                    &candidate,
+                    &row.projection.id,
+                    &row.projection.role,
+                    &mut proof_caches,
+                    &layout,
+                    db,
+                    session_id,
+                );
+            }
             let retained = retained_line(
                 db,
                 session_id,
@@ -632,7 +893,7 @@ pub(super) fn try_delete_message_options(
                 index,
                 is_child,
                 &reader.line,
-                overlay_relevant,
+                row.overlay_irrelevant,
             )?;
             if let Some(line) = &retained {
                 retained_bytes += line.len();
@@ -682,3 +943,7 @@ pub(super) fn try_delete_message_options(
     let boundary = compute_boundary(db, session_id, &rows, anchor, &owner, &mut owner_cache)?;
     finalize(db, session_id, message_id, &rows, anchor, boundary, &owner)
 }
+
+#[cfg(test)]
+#[path = "delete_options_snapshot_prefilter_tests.rs"]
+mod snapshot_prefilter_tests;

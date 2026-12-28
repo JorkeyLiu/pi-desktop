@@ -22,7 +22,7 @@ pub(super) struct SnapshotLine {
     pub(super) message: MessageRecord,
 }
 
-pub(super) fn snapshot_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
+pub(crate) fn snapshot_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
     super::super::path_for(data_dir, session_id, ".snapshots.jsonl")
 }
 
@@ -60,7 +60,7 @@ pub(super) fn task_block(record: &MessageRecord) -> Option<&Value> {
         .find(|block| block["type"] == "tool_call")
 }
 
-pub(super) fn record_status(record: &MessageRecord) -> Option<&str> {
+pub(crate) fn record_status(record: &MessageRecord) -> Option<&str> {
     task_block(record)?
         .get("result")?
         .get("details")?

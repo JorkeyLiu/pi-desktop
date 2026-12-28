@@ -29,7 +29,12 @@ import {
 } from "./runtime.js";
 import type { PluginSkillDef } from "./plugin-skills-prompt.js";
 import type { SessionMessageOrigin, TrustedExtensionSpec } from "@pi-desktop/shared";
-import { runtimeProjectionForRead } from "@pi-desktop/shared";
+import {
+  delegationRunsForRead,
+  delegationRunHistoryForDetail,
+  hasIndependentDelegationRuns,
+  runtimeProjectionForRead,
+} from "@pi-desktop/shared";
 import type { ProjectInstructions } from "./project-instructions.js";
 import {
   normalizeSupportedThinkingLevels,
@@ -318,28 +323,67 @@ async function runtimeFor(
   let history: UiMessage[] = [];
   let compaction: ContextCompactionRecord | undefined;
   let compactions: ContextCompactionRecord[] | undefined;
+  let independentDelegationRunsBoot = false;
+  let independentDelegationRunHistory: ReturnType<
+    typeof delegationRunHistoryForDetail
+  >;
   {
     // Cold start only: this one unbounded, unscoped read asks the host for
-    // the runtime projection (child tool bodies excluded, shells marked).
-    // A host that predates the flag ignores it and answers with the full
-    // legacy transcript, which the runtime handles unchanged. There is
-    // deliberately no catch here: a failed history load (disk/host error)
-    // must surface as a failed launch, never as an empty seed a new prompt
-    // could then overwrite durable history on top of. A genuinely new
-    // session still answers `session: null` below and starts empty.
+    // the runtime projection (child tool bodies excluded, shells marked)
+    // and for the independent delegation-run path (`delegationRuns`),
+    // which additionally omits every non-structural child row instead of
+    // shelling it. A host that predates either flag ignores it and answers
+    // with the full legacy transcript, which the runtime handles unchanged.
+    // The independent path counts only when this boot both opted in and
+    // the answer echoes the literal `delegationRuns: true`; an echo on a
+    // read that never opted in (or any malformed echo) stays legacy, so
+    // older `runtimeProjection` handling can never mistake it for a boot
+    // whose omitted rows must be fetched on resume. There is deliberately
+    // no catch here: a failed history load (disk/host error) must surface
+    // as a failed launch, never as an empty seed a new prompt could then
+    // overwrite durable history on top of. A genuinely new session still
+    // answers `session: null` below and starts empty.
+    const bootRuntimeProjection =
+      runtimeProjectionForRead({ runtimeProjection: true }) === true;
+    const bootDelegationRuns =
+      delegationRunsForRead({
+        delegationRuns: true,
+        runtimeProjection: true,
+      }) === true;
     const detail = await hostProxy.call<{
       session?: {
         messages?: UiMessage[];
         compaction?: ContextCompactionRecord;
         /** Full checkpoint chain, oldest first: undo availability depends on it. */
         compactions?: ContextCompactionRecord[];
+        delegationRuns?: unknown;
+        delegationRunHistory?: unknown;
       } | null;
     }>("session.get", {
       id: sessionId,
-      ...(runtimeProjectionForRead({ runtimeProjection: true }) === true
-        ? { runtimeProjection: true }
-        : {}),
+      ...(bootRuntimeProjection ? { runtimeProjection: true } : {}),
+      ...(bootDelegationRuns ? { delegationRuns: true } : {}),
     });
+    const bootSession = detail?.session ?? null;
+    independentDelegationRunsBoot =
+      bootDelegationRuns &&
+      bootSession !== null &&
+      hasIndependentDelegationRuns(bootSession);
+    if (independentDelegationRunsBoot && bootSession !== null) {
+      // The echo alone is not a complete independent answer: without the
+      // validated per-call summaries the runtime cannot seed the stats
+      // the legacy shells carried nor prove a later fetch complete, so
+      // refuse the bootstrap here (failed launch, like any failed cold
+      // load) instead of handing the runtime a partial contract.
+      independentDelegationRunHistory = delegationRunHistoryForDetail(
+        bootSession,
+      );
+      if (independentDelegationRunHistory === undefined) {
+        throw new Error(
+          "independent delegation-run boot refused: the host echoed delegationRuns without valid delegationRunHistory summaries",
+        );
+      }
+    }
     let restoredMessages = detail?.session?.messages ?? [];
     // The current prompt is sent separately below. Exclude its persisted row
     // before attachment hydration so it cannot consume the history byte budget.
@@ -378,6 +422,12 @@ async function runtimeFor(
     infiniteProviderRetry: params.infiniteProviderRetry === true,
     jevApiKey: params.jevApiKey,
     history,
+    ...(independentDelegationRunsBoot && independentDelegationRunHistory
+      ? { delegationRunHistory: independentDelegationRunHistory }
+      : {}),
+    ...(independentDelegationRunsBoot
+      ? { historyFromIndependentDelegationRuns: true as const }
+      : {}),
     compaction,
     compactions,
     attachmentsDir: params.attachmentsDir,

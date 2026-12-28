@@ -363,6 +363,32 @@ Rules:
   what the transcript draws its rows from, so a checkpoint outlives the
   compaction that produced it. A record whose `throughMessageId` anchor no
   longer exists is dropped, per record, on read and on fork.
+  A row-dropping rewrite (scoped turn/after delete, revision switch)
+  additionally retires every checkpoint whose payload coverage reaches
+  a dropped row: coverage is the last row, in preimage order, named by
+  the record's physical/logical through, first-kept, or source anchors,
+  and once one record falls every later record falls with it, because
+  each embeds the active tail. No native field proves a payload starts
+  after the dropped range, so coverage reaching it is the conservative
+  retirement rule; records ending before the first dropped row are
+  provably unaffected and survive. Retirement is decided on the
+  original chain before resolution against the kept rows, so a record
+  resolution would drop on its own still poisons every later record.
+  The splice fast path applies the same rule by omitting the retired
+  records' lines from the staged owner (survivor lines, stamps, and
+  child packs stay byte-identical), and every rewrite funnel —
+  locked, off-lock prepared, and revision — applies it before
+  republishing. Tail deletion refuses a checkpoint whose physical,
+  logical, first-kept, or source anchor reaches into the discarded
+  tail. This decides on anchors only, never on payload text. A
+  source-bearing append verifies its proof and files under the
+  session write lock as one atomic unit, so an off-lock delete
+  publish cannot land between proof and append. The guarantee covers
+  records committed before the delete. It does not cover a
+  checkpoint appended *after* the delete with a payload generated
+  before it: a source-less record carries no capture-time
+  certificate, so that race needs a lifecycle/contract decision, not
+  a native guess.
   `throughMessageId` is the durable transcript boundary. The host stamps an
   coordinate under the one rule above (the through row's effective
   coordinate: its per-run remapped stamp when >0, else its barrier
@@ -532,12 +558,29 @@ Reads select before they resolve. The derived layout treats a reference
 line like a message line for offsets, parent pool, announce/anchor facts,
 and Task-call index, and records the frame locator per child row; a
 pre-v2 layout cache is discarded. Identity-only probes read the reference
-`id` with zero pack I/O. Full, windowed, scoped, and index reads resolve
-only the child frames they selected, verify each frame's SHA-256 and id
-against its reference, and fail closed (error, never a partial transcript
-served as complete) on a missing/short pack, hash or id mismatch,
-unparseable frame, unknown reference version, or header `schema` > 2.
-The torn-trailing-line tolerance above applies to v1 inline files and to
+Full, windowed, scoped, and index reads resolve only the child frames
+they retained, verify each resolved frame's SHA-256 and id against its
+reference, and fail closed (error, never a partial transcript served as
+complete) on a missing/short pack, hash or id mismatch, unparseable
+complete) on a missing/short pack, hash or id mismatch, unparseable
+frame, unknown reference version, or header `schema` > 2. The exceptions
+are the bounded latest-`main` `projectChildFacts` display read
+below, which may omit a packed child row before pack deserialization
+from the hint its ref carries — but only after verifying that row's
+frame (SHA-256 + id + hint bind) against the same ref on that read; every retained
+row on that same read is resolved and verified as above — and the
+`delegationRuns` opt-in read of "Opt-in delegation run records" below,
+which does not open child bodies at all and therefore defers body-only
+pack corruption to the canonical/detail/child access that does (invalid
+records themselves still fail that read closed). A further narrow
+exception is the scoped-splice retained proof in the §5 delete row
+below: an ordinary explicit `turn`/`after` splice may reuse an
+in-process aggregate proof over the ordered retained refs instead of
+re-reading unrelated retained frames, so body-only corruption of such
+a frame (length, reference, and file stamp preserved) is detected at
+its next true read rather than at splice time; reference/stamp/column
+drift still misses to the strict per-frame verification before any
+mutation. The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
 always errors. Delegation runs resolve from layout facts alone: one
 connected component of Task calls (resume aliases joined) keys one
@@ -546,6 +589,256 @@ stable session id. Delegated rows are not an independent session — no
 session row, no separate file, no session-list entry — and a
 user-continued settled leaf remains a continuation of the same chain in
 the same owner file.
+**Pre-pack planning for the bounded latest-`main` facts read.** The
+`projectChildFacts` display projection (06-host-rpc-protocol §4,
+`session.get`) plans omissions *before* pack deserialization on its
+eligible path only (literal `true`, `historyScope` `{ kind: "main" }`,
+positive `messageLimit`, no `messageBefore`/`messageAround`/
+`announceOrder`, not canonical). One shared `child_facts` policy derives
+both from records materialized for the page (legacy path) and from
+packed rows the plan omits, folding them together in page order so
+winner selection (`firstAgentName`, `latestUsage`) and the
+`childRunFacts` shape are identical on both paths.
+
+New `child_ref` lines carry a compact, optional facts hint
+(`childFactsHint`, additive at the same ref version 1 — older readers
+ignore it, older records without it deserialize to no hint and
+materialize normally). `build_ref` derives it once, at pack time, from
+the full record through the same `record_to_ui` conversion the legacy
+fold uses, and stamps it only for rows whose shape the hint can prove
+exactly: the ordinary omissible child shapes (assistant text/thinking,
+ordinary named `tool`, `user` steering) at single-block categories (at
+most one thinking block, and at most one text block ahead of the
+content-defining block; a non-`tool` row carrying a `tool_call` block
+never hints), excluding delegation-start/`structured delegation` rows
+and rows with oversized retained values (agent name > 128 chars, or
+usage accounting > 16 keys, a key > 64 chars, or a serialized value
+> 256 bytes). The hint carries only the primitives the fact rules are
+pure functions of — role, first agent name, uncapped has-content /
+has-thinking verdicts, uncapped content/thinking lengths (chars),
+error presence, and the valid-usage value when the row is a valid child
+assistant — plus the ref's own identity fields (id, parent call,
+nested-parent lineage). There is no process-global or persisted cache:
+the hint is durable evidence on the ref line, survives restart, and
+rows written before it existed simply carry none.
+
+When a hinted frame is stamped, the frame itself carries an extra
+top-level `childFactsHintBind` field placed ahead of the body: a
+SHA-256 (existing frame integrity tooling, no new crypto) over a
+domain-separated, length-prefixed canonical encoding of the frame id,
+the ref's parent call, its nested-parent presence and value (so absent
+and empty-string lineage differ), and the canonical hint. Because the
+bind lives inside the frame bytes, the ref's existing `pay` covers it,
+and a hint copied onto an older unstamped frame has no bind to match.
+Readers that never name the field ignore it on deserialize (the record
+type has no unknown-field rejection), so a new writer's frames read
+normally with older readers; the field is never served in a message
+and never enters the prefix-digest projection (both operate on the
+record value, not frame bytes). Frames without a hint stay unstamped.
+
+The planner reads all of this from the layout (which indexes each
+ref's frame locator, id, parentage, nested flag and hint at scan time;
+the on-disk layout cache format 7 carries the same fields and older
+caches miss). A packed candidate is planned only when the layout
+proves page-local parentage to exactly one page-local, non-nested
+exact-`Task` parent (aliases such as `functions.Task`/`subagent` are
+layout-invisible, so their packed children are never planned and stay
+on the legacy served-row fold), the row carries no nested-parent
+lineage, the row carries a hint, and its id occurs once among the
+page's packed rows (a duplicated id keeps keep-last dedupe semantics:
+no copy is omitted). Presence verdicts are then re-capped for the
+read's `contentLimit` from the stored lengths, exactly as the
+materialized path caps them.
+
+**Integrity is per-read — no prime, no cached trust.** Planning itself
+does no pack IO; verification does read every omitted frame, but
+deserializes zero packed records for eligible rows. The projected read
+verifies every omitted frame against its own ref before folding — pack
+present and not a symlink, frame SHA-256 equal to `pay`, the frame's
+top-level id equal to the ref id, and, when the ref carries a hint, the
+frame's `childFactsHintBind` equal to the bind recomputed from that
+ref's id, parent, nested lineage, and hint (bounded depth-one probes,
+no body deserialization) — and errors fail-closed exactly like a
+resolved read of a corrupt frame: a body tamper after any prior read, a
+changed `pay`/`off`/`len`, a foreign frame, an owner-id mismatch, a
+hint-only tamper (usage, first-agent name, or content/thinking/error
+verdicts edited on the owner line), a parent tamper, or a hint
+transplanted onto an unstamped frame all error and never fold foreign
+facts. There is no fallback that re-materializes a failed omission;
+the read errors. Rows the plan does not omit
+(hintless older refs, ineligible/unsupported shapes, multi-block rows,
+nested rows, aliased/duplicated parents, duplicated ids) resolve and
+deserialize exactly as before. The one repair case is a duplicated id
+split across an omitted packed row and a served inline row of the same
+id: that row alone is materialized by a targeted read and its omission
+dropped, preserving keep-last dedupe. `runtimeProjection` (the cold
+runtime read in §06) is unchanged and still resolves every frame it
+retains.
+
+**Opt-in delegation run records (ADR 0362).** For the two
+`delegationRuns: true` read shapes in 06-host-rpc-protocol §4
+(`session.get`), the Host may serve a supported history from additive,
+durable, self-verified per-`Task`-call execution records linked to the
+existing `callId`/`delegationId`/resume/nested identities — no new
+session, no new entity id, and no rewrite of existing transcripts,
+`child_ref` lines, or packs, which remain the canonical physical body
+authority. This is the sole, narrow supersession of the "no second
+persisted index" rule above and of ADR 0359 §7's deferred persisted
+summary: both stand for every read that does not opt in. On a supported
+history an honoured run-record read performs no pack I/O and no
+per-child planning. Missing or unsupported old data takes the exact
+legacy path (06-host-rpc-protocol §4: the echo marks whether a
+run-record path actually served the read); an invalid record fails the
+read closed with no empty fallback. Because the run-record read never
+opens child bodies, body-only pack corruption is deferred to the
+canonical/detail/child access that does open the body; full, detail,
+and resume reads keep full integrity. Records are append-safe across
+restart: a real append after restart — including the same-id `Task`
+settlement snapshot refresh (§2.1 snapshots sidecar) and a late child
+append — writes nothing to the run files; the fence (covered count,
+`ownerStamp`, pack generation, retained-final revalidation) moves, so a
+superseded facts or final row is never served, and the next opted-in read
+rebuilds once from the live source. In-place child splices/replacements
+and canonical `Task` parent replacements (e.g. a tail `update_message`,
+whose parent-derived record fields can change while the owner fence
+only grows) drop the snapshot wholesale (under the session write lock).
+
+Format (schema 4, domain `pi-desktop.delegation-runs.v4`, beside the owner
+transcript): `<id>.delegation-runs.head` (one JSON line, self-paying,
+carrying `sessionId` and the generation, published last by temp+rename+
+dir-sync) names the session+generation-scoped snapshot
+`<id>.delegation-runs.gen<N>.snap` (header line plus one digested line per
+run; the whole file is bound by the head's snapshot hash+length). There is
+no tail/journal: child appends and `Task` snapshot settlements write
+nothing to the run files. A snapshot is built once, on an opted-in read
+that needs it (absent, fence-stale, or a wanted call not yet terminal),
+behind a per-session singleflight registered before capture
+(followers wait holding no global/session lock — an uninterruptible
+wait, but the leader always releases it — then reload the winner;
+the delegated `session.get` finish queues per-session in awaitable
+RPC admission before the shared global heavy-finish bound, so its
+same-session followers never consume that bound waiting here, while
+synchronous builders still rendezvous on this singleflight), in
+three phases (`ensure_runs`): capture the fresh layout facts and the
+exact source epoch (owner stamp, pack generation, and the `Task`
+snapshot sidecar stamp) under a short session write lock; fold each
+needed settled call off-lock from the canonical layout + pack +
+snapshot overlay, streaming child bodies in batches bounded by 128
+rows and a target of 8 MiB encoded frame bytes plus the largest
+single frame (encoded-byte accounting, not a RAM promise — parsed
+overhead is additional) so a whole history need not be resident — no
+global RPC `AppState` lock, root `.snapshots.lock`, shared snapshot
+write guard, or per-session build lock is held across the fold
+(capture and fold take no snapshot guard); serialize/write/sync the
+snapshot temp outside those locks (bounded by the existing 64 MiB
+`MAX_RUN_LOG_BYTES` slimming); then publish in the short final
+session → snapshot guard → build-stripe window, which allocates the
+next generation, revalidates the captured epoch and head generation
+exactly, and does atomic renames only — the root guard is not held
+across the full snapshot write, and the sidecar stamp is checked under
+the guard so no `snapshots::accept` settlement can land between the
+check and the head rename. A builder that loses the final window to a
+competing builder over the same captured epoch reloads the winner's
+generation when the epoch is still intact. No in-memory run cache is
+added: verified disk records remain the repeat-read authority, so a
+ready snapshot serves a
+repeat opted-in read without re-folding. A crash before the head
+rename leaves the previous head+generation authoritative; an orphaned
+newer snapshot is unreferenced until a later build overwrites it. Each
+record carries a `taskBind` to its `Task` row
+(`taskMessageId`/`callId`/`delegationId`); the head binds the covered
+message count, pack generation, and the owner fence
+`ownerStamp = identity|len|mtime_ns|ctime_ns` — at equal length an exact
+stamp is required, otherwise the record set is `Stale`. Head and snapshot
+paths are symlink-fenced on read and write (on Unix `O_NOFOLLOW` at open;
+on Windows `FILE_FLAG_OPEN_REPARSE_POINT` (0x00200000) via `OpenOptionsExt::custom_flags`,
+no new dependency, so a reparse point opens as itself and the metadata refusal
+rejects it; elsewhere the metadata refusal under the same locks, with digests and
+session binds failing closed). Limits: retained final assistant row
+≤256 KiB (larger ⇒ run ineligible ⇒ legacy fallback, never truncated into
+the record); the serialized snapshot is writer-bounded to the 64 MiB loader
+maximum (`MAX_RUN_LOG_BYTES`) — a run that does not fit is demoted to a slim
+terminal-ineligible record (`snapshot-too-large`, final row and covered
+digest cleared) if that slim line fits, otherwise omitted (the legacy fold serves it),
+so a published snapshot is always readable and an over-budget header publishes
+nothing, leaving the previous snapshot authoritative; `readFiles` per run is
+bounded by total distinct-target bytes (64 MiB global max, deduped first-seen
+order preserved via a hash set — there is no file-count cap, so e.g. 276 short
+paths stay eligible; past the byte bound the run is ineligible ⇒ legacy fallback,
+never a truncated list); pre-existing calls are recorded ineligible in the snapshot
+header. Records also carry the per-call runtime-seed metadata the
+`delegationRunHistory` echo needs after shortening (06 §4): distinct
+directly-owned `childCount` including the retained final row,
+`readFiles`/`readLineCount` under the runtime `extractReadFiles` rule (read
+tools only, order-preserving dedup, `details.agent` authoritative), and
+`lastRowAt` as the numeric maximum epoch-ms `createdAt` across all
+children. Stale-vs-invalid: a source-fence mismatch (owner stamp, covered
+count, pack generation — e.g. an outside writer, rewrite, or fork
+replacement) never serves the stale snapshot; the opted-in read rebuilds
+once from the live canonical source (short capture/publication locks,
+off-lock fold) and serves the fresh view. A movement during capture or
+the walk aborts the publish; the whole response retries from one
+coherent captured source or serves legacy for that read — a page and
+run records from different source epochs are never combined. On rebuild
+from a `Stale` (but checksum-valid) v4
+snapshot, a prior run is reused without pack IO only when its stamp/pack-gen
+gate passes and the run's one ordered `coveredDigest` still matches a
+digest recomputed from the fresh layout in one pass (each covered entry
+hashes index/id/gen/off/len/pay/nested/kind/hint, domain-separated and
+length-delimited; Task row before the covered count, no new child for
+that call) — an unrelated append (e.g. a new `Task` B) therefore does not
+discard a provably stable Task A, and repeated opens of A do not re-read the pack;
+anything not proven (changed refs, inline children, older schema) refolds or takes
+the legacy fallback, never trusting changed refs. Each record carries
+exactly one compact `coveredDigest` (64 hex chars) instead of one stored
+ref per child, so the snapshot footprint is fixed per call and does not
+scale with the number of covered child bodies (a 23,406-message synthetic
+fixture otherwise stored 22,068 redundant covered entries as 95.6% of a
+7.535 MB snapshot). The digest is built from the verified records as they
+fold and recomputed only when revalidating a prior subset against an
+append suffix; unrelated appends do no pack IO. An older unshipped
+sidecar carrying the per-child `coveredChildren` list remains readable:
+on load the equivalent digest is rebuilt from its entries in memory
+(inline lists rebuild to no digest and refold) and the list is never
+written again. No schema bump: the owner/DB schema and the v28 gate are
+unchanged. Publication, in the short final session → snapshot guard →
+build-stripe window only, revalidates the exact source epoch captured
+before the fold walk (owner stamp, pack generation, `Task` snapshot
+sidecar stamp, and head generation), allocating the next generation
+there, never adopting a concurrent mutation; holding the root
+`.snapshots.lock` guard across the sidecar recheck and head rename
+makes that component atomic against `snapshots::accept`. Capture and
+fold take no snapshot guard. Build publication rendezvouses on a fixed
+stripe set hashed by key (same key ⇒ same stripe, always locked; a
+single stripe is taken per operation last in that window, after the
+session write lock and snapshot guard, so no lock-order inversion
+arises). Any checksum/bind/coverage/symlink failure under a
+present v4 head fails closed (checksums verified before the fence).
+The one load retry is bounded and race-only: a snapshot missing under
+a just-read head retries only when the head changed or disappeared
+meanwhile; an unchanged head with a missing snapshot fails closed.
+Schema versions: a schema-2 interim (journal-format), schema-3, or schema-1 record
+set is `Stale` — never served, replaced wholesale by the next build; a
+schema newer than 4 is a hard error. Canonical child frames are verified
+during the fold (frame id against the ref, recorded parent against the
+call, no nested/structural misattribution, a stamped hint when present
+must equal the derived hint; hintless v2 refs fold from the derived hint
+alone). Settlement may arrive via the snapshot sidecar overlay. A settled
+call becomes eligible, or terminally ineligible (recorded once, cheap to
+revisit with no pack IO); still-active, duplicate, dispatch-refused (no
+delegation id), or otherwise ambiguous calls keep the exact legacy
+fallback. Session delete, owner rewrite/migration, and fork replacement
+remove every run file with the owner — head first, joining the session
+mutation lock that serializes edits/deletes against a builder's short
+publication ownership — so an in-flight build can never resurrect deleted
+files or publish stale records after an edit/delete; the `ownerStamp`
+fence is the second defence. Write cost: zero extra syncs
+per child append (the canonical append's own syncs are the only ones);
+one snapshot publish per opted-in build. Backward compatibility: these
+additive sibling files change no schema gate; no older-build/downgrade
+behaviour on a profile containing run files is claimed, and
+backup/copy/relocation paths must carry or remove the run files with the
+owner file.
 
 First-use migration converts one v1 session with child rows at a time,
 under the per-session write lock, on a layout scan (identity probes may
@@ -1318,6 +1611,13 @@ which keeps the snapshot its dispatch wrote: a settled row is never reopened and
 the final report is stored as the run produced it (never summarized or
 truncated by the snapshot writer).
 
+Under the opt-in delegation run records (ADR 0362, §2.1 above), a same-id
+settlement refresh through this sidecar is one of the appends a run
+record must safely update or invalidate against: the record path must
+converge to the settled row this overlay produces, exactly once, and
+never serve the pre-settlement fact or final row after the refresh is
+durable.
+
 The transcript keeps its full launch row, so a row whose base status is already
 settled — settled in place by an older build — wins over a stale sidecar entry
 and is read unchanged. Only a still-`running` base row can be overlaid, which is
@@ -1336,26 +1636,76 @@ overlay — the caller's content wins and the entry is dropped with that rewrite
 while entries whose launch row the rewrite drops survive for a later revision
 restore until the row is seen again or the session is deleted. There is no
 time-based sweep.
-Append-triggered convergence is separate from that prune: once an append is
-durable, if the read cache records at least 8 MiB of superseded bytes —
-counted exactly, as the bytes of fully accepted schema-1 lines a newer
-accepted line for the same key replaced, and never counting foreign,
-malformed, newer-schema, or torn bytes — and those bytes are at least half
-the live bytes, the writer may fold the sidecar in one streaming pass. The
-fold drops precisely the byte ranges recorded for superseded lines at read
-time and copies every other byte verbatim (it never re-parses a line to
-decide keep/drop, so a line lacking `message`/`savedAt` survives); only the
-newest line per key can be superseded, never the live one. To bound the
-synchronous spike on the append path (there is no wall-clock budget), a
-fold is skipped entirely when the whole sidecar exceeds 32 MiB: such a
-pre-existing oversized file stays append-only on this path — at the cost
-of not reclaiming its dead bytes until a transcript rewrite prunes it —
-and is never truncated; past that ceiling the reader also releases its
-superseded-range tracking (latest-per-key reads continue) until the cache
-entry is rebuilt for a shrunken or replaced file, so an oversized sidecar
-does not grow cache memory without bound. A failed fold warns only, keeps the parsed cache,
-and retries only after obsolete bytes grow a further 8 MiB past the amount
-recorded at the failure, instead of re-scanning on every append. Output
+
+One path is deliberately not a rewrite for this purpose. A proven safe
+ordinary scoped `turn`/`after` pure discard (the §5 splice) leaves both the
+retained inline `Task` launch bytes and the existing accepted overlay for its
+exact `(callId, delegationId)` pair unchanged: it does not fold the overlay
+into the owner file and does not opportunistically prune the sidecar, so the
+settled report is neither duplicated into the launch row nor rewritten.
+Effective readers apply the preserved overlay exactly as before, so no report
+is lost. Full, legacy, and fallback rewrites keep the fold-and-prune behavior
+above; a required single-message edit still forgets its entry; entries for
+dropped launches survive per the revision semantics above; and session
+deletion still expunges the whole sidecar. This changes no sidecar or
+transcript format, cache, public API, or migration.
+
+Append-triggered convergence is separate from that prune. Superseded
+volume is one directly tracked O(1) scalar per cache entry, incremented
+by the previous live line's length each time a fully accepted schema-1
+line replaces it (foreign, malformed, newer-schema, and torn bytes never
+count); the live side of the trigger is the sum of the resident latest
+spans taken at plan time. Latest-per-key accounting therefore costs the
+same at any file size and there is no per-update range set to overflow
+or release, and no second accepted-bytes total is kept.
+Once an append is durable, if that scalar is at least 8 MiB, at least the
+fold-failure backoff floor, and at least half the live bytes, the append
+queues coalesced background maintenance for its session and returns; it
+never folds synchronously. A single process-wide worker stages the fold
+outside every lock: a complete schema-1 line for this session in plan
+territory that is not the latest range for its key drops, and every other
+byte — live, foreign, malformed, newer-schema, invalid UTF-8, appends
+after the plan, and any torn tail — is copied verbatim; only the newest
+line per key can drop, never the live one. Publication takes the shared
+write guard only briefly, revalidates the source stamp (file identity,
+length, mtime/ctime) taken from the pinned source handle, grafts a tail
+that only grew during staging verbatim when that growth is at most
+8 MiB, and otherwise aborts and restages outside the guard against a
+fresh plan; any other source change likewise restages, with at most
+three stale restages per turn before the job is re-queued. A maintenance
+turn publishes at most once. A pure no-growth publish (nothing appended
+during staging and no post-plan bytes in the staged source) ends the
+turn: the resident cache entry is then rebased in place only when that
+is provably exact — its identity and complete length still describe the
+staged source and every live span remaps length-preservingly to its range
+in the published file, all proven before any span mutates; content,
+charges, and torn-tail classification survive verbatim, obsolete
+accounting resets to zero in the new file, and the backoff floor is
+cleared. Any mismatch leaves the entry untouched and falls back to
+conservative invalidation (the next access cold-reloads), so a no-growth
+fold does not re-parse the file it just published unless that proof
+fails. A grafted publish — any growth during staging or post-plan bytes
+already in the staged source — instead invalidates the entry
+conservatively, ends the turn after that one publication, and re-queues
+the session at the back of the queue, behind every already-queued
+session, so the next session runs before this one restages; appends
+queued during the turn coalesce into that same back-of-queue entry. A
+finite burst therefore still converges even after its final append has
+returned, one publication per turn. There is no
+file-size ceiling: a cold oversized sidecar converges on its first
+qualifying update exactly like a hot one. The one append-only exception
+is a file whose identity is unavailable, where no publish can be made
+safe against delete-and-recreate aliasing; that run stops without
+swapping and is not retried in a tight loop. A failed fold warns only,
+keeps the parsed cache, and retries only after obsolete bytes grow a
+further 8 MiB past the amount recorded at the failure, instead of
+re-staging on every append. At host shutdown, after request tasks
+drain, queued maintenance is drained under a bounded wait; a turn
+continuation queued by a grafted yield or a stale-exhausted turn is
+accepted even after shutdown begins and is drained with the existing
+work, while new external queues stay refused; jobs still queued at that
+bound are dropped with an error log rather than hanging shutdown; work
+that completes leaves no stage temp or marker behind.
 The parsed overlay cache behind those reads is process-local derived
 state and is budget-managed independently of the sidecar: at most 128
 session entries and a 64 MiB estimated-charge target across them (the
@@ -1366,8 +1716,8 @@ bound and not an RSS measurement — so the pinned oversize entry
 admitted alone (below) can exceed it by itself. An entry's
 charge is updated incrementally where its newly parsed lines land —
 owned string capacities and JSON bodies of each cached message, the
-index keys, the span tuples (including each live line's charge), the
-superseded-range slots, and a per-entry aside — never by re-walking
+index keys, the span tuples (including each live line's charge), and
+a per-entry aside — never by re-walking
 resident messages on a read, so a cache hit stays O(1) in cache size.
 Evicting an entry drops only the in-memory copy; the sidecar is
 untouched, and the next access re-parses appended complete lines from
@@ -1394,8 +1744,13 @@ load, resident or not (including after overlay eviction), so a
 replaced sidecar's old floor is dropped rather than gating the new
 file. Neither budget changes the sidecar format, the write lock, or
 any read result: a cache miss is a re-parse, never different content.
-goes to the usual temp file, is synced, and is swapped atomically; a
-failure before the swap leaves the sidecar untouched and removes the temp.
+a fold's staged copy goes to a unique per-session temp, is synced, and
+is swapped atomically under the guard; a failure before the swap leaves
+the sidecar untouched and removes the temp this call created. Each stage
+temp carries a companion marker file (the temp name plus `.stage-lock`)
+whose exclusive lock the staging owner holds for the stage's whole life,
+created and locked before the temp is visible, so a crash-orphaned stage
+is provably ownerless once its marker lock is free.
 All sidecar writes — append, fold, rewrite/prune, forget, and discard —
 are serialized across processes by one shared, persistent lock file
 (`sessions/.snapshots.lock`, created lazily on first sidecar write and
@@ -1403,12 +1758,21 @@ never renamed, replaced, or unlinked, so its inode is stable across sidecar
 atomic renames and no per-session lock residue exists to race on delete).
 An operation on a session with no sidecar (a rewrite, forget, or discard
 during session deletion) creates no lock file at all; an existing lock
-file is never unlinked, and a session's own leftover fold temp is disposed
-of only under the lock when that session is actually deleted.
+file is never unlinked, and a session's own leftover fold stages are
+reaped under the lock only when their marker lock is free — once per
+genuine fold turn for that session (the plan is computed first, so a
+no-work job pays no whole-sessions-directory scan) or on its discard —
+never while a live
+owner's marker stays locked; on a platform refusing file locks a stage
+is skipped rather than deleted blind, so its residue can remain until
+the session's stages are otherwise removed.
 Writers take it with blocking `File::lock` (stable since Rust 1.89; the
 repo carries no `rust-version` pin and CI floats on current stable) and
-hold one acquisition through the append, cache refresh, and any fold —
-helpers under a held guard never re-acquire. A mandatory write (append,
+hold one acquisition through the append and cache refresh; the append
+then releases the guard before queueing maintenance, and a fold stages
+outside the guard, takes it only briefly to create stage files and to
+publish, and never re-acquires it recursively — helpers under a held
+guard never re-acquire. A mandatory write (append,
 rewrite/forget, discard) that cannot take the lock fails explicitly; it
 never skips silently and never writes unprotected, so an explicit edit's
 `forget` cannot report success while its old entry survives to resurrect.
@@ -1421,6 +1785,15 @@ races that deployment can still produce, without changing startup or
 adding an application-wide lock. The fold never changes which line a
 reader resolves, never touches the newest line for a key, and never
 drops an entry whose launch row a rewrite dropped.
+Delegation-run records are not snapshot-sidecar writes, but their final
+publication does take this lock: only in the short session →
+snapshot-guard → build-stripe window, protecting the sidecar source
+check through the head rename against `snapshots::accept`. Capture and
+the off-lock fold take no `.snapshots.lock` acquisition and hold no
+such lock across the fold; they are fenced by exact
+owner/pack/`Task`-sidecar source-epoch revalidation (see “Opt-in
+delegation run records” above). The shared lock's cross-process role
+for `.snapshots.jsonl` append/fold/rewrite is unchanged.
 A torn tail, another session's line, a `schema` this build cannot
 interpret, and a complete line with invalid UTF-8 are skipped on read —
 the reader is byte-based, so one garbage line is never fatal and never
@@ -1436,9 +1809,9 @@ the suffix ` #torn-tail-fenced` and a newline before its own record, so
 the tail's original bytes remain verbatim as the prefix of the same
 physical line but the line can never parse, and therefore can never be
 promoted into an overlay by that terminating newline (which is what the
-main transcript's append does, and is correct there). The 32 MiB scan
-ceiling above bounds fold tracking only; it is never an exception to
-this classification. Every other tail (foreign, newer-schema,
+main transcript's append does, and is correct there). No file-size
+ceiling bounds this classification or the fold's superseded accounting;
+neither is ever an exception to it. Every other tail (foreign, newer-schema,
 malformed, invalid UTF-8) keeps the plain termination and stays
 unaccepted either way. A mandatory `forget`/prune instead removes an
 excluded parseable tail outright — a tail-only sidecar included — like a
@@ -1471,8 +1844,9 @@ predicate drops, superseded lines of retained keys, empty lines (the
 historical rewrite behaviour), and an excluded parseable tail as above.
 The cost is two logical reads and two parses of the file while holding
 the lock; that is the accepted bound in exchange for never materialising
-the whole sidecar in memory, at any file size (the append fold above
-keeps its own 32 MiB ceiling and simply does not run past it). When
+the whole sidecar in memory, at any file size (the append-triggered fold
+above runs as background maintenance at any file size, staging outside
+the lock and taking it only to publish). When
 nothing would be dropped, a rewrite writes nothing and creates no temp.
 Otherwise output goes to the session temp, is synced, and is swapped
 atomically; a failure before the swap leaves the sidecar untouched and
@@ -1503,6 +1877,24 @@ queries, rather than always taking the start of the message. Context navigation
 resolves stable IDs against physical JSONL positions, and displays canonical
 JSONL text without modifying SQLite or the live transcript cache. See
 [ADR session-content-search](../../adr/session-content-search.md).
+
+Public search never observes a `Task` settlement held only in its snapshot
+sidecar entry, and neither search surface reads the sidecar. Discovery
+(`search.sessions`) counts, paginates, and snippets from indexed
+`messages.text` over user/assistant rows; a `Task` tool row stores no index
+text (`record_index_text` is `None` for `tool`), so report text that exists
+only as sidecar text is unsearchable by construction. Context
+(`search.context`) resolves a stable ID against physical JSONL positions and
+projects the raw window without applying the snapshot overlay: every field
+it serves from a record (`id`, `role`, `created_at`, `tool_name`, and
+`content` from `record_index_text`) is overlay-invariant for a `Task` row —
+an accepted snapshot replaces only the changed tool-call block's
+`result`/`text`, and a tool row's index text is always `None`, so its
+`content` is empty with or without the overlay. Applying the overlay would
+charge a whole-sidecar read to every context window for no observable
+difference. The effective row remains available on the ordinary session
+reads that expose result details, and previous/next match navigation
+follows the indexed text (§5, stale-turn outbox replay).
 
 ```sql
 CREATE VIRTUAL TABLE messages_fts USING fts5(
@@ -1819,7 +2211,7 @@ is the source of truth, the index is derived and self-healing.
 |---|---|---|
 | prompt accepted | append user message line | `last_seq` alloc (RETURNING) + index row + touch `sessions.updated_at`; then insert `turns(running)` |
 | assistant/tool message end | append message line; remove the in-flight checkpoint when its id matches | validate optional `turnId` belongs to this session; if stale/missing, keep the message with a null turn link and emit a warning; otherwise insert the index row and touch session |
-| stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized |
+| stale-turn outbox replay after an index failure | update all existing transcript lines for the message id to the latest snapshot; do not append another line — except a `Task` row whose stored line already carries an accepted snapshot overlay: the replay record is stale evidence beside a settlement that may live only in its sidecar entry (pure-discard ownership, §4.7b), so the repair writes no transcript line and forgets no entry, and the effective row reseats below. Rows without an overlay keep the replay repair | rebuild deduplicated message rows and `last_seq` from transcript order in one transaction, preserving only valid same-session turn links; FTS triggers stay synchronized. The rebuild indexes the effective (overlaid) rows, so a repaired `Task` settlement becomes the indexed row without folding the sidecar entry away |
 | streaming reply checkpoint (`session.saveInflightMessage`, D299) | atomically replace `<id>.inflight.json`; no-op for an empty message or an id already indexed | — |
 | context checkpoint (`session.appendCompaction`) | conditional append of the typed checkpoint line when it carries a `source`: recompute the logical prefix digest through the boundary and require the checkpoint in force there to still be `baseCheckpointId`; messages appended after the boundary are allowed, a changed covered prefix or checkpoint in force is refused (`CONFLICT`, nothing written). A record without `source` keeps the legacy anchor rule. The host stamps `throughCoord` on the filed record and returns it (`{ok:true, compaction}`); when the record carries a distinct `logicalThroughMessageId` (a busy rebuild's frozen cut), the host likewise stamps and reprojects `logicalThroughCoord` / `logicalThroughPosition` from that id — never from caller-supplied values — while `throughMessageId`, `throughCoord`/`throughPosition`, and `source` keep their physical filing meaning | — (checkpoint is not searchable transcript content) |
 | tool succeeded (Write/Edit) | — | upsert `artifacts` + `audit_log` row, same tx as result persistence |
@@ -1828,13 +2220,13 @@ is the source of truth, the index is derived and self-healing.
 | plan/goal approval *(historical — removed)* | verify the immutable artifact path/hash/size | atomically resolve `plan_approvals`, update `sessions.mode` and explicit `permission_mode`, and set `execution_state = 'queued'`; reject/expiry stay in the contract mode |
 | transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn, archive discarded regenerate tail, atomic prefix rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; drop inflight checkpoint |
 | unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
-| message delete by id (`session.deleteMessages` ids-only legacy, D673; `session.deleteMessagesScoped` scoped, ADR 0349) | host-owned delete: read the canonical transcript under the RPC lock, resolve the target. The desktop routes omitted scope to the ids-only `session.deleteMessages` (a user target removes its turn through the row before the next independent top-level user, with hidden child/nested user rows and same-turn steering user rows staying inside the turn; any other role itself only) and explicit scope to `session.deleteMessagesScoped`, which requires a valid `scope` — `"turn"` selects the target's owning turn and drops its stored regenerate variants too, `"after"` keeps the anchor turn and selects every following row including a different-turn orphan tail, `"revision"` requires a matching `expectedRevision` and selects only that variant's branch and its suffix; scoped anchors must be independent top-level user messages; refuse the whole operation with `PERMISSION_DENIED` when any selected or dropped variant row carries a protected collaboration `session_message`, and with `CONFLICT` when a scoped discard drops a running-turn-owned row, then atomic transcript rewrite (temp + rename) that, for an explicit `"turn"` / `"after"` cut, retires every regenerate family the cut drops in the same index transaction as the kept-row update (its `message_revisions` rows are deleted there, so no dropped variant can be paged back); the legacy ids-only delete keeps its archive protocol and stores dropped families; preserve only a checkpoint whose boundary remains | Explicit `"turn"` / `"after"` cuts first try a validated in-place index update in one transaction: when stored rows are exactly the survivors plus the discarded ids in transcript order with contiguous `seq` `0..n`, unique non-overlapping ids, the discarded ids as one contiguous range, and every survivor's `role`, `tool_name`, `is_error`, `text`, `created_at`, and `streaming` matching the projection of the surviving records and each survivor's `seq` shift monotonic non-decreasing, only the obsolete range is deleted (its AFTER DELETE trigger removes its FTS rows) and suffix survivors are resequenced with seq-only updates in ascending order, never `UPDATE OF text`, so kept rows are not deleted, reinserted, or re-tokenized into FTS and their `mid` and `turn_id` stay in place; the same transaction deletes retired families' `message_revisions` rows and resets `last_seq`. Any failed check (missing, extra, duplicate, reordered, gapped, non-contiguous, or drifted rows) mutates nothing and falls back to the existing full reseat against the already-rewritten file: delete all index rows, bulk reinsert carrying each surviving message's owning `turn_id`, delete retired families, reset `last_seq`. Legacy ids-only and `"revision"` deletes keep the full reseat; no transcript snapshot crosses JSON-RPC; no schema change; an old host rejects the unknown scoped method without touching data |
-| unanswered smart Stop physical tail cut (`session.deleteTailFrom`) | host-owned byte cut: resolve the first withdrawn row's physical offset from the transcript layout, truncate the file in place (`set_len` + `sync_all`) and invalidate the layout cache; refuse `NOT_FOUND` for an unknown anchor and `CONFLICT` when the tail carries a compaction, a source-bearing checkpoint depends on a deleted row, a snapshot overlay changes a tail row, or an inflight checkpoint exists | single tx: delete the tail's index rows by physical id (the `messages_fts` AFTER DELETE trigger clears trigram rows), recount surviving rows into `last_seq`, touch `sessions.updated_at`; cost is independent of the surviving prefix, and smart Stop falls back to the `session.replaceMessages` rewrite on refusal |
+| message delete by id (`session.deleteMessages` ids-only legacy, D673; `session.deleteMessagesScoped` scoped, ADR 0349) | host-owned delete: resolve the target from the canonical transcript (the RPC entry may prepare off-lock, below; direct host-core calls keep the locked path). The desktop routes omitted scope to the ids-only `session.deleteMessages` (a user target removes its turn through the row before the next independent top-level user, with hidden child/nested user rows and same-turn steering user rows staying inside the turn; any other role itself only) and explicit scope to `session.deleteMessagesScoped`, which requires a valid `scope` — `"turn"` selects the target's owning turn and drops its stored regenerate variants too, `"after"` keeps the anchor turn and selects every following row including a different-turn orphan tail, `"revision"` requires a matching `expectedRevision` and selects only that variant's branch and its suffix; scoped anchors must be independent top-level user messages; refuse the whole operation with `PERMISSION_DENIED` when any selected or dropped variant row carries a protected collaboration `session_message`, and with `CONFLICT` when a scoped discard drops a running-turn-owned row, then atomic transcript rewrite (temp + rename) that, for an explicit `"turn"` / `"after"` cut, retires every regenerate family the cut drops in the same index transaction as the kept-row update (its `message_revisions` rows are deleted there, so no dropped variant can be paged back); the legacy ids-only delete keeps its archive protocol and stores dropped families; preserve only a checkpoint whose boundary remains | Explicit `"turn"` / `"after"` cuts first try a validated in-place index update in one transaction: when stored rows are exactly the survivors plus the discarded ids in transcript order with contiguous `seq` `0..n`, unique non-overlapping ids, the discarded ids as one contiguous range, and every survivor's `role`, `tool_name`, `is_error`, `text`, `created_at`, and `streaming` matching the projection of the surviving records and each survivor's `seq` shift monotonic non-decreasing, only the obsolete range is deleted (its AFTER DELETE trigger removes its FTS rows) and suffix survivors are resequenced with seq-only updates in ascending order, never `UPDATE OF text`, so kept rows are not deleted, reinserted, or re-tokenized into FTS and their `mid` and `turn_id` stay in place; the same transaction deletes retired families' `message_revisions` rows and resets `last_seq`. Any failed check (missing, extra, duplicate, reordered, gapped, non-contiguous, or drifted rows) mutates nothing and falls back to the existing full reseat against the already-rewritten file: delete all index rows, bulk reinsert carrying each surviving message's owning `turn_id`, delete retired families, reset `last_seq`. Legacy ids-only deletes keep the full reseat. `"revision"` deletes keep the full live/branch materialization on the locked path (no revision splice), but their index commit may reseat only the suffix: inside the same transaction as the family update, when the unchanged prefix is identical in the live and combined messages (full-record equality), ids are duplicate-free on both sides, and the stored rows for that prefix match the projected columns (`role`, `tool_name`, `is_error`, `text`, `created_at`, `streaming`) at contiguous seqs, only rows at `seq >= prefix` are deleted (FTS triggers clear their rows) and the combined suffix is inserted; any mismatch — drift, snapshot/live materialization divergence, duplicates — falls back to the full reseat in that transaction; no transcript snapshot crosses JSON-RPC; no schema change; an old host rejects the unknown scoped method without touching data. Eligible `"turn"`/`\"after\"` cuts (and survivor-empty `"revision"` cuts) additionally splice the owner file: when the discarded ids are one child-free contiguous range, pack coverage over every referenced generation is exact, every retained frame passes hash plus strict shape/column decode (hash-valid malformed frames are rejected exactly as full deserialization rejects them) — or, on the ordinary explicit `"turn"`/`"after"` paths only, an in-process aggregate retained proof covers the retained set: a proof is established either by the rewrite funnel publishing the transcript (each frame serialized from the record being published, its index columns projected from that same record) or by a strict explicit `"turn"`/`"after"` preparation — no ordinary read path seeds a proof. When no proof hits on such a cut, the preparation verifies every retained frame (hash plus strict shape/column decode) under the exact source key captured before that verification (owner identity/length/mtime plus every pack generation stamp); once the end-of-preparation source-stamp recheck passes, the verified digests are established under that original key `store_digest_with_captured_key`, before any commit, so even if that commit never happens the proof still points exactly at the original unchanged source. A successful commit then re-registers the same digests under the post-rename source key. Each registration happens only when a re-capture still equals the key captured before the work it vouches for; a hit requires that key, the ordered packed-ref digest over `(id, gen, off, len, pay)` in physical order, and the stored-row columns digest to all still match (inline survivors are compared row by row in the same pass). The proof stores digests only — no frame bodies, no child-history copies, never persisted, bounded in entry count and in aggregate evidence — and any missing, stale, oversized, or mismatched proof takes the original strict per-frame verification unchanged. The accepted visibility boundary of a proof hit is narrow and explicit: a body-only in-place corruption of an unrelated retained frame that preserves its length, reference, and file stamp is not detected by the splice, which neither serves nor alters that body; the row still fails closed when it is truly read, resumed, or materialized, so for that unrelated sub-history corruption visibility moves from splice time to that later true access. This is not tamper protection and not a zero-read guarantee for any other path: reference tampering, stamp movement, repacking, and appends move the key or digest and miss to strict verification; a packed `Task` row is never proven overlay-irrelevant from layout/ref agreement alone; and stored survivor columns matching that projection (frame-derived on the strict path, proof-digest-checked on a hit) is still required, a snapshot overlay over a retained `Task` row is proven safe for preservation only when it is producer-shaped (only the changed tool-call block's `result`/`text` differ, including keys the snapshot producer may gain), the rewrite plan's replacement equals the live overlay, and the retained row is inline — on this pure-discard path the splice leaves the retained inline raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay unchanged, with no fold into the owner file and no opportunistic sidecar prune, so the settled report is neither duplicated nor rewritten and effective readers keep applying the preserved overlay; discarded launches keep their sidecar entries, and a changed packed retained `Task` row, a non-producer overlay, or plan/overlay divergence makes the splice ineligible — no retained compaction anchors into the discard, and compaction restamp identity is byte-for-byte, only the discarded physical lines are removed and retained `child_ref` lines/packs are neither deserialized nor repacked; any failed predicate mutates nothing and falls back to the atomic rewrite above. RPC preparation for `"turn"`/`"after"` runs off-lock under per-session-then-shared admission with the request deadline: owned guard facts and an exact source stamp (owner identity/length/mtime, every pack generation, snapshot sidecar) are captured first, commit reruns the DB guards and rechecks the stamp under the session write lock, and a moved source retries or falls back locked — never a stale publish, never AppState reacquired under the session write lock. A nonempty Task snapshot sidecar is decided by the splice proof itself, never by blanket exclusion for `"turn"`/`"after"` (survivor-empty `"revision"` keeps its exclusion): a producer-shaped overlay over a retained inline `Task` launch is preserved in place on this pure-discard path — the raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay entry both stay unchanged, with no fold into the owner and no opportunistic prune, and effective readers apply the preserved overlay — a discarded launch's entry is retained for revision resurrection, and any other overlay shape declines the proof and instead materializes/repacks off-lock with the overlay applied through the full rewrite funnel, which still folds effective kept snapshots and prunes decided entries (as do legacy and fallback rewrites; a required single-message edit forgets its entry, and session deletion expunges the sidecar). The retained proof widens nothing else: `session.deleteTailFrom` splices and legacy ids-only deletes always take strict per-frame verification, and a survivor-empty `"revision"` splice keeps its blanket sidecar exclusion above and, with no sidecar, still verifies every retained frame strictly (no proof hit), exactly like the tail; in the declined case the overlay-applied materialization publishes through the stamp-guarded rewrite funnel and reseats in a detached watcher, falling back locked when a regenerate family is dropped. Authorization is effective, not raw: the locked light guard reads un-overlaid rows, so a discard-guard refusal resting on raw metadata (such as `sessionMessage` presence) defers to the full overlaid guard whenever a sidecar exists — the full guard re-runs identically over effective rows — while the off-lock prepared path reaches commit only for overlays proven safe to preserve in place and otherwise falls through to that same overlaid authorization. The captured source stamp covers the sidecar (owner identity/length/mtime, every pack generation, snapshot sidecar) and is rechecked at the end of preparation and again under the session write lock at commit, so a sidecar moving during preparation yields a retry or fallback, never a stale publish. The off-lock full path reads and repacks by design and makes no zero-parse/read claim; only the splice asserts zero retained deserializations — and a proof-hit splice additionally reads no retained frame body at all — (test-only `pack_bytes_read`/`pack_frames_read`/`pack_record_deserializes` counters); this is not a zero-read claim for the strict fallback, the off-lock full path, or any true read, which verify the frames they touch |
+| unanswered smart Stop physical tail cut (`session.deleteTailFrom`) | host-owned byte cut: resolve the first withdrawn row's physical offset from the transcript layout, truncate the file in place (`set_len` + `sync_all`) and invalidate the layout cache; refuse `NOT_FOUND` for an unknown anchor and `CONFLICT` when the tail carries a compaction, a source-bearing checkpoint depends on a deleted row, a snapshot overlay changes a tail row, or an inflight checkpoint exists | single tx: delete the tail's index rows by physical id (the `messages_fts` AFTER DELETE trigger clears trigram rows), recount surviving rows into `last_seq`, touch `sessions.updated_at`; cost is independent of the surviving prefix, and smart Stop falls back to the `session.replaceMessages` rewrite on refusal. When the tail is child-free it may splice instead of truncating only under the same retained-frame predicates as the scoped strict splice (whole-file layout, exact pack coverage, hash+shape verification — the tail never reuses the aggregate retained proof reserved for explicit scoped `"turn"`/`"after"`, byte-identical compaction restamp, stamp rechecked under the session write lock at commit); otherwise the byte cut above stands. RPC tail preparation also runs off-lock under the same admission/stamp/retry contract |
 
 | session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; copy/remap an anchor-only checkpoint only when its boundary is included, and drop a proven (source-bearing) checkpoint together with every proven record based on it — the child's remapped prefix cannot be re-proven without minting a proof for history the summary never saw | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
 | regenerate branch save | append revision line (with `revisionIndex`: a refresh line for that existing variant) | index row with `message_count` (+ `is_active` flip); a refresh only updates `message_count` |
 | turn-completion branch archive (`session.saveActiveRevision`) | append a `revision_live` reference line — the branch is still live, so its payload is the transcript — then rewrite only the root user's transcript line for the pager stamp | index row with `message_count` (+ `is_active` flip); index rows for other messages untouched |
-| revision switch | append a full `revision` line for the live branch's own variant (it is about to leave the transcript, so its reference is materialized), read the target branch, atomic transcript rewrite keeping checkpoints whose anchors survive | flip `is_active`, rebuild index rows carrying each surviving message's owning `turn_id`, reset `last_seq` |
+| revision switch | append a full `revision` line for the live branch's own variant (it is about to leave the transcript, so its reference is materialized), read the target branch, atomic transcript rewrite keeping checkpoints whose anchors survive | flip `is_active` and reseat index rows carrying each surviving message's owning `turn_id`, reset `last_seq`; when the unchanged prefix verifies inside the same transaction exactly as for a `"revision"` delete (live/combined record equality, duplicate-free ids, stored columns matching the projection at contiguous seqs), only the suffix rows are deleted and reinserted — any mismatch keeps the full reseat |
 | import | write transcript file | one tx per session: session row + index rows; on failure the file is removed |
 | session delete | remove both session files after row delete | `DELETE FROM sessions` (cascades); Electron main drops that session's outbox entries (D318) |
 | project delete (`projects.remove`) | remove each owned session's files after its row delete | one tx per session (`DELETE FROM sessions`, cascades) plus the project row and its `projectMemory` kv entry; the project folder on disk is never touched |
@@ -1897,6 +2289,12 @@ previous checkpoint authoritative rather than creating a memory-only state.
 An append failure after the file write leaves the transcript authoritative while
 its derived index is repaired by the next rewrite or by replaying an unindexed
 outbox message with a stale turn reference; repeated ids are deduped keep-last.
+That repair is overlay-aware: when the stored `Task` line already carries an
+accepted snapshot overlay, the replay is stale evidence beside a settlement
+that may live only in the sidecar entry, so the repair skips the transcript
+line rewrite (which would forget that entry) entirely and only reseats the
+index from the effective row; rows without an overlay keep the replay repair
+above.
 
 The renderer never needs the whole JSONL file to open a session. Its
 `session.get` request may specify a zero-based exclusive `messageBefore`, a
@@ -2128,6 +2526,26 @@ truncating at a guessed position.
   transcripts together; the database-only migration backup does not cover
   transcript files), never a silent agent rollback; see
   [Session storage upgrade and recovery](/guide/session-storage-upgrade).
+- **Opt-in delegation run records add no migration (ADR 0362).** The
+  additive per-call records (schema 2, domain
+  `pi-desktop.delegation-runs.v2`) accrue without rewriting existing rows
+  or files and without a database schema change; the v28 gate above is
+  unchanged. Seeding is source-driven: with a live source and no head,
+  every existing call is recorded `PREEXISTING` (ineligible) — never an
+  empty re-seed over a live source. A schema-1 record set is `Stale`
+  (legacy fallback); a schema newer than 2 is a hard error. On opted-in
+  reads, settled pre-existing v2/imported calls backfill under the
+  session/snapshot/writer locks (bounded canonical walk, one published
+  generation after a source recheck; `Stale` never publishes, invalid
+  fails closed) — see the format paragraph above. All head/snapshot/tail paths are symlink-fenced, and
+  session delete, owner rewrite/migration, and fork replacement remove
+  the run files (and cache entry) with the owner, with the `ownerStamp`
+  fence as second defence. No older-build/downgrade behaviour on a
+  profile containing run files is claimed; backup/copy/relocation paths
+  must carry or remove the run files with the owner file. Write cost is
+  3 extra sync operations per child append plus periodic snapshot
+  compaction every 512 tail revisions; no measured figure is claimed and
+  acceptance is tracked separately.
 - **Schema v14 is additive.** It adds nullable `sessions.deleted_at`, the
   partial deletion index, and `session_import_origins`. Existing sessions stay
   active and have no origin rows. The migration runs in the same guarded
@@ -2203,7 +2621,9 @@ columns for anything the host filters, joins, sums, or indexes.
    intact up to the last fsync'd message line; a torn trailing line is
    skipped on read
 4. Kill -9 between file append and index commit: the message still renders
-   after restart; search misses it only until the next transcript rewrite
+   after restart; search misses it only until the next transcript rewrite or
+   unindexed-replay repair reseats it (a `Task` settlement repaired that way
+   indexes its effective overlaid row while its sidecar entry stays intact)
 5. Opening a pre-v7 database archives it as `pi.sqlite.v6.bak` and starts a
    fresh v7 file; reopening the fresh file is a plain open
 6. Scheduled tasks CRUD + run history round-trip through host RPC only

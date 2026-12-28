@@ -11,3 +11,4 @@ include!("transcripts_snapshots_tests/compaction.rs");
 include!("transcripts_snapshots_tests/prune.rs");
 include!("transcripts_snapshots_tests/tail.rs");
 include!("transcripts_snapshots_tests/cache.rs");
+include!("transcripts_snapshots_tests/maintenance.rs");

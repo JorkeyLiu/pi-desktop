@@ -1,7 +1,11 @@
 /**
  * Lazy full-history fetch for a delegation chain whose cold-start seed was
  * loaded under the host's `runtimeProjection` (expensive child tool bodies
- * excluded, shells marked with `childPayloadSummary`).
+ * excluded, shells marked with `childPayloadSummary`) or under the
+ * independent delegation-run path (`delegationRuns` echoed true), which
+ * omits the non-structural child rows outright and leaves no shells — so
+ * such a chain is tracked as pending hydration and fetched on the same
+ * terms, even with zero child rows in memory.
  *
  * The compact seed is enough for everything that only reads preserved facts:
  * parent context (child rows never enter it), recovered reports (final
@@ -55,6 +59,30 @@ export function chainRowsNeedFullHistory(
   chain: Pick<DelegationChain, "toolCallIds" | "agentName">,
 ): boolean {
   return selectChainRows(transcript, chain).some(isProjectedChildRow);
+}
+
+/**
+ * Whether seeding this chain must lazy-fetch its authoritative scoped
+ * history first. Two independent proofs, either one sufficient:
+ *
+ * - a marked shell is still in memory (the legacy `runtimeProjection`
+ *   seed), or
+ * - the chain is pending independent-boot hydration: the host's
+ *   independent delegation-run path omitted its non-structural child
+ *   rows without leaving shells, so the in-memory rows alone — even
+ *   zero child rows, even rows appended live after boot — cannot prove
+ *   the recorded history is complete. Membership clears only after a
+ *   fetched merge replaces the shells, never on live appends.
+ */
+export function chainNeedsFullHistory(
+  transcript: readonly UiMessage[],
+  chain: Pick<DelegationChain, "toolCallIds" | "agentName" | "delegateSessionId">,
+  pendingIndependentDelegationHistory: ReadonlySet<string>,
+): boolean {
+  return (
+    pendingIndependentDelegationHistory.has(chain.delegateSessionId) ||
+    chainRowsNeedFullHistory(transcript, chain)
+  );
 }
 
 /**
@@ -183,19 +211,89 @@ function isPersistedRow(value: unknown): value is UiMessage {
 }
 
 /**
+ * What a validated scoped fetch must prove for one independently
+ * shortened call before its pending hydration may clear: at least
+ * `childCount` distinct fetched row ids owned directly by the call
+ * (`parentToolCallId` = the call), and every row id the boot seed
+ * retained for that call still attributed to it. Rows beyond the count
+ * (appended live after boot) are permitted; rows of other calls are
+ * ignored here — attribution to this chain is the fetch's own job.
+ */
+export type ExpectedDelegationRun = {
+  callId: string;
+  childCount: number;
+  retainedIds: readonly string[];
+};
+
+/**
+ * Refuse a fetched answer that cannot prove the recorded history of an
+ * independently shortened call is complete and correctly attributed:
+ * distinct-count floor, retained boot ids still attributed to the call,
+ * and — when `expectedAgentName` is given — every fetched row for the
+ * call carrying the chain's recorded agent identity. A count-matching
+ * answer with wrong identity is refused, never relabelled.
+ */
+export function validateFetchedDelegationCompleteness(
+  fetched: readonly UiMessage[],
+  expected: readonly ExpectedDelegationRun[],
+  expectedAgentName?: string,
+): void {
+  const idsByCall = new Map<string, Set<string>>();
+  for (const row of fetched) {
+    const callId = row.parentToolCallId;
+    if (typeof callId !== "string") continue;
+    let ids = idsByCall.get(callId);
+    if (!ids) {
+      ids = new Set<string>();
+      idsByCall.set(callId, ids);
+    }
+    ids.add(row.id);
+  }
+  for (const run of expected) {
+    if (expectedAgentName !== undefined) {
+      for (const row of fetched) {
+        if (row.parentToolCallId !== run.callId) continue;
+        if (row.agentName !== expectedAgentName) {
+          throw new Error(
+            `the host returned misattributed delegation history for call "${run.callId}": row "${row.id}" carries agent "${row.agentName ?? ""}" instead of "${expectedAgentName}"`,
+          );
+        }
+      }
+    }
+    const ids = idsByCall.get(run.callId) ?? new Set<string>();
+    for (const retainedId of run.retainedIds) {
+      if (!ids.has(retainedId)) {
+        throw new Error(
+          `the host returned incomplete delegation history for call "${run.callId}": retained row "${retainedId}" is missing or misattributed in the fetched answer`,
+        );
+      }
+    }
+    if (ids.size < run.childCount) {
+      throw new Error(
+        `the host returned incomplete delegation history for call "${run.callId}": expected at least ${run.childCount} distinct child rows, got ${ids.size}`,
+      );
+    }
+  }
+}
+
+/**
  * Merge fetched full rows into the in-memory transcript in place.
  *
  * A fetched row replaces the in-memory row of the same id only when the
  * in-memory row is still a projected shell and the fetched row is full:
  * the seed is the stale copy, so upgrading it loses nothing. A full row
  * already in memory is newer live state (the fetch snapshot was read
- * before whatever appended or settled it) and is kept verbatim — checked
- * by object identity in tests, not by content comparison.
- * Full rows the compact seed omitted are inserted in fetched order: after the nearest
- * preceding fetched neighbour already in memory, else before the nearest
- * following fetched neighbour in memory, else after the chain's latest
- * `Task` row in memory — the physical anchor every child row of a call
- * follows. Returns whether anything changed.
+ * before whatever appended or settled it) and is kept verbatim. Full
+ * rows the compact seed omitted are inserted in fetched order after the
+ * nearest preceding fetched neighbour in memory, else before the nearest
+ * following fetched neighbour in memory, else after the omitted row's
+ * OWN call `Task` row — never the chain's latest `Task` row, which would
+ * corrupt multi-call chronology. Returns whether anything changed.
+ *
+ * Fetched rows land verbatim: their recorded `agentName` is never
+ * rewritten to the chain's. Independent-boot completeness validation
+ * refuses a wrongly attributed answer before merge; a full live row in
+ * memory is never rewritten.
  */
 export function mergeFetchedDelegationRows(
   transcript: UiMessage[],
@@ -225,15 +323,14 @@ export function mergeFetchedDelegationRows(
     }
   }
 
-  const calls = new Set(chain.toolCallIds);
-  const taskAnchor = (): number => {
+  const taskAnchorFor = (callId: string | undefined): number => {
+    if (!callId) return -1;
     let anchor = -1;
     transcript.forEach((row, index) => {
       if (
         row.role === "tool" &&
         row.toolName === "Task" &&
-        typeof row.toolCallId === "string" &&
-        calls.has(row.toolCallId)
+        row.toolCallId === callId
       ) {
         anchor = index;
       }
@@ -243,8 +340,16 @@ export function mergeFetchedDelegationRows(
 
   fetched.forEach((row, fetchedIndex) => {
     if (indexById.has(row.id)) return;
+    // Neighbour anchors stay inside the row's own call: on a multi-call
+    // chain the nearest fetched row in memory may belong to another
+    // call, and anchoring there would move this call's rows across its
+    // own `Task` row.
+    const sameCall = (candidate: UiMessage): boolean =>
+      row.parentToolCallId === undefined ||
+      candidate.parentToolCallId === row.parentToolCallId;
     let insertAt = -1;
     for (let i = fetchedIndex - 1; i >= 0; i -= 1) {
+      if (!sameCall(fetched[i]!)) continue;
       const at = indexById.get(fetched[i]!.id);
       if (at !== undefined) {
         insertAt = at + 1;
@@ -253,6 +358,7 @@ export function mergeFetchedDelegationRows(
     }
     if (insertAt < 0) {
       for (let i = fetchedIndex + 1; i < fetched.length; i += 1) {
+        if (!sameCall(fetched[i]!)) continue;
         const at = indexById.get(fetched[i]!.id);
         if (at !== undefined) {
           insertAt = at;
@@ -261,7 +367,7 @@ export function mergeFetchedDelegationRows(
       }
     }
     if (insertAt < 0) {
-      const anchor = taskAnchor();
+      const anchor = taskAnchorFor(row.parentToolCallId);
       insertAt = anchor >= 0 ? anchor + 1 : transcript.length;
     }
     transcript.splice(insertAt, 0, row);

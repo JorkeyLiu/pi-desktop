@@ -464,6 +464,7 @@ mod tests {
                     call_id: (*call_id).to_string(),
                     delegation_id: Some(format!("{call_id}-delegation")),
                     resume: resume.map(str::to_string),
+                    nested_parent: false,
                 });
             }
         }

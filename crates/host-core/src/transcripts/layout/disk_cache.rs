@@ -1,4 +1,4 @@
-//! The on-disk layout cache (format version 6): parsing and validating
+//! The on-disk layout cache (format version 7): parsing and validating
 //! the serialized offsets/ownership/stamps/pool/tasks, its SHA-256 digest,
 //! and the atomic store. Every validation failure is a miss, never an
 //! error: the caller falls back to a scan.
@@ -26,7 +26,7 @@ use super::{
 pub(super) const LAYOUT_CACHE_MIN_LEN: u64 = 2 * 1024 * 1024;
 pub(super) const LAYOUT_CACHE_MAX_LAG: u64 = 4 * 1024 * 1024;
 pub(super) const LAYOUT_CACHE_MAGIC: &str = "PI-DESKTOP-TRANSCRIPT-LAYOUT";
-pub(super) const LAYOUT_CACHE_VERSION: &str = "6";
+pub(super) const LAYOUT_CACHE_VERSION: &str = "7";
 /// Ownership token for a message whose `parentToolCallId` is absent.
 const TOP_LEVEL_OWNERSHIP: u32 = u32::MAX;
 
@@ -235,6 +235,10 @@ pub(super) fn load_layout_cache(
                 .get("resume")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            nested_parent: value
+                .get("nestedParent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
     let mut childrefs_head = cache_next!(lines).split_ascii_whitespace();
@@ -273,6 +277,11 @@ pub(super) fn load_layout_cache(
             off,
             len,
             pay: pay.to_string(),
+            id: value
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             call_id: value
                 .get("callId")
                 .and_then(Value::as_str)
@@ -281,6 +290,14 @@ pub(super) fn load_layout_cache(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            nested_parent: value
+                .get("nestedParent")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            hint: value
+                .get("childFactsHint")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok()),
         });
     }
     let mut checksum = cache_next!(lines).split_ascii_whitespace();
@@ -500,6 +517,7 @@ fn layout_cache_digest(layout: &TranscriptLayout) -> String {
             }
             None => digest.update([0u8]),
         }
+        digest.update([task.nested_parent as u8]);
     }
     digest.update((layout.message_child.len() as u64).to_le_bytes());
     for (index, meta) in layout.message_child.iter().enumerate() {
@@ -511,6 +529,24 @@ fn layout_cache_digest(layout: &TranscriptLayout) -> String {
                 digest.update(meta.off.to_le_bytes());
                 digest.update(meta.len.to_le_bytes());
                 hash_text(&mut digest, &meta.pay);
+                hash_text(&mut digest, &meta.id);
+                match &meta.nested_parent {
+                    Some(id) => {
+                        digest.update([1u8]);
+                        hash_text(&mut digest, id);
+                    }
+                    None => digest.update([0u8]),
+                }
+                match &meta.hint {
+                    Some(hint) => {
+                        digest.update([1u8]);
+                        hash_text(
+                            &mut digest,
+                            &serde_json::to_string(hint).unwrap_or_default(),
+                        );
+                    }
+                    None => digest.update([0u8]),
+                }
                 match &meta.call_id {
                     Some(id) => {
                         digest.update([1u8]);
@@ -620,6 +656,7 @@ pub(super) fn store_layout_cache(
                     "callId": task.call_id,
                     "delegationId": task.delegation_id,
                     "resume": task.resume,
+                    "nestedParent": task.nested_parent,
                 })
             )?;
         }
@@ -640,8 +677,11 @@ pub(super) fn store_layout_cache(
                         "off": meta.off,
                         "len": meta.len,
                         "pay": meta.pay,
+                        "id": meta.id,
                         "callId": meta.call_id,
                         "toolName": meta.tool_name,
+                        "nestedParent": meta.nested_parent,
+                        "childFactsHint": meta.hint,
                     })
                 )?;
             }
