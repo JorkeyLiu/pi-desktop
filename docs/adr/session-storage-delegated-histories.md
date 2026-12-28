@@ -256,15 +256,19 @@ re-reading them. This supplement records that decision and its accepted
 visibility boundary; the normative predicates stay in
 `docs/spec/03-runtime/04-data-storage.md` §2.1/§5.
 
-- **Creation.** A proof is planted only by an independent complete
-  verification in this process: the rewrite funnel, where each frame was
-  serialized from the record being published and its index columns
-  projected from that same record; a whole-history read that hash/shape-
-  verified every packed frame it resolved; or a strict splice
-  preparation that ran the per-frame hash+shape verification. The key is
-  captured before that verification and a proof is stored only when an
-  immediate re-capture still equals it — a source that moved during the
-  work plants nothing.
+- **Creation.** A fresh proof is produced only by the rewrite funnel
+  publishing the transcript, where each frame was serialized from the
+  record being published and its index columns projected from that same
+  record. No read path seeds a proof: a whole-history read verifies the
+  frames it resolves for itself and registers nothing. When no proof hits
+  on an ordinary explicit `turn`/`after` cut, the strict preparation
+  hash/shape-verifies every retained frame; the key is captured before
+  that verification, and the verified digests are registered only under
+  that captured key when an immediate re-capture still equals it — a
+  source that moved during the work registers nothing. After the splice
+  commit succeeds, the same digests are re-registered under the
+  post-rename source key (again only when the re-capture at registration
+  still matches), so a later delete can reuse them.
 - **Evidence.** One bounded aggregate per session: the exact source key
   (owner identity/length/mtime plus every pack generation stamp), a
   digest over the ordered packed-ref identities `(id, gen, off, len,
@@ -296,7 +300,8 @@ visibility boundary; the normative predicates stay in
   revalidate stored columns against the proof may reuse it. The tail
   splice, legacy ids-only deletes, and `revision` deletions are not
   widened: tail and legacy keep strict per-frame verification, and
-  survivor-empty `revision` splices keep their sidecar exclusion.
+  survivor-empty `revision` splices keep their sidecar exclusion and,
+  with no sidecar, still verify every retained frame strictly.
 - **Delete-options menu.** The read-only delete-options light projection
   prefilter-skips a packed frame only for a row proven non-`Task` by
   every source (the ref says non-`Task`, no layout task entry claims the

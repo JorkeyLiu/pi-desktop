@@ -25329,8 +25329,10 @@ Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
 with retained packed child sub-histories may reuse an in-process
 aggregate retained proof instead of re-reading the retained frames. The
 proof covers digests only (exact source stamp, ordered packed refs,
-derived index columns), is never persisted, and is planted only by an
-independent complete verification in this process. Host-level Rust tests
+derived index columns), is never persisted, and fresh proofs are produced
+only by a publishing rewrite in this process (no read path seeds one);
+a strict ordinary explicit `turn`/`after` preparation verifies the
+retained frames and a successful commit re-registers the digests. Host-level Rust tests
 in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
 behavior below with test-only read counters (`pack_bytes_read` /
 `pack_frames_read`); frame counts are reported as counts, never as
@@ -25340,8 +25342,8 @@ wall-clock claims, and no volatile bound value is asserted here.
 
 - **Setup:** a transcript whose first turn carries a packed child
   sub-history, followed by further ordinary turns; the proof is warm
-  (established by the publishing write, a whole-history read, or an
-  earlier strict splice preparation in this process).
+  (produced by a publishing rewrite in this process, or re-registered
+  after an earlier successful scoped splice commit).
 - **Act:** explicit scoped `"turn"` delete of a later turn, and (on a
   fresh copy of the fixture) explicit scoped `"after"`.
 - **Assert:** the delete succeeds with the exact scoped answer; zero
@@ -25356,8 +25358,8 @@ wall-clock claims, and no volatile bound value is asserted here.
 - **Cold process:** with no live proof (fresh process or dropped cache)
   the first scoped delete pays the strict per-frame hash+shape
   verification (retained frames are read), succeeds identically, and
-  establishes the proof the next delete reuses. The proof is in-process
-  only: nothing proof-shaped may appear on disk, and a restart returns
+  its successful commit re-registers the proof the next delete reuses. The
+  proof is in-process only: nothing proof-shaped may appear on disk, and a restart returns
   to the cold path.
 - **Reference tamper:** re-pin a retained ref's payload hash (or move a
   pack generation): the proof misses, strict verification decides, and
@@ -25401,7 +25403,11 @@ wall-clock claims, and no volatile bound value is asserted here.
   strict per-frame verification (retained frames are read); the proof is
   reserved for ordinary explicit scoped `turn`/`after`. A survivor-empty
   `"revision"` cut with a nonempty snapshot sidecar keeps its exclusion
-  and is not widened by the proof.
+  and is not widened by the proof. A survivor-empty `"revision"` cut
+  with **no** snapshot sidecar likewise still verifies every retained
+  packed frame strictly (retained frames are read, no retained-proof
+  hit): revision deletions are never widened by the proof, with or
+  without a sidecar.
 - **Nonempty sidecar:** a producer-shaped overlay over a retained inline
   `Task` launch folds in place under a `"turn"` splice with zero
   retained packed-frame reads and its decided sidecar entry pruned after
