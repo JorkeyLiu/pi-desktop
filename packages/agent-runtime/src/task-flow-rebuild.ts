@@ -553,7 +553,10 @@ export class ContextCheckpointLifecycle {
    * the live snapshot only when a legacy capture carries none), its window
    * reader, and its boundary. The idle undo is the one exception: it keeps
    * its live snapshot even when a capture succeeds, exactly as the idle entry
-   * has always read the live transcript for an inverse restore.
+   * has always read the live transcript for an inverse restore. An unanchored
+   * idle rebuild likewise keeps its live snapshot, but carries the capture's
+   * source proof when the capture provably describes that same snapshot
+   * (chain sequence, boundary, and window ids — see the live-fallback return).
    */
   private async resolveView(
     plan: ContextTransactionPlan,
@@ -578,6 +581,13 @@ export class ContextCheckpointLifecycle {
             this.host.rawMessagesAfter(liveBaseline?.throughMessageId, "task_flow")
               .ids ?? [],
           )
+        : undefined;
+    // The same synchronous read in message-flow ids, for the alignment
+    // proof below: the capture is compared against this frozen list, never
+    // against a live read taken after the capture await.
+    const liveMessageFlowIds =
+      plan.operation === "rebuild"
+        ? this.host.rawMessagesAfter(liveBaseline?.throughMessageId, "message_flow").ids
         : undefined;
     const liveThrough = this.host.throughEntryId();
     const liveBeforeTokens =
@@ -692,7 +702,44 @@ export class ContextCheckpointLifecycle {
         return asWindow({ ...liveWindow, messages, imageReferences }, mode);
       };
     }
+    // An unanchored idle rebuild may still carry the proof this transaction
+    // already took — but only when the capture provably describes the same
+    // line the live snapshot phrases against. Through-id equality alone is
+    // not that proof: the live prefix could differ under the same ids'
+    // boundary, and stamping a mismatched source would file a checkpoint
+    // the host must refuse (or worse, one phrased against rows the
+    // projection never read). Every check below compares the capture with
+    // the synchronous live read taken before the capture await; any
+    // mismatch — or an anchored/frozen/undo plan, whose boundary is not
+    // the capture's own tail — keeps the pre-existing source-less filing.
+    // The capture's base is the checkpoint in force at its boundary (any
+    // kind, e.g. a prior rebuild), never liveBaseline, which is only the
+    // latest real compaction; chain-id sequence equality is what makes
+    // that base the live chain's own record.
+    const alignedCapture: CompactionCapture | undefined = (() => {
+      if (!captured.ok || plan.operation !== "rebuild") return undefined;
+      if (plan.anchorMessageId || plan.frozenBoundary) return undefined;
+      const capture = captured.capture;
+      const source = capture.source;
+      if (!source || !liveThrough) return undefined;
+      if (source.throughMessageId !== liveThrough || capture.throughMessageId !== liveThrough) {
+        return undefined;
+      }
+      if ((capture.base?.id ?? null) !== (source.baseCheckpointId ?? null)) return undefined;
+      const captureChain = capture.snapshot?.compactions;
+      if (!captureChain || captureChain.length !== liveChain.length) return undefined;
+      if (captureChain.some((record, index) => record.id !== liveChain[index]?.id)) {
+        return undefined;
+      }
+      const captureIds = capture.windowAfter(liveBaseline?.throughMessageId, "message_flow").ids;
+      if (!captureIds || !liveMessageFlowIds || captureIds.length !== liveMessageFlowIds.length) {
+        return undefined;
+      }
+      if (captureIds.some((id, index) => id !== liveMessageFlowIds[index])) return undefined;
+      return capture;
+    })();
     return {
+      ...(alignedCapture ? { capture: alignedCapture } : {}),
       chain: liveChain,
       baseline: liveBaseline,
       lifecycle: contextLifecycle(liveChain),

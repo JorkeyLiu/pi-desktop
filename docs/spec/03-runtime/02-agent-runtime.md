@@ -647,7 +647,15 @@ view resolution alike, and on dispose — while an append already made
 is never rolled back: the outcome reports the installed checkpoint as
 persisted. An idle immediate rebuild may use live-fallback (the live
 snapshot plus a rebuild-only durable-user overlay inside the
-transaction view, never a hidden global overlay); a queued drain and
+transaction view, never a hidden global overlay); when the capture that
+transaction took provably describes that same live snapshot — identical
+checkpoint-chain sequence, identical boundary, and identical
+after-baseline row ids as the synchronous live read — the rebuild files
+with the capture's own source proof and its in-force base, so the host
+verifies the prefix it already verified for the capture. Any mismatch,
+an anchored plan, and an undo keep the prior source-less filing at the
+live boundary; anchored and legacy boundaries remain source-less (the
+known in-flight gap is unchanged). A queued drain and
 a handoff install are durable-required, phrased entirely against the
 capture. Install contracts differ by owner under the shared protocol:
 manual operations emit compaction events (a cancelled manual rebuild

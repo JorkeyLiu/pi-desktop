@@ -370,6 +370,28 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     await runtime.dispose();
   });
 
+  it("idle rebuild files the capture's own source proof the host verified", async () => {
+    // The default fake host serves the durable line (compactionSourceResponder),
+    // so the idle live-fallback transaction's capture ends at the same last
+    // row as the live snapshot: the real host would verify and accept this
+    // source. Filing source-less would succeed too, but would throw away the
+    // proof this transaction already took.
+    const host = { call: vi.fn() };
+    host.call.mockImplementation(
+      compactionSourceResponder({ messages: history, compactions: [] }),
+    );
+    const runtime = createRuntime({ host });
+
+    expect(await runtime.rebuildContext()).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("recent-user");
+    expect(checkpoint.source?.throughMessageId).toBe("recent-user");
+    expect(checkpoint.source?.baseCheckpointId ?? null).toBeNull();
+    expect(checkpoint.source?.prefixDigest).toMatch(/^sha256/);
+    await runtime.dispose();
+  });
+
   it("states every boundary fact once in a fixed, non-narrative notice", () => {
     expect(TASK_FLOW_BOUNDARY_NOTICE).toContain(
       "rebuilt deterministically as task flow",
