@@ -1599,7 +1599,7 @@ pub(crate) fn record_index_text(record: &MessageRecord) -> Option<String> {
 }
 
 /// Projected `messages` index columns of one fully parsed record.
-fn index_columns_of(record: &MessageRecord) -> transcripts::child_pack::IndexColumns {
+pub(crate) fn index_columns_of(record: &MessageRecord) -> transcripts::child_pack::IndexColumns {
     transcripts::child_pack::IndexColumns {
         role: record.role.clone(),
         tool_name: record.tool_name.clone(),
@@ -6021,6 +6021,115 @@ fn light_discard_guard(
 /// packed columns from the splice proof). The scoped fast path refuses
 /// on any drift so the full reseat repairs it; the splice must refuse
 /// identically, before anything is renamed.
+fn survivor_inline_and_proof_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    proof: Option<transcripts::retained_proof::RetainedProof>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+) -> bool {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(
+        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let rows = match stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    use sha2::Digest as _;
+    let packed_ids: std::collections::HashSet<&str> =
+        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
+    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+    let mut position = 0usize;
+    let mut packed_hashed = 0usize;
+    for row in rows {
+        let Ok((id, role, tool_name, is_error, text, created_at, streaming)) = row else {
+            return false;
+        };
+        if position >= physical_ids.len() || id != physical_ids[position] {
+            return false;
+        }
+        position += 1;
+        if discarded.contains(id.as_str()) {
+            continue;
+        }
+        let stored_packed = packed_ids.contains(id.as_str());
+        // Every inline survivor is compared in this same pass, proof or no
+        // proof: a packed proof hit can never mask inline drift. Compared
+        // before the packed hashing moves the stored fields.
+        if !stored_packed {
+            let Some(columns) = inline.get(id.as_str()) else {
+                return false;
+            };
+            if role != columns.role
+                || tool_name != columns.tool_name
+                || is_error != i64::from(columns.is_error)
+                || text != columns.text
+                || created_at != columns.created_at_ms
+                || streaming != Some(columns.streaming)
+            {
+                return false;
+            }
+        } else {
+            let Some(streaming) = streaming else {
+                return false;
+            };
+            transcripts::retained_proof::update_columns_digest(
+                &mut hasher,
+                &id,
+                &transcripts::child_pack::IndexColumns {
+                    role,
+                    tool_name,
+                    is_error: is_error != 0,
+                    text,
+                    created_at_ms: created_at,
+                    streaming,
+                },
+            );
+            packed_hashed += 1;
+        }
+    }
+    if position != physical_ids.len() {
+        return false;
+    }
+    if retained_metas.is_empty() {
+        // No packed rows at all: the inline pass above IS the whole check
+        // (every survivor had an inline entry and matched, or the pass
+        // refused). Only reachable defensively — callers use this helper
+        // only on a proof hit, which requires retained packed rows.
+        return true;
+    }
+    // Packed side: the proof must still be live for the same source, and
+    // the stored packed columns hashed in this pass must equal its digest.
+    let Some(proof) = proof else {
+        return false;
+    };
+    let Some(current) =
+        transcripts::retained_proof::lookup(db.data_dir(), session_id, retained_metas)
+    else {
+        return false;
+    };
+    current == proof
+        && packed_hashed == retained_metas.len()
+        && <[u8; 32]>::from(hasher.finalize()) == proof.columns_digest
+}
+
 fn survivor_columns_match(
     db: &Database,
     session_id: &str,
@@ -6756,7 +6865,8 @@ pub(crate) fn prepare_tail_splice(
         )));
     }
     let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
-    let proof = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set).ok()??;
+    let proof =
+        transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, false).ok()??;
     // The splice proof must describe the fenced source and discard
     // exactly the physical suffix from the anchor — a subset discard
     // (an append raced the fence) is doubt, not a tail cut.
@@ -6935,7 +7045,8 @@ pub(crate) fn prepare_scoped_splice(
         return None;
     }
     let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
-    let proof = transcripts::prepare_splice_discard(data_dir, session_id, &discard_set).ok()??;
+    let proof =
+        transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, true).ok()??;
     // The proof must describe the fenced, light-streamed source exactly.
     if proof.stamp != fence || proof.physical_ids != physical_ids {
         return None;
@@ -7033,14 +7144,27 @@ pub(crate) fn commit_prepared_scoped_splice(
     // because the file stamp still matches.
     let discard_set: std::collections::HashSet<String> =
         prepared.plan.discarded_ids.iter().cloned().collect();
-    if !survivor_columns_match(
-        db,
-        session_id,
-        &prepared.plan.physical_ids,
-        &discard_set,
-        &prepared.plan.index_columns,
-        &prepared.proof.retained_columns,
-    ) {
+    let columns_match = if prepared.proof.retained_proof.is_some() {
+        survivor_inline_and_proof_match(
+            db,
+            session_id,
+            &prepared.plan.physical_ids,
+            &discard_set,
+            &prepared.plan.index_columns,
+            prepared.proof.retained_proof,
+            &prepared.proof.retained_metas,
+        )
+    } else {
+        survivor_columns_match(
+            db,
+            session_id,
+            &prepared.plan.physical_ids,
+            &discard_set,
+            &prepared.plan.index_columns,
+            &prepared.proof.retained_columns,
+        )
+    };
+    if !columns_match {
         return Ok(PreparedCommit::Fallback);
     }
     match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
@@ -7478,19 +7602,31 @@ pub fn delete_messages_scoped(
             let discard_set: std::collections::HashSet<String> =
                 plan.discarded_ids.iter().cloned().collect();
             if let Ok(Some(proof)) =
-                transcripts::prepare_splice_discard(db.data_dir(), session_id, &discard_set)
+                transcripts::prepare_splice_discard(db.data_dir(), session_id, &discard_set, true)
             {
                 // Drifted survivor columns refuse the splice exactly as
                 // they refuse the fast path: nothing has been renamed
                 // yet, so the full reseat below repairs the index.
-                let columns_match = survivor_columns_match(
-                    db,
-                    session_id,
-                    &plan.physical_ids,
-                    &discard_set,
-                    &plan.index_columns,
-                    &proof.retained_columns,
-                );
+                let columns_match = if proof.retained_proof.is_some() {
+                    survivor_inline_and_proof_match(
+                        db,
+                        session_id,
+                        &plan.physical_ids,
+                        &discard_set,
+                        &plan.index_columns,
+                        proof.retained_proof,
+                        &proof.retained_metas,
+                    )
+                } else {
+                    survivor_columns_match(
+                        db,
+                        session_id,
+                        &plan.physical_ids,
+                        &discard_set,
+                        &plan.index_columns,
+                        &proof.retained_columns,
+                    )
+                };
                 if columns_match
                     && matches!(
                         transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
@@ -8002,7 +8138,7 @@ pub fn delete_tail_from(
     if !has_revisions {
         let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
         if let Ok(Some(proof)) =
-            transcripts::prepare_splice_discard(data_dir, session_id, &discard_set)
+            transcripts::prepare_splice_discard(data_dir, session_id, &discard_set, false)
         {
             if matches!(
                 transcripts::commit_splice_discard(data_dir, session_id, &proof),
@@ -9991,6 +10127,8 @@ mod delete_options_tests;
 mod delete_scope_tests;
 #[cfg(test)]
 mod fork_tests;
+#[cfg(test)]
+mod retained_proof_tests;
 #[cfg(test)]
 mod snapshot_bytes_perf_tests;
 

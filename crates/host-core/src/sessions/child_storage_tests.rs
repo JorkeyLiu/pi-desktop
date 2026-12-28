@@ -855,13 +855,13 @@ fn scoped_turn_delete_retains_packs_without_deserializing_retained_children() {
     );
     assert_eq!(
         transcripts::read_stats::pack_frames_read(),
-        1,
-        "the one retained frame is hash/shape verified exactly once"
+        0,
+        "a writer-proven retained frame must not be re-read for a child-free discard"
     );
     assert_eq!(
         transcripts::read_stats::pack_bytes_read(),
-        before[0].1 as usize,
-        "retained frame bytes hashed must equal the retained pack size"
+        0,
+        "retained frame bytes must not be read when the aggregate proof covers them"
     );
     assert_eq!(
         pack_fingerprint(&db, &session_id),

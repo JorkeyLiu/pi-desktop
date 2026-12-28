@@ -36,6 +36,7 @@ pub mod delegation_runs;
 pub mod layout;
 pub mod prefix_digest;
 pub mod projection;
+pub mod retained_proof;
 pub mod scope;
 pub mod snapshots;
 #[cfg(test)]
@@ -1820,6 +1821,9 @@ fn write_transcript_with_compactions_guarded(
         .iter()
         .enumerate()
         .any(|(index, record)| child_pack::is_child_record(effective_of(&overlays, index, record)));
+    let mut proven_metas: Vec<child_pack::ChildRefMeta> = Vec::new();
+    let mut proven_columns: std::collections::HashMap<String, child_pack::IndexColumns> =
+        std::collections::HashMap::new();
     {
         let mut pack_writer = BufWriter::new(child_pack::create_new_file(&pack_tmp)?);
         let mut pack_off: u64 = 0;
@@ -1854,6 +1858,13 @@ fn write_transcript_with_compactions_guarded(
                 );
                 pack_off += frame.len() as u64;
                 writer.write_all(tagged("child_ref", &reference)?.as_bytes())?;
+                // This frame was serialized from `effective` by this write
+                // itself: its columns are proven without any later read.
+                proven_columns.insert(
+                    reference.id.clone(),
+                    crate::sessions::index_columns_of(effective),
+                );
+                proven_metas.push(reference.meta_index());
             } else {
                 writer.write_all(tagged("message", effective)?.as_bytes())?;
             }
@@ -1880,6 +1891,10 @@ fn write_transcript_with_compactions_guarded(
         return Err(error);
     }
     layout::invalidate(data_dir, session_id);
+    // Every packed frame in the published file was written from its record
+    // above, so its aggregate proof is established now — a later scoped
+    // splice may reuse it instead of re-reading the retained bodies.
+    retained_proof::store(data_dir, session_id, &proven_metas, &proven_columns);
     // The rewritten rows now hold every accepted overlay, so their sidecar
     // entries are obsolete. Pruning only after the swap keeps the ordering
     // safe: if the swap failed, the old transcript and its sidecar are both
@@ -2134,14 +2149,14 @@ pub(crate) fn transcript_source_stamp_matches(
 
 #[cfg(test)]
 struct SplicePrepGate {
-    session_id: String,
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-static SPLICE_PREP_GATE: std::sync::OnceLock<std::sync::Mutex<Option<SplicePrepGate>>> =
-    std::sync::OnceLock::new();
+static SPLICE_PREP_GATE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, SplicePrepGate>>,
+> = std::sync::OnceLock::new();
 
 /// Test-only deterministic pause inside splice preparation, keyed to one
 /// session so parallel tests never consume another test's release. The
@@ -2153,12 +2168,11 @@ pub(crate) fn arm_splice_prep_gate(
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 ) {
-    let gate = SPLICE_PREP_GATE.get_or_init(|| std::sync::Mutex::new(None));
-    *gate.lock().unwrap() = Some(SplicePrepGate {
-        session_id: session_id.to_string(),
-        entered,
-        release,
-    });
+    let gate =
+        SPLICE_PREP_GATE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    gate.lock()
+        .unwrap()
+        .insert(session_id.to_string(), SplicePrepGate { entered, release });
 }
 
 #[cfg(test)]
@@ -2166,13 +2180,7 @@ pub(crate) fn splice_prep_test_hook(session_id: &str) {
     let Some(gate) = SPLICE_PREP_GATE.get() else {
         return;
     };
-    let taken = {
-        let mut slot = gate.lock().unwrap();
-        match slot.as_ref() {
-            Some(g) if g.session_id == session_id => slot.take(),
-            _ => None,
-        }
-    };
+    let taken = gate.lock().unwrap().remove(session_id);
     if let Some(gate) = taken {
         let _ = gate.entered.send(());
         let _ = gate.release.recv();
@@ -2196,6 +2204,20 @@ pub(crate) struct SpliceProof {
     /// that hash/shape-verified it, so commit can refuse on DB column
     /// drift exactly as the full reseat path would repair it.
     pub(crate) retained_columns: std::collections::HashMap<String, child_pack::IndexColumns>,
+    /// Aggregate proof over the retained packed refs, when preparation
+    /// reused a previously established proof instead of re-reading the
+    /// retained frames. Commit revalidates it against the stored index
+    /// columns before the rename (see `sessions::retained_columns_proven`).
+    pub(crate) retained_proof: Option<retained_proof::RetainedProof>,
+    /// Retained packed-ref metas in physical order, for the proof
+    /// revalidation at commit.
+    pub(crate) retained_metas: Vec<child_pack::ChildRefMeta>,
+    /// Whether this splice may re-register the retained proof under the
+    /// post-rename key at commit. Only the explicit scoped turn/after
+    /// preparations set this (they revalidate the stored index columns
+    /// against the proof or the strict columns before committing); tail
+    /// and legacy splices never re-register.
+    pub(crate) allow_reregister: bool,
     /// Sidecar keys to keep when the commit prunes entries the folded
     /// retained Task rows made obsolete (`snapshots::plan_rewrite`'s retain
     /// set over the retained Task rows). `None` when no retained Task row
@@ -2328,7 +2350,12 @@ fn snapshot_fold_safe(original: &MessageRecord, effective: &MessageRecord) -> bo
 ///   contiguous physical range containing no `child_ref` rows;
 /// * every retained inline row decodes as a record shape and every
 ///   retained packed frame hash+shape-verifies (see
-///   `child_pack::PackReader::verify_retained_frame_with_columns`);
+///   `child_pack::PackReader::verify_retained_frame_with_columns`), or an
+///   aggregate retained proof established by an independent complete
+///   verification of the same ordered packed refs still matches the
+///   current source and refs (see [`retained_proof`]); the proof path
+///   reads no retained frame body and the caller revalidates the stored
+///   index columns against it before committing;
 /// * referenced pack intervals tile every generation on disk exactly
 ///   (no orphan/superseded bytes), so retaining the generations leaks
 ///   nothing and drops nothing live;
@@ -2351,6 +2378,7 @@ pub(crate) fn prepare_splice_discard(
     data_dir: &Path,
     session_id: &str,
     discarded_ids: &std::collections::HashSet<String>,
+    allow_retained_proof: bool,
 ) -> Result<Option<SpliceProof>> {
     use std::collections::{HashMap, HashSet};
 
@@ -2411,7 +2439,35 @@ pub(crate) fn prepare_splice_discard(
     let sidecar_nonempty = snapshots::snapshot_path(data_dir, session_id)
         .map(|p| fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false))
         .unwrap_or(false);
-    if sidecar_nonempty && !task_indices.is_empty() {
+    // Overlay-irrelevant Task shortcut: when accepted-sidecar key evidence
+    // proves no Task row's (callId, delegationId) pair is overlayable, the
+    // full Task-row read + overlay + rewrite plan below cannot change any
+    // row, so it is skipped entirely. The sidecar is covered by the source
+    // stamp rechecked at the end of preparation and again at commit, so a
+    // sidecar that moves under this scan yields no proof, never a stale one.
+    // Packed Task rows never take this shortcut: their (callId,
+    // delegationId) pair is derived from the same owner ref the layout
+    // indexes, so ref+layout agreement cannot prove the frame body is
+    // not overlayable — same-length tampering would move both together.
+    // A packed Task row always goes through the Task read + overlay
+    // below, which resolves its frame. Only inline Task rows (whose
+    // identity rides the very line the splice copies verbatim) may be
+    // proven overlay-irrelevant from layout pairs + cache absence.
+    let overlay_irrelevant = if sidecar_nonempty
+        && !task_indices.is_empty()
+        && task_indices
+            .iter()
+            .all(|index| layout.child_ref(*index).is_none())
+    {
+        retained_proof::task_indices_without_accepted_overlay(data_dir, session_id, &layout)
+            .is_some_and(|irrelevant| {
+                irrelevant.len() == task_indices.len()
+                    && task_indices.iter().all(|index| irrelevant.contains(index))
+            })
+    } else {
+        false
+    };
+    if sidecar_nonempty && !task_indices.is_empty() && !overlay_irrelevant {
         let mut indices: Vec<usize> = task_indices.iter().copied().collect();
         indices.sort_unstable();
         let read =
@@ -2581,20 +2637,47 @@ pub(crate) fn prepare_splice_discard(
         let _ = fs::remove_file(&tmp);
         return Ok(None);
     }
-    // Retained frames: hash + strict shape + id, zero record deserializes.
-    let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
+    // Retained frames: hash + strict shape + id, zero record deserializes —
+    // unless an aggregate proof established by an independent complete
+    // verification (a publishing rewrite, or an earlier strict splice
+    // preparation) still matches the current source stamp and the current
+    // ordered packed refs. The proof path reads no frame body; its
+    // columns are revalidated against the stored index rows at commit,
+    // and any doubt here simply falls through to the strict loop.
     let mut retained_columns: HashMap<String, child_pack::IndexColumns> = HashMap::new();
-    for meta in &retained_metas {
-        match pack_reader.verify_retained_frame_with_columns(meta, &meta.id) {
-            Ok(columns) => {
-                retained_columns.insert(meta.id.clone(), columns);
-            }
-            Err(_) => {
-                let _ = fs::remove_file(&tmp);
-                return Ok(None);
-            }
+    let mut retained_proof_hit: Option<retained_proof::RetainedProof> = None;
+    // Only the explicit scoped turn/after paths may reuse the aggregate
+    // proof: they alone revalidate the stored index columns against it
+    // before committing. Tail and legacy splices always take the strict
+    // per-frame verification, exactly as before the proof existed.
+    if allow_retained_proof && !retained_metas.is_empty() {
+        if let Some(proof) = retained_proof::lookup(data_dir, session_id, &retained_metas) {
+            splice_prep_test_hook(session_id);
+            retained_proof_hit = Some(proof);
         }
-        splice_prep_test_hook(session_id);
+    }
+    let mut verify_key: Option<retained_proof::ProofKey> = None;
+    if retained_proof_hit.is_none() {
+        // Captured BEFORE the strict verification this key will vouch
+        // for. The proof is planted only after the end-of-preparation
+        // stamp recheck below still matches, and only under this key.
+        verify_key = retained_proof::capture_key(data_dir, session_id);
+        let mut pack_reader = child_pack::PackReader::new(data_dir, session_id);
+        for meta in &retained_metas {
+            match pack_reader.verify_retained_frame_with_columns(meta, &meta.id) {
+                Ok(columns) => {
+                    retained_columns.insert(meta.id.clone(), columns);
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(None);
+                }
+            }
+            splice_prep_test_hook(session_id);
+        }
+        // Establishing the aggregate proof is deferred to after the
+        // end-of-preparation stamp recheck below: a source that moved
+        // during this strict pass must never be planted under a fresh key.
     }
     // Compaction predicates against the discarded range.
     let first_discarded = discarded_physical[0];
@@ -2683,6 +2766,20 @@ pub(crate) fn prepare_splice_discard(
         let _ = fs::remove_file(&tmp);
         return Ok(None);
     }
+    // The source still matches the stamp captured before every read in
+    // this preparation, and the strict pass above verified the retained
+    // frames under the key captured before it ran. Plant the aggregate
+    // proof now — and only now, only under that captured key (the store
+    // re-captures and refuses on any inequality or failure).
+    if let Some(captured) = &verify_key {
+        retained_proof::store_with_captured_key(
+            data_dir,
+            session_id,
+            &retained_metas,
+            &retained_columns,
+            captured,
+        );
+    }
     let stamp = expected_stamp;
     let discarded_in_order: Vec<String> = discarded_physical
         .iter()
@@ -2693,6 +2790,9 @@ pub(crate) fn prepare_splice_discard(
         discarded_ids: discarded_in_order,
         physical_ids,
         retained_columns,
+        retained_proof: retained_proof_hit,
+        retained_metas,
+        allow_reregister: allow_retained_proof,
         snapshot_retain,
         staged_tmp: tmp,
     }))
@@ -2717,6 +2817,31 @@ pub(crate) fn commit_splice_discard(
         child_pack::fsync_dir(parent);
     }
     layout::invalidate(data_dir, session_id);
+    if proof.allow_reregister && !proof.retained_metas.is_empty() {
+        // Only an explicit scoped turn/after splice reaches here with its
+        // stored columns already revalidated (against the proof digest on
+        // a hit, or against the strict columns otherwise). The rename
+        // changed the owner identity, so the key moves; the retained set,
+        // refs, and columns digest are unchanged by it. Capture the
+        // post-rename key and plant under it with the store's own
+        // recheck — a source that moved between capture and insert
+        // plants nothing.
+        let digest = match proof.retained_proof {
+            Some(hit) => Some(hit.columns_digest),
+            None => retained_proof::columns_digest(&proof.retained_metas, &proof.retained_columns),
+        };
+        if let Some(digest) = digest {
+            if let Some(captured) = retained_proof::capture_key(data_dir, session_id) {
+                retained_proof::store_digest_with_captured_key(
+                    data_dir,
+                    session_id,
+                    &proof.retained_metas,
+                    digest,
+                    &captured,
+                );
+            }
+        }
+    }
     // The staged owner now holds every folded retained overlay, so the
     // entries those rows decided are obsolete — pruned only after the
     // swap, exactly as the rewrite funnel does. Failure here is a
@@ -3077,6 +3202,7 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     // fence might still verify against is removed (remove_packs also
     // invalidates; this keeps the ordering explicit in one place).
     delegation_runs::invalidate(data_dir, session_id);
+    retained_proof::forget(data_dir, session_id);
     child_pack::remove_packs(data_dir, session_id);
     for path in [
         transcript.with_extension("jsonl.tmp"),
