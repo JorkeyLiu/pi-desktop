@@ -842,13 +842,15 @@ fn corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict() {
 }
 
 #[test]
-fn source_stamp_change_after_restart_falls_back_to_strict() {
+fn owner_stamp_only_change_after_restart_still_reuses_durable_proof() {
     let db = test_db();
     let session_id = seeded(&db);
     transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
-    // Move the owner stamp without changing any bytes: the durable
-    // key no longer equals the current source, so the proof must miss
-    // even though the sidecar itself is intact.
+    // Move ONLY the owner stamp without changing any bytes: the owner
+    // stamp is not part of the reusable evidence (packs + ordered refs
+    // are unchanged), so the durable proof must still hit at zero
+    // frame reads — the splice's own full operation stamp is captured
+    // fresh by the caller and fences the operation itself.
     let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
     std::fs::File::options()
@@ -862,9 +864,177 @@ fn source_stamp_change_after_restart_falls_back_to_strict() {
     let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
     assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
     assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "owner-stamp-only change defeated the durable proof"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+fn checkpoint_record(id: &str, created_at: &str) -> CompactionRecord {
+    CompactionRecord {
+        id: id.into(),
+        summary: format!("summary {id}"),
+        first_kept_message_id: Some("u1".into()),
+        through_message_id: "u1".into(),
+        through_coord: None,
+        through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
+        tokens_before: 42_000,
+        usage: None,
+        retained_tail: Some(json!([{ "id": "u1", "role": "user", "content": "root ask" }])),
+        details: Some(json!({ "strategy": "task_flow" })),
+        provider_id: None,
+        model_id: None,
+        source: None,
+        created_at: created_at.into(),
+    }
+}
+
+#[test]
+fn durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(sidecar.exists(), "seeded proof sidecar must exist");
+    let sidecar_before = std::fs::read_to_string(&sidecar).unwrap();
+
+    // Three owner-only `appendCompaction` writes: each moves the owner
+    // stamp but touches neither the packs nor the ordered child refs,
+    // so none of them may defeat the durable proof.
+    for (id, created_at) in [
+        ("cp-carry-1", "2026-10-11T01:00:00.000Z"),
+        ("cp-carry-2", "2026-10-11T01:00:01.000Z"),
+        ("cp-carry-3", "2026-10-11T01:00:02.000Z"),
+    ] {
+        append_compaction(&db, &session_id, &checkpoint_record(id, created_at)).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).unwrap(),
+        sidecar_before,
+        "checkpoint appends rewrote the durable proof sidecar"
+    );
+
+    // Cold memory reset (simulated restart), then the scoped delete
+    // must reuse the durable proof at zero retained frame reads, with
+    // the checkpoints (filed before the deleted range) surviving.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "durable proof was defeated by owner-only checkpoint appends across a restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+    assert_eq!(
+        detail
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-carry-1", "cp-carry-2", "cp-carry-3"],
+        "surviving checkpoints were not preserved across the proof-hit splice"
+    );
+}
+
+#[test]
+fn pack_stamp_change_after_restart_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Move ONLY a pack stamp: pack generations+stamps ARE part of the
+    // reusable evidence, so the proof must miss even though the pack
+    // bytes and refs are unchanged.
+    let (_, _, pack) = owner_and_pack(&db, &session_id);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
         transcripts::read_stats::pack_frames_read(),
         1,
-        "durable proof survived a source-stamp change"
+        "durable proof survived a pack-stamp change"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn ref_metadata_change_after_restart_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Rewrite ONLY the child ref's call-id metadata in the owner: the
+    // packs and the ref identity fields are unchanged, but the ordered
+    // refs no longer hash to the proven digest, so the proof must
+    // miss and the strict pass must read the retained frame.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let owner = std::fs::read_to_string(&owner_path).unwrap();
+    let mut rewritten = String::new();
+    let mut changed = false;
+    for line in owner.lines() {
+        let mut value: Value = serde_json::from_str(line).unwrap();
+        if value.get("type").and_then(Value::as_str) == Some("child_ref")
+            && value.get("id").and_then(Value::as_str) == Some("child1")
+        {
+            value["callId"] = json!("call-bogus");
+            changed = true;
+            rewritten.push_str(&value.to_string());
+        } else {
+            rewritten.push_str(line);
+        }
+        rewritten.push('\n');
+    }
+    assert!(changed, "child_ref line for child1 not found in owner");
+    std::fs::write(&owner_path, rewritten).unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "durable proof survived a ref metadata change"
     );
     assert!(transcripts::read_stats::pack_bytes_read() > 0);
     let detail = get_session(&db, &session_id).unwrap().unwrap();
@@ -885,15 +1055,22 @@ fn session_removal_deletes_the_durable_sidecar_and_its_temp_files() {
     let session_id = seeded(&db);
     let sidecar = durable_sidecar(&db, &session_id);
     assert!(sidecar.exists(), "seeded proof sidecar must exist");
-    // A crashed persist leaves exactly this shape: the preferred temp
-    // name (`<id>.retained-proof.tmp`) plus a `unique_tmp_path` suffix.
-    let leftover = std::path::PathBuf::from(format!(
-        "{}.tmp",
-        sidecar.with_extension("retained-proof.tmp").display()
-    ))
-    .with_file_name(format!(
-        "{session_id}.retained-proof.tmp.tmp4242-0-123456789"
-    ));
+    // A crashed persist leaves exactly the shape the REAL publication
+    // helper generates: `unique_tmp_path` over the preferred temp name
+    // (`<id>.retained-proof.tmp`, i.e. the sidecar with its extension
+    // replaced by "tmp") plus its `.tmp<pid>-<counter>-<nanos>` suffix.
+    // Generating the name through the real helper pins helper and
+    // sweep to the same shape — a hand-built literal could drift from
+    // both and pass while the publication temp leaked.
+    let leftover = transcripts::child_pack::unique_tmp_path(&sidecar.with_extension("tmp"));
+    assert!(
+        leftover
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&format!("{session_id}.retained-proof.tmp.tmp"))),
+        "publication temp shape drifted from the sweep shape: {}",
+        leftover.display()
+    );
     std::fs::write(&leftover, b"{\"schema\":1,\"torn\":").unwrap();
     assert!(leftover.exists(), "planted temp leftover must exist");
     // Look-alikes the sweep must NOT touch: another session's

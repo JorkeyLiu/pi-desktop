@@ -21,39 +21,53 @@
 //!
 //! The proof itself is one bounded aggregate per session: a key pinning
 //! the exact source files (owner identity/length/mtime plus every pack
-//! generation's, mirroring `transcript_source_stamp`), a digest over the
-//! ordered packed-ref identities `(id, gen, off, len, pay)`, and a digest
-//! over the ordered index columns derived at proof time. No frame bodies
-//! and no copies of child history are retained. A lookup recomputes the
-//! key and the packed-ref digest from the *current* files and layout
-//! metas and compares; any append, repack, in-place edit, or ref tamper
-//! moves the key or the digest and the proof misses, sending the caller
-//! down the existing strict verification. The database is never the
-//! proof's source: the columns digest is compared against digests of the
-//! stored rows only as a drift check, exactly as the strict path compares
-//! stored rows against frame-derived columns.
+//! generation's, mirroring `transcript_source_stamp`) used as the
+//! planting fence, a digest over the ordered packed refs (identity plus
+//! call/tool/lineage/hint metadata), and a digest over the ordered
+//! index columns derived at proof time. No frame bodies and no copies
+//! of child history are retained. A lookup recomputes the packed-ref
+//! digest from the *current* layout metas and compares it against the
+//! proven digest under the *current pack stamps*: any repack, pack
+//! edit, or ref tamper moves the packs or the digest and the proof
+//! misses, sending the caller down the existing strict verification.
+//! The owner stamp is deliberately NOT part of the reusable evidence:
+//! appends that only extend the owner (inline rows, checkpoints —
+//! e.g. repeated `appendCompaction` writes) do not touch the packed
+//! frames or their refs, so they must not defeat an otherwise exact
+//! proof. Owner freshness for an actual splice is still fenced in
+//! full by the caller's operation stamps (`transcript_source_stamp`
+//! over owner+packs+snapshot, rechecked at preparation end and at
+//! commit), together with pack coverage, checkpoint restamp identity,
+//! ownership, and the stored-columns revalidation — none of which the
+//! proof hit bypasses. The database is never the proof's source: the
+//! columns digest is compared against digests of the stored rows only
+//! as a drift check, exactly as the strict path compares stored rows
+//! against frame-derived columns.
 //!
 //! The proof is a derived cache in the same family as the layout and
-//! snapshot caches, and it is also persisted — as a versioned sidecar
-//! (`<session_id>.retained-proof.json` beside the transcript) holding
-//! only the proof key stamps and the two digests above — so a verified
-//! proof survives a restart and the first scoped delete after it can
-//! reuse it at zero frame reads. The sidecar is never a message fact
-//! and never a proof source on its own: a durable hit is accepted only
-//! through the same [`lookup`] fence as a memory hit (exact current
-//! key equality plus the current ordered packed refs hashing to the
-//! proven digest), is re-seeded into memory, and remains subject to
-//! the caller's stored-columns revalidation. A missing, corrupt,
-//! wrong-schema, or stamp-mismatched sidecar is a plain miss and runs
-//! the strict verification whose verdict is unchanged. Frames the
-//! proof covers are still hash/shape verified at the moment the proof
-//! is created; afterwards, a frame whose body alone is corrupted in
-//! place (same length, same ref) is detected when the row is next
-//! truly read, which fails closed there — the splice neither serves
-//! nor alters the retained body, and the user explicitly accepted
-//! that delayed detection for completely unrelated retained
-//! sub-histories. Deleting a session removes its sidecar with the
-//! transcript (see `super::remove_session_files` via [`forget`]).
+//! snapshot caches, and it is also persisted — as a versioned,
+//! self-checked sidecar (`<session_id>.retained-proof.json` beside the
+//! transcript) holding only the session id, the pack generation stamps,
+//! the two digests above, and a checksum over them (no owner stamp, no
+//! paths) — so a verified proof survives a restart, including across
+//! owner-only checkpoint appends, and the first scoped delete after it
+//! can reuse it at zero frame reads. The sidecar is never a message
+//! fact and never a proof source on its own: a durable hit is accepted
+//! only through the same [`lookup`] fence as a memory hit (exact
+//! current pack stamps plus the current ordered packed refs hashing to
+//! the proven digest, under a valid self-check), is re-seeded into
+//! memory, and remains subject to the caller's stored-columns
+//! revalidation. A missing, corrupt, wrong-schema, self-check-failing,
+//! or pack-mismatched sidecar is a plain miss and runs the strict
+//! verification whose verdict is unchanged. Frames the proof covers
+//! are still hash/shape verified at the moment the proof is created;
+//! afterwards, a frame whose body alone is corrupted in place (same
+//! length, same ref) is detected when the row is next truly read,
+//! which fails closed there — the splice neither serves nor alters the
+//! retained body, and the user explicitly accepted that delayed
+//! detection for completely unrelated retained sub-histories. Deleting
+//! a session removes its sidecar with the transcript (see
+//! `super::remove_session_files` via [`forget`]).
 
 use std::{
     collections::HashSet,
@@ -71,8 +85,12 @@ use super::{
     layout::{self, FileIdentity, TranscriptLayout},
 };
 
-/// Domain seed for the packed-ref identity digest.
-const PACKED_REFS_DOMAIN: &[u8] = b"pi-desktop:retained-proof:packed-refs:v1\n";
+/// Domain seed for the packed-ref identity digest. v2 folds the ref
+/// metadata (call id / tool name / nested parent / hint) alongside the
+/// identity fields, so a metadata-only ref edit also misses.
+const PACKED_REFS_DOMAIN: &[u8] = b"pi-desktop:retained-proof:packed-refs:v2\n";
+/// Domain seed for the durable sidecar self-check digest.
+const SIDECAR_DOMAIN: &[u8] = b"pi-desktop:retained-proof:sidecar:v2\n";
 /// Domain seed for the derived index-columns digest.
 const COLUMNS_DOMAIN: &[u8] = b"pi-desktop:retained-proof:index-columns:v1\n";
 
@@ -93,7 +111,9 @@ const MAX_AGGREGATE_EVIDENCE_BYTES: u64 = 32 * 1024 * 1024;
 /// Durable sidecar schema. Bump on any incompatible shape change; a
 /// reader that meets any other schema misses and runs strict
 /// verification (the next successful plant rewrites the sidecar).
-const DURABLE_SCHEMA: u64 = 1;
+/// v2 drops the owner stamp (owner-only appends must not defeat the
+/// proof) and adds a self-check digest over the remaining fields.
+const DURABLE_SCHEMA: u64 = 2;
 /// A durable sidecar is one stamp set plus two digests — a few hundred
 /// bytes for any realistic pack-generation count. Anything larger is
 /// not a sidecar this code wrote and is refused unread.
@@ -162,19 +182,51 @@ struct DurableStamp {
     file_id: String,
 }
 
-/// The on-disk sidecar: stamps and digests only — no frame bodies, no
-/// message rows, nothing a transcript reader may treat as a message
-/// fact. Unknown fields or a schema other than [`DURABLE_SCHEMA`]
-/// refuse the whole file.
+/// The on-disk sidecar: the session id, the pack generation stamps,
+/// the two digests, and a self-check digest over all of them — no
+/// owner stamp, no paths, no frame bodies, no message rows, nothing a
+/// transcript reader may treat as a message fact. Unknown fields or a
+/// schema other than [`DURABLE_SCHEMA`] refuse the whole file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DurableProofFile {
     schema: u64,
     session_id: String,
-    owner: DurableStamp,
     packs: Vec<(u64, DurableStamp)>,
     packed_digest: String,
     columns_digest: String,
+    self_check: String,
+}
+
+/// Canonical self-check over every other sidecar field, so any
+/// single-field edit (including a columns-digest swap that would
+/// otherwise only be caught later by the caller's DB revalidation)
+/// misses at load. Computed identically at write and at load from the
+/// parsed fields; compared as exact lowercase hex.
+fn durable_self_check(
+    schema: u64,
+    session_id: &str,
+    packs: &[(u64, DurableStamp)],
+    packed_digest: &str,
+    columns_digest: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(SIDECAR_DOMAIN);
+    digest_u64(&mut hasher, schema);
+    digest_part(&mut hasher, session_id.as_bytes());
+    digest_u64(&mut hasher, packs.len() as u64);
+    for (gen, stamp) in packs {
+        digest_u64(&mut hasher, *gen);
+        digest_u64(&mut hasher, stamp.len);
+        digest_u64(&mut hasher, stamp.modified_secs);
+        digest_u64(&mut hasher, stamp.modified_nanos as u64);
+        digest_part(&mut hasher, stamp.platform.as_bytes());
+        digest_u64(&mut hasher, stamp.volume_id);
+        digest_part(&mut hasher, stamp.file_id.as_bytes());
+    }
+    digest_part(&mut hasher, packed_digest.as_bytes());
+    digest_part(&mut hasher, columns_digest.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// `<session_id>.retained-proof.json` beside the transcript, under the
@@ -230,13 +282,22 @@ fn key_to_durable(
     for (gen, stamp) in &key.packs {
         packs.push((*gen, stamp_to_durable(stamp)?));
     }
+    let packed_digest = hex::encode(packed_digest);
+    let columns_digest = hex::encode(columns_digest);
+    let self_check = durable_self_check(
+        DURABLE_SCHEMA,
+        &key.session_id,
+        &packs,
+        &packed_digest,
+        &columns_digest,
+    );
     Some(DurableProofFile {
         schema: DURABLE_SCHEMA,
         session_id: key.session_id.clone(),
-        owner: stamp_to_durable(&key.owner)?,
         packs,
-        packed_digest: hex::encode(packed_digest),
-        columns_digest: hex::encode(columns_digest),
+        packed_digest,
+        columns_digest,
+        self_check,
     })
 }
 
@@ -269,11 +330,21 @@ fn persist_durable(key: &ProofKey, packed_digest: [u8; 32], columns_digest: [u8;
     let Some(path) = durable_path(Path::new(&key.data_dir), &key.session_id) else {
         return;
     };
+    // Re-planting identical evidence (e.g. a splice commit re-registering
+    // the same packs+digests after only the owner moved) must not rewrite
+    // the sidecar: identical bytes already on disk are the same proof.
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == raw) {
+        return;
+    }
     let persisted = (|| -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = child_pack::unique_tmp_path(&path.with_extension("retained-proof.tmp"));
+        // Preferred temp is the sidecar name with its extension replaced
+        // by "tmp" (`<id>.retained-proof.tmp`); `unique_tmp_path` then
+        // appends its `.tmp<pid>-<counter>-<nanos>` suffix, which is
+        // exactly the shape the session-removal sweep matches.
+        let tmp = child_pack::unique_tmp_path(&path.with_extension("tmp"));
         let written = (|| -> std::io::Result<()> {
             let mut writer = child_pack::create_new_file(&tmp).map_err(std::io::Error::other)?;
             writer.write_all(raw.as_bytes())?;
@@ -302,15 +373,20 @@ fn persist_durable(key: &ProofKey, packed_digest: [u8; 32], columns_digest: [u8;
 }
 
 /// Load and strictly validate the durable sidecar against the CURRENT
-/// key and packed digest. Any deviation — missing/unreadable/oversized
-/// file, undecodable JSON, wrong schema, wrong session, non-canonical
-/// digest, or any stamp byte differing from the current source — is a
-/// plain miss. This is the sole durable entry point and it grants
-/// nothing the in-memory [`lookup`] fence would not grant.
+/// pack stamps and packed digest. Any deviation —
+/// missing/unreadable/oversized file, undecodable JSON, wrong schema,
+/// wrong session, failed self-check, non-canonical digest, or any pack
+/// generation/stamp differing from the current packs — is a plain
+/// miss. The owner stamp is not consulted: owner-only appends
+/// (inline/checkpoint rows) leave packs and refs untouched and must
+/// not defeat the proof; the caller's full owner+pack+snapshot
+/// operation fences still guard the splice itself. This is the sole
+/// durable entry point and it grants nothing the in-memory [`lookup`]
+/// fence would not grant.
 fn load_durable(
     data_dir: &Path,
     session_id: &str,
-    current_key: &ProofKey,
+    current_packs: &[(u64, FileStamp)],
     packed_digest: [u8; 32],
 ) -> Option<RetainedProof> {
     let path = durable_path(data_dir, session_id)?;
@@ -326,6 +402,17 @@ fn load_durable(
     {
         return None;
     }
+    if file.self_check
+        != durable_self_check(
+            file.schema,
+            &file.session_id,
+            &file.packs,
+            &file.packed_digest,
+            &file.columns_digest,
+        )
+    {
+        return None;
+    }
     let columns_digest = decode_digest(&file.columns_digest)?;
     if decode_digest(&file.packed_digest)? != packed_digest {
         return None;
@@ -334,13 +421,7 @@ fn load_durable(
     for (gen, stamp) in &file.packs {
         packs.push((*gen, stamp_from_durable(stamp)?));
     }
-    let restored_key = ProofKey {
-        data_dir: data_dir.to_string_lossy().into_owned(),
-        session_id: session_id.to_string(),
-        owner: stamp_from_durable(&file.owner)?,
-        packs,
-    };
-    if restored_key != *current_key {
+    if packs != current_packs {
         return None;
     }
     Some(RetainedProof {
@@ -389,7 +470,13 @@ fn proof_key(data_dir: &Path, session_id: &str) -> Option<ProofKey> {
 /// for row count alone.
 fn aggregate_evidence_bytes(metas: &[ChildRefMeta]) -> u64 {
     metas.iter().fold(0u64, |total, meta| {
-        total.saturating_add((meta.id.len() + meta.pay.len() + 24) as u64)
+        let metadata = meta.call_id.as_ref().map_or(0, |v| v.len())
+            + meta.tool_name.as_ref().map_or(0, |v| v.len())
+            + meta.nested_parent.as_ref().map_or(0, |v| v.len())
+            // The hint folds as its serialized form; bound it with a
+            // fixed allowance over its role string.
+            + meta.hint.as_ref().map_or(0, |hint| hint.role.len() + 256);
+        total.saturating_add((meta.id.len() + meta.pay.len() + metadata + 24) as u64)
     })
 }
 
@@ -420,14 +507,28 @@ fn digest_opt_str(hasher: &mut Sha256, value: Option<&str>) {
     }
 }
 
-/// Feed one packed-ref identity into a packed-refs digest hasher, in the
-/// caller's (physical) order.
+/// Feed one packed ref into a packed-refs digest hasher, in the
+/// caller's (physical) order: identity fields plus the trust-relevant
+/// metadata the layout derived from the same owner ref line (call id,
+/// tool name, nested parent, child-facts hint), so a metadata-only
+/// owner edit misses exactly like an identity edit.
 fn update_packed_refs_digest(hasher: &mut Sha256, meta: &ChildRefMeta) {
     digest_part(hasher, meta.id.as_bytes());
     digest_u64(hasher, meta.gen);
     digest_u64(hasher, meta.off);
     digest_u64(hasher, meta.len);
     digest_part(hasher, meta.pay.as_bytes());
+    digest_opt_str(hasher, meta.call_id.as_deref());
+    digest_opt_str(hasher, meta.tool_name.as_deref());
+    digest_opt_str(hasher, meta.nested_parent.as_deref());
+    match &meta.hint {
+        Some(hint) => {
+            hasher.update([1u8]);
+            let raw = serde_json::to_string(hint).unwrap_or_default();
+            digest_part(hasher, raw.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
 }
 
 /// Fold one row's projected index columns into a columns-digest hasher.
@@ -476,8 +577,11 @@ fn packed_refs_digest(metas: &[ChildRefMeta]) -> [u8; 32] {
 }
 
 /// Look up a proof for the current source and the ordered packed refs
-/// `metas`: the current file stamps must equal the proven key and the
-/// current refs must hash to the proven packed digest. Any miss is a
+/// `metas`: the current pack stamps must equal the proven packs and
+/// the current refs must hash to the proven packed digest. The owner
+/// stamp is not part of the reusable evidence (see the module doc):
+/// owner-only appends carry a proof over, while the caller's full
+/// operation fences still guard the splice itself. Any miss is a
 /// plain `None` — the caller runs the strict per-frame verification.
 pub(crate) fn lookup(
     data_dir: &Path,
@@ -490,11 +594,12 @@ pub(crate) fn lookup(
     let key = proof_key(data_dir, session_id)?;
     let packed_digest = packed_refs_digest(metas);
     if let Ok(mut state) = proof_state().lock() {
-        if let Some(position) = state
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && entry.packed_digest == packed_digest)
-        {
+        if let Some(position) = state.entries.iter().position(|entry| {
+            entry.key.session_id == key.session_id
+                && entry.key.data_dir == key.data_dir
+                && entry.key.packs == key.packs
+                && entry.packed_digest == packed_digest
+        }) {
             state.tick = state.tick.wrapping_add(1);
             let tick = state.tick;
             let entry = &mut state.entries[position];
@@ -507,11 +612,12 @@ pub(crate) fn lookup(
     }
     // Memory miss (cold process / evicted entry): the durable sidecar
     // may still hold a proof planted by a previous process. It is
-    // admitted only through the identical fence above — restored key
-    // exactly equal to the current key, packed digest exactly the
-    // current refs' digest — and then re-seeded into memory so repeats
-    // stay memory hits. Any sidecar deviation is a plain miss here.
-    let proof = load_durable(data_dir, session_id, &key, packed_digest)?;
+    // admitted only through the identical fence above — restored pack
+    // stamps exactly equal to the current packs, packed digest exactly
+    // the current refs' digest, self-check valid — and then re-seeded
+    // into memory so repeats stay memory hits. Any sidecar deviation
+    // is a plain miss here.
+    let proof = load_durable(data_dir, session_id, &key.packs, packed_digest)?;
     insert_entry(key, proof.packed_digest, proof.columns_digest);
     Some(proof)
 }
