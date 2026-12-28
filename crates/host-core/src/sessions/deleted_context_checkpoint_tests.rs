@@ -1099,3 +1099,141 @@ fn splice_delete_preserves_packed_child_snapshot_and_prior_checkpoint_identity()
     assert!(search_messages(&db, "deletemarker", 10).unwrap().is_empty());
     assert_eq!(search_messages(&db, "gammakeep", 10).unwrap().len(), 2);
 }
+
+#[test]
+fn failed_staged_swap_removes_only_its_own_kept_temp() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    four_turns(&db, &session.id);
+    seed_chain(&db, &session.id);
+
+    let data_dir = db.data_dir();
+    let live_path = transcripts::transcript_path(data_dir, &session.id).unwrap();
+    let live_before = std::fs::read(&live_path).unwrap();
+    // A foreign temp beside the live file (another writer's staged
+    // work) must survive this call's failure path untouched; sweeping
+    // cleanup of temps this call did not create is out of bounds.
+    let foreign_tmp = live_path.with_extension("jsonl.tmp-foreign-sentinel");
+    std::fs::write(&foreign_tmp, b"another writer staged bytes").unwrap();
+    let temp_names = |data_dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(data_dir.join("sessions"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        names.sort();
+        names
+    };
+    let foreign_name = foreign_tmp
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(temp_names(data_dir), vec![foreign_name.clone()]);
+
+    // Covering checkpoints force the staged filtering rewrite
+    // (retired lines omitted via the kept temp); inject a one-shot
+    // failure into its swap onto the staged owner. The destination
+    // fragment is this session's id, unique to this test's files.
+    transcripts::arm_swap_failure_for_test(&session.id);
+    let discard_set: std::collections::HashSet<String> =
+        ["u3".to_string(), "a3".to_string()].into_iter().collect();
+    let splice = transcripts::prepare_splice_discard(
+        data_dir,
+        &session.id,
+        &discard_set,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .unwrap();
+    assert!(
+        splice.is_none(),
+        "an injected staged-swap failure must refuse the splice"
+    );
+    assert_eq!(
+        temp_names(data_dir),
+        vec![foreign_name],
+        "the failed call must remove its own kept temp and the staged owner, and no other temp"
+    );
+    assert_eq!(
+        std::fs::read(&foreign_tmp).unwrap(),
+        b"another writer staged bytes",
+        "a foreign temp must never be cleaned up by this call"
+    );
+    assert_eq!(
+        std::fs::read(&live_path).unwrap(),
+        live_before,
+        "a failed staged swap must leave the live transcript untouched"
+    );
+}
+
+#[test]
+fn prepare_tail_splice_refuses_physical_through_into_tail() {
+    let db = test_db();
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    for (id, ts) in [
+        ("keep1", "2026-01-01T00:00:00Z"),
+        ("tail1", "2026-01-01T00:00:01Z"),
+        ("tail2", "2026-01-01T00:00:02Z"),
+    ] {
+        append_message(&db, &session.id, &msg(id, "user", id, ts), None).unwrap();
+    }
+    // Same out-of-order legacy shape as the locked-path test: the
+    // checkpoint line sits before the anchored row in the file, its
+    // only tail anchor is the physical `through_message_id`, and it
+    // carries no source/logical anchor.
+    let record = CompactionRecord {
+        id: "cp-offlock-physical".into(),
+        summary: "legacy physical through".into(),
+        first_kept_message_id: Some("keep1".into()),
+        through_message_id: "tail2".into(),
+        through_coord: None,
+        through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
+        tokens_before: 100,
+        usage: None,
+        retained_tail: None,
+        details: None,
+        provider_id: None,
+        model_id: None,
+        source: None,
+        created_at: "2026-01-01T00:00:03Z".into(),
+    };
+    let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+    let owner = std::fs::read_to_string(&path).unwrap();
+    let checkpoint_line = format!(
+        "{{\"type\":\"compaction\",{}}}\n",
+        serde_json::to_string(&record)
+            .unwrap()
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+    );
+    let mut rebuilt = String::new();
+    for line in owner.lines() {
+        if line.contains("\"tail1\"") && line.contains("\"type\":\"message\"") {
+            rebuilt.push_str(checkpoint_line.trim_end_matches('\n'));
+            rebuilt.push('\n');
+        }
+        rebuilt.push_str(line);
+        rebuilt.push('\n');
+    }
+    std::fs::write(&path, rebuilt).unwrap();
+    transcripts::layout::invalidate(db.data_dir(), &session.id);
+    let live_before = std::fs::read(&path).unwrap();
+
+    let prepared = match prepare_tail_splice(db.data_dir(), &session.id, "tail1") {
+        Some(Err(error)) => error,
+        Some(Ok(_)) => panic!("physical through into the tail must refuse off-lock"),
+        None => panic!("preparation must decide, not doubt"),
+    };
+    assert!(
+        prepared
+            .to_string()
+            .contains("CONFLICT: tail deletion crosses a compaction record"),
+        "physical through into the tail must refuse off-lock too, got {prepared}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), live_before);
+}

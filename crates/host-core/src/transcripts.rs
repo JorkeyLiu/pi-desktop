@@ -1950,8 +1950,55 @@ fn write_transcript_with_compactions_guarded(
 /// swap leaves the old transcript untouched and keeps the temp file, so the
 /// caller can still recover the newest content by hand.
 fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if fail_swap_into_place_for_test(path) {
+        anyhow::bail!("injected swap failure for {}", path.display());
+    }
     fs::rename(tmp, path).with_context(|| format!("replace {}", path.display()))?;
     Ok(())
+}
+
+/// Test-only one-shot swap failure, keyed to a destination file-name
+/// fragment so parallel tests never consume another test's injection
+/// (the staged splice's destination is a per-session temp path whose
+/// file name carries the session id). Arming makes the next matching
+/// `swap_into_place` fail before any rename, leaving its source temp
+/// exactly where the caller staged it.
+#[cfg(test)]
+static SWAP_FAILURE_DESTINATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_swap_failure_for_test(destination_name_fragment: &str) {
+    SWAP_FAILURE_DESTINATIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(destination_name_fragment.to_string());
+}
+
+#[cfg(test)]
+fn fail_swap_into_place_for_test(destination: &Path) -> bool {
+    let Some(registered) = SWAP_FAILURE_DESTINATIONS.get() else {
+        return false;
+    };
+    let Some(name) = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return false;
+    };
+    let mut registered = registered.lock().unwrap();
+    let Some(fragment) = registered
+        .iter()
+        .find(|fragment| name.contains(fragment.as_str()))
+        .cloned()
+    else {
+        return false;
+    };
+    registered.remove(&fragment);
+    true
 }
 
 /// Rewrite exactly one message line, copying every other line through
@@ -2979,7 +3026,14 @@ pub(crate) fn prepare_splice_discard(
                 let _ = fs::remove_file(&kept_tmp);
                 return copied;
             }
-            swap_into_place(&kept_tmp, &tmp)?;
+            if let Err(error) = swap_into_place(&kept_tmp, &tmp) {
+                // The staged splice failed: this call's own kept temp
+                // is dead weight, so remove it. `tmp` (the staged
+                // owner) is removed by the outer refusal below, and
+                // the live transcript is never touched here.
+                let _ = fs::remove_file(&kept_tmp);
+                return Err(error);
+            }
             Ok(())
         })();
         if staged.is_err() {

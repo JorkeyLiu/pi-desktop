@@ -6930,6 +6930,7 @@ pub(crate) fn prepare_tail_splice(
         transcripts::read_compactions_with_layout(data_dir, session_id, &layout).ok()?;
     let source_depends_on_tail = compactions.iter().any(|record| {
         record.id == anchor_message_id
+            || tail_ids.contains(record.through_message_id.as_str())
             || record
                 .source
                 .as_ref()
@@ -8216,9 +8217,14 @@ pub fn delete_tail_from(
     // exists. `compaction_offsets` is the physical evidence of a divider in the
     // discarded suffix; the source and logical-through checks cover the
     // logical dependency. A record reaching coverage into the tail by
-    // its logical anchor refuses exactly like one naming it physically.
+    // its logical anchor refuses exactly like one naming it physically:
+    // the physical `through_message_id` anchor is checked as its own
+    // disjunct, so a legacy/source-less or out-of-order record whose
+    // only tail anchor is the physical through refuses here too, even
+    // when it was filed before the cut.
     let source_depends_on_tail = compactions.iter().any(|record| {
         record.id == anchor_message_id
+            || tail_ids.contains(record.through_message_id.as_str())
             || record
                 .source
                 .as_ref()
@@ -12056,6 +12062,82 @@ mod tests {
             )
             .unwrap();
         (raw, count)
+    }
+
+    #[test]
+    fn delete_tail_from_refuses_physical_through_into_tail_without_mutation() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        for (id, ts) in [
+            ("keep1", "2026-01-01T00:00:00Z"),
+            ("tail1", "2026-01-01T00:00:01Z"),
+            ("tail2", "2026-01-01T00:00:02Z"),
+        ] {
+            append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
+        }
+        // Legacy/source-less checkpoint whose only tail anchor is the
+        // physical `through_message_id`: no source, no logical anchor,
+        // first-kept before the cut. Its line is spliced into the file
+        // BEFORE the anchored row (out-of-order filing, as a legacy
+        // writer could leave it), so the physical divider offset sits
+        // before the cut and cannot mask the anchor check.
+        let record = CompactionRecord {
+            id: "cp-physical-thru".into(),
+            summary: "legacy physical through".into(),
+            first_kept_message_id: Some("keep1".into()),
+            through_message_id: "tail2".into(),
+            through_coord: None,
+            through_position: None,
+            logical_through_message_id: None,
+            logical_through_coord: None,
+            logical_through_position: None,
+            tokens_before: 100,
+            usage: None,
+            retained_tail: None,
+            details: None,
+            provider_id: None,
+            model_id: None,
+            source: None,
+            created_at: "2026-01-01T00:00:03Z".into(),
+        };
+        let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
+        let owner = std::fs::read_to_string(&path).unwrap();
+        let checkpoint_line = format!(
+            "{{\"type\":\"compaction\",{}}}\n",
+            serde_json::to_string(&record)
+                .unwrap()
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+        );
+        assert!(
+            owner.contains("\"id\":\"tail1\""),
+            "fixture owner must contain the anchored row:\n{owner}"
+        );
+        // Splice before the tail1 line specifically: rebuild by lines.
+        let mut rebuilt = String::new();
+        for line in owner.lines() {
+            if line.contains("\"tail1\"") && line.contains("\"type\":\"message\"") {
+                rebuilt.push_str(checkpoint_line.trim_end_matches('\n'));
+                rebuilt.push('\n');
+            }
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+        }
+        std::fs::write(&path, &rebuilt).unwrap();
+        // The spliced line simulates a legacy file written this way from
+        // the start; drop layout caches so the next read rescans it whole
+        // instead of trusting the append-only incremental layout.
+        transcripts::layout::invalidate(db.data_dir(), &session.id);
+        let before = file_and_index_state(&db, &session.id);
+
+        let error = delete_tail_from(&db, &session.id, "tail1").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CONFLICT: tail deletion crosses a compaction record"),
+            "physical through into the tail must refuse, got {error}"
+        );
+        assert_eq!(file_and_index_state(&db, &session.id), before);
     }
 
     #[test]
