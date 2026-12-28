@@ -621,12 +621,34 @@ fn remove_durable_file(path: &Path) {
         }
     }
 }
+/// Whether `name` has exactly the shape [`super::child_pack::unique_tmp_path`]
+/// generates for this session's sidecar publication temp:
+/// `<session_id>.retained-proof.tmp` followed by
+/// `.tmp<pid>-<counter>-<nanos>`, three non-empty decimal fields. A
+/// bare preferred name, a partial or extended suffix, a non-decimal
+/// field, or any other session's temp therefore never matches and is
+/// never swept — only temps this code's own publication path could
+/// have produced are removed.
+fn is_durable_tmp_name(name: &str, session_id: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!("{session_id}.retained-proof.tmp.tmp")) else {
+        return false;
+    };
+    let mut fields = rest.split('-');
+    matches!(
+        (fields.next(), fields.next(), fields.next(), fields.next()),
+        (Some(pid), Some(counter), Some(nanos), None)
+            if !pid.is_empty()
+                && !counter.is_empty()
+                && !nanos.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && counter.bytes().all(|byte| byte.is_ascii_digit())
+                && nanos.bytes().all(|byte| byte.is_ascii_digit())
+    )
+}
 
 /// Remove the durable sidecar plus every publication temp a crashed
-/// [`persist_durable`] may have left for this session. Temp names are
-/// `unique_tmp_path` suffixes on `<session_id>.retained-proof.tmp`, so
-/// they share the exact prefix swept here; no other session's files —
-/// and no non-temp file of this session — match it. Best-effort:
+/// [`persist_durable`] may have left for this session. Only names
+/// matching [`is_durable_tmp_name`] exactly are swept. Best-effort:
 /// failures are logged (above) and never change the outcome of the
 /// deletion that triggered the sweep.
 fn remove_durable_files(data_dir: &Path, session_id: &str) {
@@ -637,7 +659,6 @@ fn remove_durable_files(data_dir: &Path, session_id: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    let tmp_prefix = format!("{session_id}.retained-proof.tmp.tmp");
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -650,7 +671,7 @@ fn remove_durable_files(data_dir: &Path, session_id: &str) {
         let name = entry.file_name();
         if name
             .to_str()
-            .is_some_and(|name| name.starts_with(&tmp_prefix))
+            .is_some_and(|name| is_durable_tmp_name(name, session_id))
         {
             remove_durable_file(&entry.path());
         }

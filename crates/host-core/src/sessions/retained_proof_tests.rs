@@ -896,12 +896,44 @@ fn session_removal_deletes_the_durable_sidecar_and_its_temp_files() {
     ));
     std::fs::write(&leftover, b"{\"schema\":1,\"torn\":").unwrap();
     assert!(leftover.exists(), "planted temp leftover must exist");
+    // Look-alikes the sweep must NOT touch: another session's
+    // correctly-shaped temp, this session's bare preferred temp name,
+    // and near-prefix variants whose suffix is not exactly
+    // `.tmp<pid>-<counter>-<nanos>` in decimal.
+    let sessions_dir = db.data_dir().join("sessions");
+    let survivor_names: Vec<String> = vec![
+        "00000000-0000-0000-0000-000000000000.retained-proof.tmp.tmp4242-0-123456789".into(),
+        "retained-proof-lookalike.retained-proof.tmp.tmp4242-0-123456789".into(),
+        format!("{session_id}.retained-proof.tmp"),
+        format!("{session_id}.retained-proof.tmpxyz"),
+        format!("{session_id}.retained-proof.tmp.tmp"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0-123456789-extra"),
+        format!("{session_id}.retained-proof.tmp.tmp4242--123456789"),
+        format!("{session_id}.retained-proof.tmp.tmpabc-0-123456789"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0-123456789.json"),
+    ];
+    let survivors: Vec<std::path::PathBuf> = survivor_names
+        .iter()
+        .map(|name| sessions_dir.join(name))
+        .collect();
+    for survivor in &survivors {
+        std::fs::write(survivor, b"keep me").unwrap();
+    }
     transcripts::remove_session_files(db.data_dir(), &session_id);
     assert!(!sidecar.exists(), "durable sidecar outlived its session");
     assert!(
         !leftover.exists(),
         "crashed-persist temp leftover outlived its session"
     );
+    for survivor in &survivors {
+        assert_eq!(
+            std::fs::read(survivor).unwrap().as_slice(),
+            b"keep me".as_slice(),
+            "look-alike file was swept: {}",
+            survivor.display()
+        );
+    }
 }
 
 /// Rewrite one digest field of the canonical sidecar with a different
