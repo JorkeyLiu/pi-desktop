@@ -2917,6 +2917,24 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   an unrelated opted-in B read still completes before release (the
   queued followers hold no global permit), including cancelling one
   queued follower and confirming a later fresh A read completes.
+  6) Oversized sidecar convergence (real Host RPC): run
+  `node scripts/e2e/task-snapshot-groupcross.mjs` (minimal CLI:
+  `--host-bin=<path>`, `--out=<result.json>`, `--keep` only; exits
+  0 pass / 1 fail / 2 usage, precondition, or disk-floor). The fixed
+  scenario seeds 32 unrelated `Task` keys whose live snapshot set
+  exceeds the former 32 MiB scan ceiling (the last key left running),
+  cold-restarts the Host, then appends 200 accepted running updates
+  to that still-running target and settles it, followed only by
+  ordinary appends. It then waits — with no further RPC — for the
+  on-disk bounded condition and requires that condition both before
+  and after two cold restarts, with exact effective state for the
+  target, every unaffected key, and the ordinary messages at each
+  restart, and — asserted only after that final Host has shut down —
+  no worker stage temp/marker left behind (unique
+  `<sessionId>.snapshots.tmp.tmp…` temps and their `.stage-lock`
+  markers); stage files seen while a Host is still live are recorded,
+  never asserted, and the persistent `.snapshots.lock` is expected
+  and never counted as a leftover.
 - **Expected**: The main view shows the settled `Task` card with the exact
   existing `childRunFacts` semantics (page-local caps) and no standalone
   non-final child rows; expansion still returns every original child row. The
@@ -2962,6 +2980,16 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   and is never judged equivalent, while the marked candidate is judged against
   the full oracle under its intentional-omission contract, with scoped recovery
   returning the omitted rows in full for both `producer` and `canonical`.
+  For step 6, convergence is on disk with no further RPC after the
+  settled append: at both required measures (before and after the
+  restarts, no OR rescue) the streamed authoritative parse has zero
+  parse errors, every line is a complete schema-1 line for the
+  session, every seeded pair is still present live, and dead residue
+  is below the writer trigger (dead < 8 MiB OR dead*2 < live);
+  append latencies, restart gets, and disk bytes are recorded in the
+  result JSON, never asserted. A worker stage temp/marker still
+  present after shutdown fails the run; the persistent
+  `.snapshots.lock` is expected and is never targeted as residue.
 - **Specs linked**: `03-runtime/06-host-rpc-protocol.md` (`session.get`),
   `03-runtime/04-data-storage.md` §2.1, ADR 0360, ADR 0359, ADR 0335
 - **Acceptance**: C (session open and delegation display), F (persistence and
@@ -2981,7 +3009,19 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   refusal); `packages/agent-runtime/src/runtime-projection-resume.test.ts` and
   `packages/agent-runtime/src/delegation-history-fetch.test.ts` (boot seed and
   scoped hydration); the real-host journey above; and the compare harness above
-  with `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`.
+  with `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`;
+  for step 6, `crates/host-core/src/transcripts_snapshots_tests/maintenance.rs`
+  (oversized and cold-cache convergence past the former ceiling,
+  graft/restage, one publication per turn with no-growth cache rebase
+  instead of self-reparse, graft yield and two-session fairness order,
+  append queued after stage not lost, continuation accepted and drained
+  after shutdown begins, no-work jobs without an orphan scan,
+  crash-orphan stage reaping, discard reaping, worker spawn-failure and
+  panic isolation, unavailable-identity refusal),
+  `node --test scripts/e2e/task-snapshot-groupcross.test.mjs` (pure
+  model: trigger edges, bound evaluation, line classification, exact
+  effective-state checks, minimal CLI), and the real-Host scenario
+  itself, `node scripts/e2e/task-snapshot-groupcross.mjs`.
 - **Status**: Documented; acceptance only — no run result is claimed here.
   Crash-recovery prefix handling, delete/rewrite/fork cleanup, older-build
   behaviour on a profile containing run files, and measured costs are not

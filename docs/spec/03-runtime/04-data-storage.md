@@ -1624,29 +1624,62 @@ dropped launches survive per the revision semantics above; and session
 deletion still expunges the whole sidecar. This changes no sidecar or
 transcript format, cache, public API, or migration.
 
-Append-triggered convergence is separate from that prune: once an append is
-durable, if the read cache records at least 8 MiB of superseded bytes —
-counted exactly, as the bytes of fully accepted schema-1 lines a newer
-accepted line for the same key replaced, and never counting foreign,
-malformed, newer-schema, or torn bytes — and those bytes are at least half
-the live bytes, the writer may fold the sidecar in one streaming pass. The
-fold drops precisely the byte ranges recorded for superseded lines at read
-time and copies every other byte verbatim (it never re-parses a line to
-decide keep/drop, so a line lacking `message`/`savedAt` survives); only the
-newest line per key can be superseded, never the live one. To bound the
-synchronous spike on the append path (there is no wall-clock budget), a
-fold is skipped entirely when the whole sidecar exceeds 32 MiB: such a
-pre-existing oversized file stays append-only on this path — at the cost
-of not reclaiming its dead bytes until a full transcript rewrite prunes it,
-a mandatory single-message `forget` removes a decided entry, or the session
-is deleted; a proven safe ordinary scoped discard no longer promises that
-reclamation either, since it preserves the decided overlay in place —
-and is never truncated; past that ceiling the reader also releases its
-superseded-range tracking (latest-per-key reads continue) until the cache
-entry is rebuilt for a shrunken or replaced file, so an oversized sidecar
-does not grow cache memory without bound. A failed fold warns only, keeps the parsed cache,
-and retries only after obsolete bytes grow a further 8 MiB past the amount
-recorded at the failure, instead of re-scanning on every append. Output
+Append-triggered convergence is separate from that prune. Superseded
+volume is one directly tracked O(1) scalar per cache entry, incremented
+by the previous live line's length each time a fully accepted schema-1
+line replaces it (foreign, malformed, newer-schema, and torn bytes never
+count); the live side of the trigger is the sum of the resident latest
+spans taken at plan time. Latest-per-key accounting therefore costs the
+same at any file size and there is no per-update range set to overflow
+or release, and no second accepted-bytes total is kept.
+Once an append is durable, if that scalar is at least 8 MiB, at least the
+fold-failure backoff floor, and at least half the live bytes, the append
+queues coalesced background maintenance for its session and returns; it
+never folds synchronously. A single process-wide worker stages the fold
+outside every lock: a complete schema-1 line for this session in plan
+territory that is not the latest range for its key drops, and every other
+byte — live, foreign, malformed, newer-schema, invalid UTF-8, appends
+after the plan, and any torn tail — is copied verbatim; only the newest
+line per key can drop, never the live one. Publication takes the shared
+write guard only briefly, revalidates the source stamp (file identity,
+length, mtime/ctime) taken from the pinned source handle, grafts a tail
+that only grew during staging verbatim when that growth is at most
+8 MiB, and otherwise aborts and restages outside the guard against a
+fresh plan; any other source change likewise restages, with at most
+three stale restages per turn before the job is re-queued. A maintenance
+turn publishes at most once. A pure no-growth publish (nothing appended
+during staging and no post-plan bytes in the staged source) ends the
+turn: the resident cache entry is then rebased in place only when that
+is provably exact — its identity and complete length still describe the
+staged source and every live span remaps length-preservingly to its range
+in the published file, all proven before any span mutates; content,
+charges, and torn-tail classification survive verbatim, obsolete
+accounting resets to zero in the new file, and the backoff floor is
+cleared. Any mismatch leaves the entry untouched and falls back to
+conservative invalidation (the next access cold-reloads), so a no-growth
+fold does not re-parse the file it just published unless that proof
+fails. A grafted publish — any growth during staging or post-plan bytes
+already in the staged source — instead invalidates the entry
+conservatively, ends the turn after that one publication, and re-queues
+the session at the back of the queue, behind every already-queued
+session, so the next session runs before this one restages; appends
+queued during the turn coalesce into that same back-of-queue entry. A
+finite burst therefore still converges even after its final append has
+returned, one publication per turn. There is no
+file-size ceiling: a cold oversized sidecar converges on its first
+qualifying update exactly like a hot one. The one append-only exception
+is a file whose identity is unavailable, where no publish can be made
+safe against delete-and-recreate aliasing; that run stops without
+swapping and is not retried in a tight loop. A failed fold warns only,
+keeps the parsed cache, and retries only after obsolete bytes grow a
+further 8 MiB past the amount recorded at the failure, instead of
+re-staging on every append. At host shutdown, after request tasks
+drain, queued maintenance is drained under a bounded wait; a turn
+continuation queued by a grafted yield or a stale-exhausted turn is
+accepted even after shutdown begins and is drained with the existing
+work, while new external queues stay refused; jobs still queued at that
+bound are dropped with an error log rather than hanging shutdown; work
+that completes leaves no stage temp or marker behind.
 The parsed overlay cache behind those reads is process-local derived
 state and is budget-managed independently of the sidecar: at most 128
 session entries and a 64 MiB estimated-charge target across them (the
@@ -1657,8 +1690,8 @@ bound and not an RSS measurement — so the pinned oversize entry
 admitted alone (below) can exceed it by itself. An entry's
 charge is updated incrementally where its newly parsed lines land —
 owned string capacities and JSON bodies of each cached message, the
-index keys, the span tuples (including each live line's charge), the
-superseded-range slots, and a per-entry aside — never by re-walking
+index keys, the span tuples (including each live line's charge), and
+a per-entry aside — never by re-walking
 resident messages on a read, so a cache hit stays O(1) in cache size.
 Evicting an entry drops only the in-memory copy; the sidecar is
 untouched, and the next access re-parses appended complete lines from
@@ -1685,8 +1718,13 @@ load, resident or not (including after overlay eviction), so a
 replaced sidecar's old floor is dropped rather than gating the new
 file. Neither budget changes the sidecar format, the write lock, or
 any read result: a cache miss is a re-parse, never different content.
-goes to the usual temp file, is synced, and is swapped atomically; a
-failure before the swap leaves the sidecar untouched and removes the temp.
+a fold's staged copy goes to a unique per-session temp, is synced, and
+is swapped atomically under the guard; a failure before the swap leaves
+the sidecar untouched and removes the temp this call created. Each stage
+temp carries a companion marker file (the temp name plus `.stage-lock`)
+whose exclusive lock the staging owner holds for the stage's whole life,
+created and locked before the temp is visible, so a crash-orphaned stage
+is provably ownerless once its marker lock is free.
 All sidecar writes — append, fold, rewrite/prune, forget, and discard —
 are serialized across processes by one shared, persistent lock file
 (`sessions/.snapshots.lock`, created lazily on first sidecar write and
@@ -1694,12 +1732,21 @@ never renamed, replaced, or unlinked, so its inode is stable across sidecar
 atomic renames and no per-session lock residue exists to race on delete).
 An operation on a session with no sidecar (a rewrite, forget, or discard
 during session deletion) creates no lock file at all; an existing lock
-file is never unlinked, and a session's own leftover fold temp is disposed
-of only under the lock when that session is actually deleted.
+file is never unlinked, and a session's own leftover fold stages are
+reaped under the lock only when their marker lock is free — once per
+genuine fold turn for that session (the plan is computed first, so a
+no-work job pays no whole-sessions-directory scan) or on its discard —
+never while a live
+owner's marker stays locked; on a platform refusing file locks a stage
+is skipped rather than deleted blind, so its residue can remain until
+the session's stages are otherwise removed.
 Writers take it with blocking `File::lock` (stable since Rust 1.89; the
 repo carries no `rust-version` pin and CI floats on current stable) and
-hold one acquisition through the append, cache refresh, and any fold —
-helpers under a held guard never re-acquire. A mandatory write (append,
+hold one acquisition through the append and cache refresh; the append
+then releases the guard before queueing maintenance, and a fold stages
+outside the guard, takes it only briefly to create stage files and to
+publish, and never re-acquires it recursively — helpers under a held
+guard never re-acquire. A mandatory write (append,
 rewrite/forget, discard) that cannot take the lock fails explicitly; it
 never skips silently and never writes unprotected, so an explicit edit's
 `forget` cannot report success while its old entry survives to resurrect.
@@ -1736,9 +1783,9 @@ the suffix ` #torn-tail-fenced` and a newline before its own record, so
 the tail's original bytes remain verbatim as the prefix of the same
 physical line but the line can never parse, and therefore can never be
 promoted into an overlay by that terminating newline (which is what the
-main transcript's append does, and is correct there). The 32 MiB scan
-ceiling above bounds fold tracking only; it is never an exception to
-this classification. Every other tail (foreign, newer-schema,
+main transcript's append does, and is correct there). No file-size
+ceiling bounds this classification or the fold's superseded accounting;
+neither is ever an exception to it. Every other tail (foreign, newer-schema,
 malformed, invalid UTF-8) keeps the plain termination and stays
 unaccepted either way. A mandatory `forget`/prune instead removes an
 excluded parseable tail outright — a tail-only sidecar included — like a
@@ -1771,8 +1818,9 @@ predicate drops, superseded lines of retained keys, empty lines (the
 historical rewrite behaviour), and an excluded parseable tail as above.
 The cost is two logical reads and two parses of the file while holding
 the lock; that is the accepted bound in exchange for never materialising
-the whole sidecar in memory, at any file size (the append fold above
-keeps its own 32 MiB ceiling and simply does not run past it). When
+the whole sidecar in memory, at any file size (the append-triggered fold
+above runs as background maintenance at any file size, staging outside
+the lock and taking it only to publish). When
 nothing would be dropped, a rewrite writes nothing and creates no temp.
 Otherwise output goes to the session temp, is synced, and is swapped
 atomically; a failure before the swap leaves the sidecar untouched and

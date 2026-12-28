@@ -820,6 +820,19 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
   形状（第 4 步）。
   4) 基准：对 `producer` 与 `canonical` 两种夹具运行
   `scripts/e2e-heavy-session-main-compare.mjs`，按字面响应标记判定。
+  5) 超大旁侧文件的收敛（真实 Host RPC）：运行
+  `node scripts/e2e/task-snapshot-groupcross.mjs`（最小 CLI：仅
+  `--host-bin=<path>`、`--out=<result.json>`、`--keep`；退出码
+  0 通过／1 失败／2 用法、前置条件或磁盘下限）。固定场景种入
+  32 个无关 `Task` 键，其现存快照集合超过旧的 32 MiB 扫描上限
+  （最后一个键保持运行），冷重启 Host 后向该仍在运行的目标
+  追加 200 次被接受的运行更新并结算，其后只有普通追加；然后
+  不再发出任何 RPC，等待磁盘上达到有界条件，并要求该条件在
+  两次冷重启之前与之后都成立，每次重启时目标、每个未受影响
+  的键与普通消息的有效状态精确一致，且在最终重启的 Host 关机后检定无工作线程暂存临时文件／标记
+  残留（唯一命名的暂存模板及其 `.stage-lock` 标记；Host 存活时的
+  暂存文件只记录、不判定；持久的 `.snapshots.lock` 是预期存在，
+  永不计为残留）。
 - **预期**：主视图显示带确切既有 `childRunFacts` 语义（页内上限）的已结算
   `Task` 卡片，没有独立的非终局子行；展开时仍返回每一原始子行。冷启动回答
   仅在运行记录路径实际服务该读取时才回显 `delegationRuns: true`，保留父级时间
@@ -838,7 +851,14 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
   `optimized` 要求字面标记 `delegationRuns: true`；已请求但无标记的候选是
   报告的旧 Host 回退，绝不判定为等价；有标记的候选则按其故意省略契约对照
   完整预言机（oracle）判定，作用域恢复对 `producer` 与 `canonical` 都必须
-  完整返回被省略的行。
+  完整返回被省略的行。超大旁侧文件一步的收敛只体现在磁盘上：
+  结算追加之后不再需要任何 RPC；两次必测度量（重启前与重启后，
+  不以或条件互相救援）下，权威流式解析零错误、每一行都是该
+  会话完整的 schema-1 行、每个种入键对仍现存，且死字节残留低于
+  写入方触发条件（死字节 < 8 MiB 或死字节*2 < 现存字节）；
+  追加延迟、重启读取与磁盘字节只记录进结果 JSON，从不断言。
+  关机后仍存在的暂存临时文件／标记使该运行失败；持久的
+  `.snapshots.lock` 是预期存在，永不作为残留被判定。
 - **链接规格**：`03-runtime/06-host-rpc-protocol.md`（`session.get`）、
   `03-runtime/04-data-storage.md` §2.1、ADR 0360、ADR 0359、ADR 0335
 - **接受**：C（会话打开与委派显示）、F（持久性与冷启动恢复）、Quality
@@ -853,7 +873,17 @@ E2E 从工作检出运行，并使用其中已经准备好的宿主开发环境�
   `packages/agent-runtime/src/runtime-projection-resume.test.ts` 与
   `packages/agent-runtime/src/delegation-history-fetch.test.ts`（启动种子与
   作用域注水）；上述真机旅程；以及上述对比工具与
-  `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`。
+  `node --test scripts/e2e/heavy-session-main-compare-model.test.mjs`；
+  超大旁侧文件一步另覆盖
+  `crates/host-core/src/transcripts_snapshots_tests/maintenance.rs`
+  （越过旧上限的超大与冷缓存收敛、嫁接／重暂存、每轮一次发布的
+  无增长缓存重基而不自重解析、嫁接让出与两会话公平顺序、暂存后
+  排队的追加不丢失、关机开始后续作仍被接受并排空、无工作任务不
+  做孤儿扫描、崩溃孤儿暂存回收、丢弃回收、工作线程 spawn 失败与
+  panic 隔离、身份不可用拒绝）、`node --test scripts/e2e/task-snapshot-groupcross.test.mjs`
+  （纯模型：触发边界、界判定、行分类、有效状态精确检查、最小
+  CLI），以及真实 Host 场景本身
+  `node scripts/e2e/task-snapshot-groupcross.mjs`。
 - **状态**：已记录；仅为验收标准——此处不声称任何运行结果。崩溃恢复前缀处理、
   删除／重写／fork 清理、含运行文件的配置在旧构建上的行为，以及测得的成本
   均不作声称（ADR 0360「Implementation status and remaining facts」）。
