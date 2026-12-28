@@ -121,8 +121,8 @@ use cache::{
 #[cfg(test)]
 use fold::{
     create_stage, drain_maintenance_for_tests, fold_now_for_tests, fold_plan, install_fold_hooks,
-    isolated_worker_for_tests, reap_stale_stages, stage_and_publish, FoldHooksForTests,
-    FoldOutcome, FoldPlan, COMPACT_MAX_SCAN_BYTES, COMPACT_MIN_OBSOLETE_BYTES,
+    isolated_worker_for_tests, reap_scan_count_for_tests, reap_stale_stages, stage_and_publish,
+    FoldHooksForTests, FoldOutcome, FoldPlan, COMPACT_MAX_SCAN_BYTES, COMPACT_MIN_OBSOLETE_BYTES,
     COMPACT_RETRY_INCREMENT_BYTES,
 };
 #[cfg(test)]

@@ -44,6 +44,8 @@ pub(super) use publish::stage_and_publish;
 #[cfg(test)]
 pub(super) use publish::FoldOutcome;
 #[cfg(test)]
+pub(super) use stage::reap_scan_count_for_tests;
+#[cfg(test)]
 pub(super) use stage::{create_stage, install_fold_hooks, reap_stale_stages, FoldHooksForTests};
 pub(super) use stage::{has_stage_files, reap_stale_stages_locked};
 pub(crate) use worker::drain_snapshot_maintenance;

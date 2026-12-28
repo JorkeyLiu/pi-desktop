@@ -2,14 +2,15 @@
 //! write guard with stamp revalidation (graft bounded growth, else
 //! restage), plus the per-session attempt loop that drives it.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Context, Result};
-
-use super::super::cache::{cache_key, clear_cache_in, with_cache_in, SnapshotCacheState};
+use super::super::cache::{
+    cache_key, clear_cache_in, rebase_cache_in, with_cache_in, LiveRangeRemap, SnapshotCacheState,
+};
 use super::super::lock::snapshot_write_guard;
 use super::super::record::{snapshot_path, SnapshotLine, SNAPSHOT_SCHEMA};
 use super::plan::{
@@ -20,6 +21,7 @@ use super::stage::{
     create_stage, hook_after_stage, hook_fail_stage, hook_panic_stage, reap_stale_stages,
     StageGuard,
 };
+use anyhow::{anyhow, Context, Result};
 
 // ---------------------------------------------------------------------------
 // One staged fold: stream outside all locks, publish under the write
@@ -28,7 +30,17 @@ use super::stage::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FoldOutcome {
-    Published,
+    /// Published with no growth during staging (and no post-plan
+    /// territory in the staged source): the published file contains
+    /// no superseded accepted bytes from this fold, so the turn is
+    /// complete — no replan, no yield.
+    PublishedClean,
+    /// Published after grafting a tail grown during staging (or the
+    /// staged source already held post-plan bytes): the grafted
+    /// bytes may have superseded a staged live record, so the
+    /// trigger may fire again. The turn ends after this one
+    /// publication; the caller re-queues at the back.
+    PublishedGrafted,
     /// Source moved incompatibly during staging; caller may restage.
     Stale,
     /// Nothing to fold (no plan territory / sidecar vanished).
@@ -75,7 +87,7 @@ fn stage_fold(
     source: &File,
     source_len: u64,
     stage: &StageGuard,
-) -> Result<(u64, bool)> {
+) -> Result<(u64, bool, LiveRangeRemap)> {
     let mut reader = BufReader::new(source);
     reader.seek(SeekFrom::Start(0))?;
     let mut writer = BufWriter::new(
@@ -87,6 +99,11 @@ fn stage_fold(
     let mut offset: u64 = 0;
     let mut staged_len: u64 = 0;
     let mut kept_any = false;
+    // Old live range -> new range for every kept plan-latest line, in
+    // staged order. Lets a no-growth publish rebase the resident
+    // cache entry in O(keys) instead of cold-reparsing the file it
+    // just published (see `rebase_cache_in`).
+    let mut remap: LiveRangeRemap = HashMap::new();
     let mut buf: Vec<u8> = Vec::new();
     while offset < source_len {
         buf.clear();
@@ -103,6 +120,9 @@ fn stage_fold(
             kept_any = true;
             staged_len += take as u64;
         }
+        if plan.latest_ranges.contains(&(start, end)) {
+            remap.insert((start, end), (staged_len - take as u64, staged_len));
+        }
         offset += read as u64;
         if (take as u64) < read as u64 {
             break;
@@ -110,7 +130,7 @@ fn stage_fold(
     }
     writer.flush()?;
     writer.get_ref().sync_data()?;
-    Ok((staged_len, kept_any))
+    Ok((staged_len, kept_any, remap))
 }
 
 pub(crate) fn stage_and_publish(
@@ -156,7 +176,8 @@ pub(crate) fn stage_and_publish(
     if source_stamp.identity != plan.identity || source_stamp.len < plan.complete_len {
         return Ok(FoldOutcome::Stale);
     }
-    let (_staged_len, kept_any) = stage_fold(session_id, plan, &source, source_stamp.len, &stage)?;
+    let (staged_len, kept_any, remap) =
+        stage_fold(session_id, plan, &source, source_stamp.len, &stage)?;
     hook_after_stage(data_dir, session_id);
 
     // Publish: brief guard hold for revalidation + graft + swap only.
@@ -210,7 +231,7 @@ pub(crate) fn stage_and_publish(
         super::super::lock::discard_locked(data_dir, session_id)?;
         stage.remove_marker();
         clear_cache_in(store, data_dir, session_id);
-        return Ok(FoldOutcome::Published);
+        return Ok(FoldOutcome::PublishedClean);
     }
     if growth > 0 {
         // Graft the appended tail verbatim from the pinned source
@@ -226,12 +247,42 @@ pub(crate) fn stage_and_publish(
         out.flush()?;
         out.sync_data()?;
     }
+    // Stamp the staged file before the swap renames it into place:
+    // its inode (hence identity) survives the rename, so a no-growth
+    // publish can hand the new identity to the cache rebase.
+    let new_identity = {
+        let staged_meta =
+            fs::metadata(&stage.tmp).with_context(|| format!("stat {}", stage.tmp.display()))?;
+        stamp_of_path(&stage.tmp, &staged_meta).identity
+    };
     super::super::super::swap_into_place(&stage.tmp, &path)?;
     stage.disarm();
     drop(_marker);
     stage.remove_marker();
-    clear_cache_in(store, data_dir, session_id);
-    Ok(FoldOutcome::Published)
+    // Clean only when nothing appended during staging AND the staged
+    // source held no post-plan bytes: then every accepted line in
+    // the published file is a kept latest, none superseded by this
+    // fold's own tail. Any grafted/post-plan byte may have
+    // superseded a staged latest, so that publish is grafted.
+    let outcome = if growth == 0 && source_stamp.len == plan.complete_len {
+        if !rebase_cache_in(
+            store,
+            data_dir,
+            session_id,
+            &source_stamp.identity,
+            &new_identity,
+            source_stamp.len,
+            staged_len,
+            &remap,
+        ) {
+            clear_cache_in(store, data_dir, session_id);
+        }
+        FoldOutcome::PublishedClean
+    } else {
+        clear_cache_in(store, data_dir, session_id);
+        FoldOutcome::PublishedGrafted
+    };
+    Ok(outcome)
 }
 
 pub(crate) fn current_plan(
@@ -242,9 +293,12 @@ pub(crate) fn current_plan(
     with_cache_in(store, data_dir, session_id, fold_plan)
 }
 
-/// Run maintenance for one queued session until the trigger clears.
-/// Errors are recorded as backoff and reported by the caller (worker
-/// logs; the synchronous test entry propagates).
+/// Run one maintenance turn for a queued session: at most one
+/// successful publication (stale restages bounded by
+/// `MAX_STAGE_ATTEMPTS`). A clean publish ends the turn; a grafted
+/// publish re-queues at the back. Errors are recorded as backoff
+/// and reported by the caller (worker logs; the synchronous test
+/// entry propagates).
 pub(crate) fn run_fold_attempts(
     maintenance_worker: &Arc<super::worker::MaintenanceWorker>,
     store: &Arc<Mutex<SnapshotCacheState>>,
@@ -252,53 +306,56 @@ pub(crate) fn run_fold_attempts(
     session_id: &str,
 ) -> Result<()> {
     let key = cache_key(data_dir, session_id);
-    // Reap crash orphans unconditionally (live markers stay locked).
+    // Plan first: a job with no fold to run must not pay a
+    // whole-sessions-directory orphan scan under the write guard.
+    // Crash orphans are still reaped exactly once per genuine fold
+    // turn (and by discard), never per no-work queue.
+    let Some(mut plan) = current_plan(store, data_dir, session_id)? else {
+        return Ok(());
+    };
     reap_stale_stages(data_dir, session_id);
-    loop {
-        let Some(mut plan) = current_plan(store, data_dir, session_id)? else {
-            return Ok(());
-        };
-        let mut stale_attempts = 0usize;
-        let outcome = loop {
-            match stage_and_publish(store, data_dir, session_id, &plan) {
-                Ok(FoldOutcome::Unsupported) => return Ok(()),
-                Ok(FoldOutcome::Published) | Ok(FoldOutcome::Aborted) => break Ok(()),
-                Ok(FoldOutcome::Stale) => {
-                    stale_attempts += 1;
-                    if stale_attempts > MAX_STAGE_ATTEMPTS {
-                        // Bounded restages spent this run: re-queue so a
-                        // finite burst converges once it settles, even
-                        // if its final append already returned.
-                        let _ = maintenance_worker.queue_job(store.clone(), key.clone());
-                        break Ok(());
-                    }
-                    match current_plan(store, data_dir, session_id)? {
-                        Some(fresh) => {
-                            plan = fresh; // restage outside the guard
-                            continue;
-                        }
-                        None => break Ok(()),
-                    }
-                }
-                Err(e) => break Err(e),
+    let mut stale_attempts = 0usize;
+    let outcome = loop {
+        match stage_and_publish(store, data_dir, session_id, &plan) {
+            Ok(FoldOutcome::Unsupported) => return Ok(()),
+            Ok(FoldOutcome::PublishedClean) | Ok(FoldOutcome::Aborted) => break Ok(()),
+            Ok(FoldOutcome::PublishedGrafted) => {
+                // One successful publication per worker turn. The
+                // grafted/post-plan bytes may have re-satisfied the
+                // trigger, so re-queue at the back (behind every
+                // already-queued session) instead of restaging
+                // inline and monopolizing the single worker. A job
+                // queued during this run coalesces into that same
+                // back-of-queue entry, so no append is lost; a finite
+                // burst still converges turn by turn.
+                let _ = maintenance_worker.queue_turn_continuation(store.clone(), key.clone());
+                break Ok(());
             }
-        };
-        match outcome {
-            Ok(()) => {
+            Ok(FoldOutcome::Stale) => {
+                stale_attempts += 1;
                 if stale_attempts > MAX_STAGE_ATTEMPTS {
-                    return Ok(());
+                    // Bounded restages spent this turn: re-queue so a
+                    // finite burst converges once it settles, even
+                    // if its final append already returned.
+                    let _ = maintenance_worker.queue_turn_continuation(store.clone(), key.clone());
+                    break Ok(());
                 }
-                // Loop: a burst that landed during staging may still
-                // satisfy the trigger; convergence ends when a fresh
-                // plan does not fire. Each publish reclaimed at least
-                // half the live bytes, so this terminates for any
-                // finite burst.
-                continue;
+                match current_plan(store, data_dir, session_id)? {
+                    Some(fresh) => {
+                        plan = fresh; // restage outside the guard
+                        continue;
+                    }
+                    None => break Ok(()),
+                }
             }
-            Err(error) => {
-                note_fold_failure_in(store, &key, &plan.identity, plan.obsolete);
-                return Err(error);
-            }
+            Err(e) => break Err(e),
+        }
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            note_fold_failure_in(store, &key, &plan.identity, plan.obsolete);
+            Err(error)
         }
     }
 }

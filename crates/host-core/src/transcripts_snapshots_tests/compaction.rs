@@ -258,11 +258,11 @@ fn superseded_tracking_releases_past_the_scan_ceiling_and_recovers() {
         "latest-per-key read survives ceiling overflow"
     );
     // Scalar accounting has no ceiling: obsolete is exact, derived
-    // from the latest spans alone, and grows past 32 MiB.
-    let (obsolete, accepted, live) = with_cache(dir.path(), "s1", |cache| {
+    // from the latest spans alone, and grows past 32 MiB. Live bytes
+    // are the span sum; obsolete needs no second accepted scalar.
+    let (obsolete, live) = with_cache(dir.path(), "s1", |cache| {
         (
             cache.obsolete_bytes_total,
-            cache.accepted_bytes_total,
             cache.spans.values().map(|&(_, _, len, _)| len).sum::<u64>(),
         )
     })
@@ -271,10 +271,9 @@ fn superseded_tracking_releases_past_the_scan_ceiling_and_recovers() {
         obsolete > COMPACT_MAX_SCAN_BYTES,
         "obsolete scalar tracks past the former ceiling: {obsolete}"
     );
-    assert_eq!(
-        accepted,
-        obsolete + live,
-        "accepted = obsolete + live, by scalar identity"
+    assert!(
+        live > 0 && live < 1024 * 1024,
+        "one newest live line remains: {live}"
     );
     // Further appends stay tracked (scalar) and readable.
     let started = std::time::Instant::now();

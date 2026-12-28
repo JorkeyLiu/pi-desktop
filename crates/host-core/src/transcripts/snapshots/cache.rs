@@ -58,10 +58,6 @@ pub(super) struct SnapshotCache {
     /// file size cost O(1) memory each. A fold decides keep/drop from
     /// the latest ranges it stages against, never from this scalar.
     pub(super) obsolete_bytes_total: u64,
-    /// Complete accepted bytes read into this entry (live + superseded);
-    /// the scalar above is this minus the live span sum. Kept
-    /// incrementally so a cache hit never re-walks the spans.
-    pub(super) accepted_bytes_total: u64,
     /// Fold backoff floor loaded from the decoupled retry registry
     /// (see `FoldRetryState`) at cache-entry load: after a failed
     /// fold, do not retry until `obsolete_bytes_total` reaches this
@@ -412,7 +408,6 @@ pub(super) fn with_cache_in<R>(
     let mut by_key = std::mem::take(&mut entry.by_key);
     let mut spans = std::mem::take(&mut entry.spans);
     let mut obsolete_bytes_total = entry.obsolete_bytes_total;
-    let mut accepted_bytes_total = entry.accepted_bytes_total;
     let mut torn_tail_accepted = entry.torn_tail_accepted;
     let mut file_len = entry.file_len;
     let mut scan_error: Option<anyhow::Error> = None;
@@ -475,10 +470,9 @@ pub(super) fn with_cache_in<R>(
                                 .saturating_add(2 * key.capacity() as u64)
                                 .saturating_add(message_estimated_bytes(&record.message));
                             // Only a fully accepted line (this parse,
-                            // schema 1, this session) counts: it adds its
-                            // bytes to the accepted total and supersedes
-                            // the key's previous live line, by scalar.
-                            accepted_bytes_total = accepted_bytes_total.saturating_add(read as u64);
+                            // schema 1, this session) counts: accepting
+                            // it supersedes the key's previous live
+                            // line, by scalar.
                             if let Some((_, _, prev_len, prev_charge)) = spans
                                 .insert(key.clone(), (line_start, file_len, read as u64, charge))
                             {
@@ -502,7 +496,6 @@ pub(super) fn with_cache_in<R>(
     entry.by_key = by_key;
     entry.spans = spans;
     entry.obsolete_bytes_total = obsolete_bytes_total;
-    entry.accepted_bytes_total = accepted_bytes_total;
     entry.torn_tail_accepted = torn_tail_accepted;
     entry.file_len = file_len;
     entry.identity = identity;
@@ -538,6 +531,78 @@ pub(super) fn clear_cache_in(
         }
         guard.retry.remove(&key);
     }
+}
+
+/// Old live range -> new range for every kept line of a staged fold
+/// (see `rebase_cache_in`).
+pub(super) type LiveRangeRemap = std::collections::HashMap<(u64, u64), (u64, u64)>;
+
+/// Rebase one resident entry onto the file a no-growth fold just
+/// published, in place, under the cache lock — O(keys), no file I/O.
+///
+/// `remap` maps every old live range `(start, end)` to its range in
+/// the new file, produced during staging from the plan the fold
+/// staged against. The rebase is accepted only when it is provably
+/// exact: the resident entry still describes the staged source
+/// (`identity` + `file_len` + every span's length matches the plan
+/// territory), and every span remaps through `remap` with its length
+/// preserved. All spans are proven before any is mutated; on any
+/// mismatch the entry is left untouched and the caller falls back
+/// to invalidation (the next access cold-reloads). `by_key`, charges
+/// and the torn-tail classification are content-derived and survive
+/// a fold verbatim, so they are preserved as-is; obsolete accounting
+/// is zero in the new file (every staged superseded line was
+/// dropped, and no bytes were appended during staging). The entry's
+/// identity becomes the published file's (`new_identity`, stamped
+/// from the stage temp before the swap renamed it into place).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rebase_cache_in(
+    store: &Arc<Mutex<SnapshotCacheState>>,
+    data_dir: &Path,
+    session_id: &str,
+    identity: &FileIdentity,
+    new_identity: &FileIdentity,
+    source_len: u64,
+    new_len: u64,
+    remap: &LiveRangeRemap,
+) -> bool {
+    let Ok(mut guard) = store.lock() else {
+        return false;
+    };
+    let key = cache_key(data_dir, session_id);
+    let Some(entry) = guard.entries.get_mut(&key) else {
+        return false;
+    };
+    // The resident entry must still describe exactly the staged
+    // source: same file, same complete length the fold staged over.
+    // An append-refresh during staging would have advanced file_len
+    // past source_len (or the fold's plan identity would differ).
+    if entry.identity != *identity || entry.file_len != source_len {
+        return false;
+    }
+    // Prove every span before mutating any: each span must be an
+    // exact plan latest range, remapped length-preservingly.
+    for &(start, end, len, _) in entry.spans.values() {
+        let Some(&(new_start, new_end)) = remap.get(&(start, end)) else {
+            return false;
+        };
+        if new_end.saturating_sub(new_start) != len || end.saturating_sub(start) != len {
+            return false;
+        }
+    }
+    for span in entry.spans.values_mut() {
+        let (new_start, new_end) = remap[&(span.0, span.1)];
+        span.0 = new_start;
+        span.1 = new_end;
+    }
+    entry.identity = new_identity.clone();
+    entry.file_len = new_len;
+    entry.obsolete_bytes_total = 0;
+    // A successful fold clears the decoupled backoff floor exactly
+    // as invalidation did: the floor was recorded against the old
+    // file, which this publish replaced.
+    guard.retry.remove(&key);
+    true
 }
 #[cfg(test)]
 pub(crate) fn reset_cache_for_tests() {

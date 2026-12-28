@@ -176,6 +176,8 @@ pub(crate) fn reap_stale_stages_locked(data_dir: &Path, session_id: &str) -> usi
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
     };
+    #[cfg(test)]
+    note_reap_scan(&dir);
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -203,6 +205,37 @@ pub(crate) fn reap_stale_stages_locked(data_dir: &Path, session_id: &str) -> usi
         drop(marker);
     }
     removed
+}
+
+/// Test evidence for "no whole-sessions-dir scan on no-work jobs":
+/// per-base-dir count of `reap_stale_stages_locked` directory scans.
+/// Keyed by sessions dir so parallel tests (distinct tempdirs) never
+/// pollute each other's counts.
+#[cfg(test)]
+static REAP_SCAN_COUNTS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn note_reap_scan(dir: &Path) {
+    let counts =
+        REAP_SCAN_COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    *counts
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(dir.to_path_buf())
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn reap_scan_count_for_tests(data_dir: &Path) -> u64 {
+    let dir = super::super::super::base_dir(data_dir);
+    REAP_SCAN_COUNTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&dir)
+        .copied()
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------

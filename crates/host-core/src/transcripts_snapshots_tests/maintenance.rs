@@ -499,3 +499,297 @@ fn unavailable_identity_is_rejected_never_treated_as_equal() {
     assert_eq!(fs::read(&path).unwrap(), before, "nothing published on unavailable identity");
     let _ = base;
 }
+
+/// Append raw bulky accepted-shaped lines for an arbitrary session
+/// directly to its sidecar (no accept, no maintenance queue), the way
+/// a long-lived process that never folded left them.
+fn seed_raw_bulky_lines_for(dir: &Path, session: &str, turns: usize, pad: usize) {
+    let path = snapshot_path(dir, session).unwrap();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    for turn in 0..turns {
+        let line = crate::transcripts::tagged(
+            "snapshot",
+            &SnapshotLine {
+                schema: SNAPSHOT_SCHEMA,
+                session_id: session.into(),
+                saved_at: CREATED_AT.into(),
+                call_id: "call-1".into(),
+                delegation_id: "delegate-1".into(),
+                message: bulky_progress(&format!("raw-{turn}"), pad),
+            },
+        )
+        .unwrap();
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn no_growth_successful_fold_does_not_reparse_itself() {
+    // A fold whose staged source is exactly the published file cannot
+    // contain superseded accepted bytes from its own fold: the turn
+    // must not cold-reparse the just-published sidecar to learn that.
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
+    reset_cache_for_tests();
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    let scans_before = snapshot_cache_full_scans_for_tests(dir.path(), "s1");
+    drain_maintenance_for_tests();
+    assert!(
+        snapshot_file_len(dir.path(), "s1") < 4 * 1024 * 1024,
+        "fold converged"
+    );
+    assert_eq!(
+        snapshot_cache_full_scans_for_tests(dir.path(), "s1"),
+        scans_before,
+        "no-growth publish must not reparse the sidecar it just published"
+    );
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "turn-final");
+    assert_eq!(
+        snapshot_cache_full_scans_for_tests(dir.path(), "s1"),
+        scans_before,
+        "warm entry stays warm for the next read"
+    );
+}
+
+#[test]
+fn graft_only_publish_requeues_and_the_final_burst_still_converges() {
+    // A <=8 MiB graft that supersedes a huge live record: the publish
+    // turn ends after one successful publication (the graft may have
+    // made the trigger fire again), and the re-queued turn converges
+    // the finite burst without any further append.
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
+    reset_cache_for_tests();
+    let (hooks, started_rx, release_tx) = one_shot_stage_barrier(dir.path());
+    let _hooks = install_fold_hooks(hooks);
+    // Huge live record (~9 MiB) that the grafted line will supersede.
+    let huge_live = bulky_progress("huge-live", 9 * 1024 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &huge_live);
+    started_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let during = bulky_progress("during-staging", 256 * 1024);
+    let existing = overlay_one(dir.path(), &base);
+    assert_accept(dir.path(), &existing, &during);
+    release_tx.send(()).unwrap();
+    drain_maintenance_for_tests();
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "during-staging");
+    let after_len = snapshot_file_len(dir.path(), "s1");
+    assert!(
+        after_len < 1024 * 1024,
+        "re-queued turn reclaims the graft-superseded huge record: {after_len}"
+    );
+}
+
+#[test]
+fn append_queued_after_stage_is_not_lost_when_the_turn_yields() {
+    // An append that lands after staging (and queues while the run is
+    // in flight) must survive the grafted publish and the yield: the
+    // coalesced pending job is never dropped by ending the turn.
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
+    reset_cache_for_tests();
+    let (hooks, started_rx, release_tx) = one_shot_stage_barrier(dir.path());
+    let _hooks = install_fold_hooks(hooks);
+    let final_progress = bulky_progress("turn-final", 256 * 1024);
+    assert_accept(dir.path(), &overlay_one(dir.path(), &base), &final_progress);
+    started_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    // Lands (and queues) strictly after the stage, while the run is
+    // still in flight; publish must graft it whole, never drop it.
+    let during = bulky_progress("after-stage", 256 * 1024);
+    let existing = overlay_one(dir.path(), &base);
+    assert_accept(dir.path(), &existing, &during);
+    release_tx.send(()).unwrap();
+    drain_maintenance_for_tests();
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "after-stage");
+    let after_len = snapshot_file_len(dir.path(), "s1");
+    assert!(after_len < 4 * 1024 * 1024, "burst converges: {after_len}");
+    reset_cache_for_tests();
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "after-stage");
+}
+
+#[test]
+fn graft_yield_runs_the_next_queued_session_before_restaging() {
+    // Fairness: after a grafted publish the session re-queues at the
+    // back, so a session queued behind it stages before this session's
+    // next fold — the single worker never monopolizes on one session.
+    use std::sync::{Arc, Mutex};
+    let dir = tempdir().unwrap();
+    let _cache = ScopedTestCache::install();
+    let base = base_task(dir.path());
+    seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
+    seed_raw_bulky_lines_for(dir.path(), "s2", 40, 256 * 1024);
+    reset_cache_for_tests();
+    // One huge live record for s1: the grafted line supersedes it, so
+    // the post-publish obsolete bytes cross the floor again.
+    seed_raw_bulky_lines_for(dir.path(), "s1", 1, 9 * 1024 * 1024);
+    let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let s1_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let order_s1 = order.clone();
+    let hook_s1: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        order_s1.lock().unwrap_or_else(|p| p.into_inner()).push("s1-stage".into());
+        if !s1_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+        }
+    });
+    let order_s2 = order.clone();
+    let hook_s2: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        order_s2.lock().unwrap_or_else(|p| p.into_inner()).push("s2-stage".into());
+    });
+    let _hooks = install_fold_hooks(FoldHooksForTests {
+        fail_for: None,
+        after_stage_for: Some((dir.path().to_path_buf(), "s1".into())),
+        after_stage: Some(hook_s1),
+        panic_fold_for: None,
+    });
+    let _hooks2 = install_fold_hooks(FoldHooksForTests {
+        fail_for: None,
+        after_stage_for: Some((dir.path().to_path_buf(), "s2".into())),
+        after_stage: Some(hook_s2),
+        panic_fold_for: None,
+    });
+    let store = snapshot_cache();
+    let iso = isolated_worker_for_tests();
+    assert!(iso.queue_job(store.clone(), cache_key(dir.path(), "s1")));
+    started_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    // Growth during staging: publish will graft (one publication this
+    // turn), then queue s2 behind the already-queued s1 re-queue point.
+    // Growth during staging: a graft sized to re-satisfy the trigger
+    // (it supersedes the ~10 MiB live record) so the grafted publish
+    // must yield and re-queue rather than restaging inline; s2, queued
+    // meanwhile, then stages before s1's next turn.
+    seed_raw_bulky_lines_for(dir.path(), "s1", 1, 1024 * 1024);
+    assert!(iso.queue_job(store.clone(), cache_key(dir.path(), "s2")));
+    release_tx.send(()).unwrap();
+    iso.drain(std::time::Duration::from_secs(30)).unwrap();
+    let order = order.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let s2_at = order.iter().position(|stage| stage == "s2-stage").expect("s2 staged");
+    let restage_at = order
+        .iter()
+        .enumerate()
+        .filter(|(_, stage)| stage.as_str() == "s1-stage")
+        .map(|(index, _)| index)
+        .nth(1)
+        .expect("s1 restaged after graft yield");
+    assert!(
+        s2_at < restage_at,
+        "queued s2 must stage before s1's post-graft restage: {order:?}"
+    );
+    assert!(
+        snapshot_file_len(dir.path(), "s1") < 4 * 1024 * 1024,
+        "s1 converged"
+    );
+    assert!(
+        snapshot_file_len(dir.path(), "s2") < 4 * 1024 * 1024,
+        "s2 converged"
+    );
+    drop(_hooks2);
+    drop(_hooks);
+    let _ = base;
+}
+
+#[test]
+fn no_work_maintenance_jobs_do_not_scan_the_sessions_dir_for_orphans() {
+    // Below-threshold appends queue maintenance jobs that find no fold
+    // plan: they must not pay a whole-sessions-dir orphan scan each.
+    // A later genuine fold still reaps crash orphans exactly once.
+    let _cache = ScopedTestCache::install();
+    let dir = tempdir().unwrap();
+    let base = base_task(dir.path());
+    reset_cache_for_tests();
+    for turn in 0..3 {
+        let progress = bulky_progress(&format!("small-{turn}"), 256 * 1024);
+        assert_accept(dir.path(), &overlay_one(dir.path(), &base), &progress);
+        drain_maintenance_for_tests();
+    }
+    assert_eq!(
+        reap_scan_count_for_tests(dir.path()),
+        0,
+        "no-work jobs must not scan the sessions dir"
+    );
+    // Crash orphan left behind, then a genuine fold: reaped once.
+    let sidecar = snapshot_path(dir.path(), "s1").unwrap();
+    let sessions_dir = sidecar.parent().unwrap().to_path_buf();
+    let tmp = sessions_dir.join("s1.snapshots.tmp.tmp31337-dead");
+    let marker = sessions_dir.join("s1.snapshots.tmp.tmp31337-dead.stage-lock");
+    fs::write(&tmp, "partial stage").unwrap();
+    fs::write(&marker, "").unwrap();
+    seed_bulky_superseded(dir.path(), &base, 40, 256 * 1024);
+    drain_maintenance_for_tests();
+    assert!(!tmp.exists() && !marker.exists(), "genuine fold reaps the orphan");
+    assert!(
+        reap_scan_count_for_tests(dir.path()) >= 1,
+        "genuine fold paid exactly its reap scan"
+    );
+}
+
+#[test]
+fn graft_continuation_is_accepted_and_drained_after_shutdown_begins() {
+    // A grafted publish yields and re-queues as a continuation of work
+    // already in flight. If shutdown/drain begins while the first stage
+    // is paused, new external queues are refused, but that continuation
+    // must still be accepted and drained: the finite burst whose last
+    // append already returned must converge, never strand at the
+    // grafted (still huge) intermediate.
+    let dir = tempdir().unwrap();
+    let _cache = ScopedTestCache::install();
+    let base = base_task(dir.path());
+    seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
+    // Huge live record (~9 MiB) that the grafted line will supersede,
+    // so the grafted publish re-satisfies the trigger and must yield.
+    seed_raw_bulky_lines_for(dir.path(), "s1", 1, 9 * 1024 * 1024);
+    reset_cache_for_tests();
+    let (hooks, started_rx, release_tx) = one_shot_stage_barrier(dir.path());
+    let _hooks = install_fold_hooks(hooks);
+    let store = snapshot_cache();
+    let iso = isolated_worker_for_tests();
+    assert!(iso.queue_job(store.clone(), cache_key(dir.path(), "s1")));
+    started_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    // Graft lands strictly after the (paused) stage.
+    seed_raw_bulky_lines_for(dir.path(), "s1", 1, 256 * 1024);
+    // Begin isolated-worker shutdown while the first stage is still
+    // paused, then wait for the actual shutdown entry signal (no sleep).
+    let iso_drain = iso.clone();
+    let drain_handle =
+        std::thread::spawn(move || iso_drain.drain(std::time::Duration::from_secs(30)));
+    assert!(
+        iso.await_shutdown_for_tests(std::time::Duration::from_secs(30)),
+        "drain entered shutdown while the first stage was paused"
+    );
+    // New external work is refused after shutdown began.
+    assert!(
+        !iso.queue_job(store.clone(), cache_key(dir.path(), "s2")),
+        "external queue refused after shutdown"
+    );
+    release_tx.send(()).unwrap();
+    // The graft continuation is existing work: drain completes only
+    // after it is accepted and its second turn converges the burst.
+    let drain_outcome = drain_handle.join().expect("drain thread panicked");
+    drain_outcome.unwrap();
+    assert!(iso.await_worker_exit(std::time::Duration::from_secs(5)));
+    assert!(
+        !iso.queue_job(store.clone(), cache_key(dir.path(), "s1")),
+        "external queue still refused after drain"
+    );
+    assert_eq!(overlay_one(dir.path(), &base).blocks[0]["text"], "raw-0");
+    assert_eq!(snapshot_line_count(dir.path(), "s1"), 1);
+    let after_len = snapshot_file_len(dir.path(), "s1");
+    assert!(
+        after_len < 1024 * 1024,
+        "continuation turn reclaimed the graft-superseded huge record: {after_len}"
+    );
+}

@@ -232,25 +232,48 @@ impl MaintenanceWorker {
     /// shutdown closes *new* queues, never *existing* work).
     pub(crate) fn queue_job(
         self: &Arc<Self>,
-        store: Arc<Mutex<SnapshotCacheState>>,
+        stores: Arc<Mutex<SnapshotCacheState>>,
         key: CacheKey,
+    ) -> bool {
+        self.queue_job_inner(stores, key, false)
+    }
+
+    /// Queue the continuation of a turn already in flight (a grafted
+    /// publish that must yield, a stale-exhausted turn). Unlike a
+    /// *new* queue this is existing work, exactly like the pre-shutdown
+    /// jobs drain respawns for: accepted even after shutdown began, so
+    /// a drain can never strand the rest of a burst whose last append
+    /// already returned. Still coalesced per session.
+    pub(crate) fn queue_turn_continuation(
+        self: &Arc<Self>,
+        stores: Arc<Mutex<SnapshotCacheState>>,
+        key: CacheKey,
+    ) -> bool {
+        self.queue_job_inner(stores, key, true)
+    }
+
+    fn queue_job_inner(
+        self: &Arc<Self>,
+        stores: Arc<Mutex<SnapshotCacheState>>,
+        key: CacheKey,
+        continuation: bool,
     ) -> bool {
         let queued = {
             let mut guard = self.lock_state();
-            if guard.shutdown {
+            if guard.shutdown && !continuation {
                 return false;
             }
             if guard.queued.contains(&key) {
                 true
             } else {
                 guard.queued.insert(key.clone());
-                guard.queue.push_back(MaintenanceJob { key, store });
+                guard.queue.push_back(MaintenanceJob { key, store: stores });
                 true
             }
         };
         if queued {
             self.cv.notify_one();
-            if let Err(error) = self.ensure_worker(false) {
+            if let Err(error) = self.ensure_worker(continuation) {
                 // Observable, not swallowed: the job stays queued and
                 // the next queue/drain retries the spawn.
                 tracing::error!(%error, "snapshot maintenance worker unavailable; queued job retained for retry");
@@ -372,6 +395,25 @@ impl MaintenanceWorker {
         let mut guard = self.lock_state();
         loop {
             if !guard.worker_alive && !guard.starting {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn await_shutdown_for_tests(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock_state();
+        loop {
+            if guard.shutdown {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
