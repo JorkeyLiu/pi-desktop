@@ -119,6 +119,28 @@
 //      Session H is independent of the opt-in heavy-child session G
 //      above: either flag alone, or both together, seed and exercise
 //      only their own session.
+//   8. Checkpoint-covering delete (session I): a dedicated small session
+//      (keep / target / later turns, every assistant positively finalized)
+//      is rebuilt through the rendered anchored-rebuild action on the
+//      LATER turn's reply ("Rebuild context here", the same
+//      `rebuildContext(sessionId, undefined, anchorMessageId)` the store
+//      registers as a pending rebuild), filing a source-less checkpoint
+//      through the later assistant row whose anchors name surviving rows
+//      only — yet whose payload still covers the middle (target) turn.
+//      Source-less is the seam: a sourced checkpoint is proof-invalidated
+//      by the delete rewrite itself, but here the proof anchor precedes
+//      the drop and the through anchor survives it, so anchor resolution
+//      alone cannot see the covered payload. The installed checkpoint is
+//      proven non-vacuously, BEFORE the delete, to be exactly that:
+//      active and filed at the anchor, filed without a source, and its
+//      filed retained tail carrying both target markers and both
+//      retained turns' user markers. The rendered scoped delete then
+//      removes the covered turn. The covering checkpoint must be
+//      retired (no longer the session's active compaction, in the same
+//      launch, canonically, and after relaunch), and the FIRST turn
+//      after relaunch — sent with no intervening rebuild — must reach
+//      the loopback fixture carrying both retained turns and neither
+//      deleted marker.
 //
 // ADAPT POINTS for the deletion UI (single places; labels verified against
 // the concurrently landed EN/ZH strings):
@@ -158,6 +180,8 @@ import {
   captureProvenance,
   createDesktopDriver,
   createTaskflowWorkspace,
+  MANUAL_HYBRID_REBUILD_MODE,
+  awaitCheckpoint,
   removeTaskflowWorkspace,
   requestText,
   requireRunnableTree,
@@ -266,6 +290,17 @@ const M = {
   taskSnapshotTargetAssistant: "DEL-H-TARGET-ASSISTANT: reply of the ordinary deleted turn.",
   taskSnapshotLaterUser: "DEL-H-LATER-USER: turn after the deleted one.",
   taskSnapshotLaterAssistant: "DEL-H-LATER-ASSISTANT: reply of the later turn.",
+  // Session I (checkpoint-covering delete): dedicated small session whose
+  // middle turn is covered by a real manual-rebuild checkpoint before the
+  // rendered scoped delete removes it. Distinct markers from every other
+  // session, so a checkpoint payload leaking the deleted turn cannot hide.
+  ckptKeepUser: "CKPT-KEEP-USER: retained turn before the checkpoint-covered target.",
+  ckptKeepAssistant: "CKPT-KEEP-ASSISTANT: reply of the retained first turn.",
+  ckptTargetUser: "CKPT-TARGET-USER: turn covered by the rebuild checkpoint, then deleted.",
+  ckptTargetAssistant: "CKPT-TARGET-ASSISTANT: deleted reply of the checkpoint-covered turn.",
+  ckptLaterUser: "CKPT-LATER-USER: retained turn after the deleted one.",
+  ckptLaterAssistant: "CKPT-LATER-ASSISTANT: reply of the retained later turn.",
+  ckptRestartPing: "CKPT-RESTART-PING: first turn after relaunch.",
 };
 
 const TASK_CALL = "del-a-task-call";
@@ -370,6 +405,33 @@ const sessionFRows = [
   }),
   row("del-f-a2", "assistant", M.mvTargetAssistant, { createdAt: new Date(1_760_000_004_000).toISOString() }),
 ];
+
+// Session I: the checkpoint-covering delete. Three small turns; every
+// assistant row is positively finalized (`responseFinality: "final"`, the
+// same stamp the rebuild fixture uses), so an anchored hybrid rebuild at
+// the LAST assistant row (`CHECKPOINT_ANCHOR_ID`, a surviving later row)
+// projects the head through it inclusive and its retained tail provably
+// covers the middle (target) turn — while filing source-less, so the
+// record's anchors name surviving rows only. Candidate lines that name
+// the deleted rows in their anchors cannot be the seat of this defect;
+// this session is the one whose anchors survive the delete untouched.
+// Deleting the covered turn through the rendered menu must still retire
+// the covering checkpoint instead of letting its payload resurrect the
+// deleted turn into the next model context.
+const sessionIRows = [
+  row("del-i-u1", "user", M.ckptKeepUser, { createdAt: new Date(1_760_000_001_000).toISOString() }),
+  row("del-i-a1", "assistant", M.ckptKeepAssistant, { createdAt: new Date(1_760_000_002_000).toISOString(), responseFinality: "final" }),
+  row("del-i-u2", "user", M.ckptTargetUser, { createdAt: new Date(1_760_000_003_000).toISOString() }),
+  row("del-i-a2", "assistant", M.ckptTargetAssistant, { createdAt: new Date(1_760_000_004_000).toISOString(), responseFinality: "final" }),
+  row("del-i-u3", "user", M.ckptLaterUser, { createdAt: new Date(1_760_000_005_000).toISOString() }),
+  row("del-i-a3", "assistant", M.ckptLaterAssistant, { createdAt: new Date(1_760_000_006_000).toISOString(), responseFinality: "final" }),
+];
+const DELETED_I_IDS = ["del-i-u2", "del-i-a2"];
+const DELETED_I_MARKERS = [M.ckptTargetUser, M.ckptTargetAssistant];
+// The later turn's reply: the surviving inclusive anchor of session I's
+// anchored rebuild. Its turn's rendered "Rebuild context here" action is
+// the rebuild entry this phase drives.
+const CHECKPOINT_ANCHOR_ID = "del-i-a3";
 
 // Session G (opt-in heavy-child cost phase): one bulk delegated run
 // (unrelated payload) followed by the measured mid turn and a later
@@ -1489,6 +1551,8 @@ async function canonicalTranscript(tree, sessionId) {
       // archived payloads elsewhere in the detail, so version-drop checks
       // must run against this projection, not the raw detail.
       activeText: JSON.stringify(messages),
+      compactionIds: (session.compactions ?? []).map((record) => record?.id).filter((id) => typeof id === "string"),
+      activeCompactionId: typeof session.compaction?.id === "string" ? session.compaction.id : null,
       raw: JSON.stringify(detail),
     };
   } finally {
@@ -2017,6 +2081,192 @@ async function assertTaskSnapshotSettledAfterRestart(tree) {
   }
 }
 
+/** Compaction state of one session detail read, against one checkpoint id. */
+function compactionRetirement(detailSession, checkpointId) {
+  const activeId = typeof detailSession?.compaction?.id === "string" ? detailSession.compaction.id : null;
+  const familyIds = (detailSession?.compactions ?? []).map((record) => record?.id).filter((id) => typeof id === "string");
+  return {
+    checkpointId,
+    activeCompactionId: activeId,
+    compactionIds: familyIds,
+    retired: activeId !== checkpointId && !familyIds.includes(checkpointId),
+  };
+}
+
+/**
+ * Real-input click on the rendered anchored-rebuild action ("Rebuild
+ * context here" / "在此处重建上下文") of the assistant turn carrying the
+ * anchor row. The button is the entry the renderer registers as a
+ * pending rebuild (`rebuildContext(sessionId, undefined, anchorId)`
+ * through the store), so its compaction_end releases the run flag the
+ * rebuild raises — a raw channel invoke would bypass that registration
+ * and leave the row's rendered delete trigger disabled. The press is a
+ * browser mouse event on the measured, hit-testable center, after
+ * hovering the (hover-only) action bar into view; never a `.click()`.
+ */
+async function clickRenderedAnchorRebuild(driver, anchorMessageId, label) {
+  const probe = () => driver.evaluate(`(() => {
+    const labelOf = (b) => [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim();
+    const centerOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height }; };
+    const bubble = document.querySelector('[data-message-id="' + ${JSON.stringify(anchorMessageId)} + '"]');
+    const turn = bubble?.closest(".assistant-turn") ?? null;
+    let candidate = null;
+    let button = null;
+    if (turn) {
+      button = turn.querySelector(".message-rebuild-menu button")
+        || Array.from(turn.querySelectorAll("button")).find((b) => /rebuild context here|在此处重建上下文/i.test(labelOf(b))) || null;
+    }
+    if (button) {
+      const c = centerOf(button);
+      if (c.width > 0 && c.height > 0) {
+        const inViewport = c.x >= 0 && c.y >= 0 && c.x <= window.innerWidth && c.y <= window.innerHeight;
+        const hit = inViewport ? document.elementFromPoint(c.x, c.y) : null;
+        const diag = { label: labelOf(button), disabled: button.disabled, center: c, inViewport, hit: hit ? (hit.getAttribute("aria-label") || hit.className || hit.tagName) : null };
+        if (!button.disabled && hit && (hit === button || button.contains(hit))) return { found: true, ...diag };
+        candidate = diag;
+      }
+    }
+    const turnCenter = turn ? centerOf(turn) : (bubble ? centerOf(bubble) : null);
+    return { found: false, candidate, turnCenter, hasTurn: Boolean(turn), hasButton: Boolean(button) };
+  })()`);
+  const deadline = Date.now() + 30_000;
+  let last = null;
+  let scrolled = false;
+  while (Date.now() < deadline) {
+    last = await probe();
+    if (last.found) {
+      await driver.realClick(last.center.x, last.center.y);
+      return { label: last.label, at: last.center };
+    }
+    if (!scrolled && last.turnCenter) {
+      scrolled = true;
+      await driver.evaluate(`document.querySelector('[data-message-id="' + ${JSON.stringify(anchorMessageId)} + '"]')?.scrollIntoView({ block: "center" })`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      continue;
+    }
+    if (last.turnCenter) {
+      const c = last.turnCenter;
+      if (c.x >= 0 && c.y >= 0 && c.x <= 2000 && c.y <= 2000) await driver.moveMouse(c.x, c.y).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  assert.fail(`${label}: rendered anchored-rebuild action on ${anchorMessageId} never became measurable and hit-testable at its center (last probe ${JSON.stringify(last)})`);
+}
+
+/**
+ * Session I's real manual rebuild through the shared harness: the
+ * rendered anchored-rebuild action on the later turn's reply
+ * (`clickRenderedAnchorRebuild`, which drives
+ * `rebuildContext(sessionId, undefined, CHECKPOINT_ANCHOR_ID)` through
+ * the store — the manual user path, registering the renderer's
+ * pending-rebuild state so the run flag is released on the end event),
+ * then the applied `compaction_end` event (`awaitCheckpoint`, manual
+ * hybrid projection). An anchored plan files source-less by
+ * construction (its boundary is not the capture's own tail), which is
+ * exactly the shape whose anchors survive a middle-turn delete.
+ * Nonvacuous coverage proof, all BEFORE any delete: the durable active
+ * checkpoint must be the installed mark, filed through the anchor at
+ * the anchor row, filed WITHOUT a source (absent or null — a sourced
+ * record would be proof-invalidated by the rewrite and could not
+ * expose the seam), and its filed retained tail must carry BOTH
+ * target rows' marker text and both retained turns' user markers — a
+ * checkpoint that never covered the target would pass a delete
+ * trivially and proves nothing.
+ */
+async function runCheckpointRebuild(driver, sessionId) {
+  await driver.installCompactionRecorder(sessionId);
+  await waitFor(
+    () => driver.evaluate(`Boolean(document.querySelector('.composer-input[contenteditable="true"]'))`),
+    30_000,
+    "session I: composer ready for the anchored rebuild",
+  );
+  const eventsBefore = (await driver.compactionEvents()).length;
+  const anchorButton = await clickRenderedAnchorRebuild(driver, CHECKPOINT_ANCHOR_ID, "session I anchored rebuild");
+  const { mark } = await awaitCheckpoint(driver, {
+    sinceIndex: eventsBefore,
+    strategy: "task_flow",
+    mode: MANUAL_HYBRID_REBUILD_MODE,
+    label: "session I anchored manual rebuild",
+  });
+  assert.equal(
+    mark.throughMessageId,
+    CHECKPOINT_ANCHOR_ID,
+    `session I: the installed mark files through the anchor row ${CHECKPOINT_ANCHOR_ID} (mark through ${JSON.stringify(mark.throughMessageId)})`,
+  );
+  await driver.waitForIdle(sessionId, "session I idle after anchored manual rebuild");
+  const detail = await driver.sessionDetail(sessionId);
+  const active = detail.compaction ?? null;
+  assert.ok(active, "session I: the installed checkpoint is readable as the active compaction");
+  assert.equal(active.id, mark.id, "session I: the installed mark is the durable active checkpoint");
+  assert.equal(
+    active.throughMessageId,
+    CHECKPOINT_ANCHOR_ID,
+    `session I: the durable active checkpoint files through the anchor row ${CHECKPOINT_ANCHOR_ID} (through ${JSON.stringify(active.throughMessageId)})`,
+  );
+  // Coverage proof, two independent reads of the same durable record: the
+  // served active checkpoint's anchors, and the filed compaction line in
+  // the session owner file (the `session.get` read may omit the retained
+  // tail, so the tail markers are proven from the filed line — the same
+  // owner-file read session H uses for its snapshot sidecar).
+  const retained = Array.isArray(active.retainedTail) ? active.retainedTail : [];
+  const ownerPath = join(PATHS.dataDir, "sessions", `${sessionId}.jsonl`);
+  assert.ok(existsSync(ownerPath), `session I: session owner file exists for the checkpoint proof (${ownerPath})`);
+  let filedRecord = null;
+  for (const line of readFileSync(ownerPath, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let parsed = null;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    for (const candidate of [parsed?.compaction, parsed?.data, parsed]) {
+      if (candidate && typeof candidate === "object" && candidate.id === mark.id) filedRecord = candidate;
+    }
+    if (filedRecord) break;
+  }
+  assert.ok(filedRecord, `session I: the installed checkpoint ${mark.id} is filed in the session owner (${ownerPath})`);
+  assert.equal(
+    filedRecord.throughMessageId,
+    CHECKPOINT_ANCHOR_ID,
+    `session I: the filed checkpoint files through the anchor row ${CHECKPOINT_ANCHOR_ID} (filed through ${JSON.stringify(filedRecord.throughMessageId)})`,
+  );
+  const filedSource = filedRecord.source ?? null;
+  assert.equal(
+    filedSource,
+    null,
+    `session I: the filed checkpoint is source-less (source ${JSON.stringify(filedSource)}) — an anchored plan files without a source proof, so its anchors survive the coming delete`,
+  );
+  const filedTail = filedRecord.retainedTail ?? filedRecord.retained_tail ?? null;
+  const retainedIds = (Array.isArray(filedTail) ? filedTail : retained)
+    .map((entry) => entry?.id).filter((id) => typeof id === "string");
+  const retainedText = JSON.stringify(filedTail ?? retained);
+  assert.ok(
+    retainedText.includes(M.ckptTargetUser) && retainedText.includes(M.ckptTargetAssistant),
+    "session I: the active checkpoint's retained tail carries both target markers",
+  );
+  assert.ok(
+    retainedText.includes(M.ckptKeepUser) && retainedText.includes(M.ckptLaterUser),
+    "session I: the active checkpoint's retained tail also carries both retained turns' user markers",
+  );
+  const seededOrder = sessionIRows.map((entry) => entry.id);
+  const throughId = active.throughMessageId ?? mark.throughMessageId ?? null;
+  assert.ok(
+    throughId && seededOrder.indexOf(throughId) >= seededOrder.indexOf("del-i-a2"),
+    `session I: checkpoint coverage reaches at least the target assistant row (through ${JSON.stringify(throughId)})`,
+  );
+  return {
+    checkpointId: mark.id,
+    anchorMessageId: CHECKPOINT_ANCHOR_ID,
+    anchorButton,
+    throughMessageId: throughId,
+    sourceLess: filedSource === null,
+    servedRetainedTailEntries: retained.length,
+    filedRetainedTailEntries: Array.isArray(filedTail) ? filedTail.length : null,
+    retainedIds,
+    coversTargetMarkers: retainedText.includes(M.ckptTargetUser) && retainedText.includes(M.ckptTargetAssistant),
+    coversRetainedMarkers: retainedText.includes(M.ckptKeepUser) && retainedText.includes(M.ckptLaterUser),
+  };
+}
+
 let tree = null;
 let fixture = null;
 let driver = null;
@@ -2028,6 +2278,7 @@ let sessionE = null;
 let sessionF = null;
 let sessionG = null;
 let sessionH = null;
+let sessionI = null;
 
 async function main() {
   tree = requireRunnableTree(ROOT);
@@ -2080,6 +2331,14 @@ async function main() {
     title: "Transcript delete multi-version last-turn fixture",
     rows: sessionFRows,
   });
+  sessionI = await seedSession({
+    hostBinary: tree.hostBinary,
+    dataDir: PATHS.dataDir,
+    projectDir: PATHS.projectDir,
+    modelBaseUrl: fixture.baseUrl,
+    title: "Transcript delete checkpoint-cover fixture",
+    rows: sessionIRows,
+  });
   if (HEAVY_CHILD_BYTES > 0) {
     sessionG = await seedSession({
       hostBinary: tree.hostBinary,
@@ -2118,7 +2377,7 @@ async function main() {
     runResult.phases.revisionSeed.feasible || !REQUIRE_REVISION,
     `revision family seeding infeasible: ${JSON.stringify(runResult.phases.revisionSeed)} (PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1)`,
   );
-  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId, g: sessionG?.sessionId ?? null, h: TASK_SNAPSHOT ? TASK_SNAPSHOT_SESSION_ID : null };
+  runResult.seeded = { a: sessionA.sessionId, b: sessionB.sessionId, c: sessionC.sessionId, d: sessionD.sessionId, e: sessionE.sessionId, f: sessionF.sessionId, g: sessionG?.sessionId ?? null, h: TASK_SNAPSHOT ? TASK_SNAPSHOT_SESSION_ID : null, i: sessionI.sessionId };
 
   // ---------------------------------------------------------- launch 1: delete
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
@@ -2263,6 +2522,63 @@ async function main() {
     await waitFor(async () => !(await readConfirmation(driver)).present, 15_000, "session F: confirmation cancelled");
     assert.equal(await rowRendered(driver, "del-f-u2"), true, "session F: cancelling keeps the multi-version last turn rendered");
     runResult.phases.deleteF.cancelPreservedRow = true;
+
+    // Checkpoint-covering delete on session I (same launch): manual rebuild
+    // first (proven to cover the target turn), then the rendered scoped
+    // delete of that covered turn. The covering checkpoint must retire in
+    // the same launch — before any relaunch or later turn can replay it.
+    await openSession(driver, sessionI.sessionId, "session I (checkpoint-covering delete)");
+    await waitForMarker(driver, M.ckptTargetUser, true, "session I: target turn rendered before rebuild");
+    await waitForMarker(driver, M.ckptKeepUser, true, "session I: retained first turn rendered before rebuild");
+    await waitForMarker(driver, M.ckptLaterUser, true, "session I: retained later turn rendered before rebuild");
+    const ckptRequestsBeforeRebuild = fixture.requests.length;
+    runResult.phases.checkpointRebuild = await runCheckpointRebuild(driver, sessionI.sessionId);
+    assert.equal(fixture.requests.length, ckptRequestsBeforeRebuild, "session I: the manual rebuild issued no model request");
+    // Re-open the session in the renderer (a plain user re-selection) so
+    // the transcript renders from its normal post-rebuild state, then
+    // record what the target row's action bar actually contains before
+    // the rendered delete drives it.
+    await openSession(driver, sessionI.sessionId, "session I re-opened after rebuild");
+    await waitForMarker(driver, M.ckptTargetUser, true, "session I: target turn rendered after rebuild re-open");
+    await driver.waitForIdle(sessionI.sessionId, "session I idle after rebuild");
+    await waitFor(
+      () => driver.evaluate(`(() => {
+        const row = document.querySelector('[data-message-id="del-i-u2"]');
+        const btn = Array.from(row?.querySelectorAll("button") ?? []).find((b) => /delete message|删除消息/i.test([b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ")));
+        return Boolean(btn) && !btn.disabled;
+      })()`),
+      60_000,
+      "session I: delete trigger enabled after the rebuild settled",
+    );
+    runResult.phases.checkpointDeleteProbe = await driver.evaluate(`(() => {
+      const rows = Array.from(document.querySelectorAll('[data-message-id="del-i-u2"]'));
+      return rows.map((row) => ({
+        rowRect: (() => { const r = row.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })(),
+        buttons: Array.from(row.querySelectorAll("button")).map((b) => {
+          const r = b.getBoundingClientRect();
+          return { label: [b.getAttribute("aria-label"), b.title, b.textContent].filter(Boolean).join(" ").trim(), className: String(b.className), disabled: b.disabled, rect: { x: r.x, y: r.y, width: r.width, height: r.height } };
+        }),
+      }));
+    })()`);
+    runResult.phases.deleteI = await performRenderedDelete(driver, "del-i-u2", {
+      label: "session I delete checkpoint-covered turn",
+      menuItem: "turn",
+      expectedMenuCount: 2,
+      confirmation: "required",
+      cancelProbe: true,
+    });
+    await waitForMarker(driver, M.ckptTargetAssistant, false, "session I: covered target reply gone from render after delete");
+    await waitForMarker(driver, M.ckptKeepUser, true, "session I: retained first turn survives the covered delete");
+    await waitForMarker(driver, M.ckptLaterUser, true, "session I: retained later turn survives the covered delete");
+    assert.equal(await rowRendered(driver, "del-i-a2"), false, "session I: covered target reply row leaves the rendered transcript");
+    runResult.phases.checkpointRetirement = {
+      afterDeleteSameLaunch: compactionRetirement(await driver.sessionDetail(sessionI.sessionId), runResult.phases.checkpointRebuild.checkpointId),
+    };
+    assert.equal(
+      runResult.phases.checkpointRetirement.afterDeleteSameLaunch.retired,
+      true,
+      `session I: the covering checkpoint is retired by the scoped delete (state ${JSON.stringify(runResult.phases.checkpointRetirement.afterDeleteSameLaunch)})`,
+    );
 
     // Opt-in heavy-child cost phase (session G, same launch): the
     // rendered trash menu -> "Delete this turn" -> confirmation path
@@ -2442,7 +2758,31 @@ async function main() {
     },
     "session F canonical (menu probe cancelled, nothing deleted)",
   );
-  runResult.phases.canonical = { aIds: canonicalA.ids, bIds: canonicalB.ids, cIds: canonicalC.ids, eIds: canonicalE.ids, fIds: canonicalF.ids };
+  const canonicalI = await canonicalTranscript(tree, sessionI.sessionId);
+  assertCanonical(
+    canonicalI,
+    {
+      keepIds: ["del-i-u1", "del-i-a1", "del-i-u3", "del-i-a3"],
+      dropIds: DELETED_I_IDS,
+      keepMarkers: [M.ckptKeepUser, M.ckptKeepAssistant, M.ckptLaterUser, M.ckptLaterAssistant],
+      dropMarkers: DELETED_I_MARKERS,
+    },
+    "session I canonical (checkpoint-covered turn delete)",
+  );
+  runResult.phases.checkpointRetirement.canonicalAfterDelete = {
+    checkpointId: runResult.phases.checkpointRebuild.checkpointId,
+    activeCompactionId: canonicalI.activeCompactionId,
+    compactionIds: canonicalI.compactionIds,
+    retired:
+      canonicalI.activeCompactionId !== runResult.phases.checkpointRebuild.checkpointId &&
+      !canonicalI.compactionIds.includes(runResult.phases.checkpointRebuild.checkpointId),
+  };
+  assert.equal(
+    runResult.phases.checkpointRetirement.canonicalAfterDelete.retired,
+    true,
+    `session I canonical: the covering checkpoint stays retired (state ${JSON.stringify(runResult.phases.checkpointRetirement.canonicalAfterDelete)})`,
+  );
+  runResult.phases.canonical = { aIds: canonicalA.ids, bIds: canonicalB.ids, cIds: canonicalC.ids, eIds: canonicalE.ids, fIds: canonicalF.ids, iIds: canonicalI.ids };
   if (sessionG) {
     const canonicalG = await canonicalTranscript(tree, sessionG.sessionId);
     assertCanonical(
@@ -2479,6 +2819,51 @@ async function main() {
   driver = await createDesktopDriver({ tree, paths: PATHS, windowKey: "TRANSCRIPTDELETE" });
   await driver.launch();
   try {
+    // Session I goes FIRST after relaunch: the covering checkpoint must
+    // already be retired, and the very first turn this session sends — with
+    // no intervening rebuild — must carry both retained turns and neither
+    // deleted marker to the loopback fixture.
+    await openSession(driver, sessionI.sessionId, "session I after relaunch");
+    await waitForMarker(driver, M.ckptLaterUser, true, "session I after relaunch: retained later turn renders");
+    await waitForMarker(driver, M.ckptKeepUser, true, "session I after relaunch: retained first turn renders");
+    for (const marker of DELETED_I_MARKERS) {
+      const rendered = (await transcriptText(driver)).includes(marker);
+      assert.equal(rendered, false, `session I after relaunch: deleted marker stays gone ${JSON.stringify(marker.slice(0, 40))}`);
+    }
+    assert.equal(await rowRendered(driver, "del-i-u2"), false, "session I after relaunch: covered deleted user row absent");
+    await driver.installCompactionRecorder(sessionI.sessionId);
+    runResult.phases.checkpointRetirement.afterRelaunch = compactionRetirement(
+      await driver.sessionDetail(sessionI.sessionId),
+      runResult.phases.checkpointRebuild.checkpointId,
+    );
+    assert.equal(
+      runResult.phases.checkpointRetirement.afterRelaunch.retired,
+      true,
+      `session I after relaunch: the covering checkpoint stays retired (state ${JSON.stringify(runResult.phases.checkpointRetirement.afterRelaunch)})`,
+    );
+    const ckptRequestsBeforeRestartTurn = fixture.requests.length;
+    await driver.sendPrompt(M.ckptRestartPing);
+    await waitFor(() => fixture.requests.length > ckptRequestsBeforeRestartTurn, 60_000, "session I first post-restart turn reached the model fixture");
+    const firstRestartRequestText = requestText(fixture.requests[ckptRequestsBeforeRestartTurn]);
+    assert.ok(firstRestartRequestText.includes(M.ckptRestartPing), "session I first post-restart turn: the request carries the new prompt");
+    for (const marker of [M.ckptKeepUser, M.ckptKeepAssistant, M.ckptLaterUser, M.ckptLaterAssistant]) {
+      assert.ok(firstRestartRequestText.includes(marker), `session I first post-restart turn: the request carries retained marker ${JSON.stringify(marker.slice(0, 40))}`);
+    }
+    for (const marker of DELETED_I_MARKERS) {
+      assert.ok(!firstRestartRequestText.includes(marker), `session I first post-restart turn: the request carries no deleted marker ${JSON.stringify(marker.slice(0, 40))}`);
+    }
+    await driver.waitForIdle(sessionI.sessionId, "session I first post-restart turn settled");
+    const ckptEventsAfterFirstTurn = await driver.compactionEvents();
+    const interveningRebuilds = ckptEventsAfterFirstTurn.filter((event) => event.type === "compaction_end").length;
+    runResult.phases.checkpointFirstTurnAfterRestart = {
+      requestsForFirstTurn: fixture.requests.length - ckptRequestsBeforeRestartTurn,
+      retainedMarkersPresent: [M.ckptKeepUser, M.ckptKeepAssistant, M.ckptLaterUser, M.ckptLaterAssistant].every((marker) => firstRestartRequestText.includes(marker)),
+      deletedMarkersAbsent: DELETED_I_MARKERS.every((marker) => !firstRestartRequestText.includes(marker)),
+      interveningCompactionEnds: interveningRebuilds,
+    };
+    assert.equal(runResult.phases.checkpointFirstTurnAfterRestart.requestsForFirstTurn, 1, "session I: the first post-restart turn is exactly one fixture request");
+    assert.equal(interveningRebuilds, 0, "session I: no rebuild or compaction intervened before the first post-restart turn settled");
+
     await openSession(driver, sessionA.sessionId, "session A after relaunch");
     await waitForMarker(driver, M.laterUser, true, "session A after relaunch: later turn renders");
     await waitForMarker(driver, M.keepUser, true, "session A after relaunch: first turn renders");

@@ -8015,6 +8015,76 @@ window; opening a normal panel afterward must still work.
   assistant-variant trigger label and an assistant delete-after button
   in rendered history), core delete suites 59/59 PASS,
   `transcript-summary` 11/11 PASS.
+- **Checkpoint-covered turn delete (session I) — red/green cross-layer
+  regression**: the separate suites above each miss one seam — a delete
+  that removes a turn a durable checkpoint's payload still covers, when
+  that checkpoint is *source-less*. A sourced checkpoint is
+  proof-invalidated by the delete rewrite itself, but an anchored
+  rebuild files source-less by construction (its boundary is not the
+  capture's own tail), so its anchors name surviving rows only: the
+  proof anchor precedes the drop and the through anchor survives it,
+  and anchor resolution alone cannot see the covered payload. The
+  runner now seeds a dedicated small session I (keep / target / later
+  turns, every assistant positively finalized, distinctive markers),
+  drives the rendered anchored-rebuild action on the later turn's reply
+  ("Rebuild context here", through the store's pending-rebuild
+  registration — never a raw channel invoke), and proves
+  non-vacuously BEFORE any delete that the installed active checkpoint
+  is exactly that shape: the applied mark, the served active record and
+  the filed owner-file record all file through the later assistant row
+  (`del-i-a3`), the filed record carries no `source`, and its filed
+  retained tail carries both target markers plus both retained turns'
+  user markers. The rendered scoped delete (`Delete this turn`,
+  confirmation-guarded, with the cancel probe) then removes the covered
+  middle turn. The covering checkpoint must be retired — no longer the
+  session's active compaction and absent from its compaction family —
+  in the same launch, in the canonical transcript, and after relaunch.
+  The first turn after relaunch is sent with no intervening rebuild and
+  must reach the loopback fixture as exactly one request carrying both
+  retained turns and neither deleted marker, with zero intervening
+  `compaction_end` events. One run proves the whole chain; a checkpoint
+  that never covered the target fails the pre-delete proof instead of
+  passing vacuously. Tested source: head
+  `c8a7e8ed6f2aff9071a98ab325e6b649df3baa22`, base
+  `e98d83a05f7ed048a1d54611e169dca450b59579` (`origin/main`, per the
+  runner), 1 worktree status entry at green-run start (the modified
+  runner itself; this documentation record was written after both runs
+  and no executable source changed afterward), `out/main/index.js`
+  `sha256`
+  `715556486a667fd94041ec1991fcfb684d2c578d90164537ca2e38fa31f1ff41`,
+  `out/renderer/index.html` `sha256`
+  `f51608b1cbb85b4de0d84ce6db4630ecc8e9d0e9c1e097f9dd56e89bc56bc0b0`.
+  E2E suites / Result: `node scripts/e2e-transcript-delete.mjs` under
+  `PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1
+  PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1` — green PASS (exit 0) against
+  the release `target/release/pi-desktop-host-core` built from the
+  tested head (`sha256`
+  `b2db5576159af143238402ca2e9ac53fe14d8f157414f76c8384a92107d5c492`),
+  with session I evidence `sourceLess: true`, filed/served retained
+  tails of 7 entries covering both target markers and both retained
+  user markers, retirement `true` same-launch / canonical /
+  after-relaunch, and `checkpointFirstTurnAfterRestart` =
+  `{requestsForFirstTurn: 1, retainedMarkersPresent: true,
+  deletedMarkersAbsent: true, interveningCompactionEnds: 0}`; every
+  pre-existing phase also passed in the same run, including the
+  revision phase (`deleted-current-version-2/2`) and the Task-snapshot
+  phase (sidecar preserved byte-exact through the delete and presented
+  after restart). The identical runner against a freshly built release
+  host from `910e9b3ba92ac0b4ef4a0dee8f00984c1727dc04` (`sha256`
+  `44bd85768ee4fe4dff645500332035acb170987003b2062c1585e6389ec771b8`,
+  selected through `PI_DESKTOP_HOST_BIN` so seeding and the app's
+  spawned host are the old binary, on fresh isolated data) FAILs
+  (exit 1) at exactly the new assertion — `session I: the covering
+  checkpoint is retired by the scoped delete` with the covering
+  checkpoint still active (`retired: false`) — while the pre-delete
+  coverage proof passed identically (`sourceLess: true`, both target
+  markers covered), so the red isolates the host retirement rule, not
+  harness setup. Environment (both runs): node v24.12.0, darwin-arm64,
+  Electron 43.6.0, one built Desktop (hidden window) with real preload
+  IPC, loopback fixture only, small synthetic data in isolated
+  temporary data/profile/project trees, no `verify:ui:*`, no user
+  instance, profile, or real history.
+
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and
