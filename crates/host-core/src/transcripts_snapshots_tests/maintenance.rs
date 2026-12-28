@@ -536,6 +536,7 @@ fn no_growth_successful_fold_does_not_reparse_itself() {
     // A fold whose staged source is exactly the published file cannot
     // contain superseded accepted bytes from its own fold: the turn
     // must not cold-reparse the just-published sidecar to learn that.
+    let _cache = ScopedTestCache::install();
     let dir = tempdir().unwrap();
     let base = base_task(dir.path());
     seed_raw_bulky_lines(dir.path(), 40, 256 * 1024);
