@@ -3,11 +3,14 @@
 //!
 //! When a Task snapshot sidecar exists, the light path used to resolve
 //! every packed-child frame in the relevant window before it could prove
-//! the overlay changes no light field. These tests pin the narrower rule:
-//! a packed child's frame body is skipped only when the row's identity is
-//! proven complete and consistent across the layout task index and the
-//! child ref, and no accepted snapshot line names that identity. Every
-//! case is compared against the full-hydration oracle
+//! the overlay changes no light field. These tests pin the converged
+//! rule: packed Task rows are never prefiltered (their pair has no
+//! owner-file-independent derivation), so their frames are always read;
+//! only a packed row proven non-Task by every source (ref, layout task
+//! index, and the batch-loaded indexed `messages` row) is skipped. The
+//! fixture's packed rows are one nested Task plus two assistant
+//! children, so exactly the two children may be skipped. Every case is
+//! compared against the full-hydration oracle
 //! (`delete_message_options_full`), and the packed-frame counters prove
 //! which frames the fast path actually read or skipped. Synthetic
 //! fixtures only; no real session is read.
@@ -244,12 +247,12 @@ fn fast_with_counts(
 }
 
 #[test]
-fn unrelated_snapshot_keys_skip_packed_child_frames() {
+fn unrelated_snapshot_keys_skip_only_proven_non_task_children() {
     let db = test_db();
     let seed = seed(&db, "unrel", "running", true, true);
-    // The sidecar is non-empty but names a different delegation entirely:
-    // no accepted line can overlay any row in the window, and the packed
-    // nested Task's own (call, delegation) identity is proven complete.
+    // The sidecar is non-empty but names a different delegation entirely.
+    // The packed nested Task frame is still read (Task rows are never
+    // prefiltered); only its two proven-non-Task assistant children skip.
     let other_task = format!("{}-othertask", "unrel");
     write_sidecar(
         &db,
@@ -272,12 +275,13 @@ fn unrelated_snapshot_keys_skip_packed_child_frames() {
         "the unrelated-sidecar case must stay on the light path"
     );
     assert_eq!(
-        frames_read, 0,
-        "no packed child frame body may be read for an unrelated snapshot"
+        frames_read, 1,
+        "the packed Task frame is always read; only proven non-Task children skip"
     );
     assert_eq!(
-        frames_skipped, seed.packed_count,
-        "every packed child in the window must be counted as skipped"
+        frames_skipped,
+        seed.packed_count - 1,
+        "both packed assistant children must be counted as skipped"
     );
     assert_eq!(super::light_lines_parsed(), 5);
     assert_eq!(
@@ -417,8 +421,8 @@ fn invalid_snapshot_lines_create_no_overlay_keys() {
     let got = got.unwrap();
     assert_eq!(got.scopes, vec!["turn".to_string()]);
     assert_eq!(transcripts::read_stats::full_parses(), 0);
-    assert_eq!(frames_read, 0);
-    assert_eq!(frames_skipped, seed.packed_count);
+    assert_eq!(frames_read, 1);
+    assert_eq!(frames_skipped, seed.packed_count - 1);
     assert_eq!(
         serde_json::to_value(assert_parity(&db, &seed.session_id, &seed.anchor).unwrap()).unwrap(),
         serde_json::to_value(got).unwrap()
@@ -538,5 +542,96 @@ fn packed_child_anchor_skips_frame_and_keeps_the_refusal() {
     assert_eq!(
         assert_parity(&db, &session.id, "pk-childuser").unwrap_err(),
         "INVALID_PARAMS: messageId must reference a top-level user message"
+    );
+}
+
+#[test]
+fn warm_snapshot_cache_is_reused_across_menu_calls() {
+    let db = test_db();
+    let _cache = transcripts::snapshots::ScopedTestOverlayCache::install();
+    let seed = seed(&db, "warm", "running", true, true);
+    let other_task = format!("{}-othertask", "warm");
+    write_sidecar(
+        &db,
+        &seed.session_id,
+        &[snapshot_line(
+            &seed.session_id,
+            1,
+            "call-other",
+            "del-other",
+            task_message_value(&other_task, "call-other", "del-other", "running"),
+        )],
+    );
+
+    let (first, frames_read, frames_skipped) =
+        fast_with_counts(&db, &seed.session_id, &seed.anchor);
+    assert_eq!(first.unwrap().scopes, vec!["turn".to_string()]);
+    assert_eq!(frames_read, 1);
+    assert_eq!(frames_skipped, seed.packed_count - 1);
+    let scans_after_first =
+        transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &seed.session_id);
+    assert_eq!(
+        scans_after_first, 1,
+        "cold overlay validation must parse the sidecar once"
+    );
+
+    // Second menu call: the overlay validation must come from the warm
+    // cache (stat + appended tail only), never a fresh whole-sidecar scan.
+    let (second, frames_read, frames_skipped) =
+        fast_with_counts(&db, &seed.session_id, &seed.anchor);
+    assert_eq!(second.unwrap().scopes, vec!["turn".to_string()]);
+    assert_eq!(frames_read, 1);
+    assert_eq!(frames_skipped, seed.packed_count - 1);
+    assert_eq!(
+        transcripts::snapshots::overlay_full_scans_for_tests(db.data_dir(), &seed.session_id),
+        scans_after_first,
+        "warm validation must not reparse the whole sidecar"
+    );
+    assert_eq!(
+        assert_parity(&db, &seed.session_id, &seed.anchor)
+            .unwrap()
+            .scopes,
+        vec!["turn".to_string()]
+    );
+}
+
+#[test]
+fn indexed_row_disagreeing_with_a_non_task_ref_reads_the_frame() {
+    let db = test_db();
+    let seed = seed(&db, "dbgate", "running", true, true);
+    write_sidecar(
+        &db,
+        &seed.session_id,
+        &[snapshot_line(
+            &seed.session_id,
+            1,
+            "call-other",
+            "del-other",
+            task_message_value("dbgate-othertask", "call-other", "del-other", "running"),
+        )],
+    );
+    // The indexed row is the one source owner-file tampering cannot
+    // rewrite: flip one packed assistant child's tool name there while
+    // its ref still claims the original (non-Task) identity. That child
+    // is no longer proven non-Task by every source, so its frame must
+    // be read even though the sidecar names an unrelated pair.
+    db.conn()
+        .execute(
+            "UPDATE messages SET tool_name = 'Other' WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![seed.session_id, format!("{}-child1", "dbgate")],
+        )
+        .unwrap();
+
+    let (got, frames_read, _) = fast_with_counts(&db, &seed.session_id, &seed.anchor);
+    assert_eq!(got.unwrap().scopes, vec!["turn".to_string()]);
+    assert!(
+        frames_read >= 2,
+        "the contradicted child and the Task frame must both be read, got {frames_read}"
+    );
+    assert_eq!(
+        assert_parity(&db, &seed.session_id, &seed.anchor)
+            .unwrap()
+            .scopes,
+        vec!["turn".to_string()]
     );
 }

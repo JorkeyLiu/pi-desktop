@@ -128,6 +128,60 @@ pub(crate) fn overlay(
     })
 }
 
+/// Whether the accepted overlay cache holds an entry for each exact
+/// `(callId, delegationId)` pair, in candidate order.
+///
+/// Exact-pair membership only (the overlay itself fires on exact pairs;
+/// callers with weaker pair provenance must not rely on exact-pair
+/// absence alone).
+/// Computed inside one `with_cache` call by pair-key lookup; the
+/// resident key set is never copied out. An error means the caller must
+/// treat every pair as present.
+pub(crate) fn overlay_candidates_present(
+    data_dir: &Path,
+    session_id: &str,
+    candidates: &[(String, String)],
+) -> Result<Vec<bool>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_cache(data_dir, session_id, |cache| {
+        candidates
+            .iter()
+            .map(|(call_id, delegation_id)| {
+                cache
+                    .by_key
+                    .contains_key(&index_key(call_id, delegation_id))
+            })
+            .collect()
+    })
+}
+
+/// Test-only RAII handle owning an isolated snapshot-cache store for
+/// the installing thread (see the cache module's scoped test cache).
+/// Wrapped here so callers outside this module can prove warm-cache
+/// reuse without the cache module widening its own visibility.
+#[cfg(test)]
+pub(crate) struct ScopedTestOverlayCache {
+    // Held for its Drop side effect (restores the previous store).
+    #[allow(dead_code)]
+    inner: ScopedTestCache,
+}
+
+#[cfg(test)]
+impl ScopedTestOverlayCache {
+    pub(crate) fn install() -> Self {
+        Self {
+            inner: ScopedTestCache::install(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_full_scans_for_tests(data_dir: &Path, session_id: &str) -> u64 {
+    snapshot_cache_full_scans_for_tests(data_dir, session_id)
+}
+
 /// Whether this incoming Task snapshot may overlay `existing`. Mirrors the
 /// runtime's ordering contract: same row, same call and delegation, base row
 /// still running, and an installed handoff checkpoint never goes backwards.
