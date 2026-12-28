@@ -38,8 +38,10 @@
  *      `session.appendMessage` runtime path while the launch row is old; the
  *      transcript stays byte-identical and a snapshot sidecar appears;
  *   7. both desktop and host are restarted; the card reads settled, the full
- *      report (and the `TaskWait` batch text) survives, and the recovered
- *      catalog marks an unsettled run `interrupted`, never phantom `running`.
+ *      report (and the `TaskWait` batch text) survives, the recovered
+ *      catalog marks an unsettled run `interrupted`, never phantom `running`,
+ *      and a progress heartbeat snapshot never wins over the later completed
+ *      `TaskWait` batch for the same delegation.
  *
  * Usage:
  *   PI_DESKTOP_HOST_BIN=<freshly built host> node scripts/e2e-scoped-history-real-host.mjs
@@ -256,6 +258,16 @@ const NESTED_TARGET = "child-1-500";
 const NESTED_TOKEN = "REALHOST_NESTED_TARGET_TOKEN";
 const TASKWAIT_REPORT =
   "TaskWait batch report for the resumed run: the resumed segment finished and this exact text is the batch the parent read.";
+/**
+ * Per-call `description` values for the chain's Task rows. The root's title
+ * differs from each resume segment's own description so a bounded-latest
+ * page retaining only the resumes can be told apart by title source: the
+ * host's `chainDescription` fact must name the chain root, never the
+ * retained row's own description.
+ */
+const ROOT_TITLE = "Trace the cache";
+const RESUME_TITLE = "Resume: check the index";
+const THIRD_TITLE = "Third segment: verify the refresh";
 const FINAL_REPORT =
   "Final settled report: the cache misses were traced to a stale session index after restart. " +
   "The index now refreshes from the transcript prefix before the first read, and the restart replay is bounded " +
@@ -411,14 +423,14 @@ function message(id, role, content, extra = {}) {
   return { id, role, content, createdAt: isoAt(2), status: "complete", ...extra };
 }
 
-function taskRow(id, callId, delegationId, status, resume, extraDetails = {}) {
+function taskRow(id, callId, delegationId, status, resume, description = ROOT_TITLE, extraDetails = {}) {
   return message(id, "tool", "", {
     toolName: "Task",
     toolCallId: callId,
     toolStatus: status === "running" ? "running" : "success",
     toolArgs: {
       agent: "explorer",
-      description: "Trace the cache",
+      description,
       task: "Trace why the session cache misses after a restart.",
       ...(resume ? { resume } : {}),
     },
@@ -470,7 +482,7 @@ function fixtureMessages() {
       message(id, index % 2 === 0 ? "user" : "assistant", `ordinary conversation row ${index}`),
     );
   }
-  rows.push(taskRow(TASK_2, CALL_2, WAIT_DELEGATION, "completed", DELEGATION));
+  rows.push(taskRow(TASK_2, CALL_2, WAIT_DELEGATION, "completed", DELEGATION, RESUME_TITLE));
   for (let index = 0; index < 5; index += 1) {
     rows.push(childRow(`child-2-${index}`, `resumed chain row ${index}`, CALL_2));
   }
@@ -495,7 +507,7 @@ function fixtureMessages() {
       },
     }),
   );
-  rows.push(taskRow(TASK_3, CALL_3, "delegation-3", "running", WAIT_DELEGATION));
+  rows.push(taskRow(TASK_3, CALL_3, "delegation-3", "running", WAIT_DELEGATION, THIRD_TITLE));
   rows.push(childRow("child-3-a", "third segment first row", CALL_3));
   rows.push(childRow("child-3-b", "third segment middle row", CALL_3));
   // The delegate's final assistant row is also the report evidence a restart
@@ -676,6 +688,10 @@ function summarize(method, params, result) {
     factsTaskIds: messages.filter((message) => message.childRunFacts).map((message) => message.id),
     factsByTaskId: Object.fromEntries(
       messages.filter((message) => message.childRunFacts).map((message) => [message.id, message.childRunFacts]),
+    ),
+    chainDescriptionTaskIds: messages.filter((message) => typeof message.chainDescription === "string").map((message) => message.id),
+    chainDescriptionsByTaskId: Object.fromEntries(
+      messages.filter((message) => typeof message.chainDescription === "string").map((message) => [message.id, message.chainDescription]),
     ),
     messageCount: session.messageCount,
     messageStart: session.messageStart,
@@ -3238,6 +3254,15 @@ try {
   );
   assert.deepEqual(initialMainRead.summary.messageIds, openingFactsOracle.retainedIds, "opening page's retained rows keep physical identity and order, with the eight omitted children absent");
   assert.deepEqual(initialMainRead.summary.factsTaskIds, [TASK_2, TASK_3], "facts ride only on the two retained resume Task rows");
+  // Cross-page chain title: the root Task row is off this page, so each
+  // retained resume must carry the root's description as `chainDescription`
+  // (not its own), and no other row on the page may carry the fact.
+  assert.deepEqual(initialMainRead.summary.chainDescriptionTaskIds, [TASK_2, TASK_3], "chainDescription rides only on the two retained resume Task rows");
+  assert.deepEqual(
+    initialMainRead.summary.chainDescriptionsByTaskId,
+    { [TASK_2]: ROOT_TITLE, [TASK_3]: ROOT_TITLE },
+    "both retained resumes name the off-page chain root, never their own descriptions",
+  );
   assert.equal(initialMainRead.summary.factsRows, 2, "exactly the two resume Task rows carry folded facts");
   assert.deepEqual(initialMainRead.summary.factsByTaskId, expectedOpeningFactsByTaskId, "actual childRunFacts equal the independent oracle fold");
   for (const taskId of [TASK_2, TASK_3]) {
@@ -3291,6 +3316,7 @@ try {
   // their physical span [0, tail start): the root run's children.
   assert.equal(olderMainRead.summary.mainDisplayProjection, null, "older cursor-paged page stays unprojected (no facts discriminant)");
   assert.equal(olderMainRead.summary.factsRows, 0, "older cursor-paged page carries no facts on any row");
+  assert.deepEqual(olderMainRead.summary.chainDescriptionTaskIds, [], "older cursor-paged (non-latest) page carries no chainDescription on any row");
   assert.equal(olderMainRead.summary.returnedRows, MAIN_OLDER_PAGE_RETURNED_ROWS, "older page returns every physical row before the tail page");
   assert.equal(olderMainRead.summary.childRows, MAIN_OLDER_PAGE_CHILD_ROWS, "older page's span children are exactly the root run's children");
   assert.equal(olderMainRead.summary.childRows, FIRST_RUN_CHILDREN, "older page carries the whole first run");
@@ -4917,6 +4943,52 @@ try {
   assert.equal(settled.report, FINAL_REPORT, "restart report falls back to the delegate's final row");
   assert.equal(settled.reportSource, "delegate-message");
   assert.equal(settled.handoffCheckpoint?.generation, 1);
+  // Progress -> completed heartbeat recovery, on the real host's settled
+  // answer extended with wire-shaped rows for a fresh delegation: a running
+  // TaskWait snapshot (its `report` is a heartbeat line in the true
+  // `snapshotWaitRecord` shape) lands before the completed batch. Recovery
+  // must report the completed batch, never the heartbeat that preceded it.
+  // The rows are appended to the host-read array in memory, not persisted:
+  // host persistence of TaskWait batches is already proven above through
+  // TASKWAIT_REPORT, and persisting here would shift the restart phase's
+  // bounded tail page.
+  const HB_DELEGATION = "delegation-heartbeat";
+  const HB_HEARTBEAT = "explorer (delegation-heartbeat) running, 3s, 1 turns, 0 tool calls";
+  const HB_REPORT = "Heartbeat case completed batch: the settled report the parent read after the progress snapshot.";
+  const hbWaitRow = (id, callId, status, report) =>
+    message(id, "tool", "", {
+      toolName: "TaskWait",
+      toolCallId: callId,
+      toolStatus: "success",
+      toolResult: {
+        content: [{ type: "text", text: report }],
+        details: {
+          delegations: [
+            {
+              delegationId: HB_DELEGATION,
+              agent: "explorer",
+              status,
+              report,
+              startedAt: 1_000,
+              completedAt: 43_000,
+            },
+          ],
+        },
+      },
+    });
+  const recoveredHeartbeat = recovery.buildRecoveredDelegations([
+    ...afterSettle.session.messages,
+    taskRow("hb-task-msg", "hb-call-1", HB_DELEGATION, "running", undefined),
+    hbWaitRow("hb-wait-running", "hb-wait-call-1", "running", HB_HEARTBEAT),
+    childRow("hb-child-final", "Heartbeat case child final row.", "hb-call-1"),
+    hbWaitRow("hb-wait-done", "hb-wait-call-2", "completed", HB_REPORT),
+  ]);
+  const hbEntry = recoveredHeartbeat.find((entry) => entry.delegationId === HB_DELEGATION);
+  assert(hbEntry, "the heartbeat delegation is catalogued after restart-shaped recovery");
+  assert.equal(hbEntry.status, "completed", "the completed batch settles the recovered delegation");
+  assert.equal(hbEntry.report, HB_REPORT, "recovery reports the completed batch verbatim");
+  assert.equal(hbEntry.reportSource, "taskwait-result", "the completed batch, not the heartbeat or the child row, is the report source");
+  assert.notEqual(hbEntry.report, HB_HEARTBEAT, "the running heartbeat never wins over the later completed batch");
   await trackedHost.stop();
   trackedHost = null;
   host = null;

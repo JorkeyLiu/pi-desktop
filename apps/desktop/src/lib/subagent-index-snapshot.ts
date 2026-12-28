@@ -9,7 +9,11 @@ import {
   type SessionMessageSnapshot,
 } from "./session-transcript-updates";
 import { sameChainFacts, sameChildRunFacts } from "./subagent-chain-facts";
-import { delegateTaskAgent, delegateTaskTitle } from "./subagent-task-call";
+import {
+  delegateChainDescription,
+  delegateTaskAgent,
+  delegateTaskTitle,
+} from "./subagent-task-call";
 
 /**
  * The single snapshot owner of the subagent transcript index.
@@ -53,6 +57,8 @@ type IndexEntry<TIndex> = {
   snapshot: SessionMessageSnapshot | undefined;
   /** Call ids whose `Task` row is settled: a first child row cannot re-judge acceptance. */
   settledCallIds: ReadonlySet<string>;
+  /** Call ids with a recorded first executed agent name: a later child row cannot rename them. */
+  namedCallIds: ReadonlySet<string>;
   /**
    * This owner's derived relevant-row view cursor, shared by every entry of
    * the owner so a rebuild re-filters only blocks whose identity changed.
@@ -64,7 +70,7 @@ type IndexEntry<TIndex> = {
 };
 
 export type SubagentIndexSnapshotStore = {
-  resolve<TIndex extends { taskRowsByDelegationId: ReadonlyMap<string, readonly UiMessage[]> }>(
+  resolve<TIndex extends { taskRowsByDelegationId: ReadonlyMap<string, readonly UiMessage[]>; executedAgentByCallId?: ReadonlyMap<string, string> }>(
     messages: readonly UiMessage[],
     build: (messages: readonly UiMessage[]) => TIndex,
   ): TIndex;
@@ -87,6 +93,19 @@ function settledCallIdsOf(index: {
     }
   }
   return settled;
+}
+
+/**
+ * Derive the call ids that already carry a first executed agent name from a
+ * built index: an appended child row naming one of these parents cannot
+ * change the recorded name (the first name per call already stands), while
+ * the first such row under any other parent is late identity evidence that
+ * must rebuild.
+ */
+function namedCallIdsOf(index: {
+  executedAgentByCallId?: ReadonlyMap<string, string>;
+}): ReadonlySet<string> {
+  return new Set(index.executedAgentByCallId?.keys() ?? []);
 }
 
 export function createSubagentIndexSnapshotStore(): SubagentIndexSnapshotStore {
@@ -127,6 +146,7 @@ export function createSubagentIndexSnapshotStore(): SubagentIndexSnapshotStore {
           index: owned.index,
           snapshot,
           settledCallIds: owned.settledCallIds,
+          namedCallIds: owned.namedCallIds,
           relevantCache: owned.relevantCache,
         }) as ReturnType<typeof build>;
       }
@@ -146,6 +166,7 @@ export function createSubagentIndexSnapshotStore(): SubagentIndexSnapshotStore {
         index: built,
         snapshot,
         settledCallIds: snapshot ? settledCallIdsOf(built) : EMPTY_SETTLED,
+        namedCallIds: snapshot ? namedCallIdsOf(built) : EMPTY_SETTLED,
         relevantCache,
       };
       return publish(messages, entry);
@@ -164,9 +185,14 @@ const EMPTY_SETTLED: ReadonlySet<string> = new Set();
  * - every `tool` row: the builder's tool branch (segment snapshots,
  *   lifecycle rosters, the fallback rows) and the resume-link walk both
  *   read tool rows, `Task` and ordinary alike;
+ * - any row carrying the host chain-title fact (`chainDescription`): a
+ *   bounded page's retained `Task` row speaks through it even when the
+ *   chain's root row is not on the page;
  * - any row with a parent call id: the child-presence evidence both walks
  *   collect (`childParents`), and the parent a child usage report folds
  *   under;
+ * - any row with an agent name: the executed identity the recorded-name
+ *   rule reads for its parent call;
  * - any row with a call id: the first-description gate, plus the tool-row
  *   and resume identities keyed by it;
  * - any row carrying usage, tool args or a tool result: the child-report
@@ -183,7 +209,9 @@ const EMPTY_SETTLED: ReadonlySet<string> = new Set();
 function isIndexRelevantRow(message: UiMessage): boolean {
   if (message.role === "tool") return true;
   if (message.childRunFacts !== undefined) return true;
+  if (message.chainDescription !== undefined) return true;
   if (message.parentToolCallId !== undefined) return true;
+  if (message.agentName !== undefined) return true;
   if (message.toolCallId !== undefined) return true;
   if (message.usage !== undefined) return true;
   if (message.toolArgs !== undefined) return true;
@@ -219,7 +247,7 @@ function canReuse(
     if (prevBlock === nextBlock) continue;
     if (!prevBlock) {
       for (const row of nextBlock) {
-        if (!isInertAppend(row, previous.settledCallIds)) return false;
+        if (!isInertAppend(row, previous.settledCallIds, previous.namedCallIds)) return false;
       }
       continue;
     }
@@ -227,7 +255,7 @@ function canReuse(
     for (let position = 0; position < nextBlock.length; position += 1) {
       const after = nextBlock[position];
       if (position >= prevBlock.length) {
-        if (!isInertAppend(after, previous.settledCallIds)) return false;
+        if (!isInertAppend(after, previous.settledCallIds, previous.namedCallIds)) return false;
         continue;
       }
       const before = prevBlock[position];
@@ -240,6 +268,7 @@ function canReuse(
 /**
  * A replaced row whose every index-readable fact is unchanged: the chain
  * facts `sameChainFacts` judges (identity, tool, call/parent ids, status,
+ * the host `chainDescription` title fact the title resolution reads,
  * resume and delegation identities), the usage object by reference (a
  * valid child report folds it; a streamed text edit keeps the reference,
  * a new report is not this row's inert edit), the tool result by reference
@@ -251,6 +280,8 @@ function canReuse(
 function isInertReplacement(previous: UiMessage, next: UiMessage): boolean {
   if (previous.id !== next.id) return false;
   if (!sameChainFacts(previous, next)) return false;
+  if (delegateChainDescription(previous) !== delegateChainDescription(next)) return false;
+  if (previous.agentName !== next.agentName) return false;
   if (!sameChildRunFacts(previous, next)) return false;
   if (previous.usage !== next.usage) return false;
   if (previous.toolResult !== next.toolResult) return false;
@@ -275,10 +306,14 @@ function isInertReplacement(previous: UiMessage, next: UiMessage): boolean {
  * cursor used to reject outright) is inert only when its parent call is
  * settled, because for an unsettled call the first child row is the very
  * evidence that can accept it (`isAcceptedSubagentCall` with a child run).
+ * An agent name on the appended row is likewise inert only once its parent
+ * call already has a recorded executed name (`namedCallIds`); before that
+ * it is the late identity evidence that renames the chain.
  */
 function isInertAppend(
   message: UiMessage,
   settledCallIds: ReadonlySet<string>,
+  namedCallIds: ReadonlySet<string>,
 ): boolean {
   if (message.role !== "assistant" && message.role !== "user") return false;
   if (message.childRunFacts !== undefined) return false;
@@ -286,6 +321,16 @@ function isInertAppend(
   if (message.toolArgs !== undefined || message.toolResult !== undefined) return false;
   if (message.usage !== undefined) return false;
   const parent = message.parentToolCallId;
+  // An executed agent name is late identity evidence only until its parent
+  // call has one recorded: the first named child row can rename the chain,
+  // later ones cannot move the first-per-call name the index already holds.
+  if (
+    message.agentName !== undefined &&
+    parent !== undefined &&
+    !namedCallIds.has(parent)
+  ) {
+    return false;
+  }
   if (parent !== undefined && !settledCallIds.has(parent)) return false;
   return true;
 }

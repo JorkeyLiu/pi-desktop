@@ -392,6 +392,205 @@ describe("buildRecoveredDelegations diverged id and display name", () => {
   });
 });
 
+describe("buildRecoveredDelegations running TaskWait snapshots", () => {
+  // Actual live snapshot shape (snapshotWaitRecord): a running entry's
+  // `report` is a heartbeat line, never a delivered report. Recovery must
+  // never let that heartbeat win over a later settled batch, a legacy
+  // status-less batch, or the delegate's own final row.
+  const heartbeat = "explorer (del-1) running, 3s, 1 turns, 0 tool calls";
+  const runningWait = (callId: string): UiMessage =>
+    waitRow({
+      callId,
+      delegationId: "del-1",
+      report: heartbeat,
+      status: "running",
+      startedAt: START,
+      completedAt: START + 3_000,
+    });
+  // Legacy batches predate the per-entry status field: report text with no
+  // `status` on the snapshot. Those stay delivered evidence; only their
+  // status stays with the Task row that recorded one.
+  const legacyWait = (callId: string, report: string): UiMessage => {
+    const row = waitRow({
+      callId,
+      delegationId: "del-1",
+      report,
+      startedAt: START,
+      completedAt: START + 5_000,
+    });
+    const result = row.toolResult as {
+      details?: { delegations?: Array<Record<string, unknown>> };
+    };
+    const batch = result.details?.delegations?.[0];
+    if (batch) delete batch.status;
+    return row;
+  };
+
+  it("recovers the completed batch after a running heartbeat through a restart", async () => {
+    const history: UiMessage[] = [
+      taskRow({ callId: "task-1", delegationId: "del-1", status: "running", startedAt: START }),
+      runningWait("wait-running"),
+      childRow({ id: "child-1", callId: "task-1", content: "Child final text.", createdAt: START + 4_000 }),
+      // The settled Task row rewrites the spawn row, then the parent's
+      // later TaskWait read delivers the completed batch.
+      taskRow({ callId: "task-1", delegationId: "del-1", status: "completed", startedAt: START, completedAt: START + 5_000 }),
+      waitRow({
+        callId: "wait-done",
+        delegationId: "del-1",
+        report: "Completed batch report.",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+    ];
+    const [entry] = buildRecoveredDelegations(history);
+    expect(entry).toMatchObject({
+      delegationId: "del-1",
+      status: "completed",
+      statusSource: "taskwait-result",
+      report: "Completed batch report.",
+      reportSource: "taskwait-result",
+    });
+
+    // The representative user path: cold hydrate, then a historical read.
+    const runtime = createRuntime(history);
+    try {
+      expect(recovered(runtime, "del-1")).toMatchObject({
+        status: "completed",
+        report: "Completed batch report.",
+        reportSource: "taskwait-result",
+      });
+      const waited = await waitTool(runtime).execute("wait-1", { delegationIds: ["del-1"] });
+      const text = (waited.content[0] as { text: string }).text;
+      expect(text).toContain("Completed batch report.");
+      expect(text).not.toContain(heartbeat);
+      expect((waited.details as any).delegations[0]).toMatchObject({
+        delegationId: "del-1",
+        status: "completed",
+        report: "Completed batch report.",
+      });
+      expect((runtime as any).delegations.size).toBe(0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("recovers a failed batch that follows a running heartbeat", () => {
+    const [entry] = buildRecoveredDelegations([
+      taskRow({ callId: "task-1", delegationId: "del-1", status: "running", startedAt: START }),
+      runningWait("wait-running"),
+      waitRow({
+        callId: "wait-failed",
+        delegationId: "del-1",
+        report: "Failed batch report.",
+        status: "failed",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+    ]);
+    expect(entry).toMatchObject({
+      delegationId: "del-1",
+      status: "failed",
+      statusSource: "taskwait-result",
+      report: "Failed batch report.",
+      reportSource: "taskwait-result",
+    });
+  });
+
+  it("falls back to the child final row when only a running heartbeat survived", () => {
+    const [entry] = buildRecoveredDelegations([
+      taskRow({ callId: "task-1", delegationId: "del-1", status: "running", startedAt: START }),
+      runningWait("wait-running"),
+      childRow({ id: "child-1", callId: "task-1", content: "Partial child text.", createdAt: START + 4_000 }),
+    ]);
+    expect(entry).toMatchObject({
+      delegationId: "del-1",
+      status: "interrupted",
+      statusSource: "task-row",
+      report: "Partial child text.",
+      reportSource: "delegate-message",
+    });
+  });
+
+  it("reads running-only history with no child final row as interrupted with no report", () => {
+    const [entry] = buildRecoveredDelegations([
+      taskRow({ callId: "task-1", delegationId: "del-1", status: "running", startedAt: START }),
+      runningWait("wait-running"),
+    ]);
+    expect(entry).toMatchObject({
+      delegationId: "del-1",
+      status: "interrupted",
+      statusSource: "task-row",
+      report: "",
+      reportSource: "none",
+    });
+    expect(entry.completedAt).toBeUndefined();
+  });
+
+  it("keeps a legitimate settled batch when a stale running snapshot follows it", () => {
+    const [entry] = buildRecoveredDelegations([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        status: "completed",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+      waitRow({
+        callId: "wait-done",
+        delegationId: "del-1",
+        report: "Settled batch report.",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+      runningWait("wait-stale-running"),
+    ]);
+    expect(entry).toMatchObject({
+      delegationId: "del-1",
+      status: "completed",
+      statusSource: "taskwait-result",
+      report: "Settled batch report.",
+      reportSource: "taskwait-result",
+    });
+  });
+
+  it("preserves legacy status-less batches, including after a running heartbeat", () => {
+    const [legacyOnly] = buildRecoveredDelegations([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        status: "completed",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+      legacyWait("wait-legacy", "Legacy batch report."),
+    ]);
+    expect(legacyOnly).toMatchObject({
+      delegationId: "del-1",
+      status: "completed",
+      statusSource: "task-row",
+      report: "Legacy batch report.",
+      reportSource: "taskwait-result",
+    });
+
+    const [afterHeartbeat] = buildRecoveredDelegations([
+      taskRow({
+        callId: "task-1",
+        delegationId: "del-1",
+        status: "completed",
+        startedAt: START,
+        completedAt: START + 5_000,
+      }),
+      runningWait("wait-running"),
+      legacyWait("wait-legacy", "Legacy after heartbeat."),
+    ]);
+    expect(afterHeartbeat).toMatchObject({
+      delegationId: "del-1",
+      report: "Legacy after heartbeat.",
+      reportSource: "taskwait-result",
+    });
+  });
+});
+
 describe("historical TaskList after a restart", () => {
   it("hydrates interleaved multi-chain history in one cold pass with stable reports", async () => {
     // Several chains interleaved, one resumed twice, plus a delivered

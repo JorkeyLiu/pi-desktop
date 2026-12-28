@@ -1676,7 +1676,14 @@ never exceeds its caller's permission authority, and settled nested reports
   tool return; ancestors are not woken). `TaskSteer` / `Task(resume)` /
   `TaskStop` remain the model-owned paths.
   Crash/reload safety: `AgentStatus.executingDelegationIds` names the
-  delegations the owning process is executing; a persisted `running`
+  delegations the owning process is executing — a present array, including
+  empty, is the known live set, while `undefined` is unknown and the
+  snapshot fallback stands. Derived outcomes resolve per dispatch id,
+  never per chain: an explicit recorded terminal `Task`/lifecycle status
+  for that id outranks even a stale executing frame, then known-set
+  membership, then the turn/snapshot inference, so a settled historical
+  segment is never resurrected by its chain's newest running segment. A persisted
+  `running`
   user-origin marker left by a dead process is not live after reopen
   (ADR 0353), while a genuine live continuation remains observable.
   `Task(resume)` refuses a still-running delegation with
@@ -1710,7 +1717,13 @@ that entry's full stored report verbatim, from the strongest available evidence
 in this order: a persisted `TaskWait` result batch (the exact text the parent
 received), then the delegate's own persisted final assistant row
 (`parentToolCallId` equal to that `Task` call) for a run that settled without a
-wait. A run this same process already settled and still holds in its live
+wait. A `running` `TaskWait` batch entry is a heartbeat snapshot, never
+report evidence: it neither supplies the report nor wins over a later
+settled or legacy status-less batch for the same id (the first
+non-running batch wins), and it does not suppress the delegate's own
+final row or the `interrupted` reading a still-`running` `Task` row
+keeps after restart when no settled evidence exists. A run this same
+process already settled and still holds in its live
 settled cache answers from that cache without a new read — it is process
 memory, never persisted, and gone after a restart, so the two persisted sources
 are the only ones a relaunched session can use. The result's

@@ -2,6 +2,7 @@ import { toolResultPayload } from "../../lib/tool-presentation";
 import { SubagentStopButton } from "../../features/chat/transcript/SubagentStopButton";
 import {
   collectDelegationStatuses,
+  collectExplicitTerminalOutcomes,
   collectDelegationTimings,
   subagentOutcome,
   type SubagentOutcome,
@@ -193,28 +194,38 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     const direct = statuses.get(activeDelegationId);
     return direct ?? "aborted";
   }, [messages, activeDelegationId, statuses]);
-  // The unified derived view: the live authority wins per delegation id.
-  // Ancestors are resolved by their own ids in the dock; this tab's header,
-  // editor, Send and Stop read the chain-latest delegation's resolution.
+  // The unified derived view, by the one precedence rule: an explicit
+  // recorded terminal status for the chain-latest dispatch id outranks
+  // a transiently naming authority; otherwise known executing
+  // membership decides over the inferred snapshot. Ancestors are
+  // resolved by their own ids in the dock; this tab's header, editor,
+  // Send and Stop read the chain-latest delegation's resolution.
+  const explicitTerminals = useMemo(
+    () => collectExplicitTerminalOutcomes(toolItems),
+    [toolItems],
+  );
   const outcome = resolveDelegationOutcome(
     snapshotOutcome,
     activeDelegationId,
     executingAuthority,
+    explicitTerminals.get(activeDelegationId),
   );
   const running = outcome === "running";
   // Nested cards read each delegation's outcome resolved against the same
-  // executing authority the header and dock use: a known executing set
-  // forces `running` for named ids and demotes a stale `running` snapshot
-  // for ids it does not name. Unknown authority keeps the snapshot map.
-  const nestedDelegationStatuses = useMemo(() => {
-    if (executingAuthority === undefined) return statuses;
-    const resolved = new Map<string, SubagentOutcome>();
-    for (const [id, status] of statuses) {
-      resolved.set(id, resolveDelegationOutcome(status, id, executingAuthority));
-    }
-    for (const id of executingAuthority) resolved.set(id, "running");
-    return resolved;
-  }, [statuses, executingAuthority]);
+  // executing authority the header and dock use, through the same
+  // provenance-aware collection the timeline cards use, under the one
+  // precedence rule: an explicit recorded terminal status keeps its
+  // outcome; otherwise a known set forces `running` for named dispatch
+  // ids and demotes a stale `running` snapshot (including a payload-only
+  // running Task with no lifecycle entry) for ids it does not name.
+  // Unknown authority keeps the snapshot map.
+  const nestedDelegationStatuses = useMemo(
+    () =>
+      executingAuthority === undefined
+        ? statuses
+        : collectDelegationStatuses(toolItems, { turnLive: isRunning, executingDelegationIds: executingAuthority }),
+    [statuses, toolItems, isRunning, executingAuthority],
+  );
   const transcriptStatuses = useMemo(() => {
     if (executingAuthority === undefined) return statuses;
     const resolved = new Map(statuses);

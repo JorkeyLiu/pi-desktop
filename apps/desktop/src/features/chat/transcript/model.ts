@@ -1,22 +1,20 @@
 import type { ThinkingLevel, UiMessage } from "@pi-desktop/shared";
 import { THINKING_LEVELS } from "@pi-desktop/shared";
 import type { SubagentRun } from "../../../lib/assistant-turns";
+import { delegateRecordedAgentName } from "../../../lib/subagent-task-call";
 import { toolResultPayload } from "../../../lib/tool-presentation";
 
+/**
+ * The recorded name this delegation ran under, by the one fallback rule in
+ * `subagent-task-call`: the name the child's own rows folded into its run,
+ * then projected child-run facts, then the name its `Task` result recorded,
+ * then the requested `agent` id exactly as dispatched.
+ */
 export function delegateAgentName(
   message: UiMessage,
   delegate?: SubagentRun,
 ): string {
-  if (delegate?.agentName) return delegate.agentName;
-  // A projected row credited the first child name in session order; it names
-  // the run that actually executed, ahead of the merely requested role.
-  if (message.childRunFacts?.firstAgentName) return message.childRunFacts.firstAgentName;
-  const args = message.toolArgs;
-  if (args && typeof args === "object" && !Array.isArray(args)) {
-    const requested = (args as { agent?: unknown }).agent;
-    if (typeof requested === "string") return requested;
-  }
-  return "";
+  return delegateRecordedAgentName(message, delegate?.agentName);
 }
 
 /** Effective model resolved for this delegation, recorded by the Task result. */

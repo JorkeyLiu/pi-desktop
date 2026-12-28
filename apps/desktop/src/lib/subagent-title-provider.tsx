@@ -7,13 +7,7 @@ import {
 } from "react";
 import type { UiMessage } from "@pi-desktop/shared";
 import { reuseReadonlyMap } from "./assistant-turns";
-import { reuseReferences } from "./transcript-summary";
-import {
-  createSubagentTaskCallCache,
-  subagentTaskCallRows,
-  type SubagentTaskCallCache,
-} from "./subagent-task-rows";
-import { subagentTaskAgents, subagentTaskTitles } from "./subagent-title";
+import { subagentTranscriptIndex } from "./subagent-index";
 
 /**
  * The task titles of the whole conversation, keyed by delegation identity.
@@ -36,8 +30,8 @@ export function useSubagentTaskTitles(): ReadonlyMap<string, string> | null {
 }
 
 /**
- * The requested agent of every delegation of the whole conversation, keyed by
- * delegation identity — the same authority as the titles above.
+ * The recorded agent name of every delegation of the whole conversation,
+ * keyed by delegation identity — the same authority as the titles above.
  *
  * A `TaskSteer` row carries only `delegationId` and `message`, never the
  * target's role, so it reads the recorded role here instead of its own
@@ -59,28 +53,21 @@ export function SubagentTitleProvider({
   messages: readonly UiMessage[];
   children: ReactNode;
 }) {
-  // Only a `Task` call can change a resolved title, so the projection keeps its
-  // identity across ordinary streaming updates and the memo below does not run
-  // per token. The block cursor re-filters only the block a streamed frame
-  // touched instead of scanning the whole transcript per token. The map
-  // itself is reused while its entries are unchanged, which keeps every
-  // card's render boundary intact.
-  const relevantCacheRef = useRef<SubagentTaskCallCache | null>(null);
-  relevantCacheRef.current ??= createSubagentTaskCallCache();
-  const rawCalls = useMemo(
-    () => subagentTaskCallRows(messages, relevantCacheRef.current!),
-    [messages],
-  );
-  const callsRef = useRef<UiMessage[]>([]);
-  const calls = reuseReferences(callsRef.current, rawCalls);
-  callsRef.current = calls;
-  const rawTitles = useMemo(() => subagentTaskTitles(calls), [calls]);
-  const titlesRef = useRef<ReadonlyMap<string, string>>(rawTitles);
-  const titles = reuseReadonlyMap(titlesRef.current, rawTitles);
+  // The canonical index is memoized on the source snapshot: an inert
+  // revision resolves to the very same index, so the maps below do not move.
+  // Resolving over the full messages — never a locally filtered copy —
+  // keeps the maps equivalent to the canonical index for every cursor:
+  // child-parent evidence a handleless error resume still produced reaches
+  // acceptance here exactly as it does in `subagentTranscriptIndex`, instead
+  // of being filtered away before the chain is judged. The map itself is
+  // reused while its entries are unchanged, which keeps every card's render
+  // boundary intact.
+  const rawIndex = useMemo(() => subagentTranscriptIndex(messages), [messages]);
+  const titlesRef = useRef<ReadonlyMap<string, string>>(rawIndex.titles);
+  const titles = reuseReadonlyMap(titlesRef.current, rawIndex.titles);
   titlesRef.current = titles;
-  const rawAgents = useMemo(() => subagentTaskAgents(calls), [calls]);
-  const agentsRef = useRef<ReadonlyMap<string, string>>(rawAgents);
-  const agents = reuseReadonlyMap(agentsRef.current, rawAgents);
+  const agentsRef = useRef<ReadonlyMap<string, string>>(rawIndex.agents);
+  const agents = reuseReadonlyMap(agentsRef.current, rawIndex.agents);
   agentsRef.current = agents;
   return (
     <SubagentTitleContext.Provider value={titles}>

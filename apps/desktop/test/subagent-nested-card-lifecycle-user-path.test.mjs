@@ -46,6 +46,7 @@ import { I18nextProvider } from "react-i18next";
 import { catalogs, flattenCatalog } from "@pi-desktop/i18n";
 import { SubagentTranscriptTab } from "../../apps/desktop/src/components/workpanel/SubagentTranscriptTab";
 import { ChatTranscript } from "../../apps/desktop/src/features/chat/transcript/ChatTranscript";
+import { SubagentDock } from "../../apps/desktop/src/components/SubagentDock";
 import { SlotSessionProvider } from "../../apps/desktop/src/plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../apps/desktop/src/stores/app-store";
 import { turnProcessTiming } from "../../apps/desktop/src/lib/turn-process";
@@ -133,6 +134,20 @@ function card(messageId) {
   };
 }
 const allCards = () => [...document.querySelectorAll(".subagent-task")];
+function cardStop(messageId) {
+  return Boolean(document.querySelector('.subagent-task[data-message-id="' + messageId + '"] .subagent-stop-button'));
+}
+function dockPresent() {
+  return Boolean(document.querySelector(".subagent-dock"));
+}
+function dockRowStopPresent() {
+  return Boolean(document.querySelector(".subagent-dock-row .stop-btn"));
+}
+function mountMainWithDock(messages, isRunning) {
+  mount(React.createElement(React.Fragment, null,
+    React.createElement(ChatTranscript, { sessionId: "s1", messages, isRunning }),
+    React.createElement(SubagentDock, { sessionId: "s1" })));
+}
 
 function taskRow(id, callId, delegationId, status, opts) {
   const { agent, description, parentCallId, parentDelegationId, startedAt, completedAt, resume } = opts;
@@ -307,6 +322,111 @@ window.cardLifecycleProbe = async () => {
   steps.mainRemountCount = allCards().length;
   steps.mainRemountCard = card("nexus-main");
 
+  // --- Status convergence: the same visible dispatch id on the main card
+  // and in the Dock follows the known executing authority together. [] is
+  // known-empty (not unknown), [id] is known-executing, and an omitted
+  // authority keeps the snapshot/turnLive fallback. ---
+  const convStart = Date.now() - 30_900;
+  const convTask = taskRow("conv-1", "call-conv-1", "d-conv-1", "running", {
+    agent: "inspector", description: "Converge the statuses", startedAt: convStart,
+  });
+  const convMessages = [
+    { id: "u-conv", role: "user", content: "Converge the statuses", createdAt: iso(convStart - 1000) },
+    convTask,
+    answerRow("a-conv-1", "call-conv-1", "inspector", "working"),
+  ];
+  // Live turn + known-empty authority: the card demotes with the Dock.
+  seed(convMessages, { running: true, executing: [] });
+  mountMainWithDock(convMessages, true);
+  await settle();
+  steps.convLiveEmptyCard = card("conv-1");
+  steps.convLiveEmptyStop = cardStop("conv-1");
+  steps.convLiveEmptyDock = dockPresent();
+  steps.convLiveEmptyDockStop = dockRowStopPresent();
+  // Idle turn + known-executing authority: the card runs with the Dock,
+  // stop handles on both surfaces, and the card clock ticks.
+  seed(convMessages, { running: false, executing: ["d-conv-1"] });
+  mountMainWithDock(convMessages, false);
+  await settle();
+  steps.convIdleExecCard = card("conv-1");
+  steps.convIdleExecStop = cardStop("conv-1");
+  steps.convIdleExecDock = dockPresent();
+  steps.convIdleExecDockStop = dockRowStopPresent();
+  const convExecBefore = steps.convIdleExecCard;
+  advanceVirtual(2_000);
+  await waitForCondition("convergence card tick", () => (card("conv-1")?.seconds ?? -1) >= (convExecBefore?.seconds ?? 0) + 1);
+  steps.convIdleExecCardAfter = card("conv-1");
+  steps.convTicked = convExecBefore && steps.convIdleExecCardAfter
+    ? steps.convIdleExecCardAfter.seconds - convExecBefore.seconds : null;
+  // Unknown authority (omitted): the snapshot/turnLive fallback stands.
+  seed(convMessages, { running: true });
+  mountMainWithDock(convMessages, true);
+  await settle();
+  steps.convUnknownLiveCard = card("conv-1");
+  steps.convUnknownLiveStop = cardStop("conv-1");
+  seed(convMessages, { running: false });
+  mountMainWithDock(convMessages, false);
+  await settle();
+  steps.convUnknownIdleCard = card("conv-1");
+  steps.convUnknownIdleStop = cardStop("conv-1");
+  // Transitions without a remount: known-executing -> known-empty ->
+  // known-executing moves the mounted card and Dock together.
+  seed(convMessages, { running: false, executing: ["d-conv-1"] });
+  mountMainWithDock(convMessages, false);
+  await settle();
+  seed(convMessages, { running: true, executing: [] });
+  await waitForCondition("convergence demotes", () => card("conv-1")?.outcome === "aborted" && !dockPresent());
+  steps.convTransitionEmptyCard = card("conv-1");
+  steps.convTransitionEmptyStop = cardStop("conv-1");
+  seed(convMessages, { running: false, executing: ["d-conv-1"] });
+  await waitForCondition("convergence promotes", () => card("conv-1")?.outcome === "running" && dockPresent());
+  steps.convTransitionExecCard = card("conv-1");
+  steps.convTransitionExecStop = cardStop("conv-1");
+  steps.convTransitionDockStop = dockRowStopPresent();
+  // Explicit recorded terminal outranks a transiently naming authority
+  // on the actual card and Dock: a completed Task payload stays
+  // completed (no stop, no Dock row) while the authority names its id.
+  const convDoneStart = Date.now() - 20_900;
+  const convDoneMessages = [
+    { id: "u-conv-done", role: "user", content: "Settle explicitly", createdAt: iso(convDoneStart - 1000) },
+    taskRow("conv-done", "call-conv-done", "d-conv-done", "completed", {
+      agent: "inspector", description: "Settle explicitly",
+      startedAt: convDoneStart, completedAt: convDoneStart + 10_000,
+    }),
+    answerRow("a-conv-done", "call-conv-done", "inspector", "done"),
+  ];
+  seed(convDoneMessages, { running: true, executing: ["d-conv-done"] });
+  mountMainWithDock(convDoneMessages, true);
+  await settle();
+  steps.convNamedTerminalCard = card("conv-done");
+  steps.convNamedTerminalStop = cardStop("conv-done");
+  steps.convNamedTerminalDock = dockPresent();
+  // Lifecycle-only explicit aborted (Task payload still running) also
+  // outranks the naming authority on both surfaces.
+  const convAbortStart = Date.now() - 15_900;
+  const convAbortMessages = [
+    { id: "u-conv-abort", role: "user", content: "Abort explicitly", createdAt: iso(convAbortStart - 1000) },
+    taskRow("conv-abort", "call-conv-abort", "d-conv-abort", "running", {
+      agent: "inspector", description: "Abort explicitly", startedAt: convAbortStart,
+    }),
+    {
+      id: "wait-conv-abort", role: "tool", content: "", createdAt: iso(Date.now()),
+      toolName: "TaskWait", toolCallId: "call-wait-conv-abort", toolStatus: "success",
+      toolArgs: { delegationIds: ["d-conv-abort"] },
+      toolResult: { details: { status: "completed", delegations: [{
+        delegationId: "d-conv-abort", agent: "inspector", status: "aborted",
+        startedAt: convAbortStart, completedAt: convAbortStart + 5_000,
+      }] } },
+    },
+    answerRow("a-conv-abort", "call-conv-abort", "inspector", "aborted"),
+  ];
+  seed(convAbortMessages, { running: true, executing: ["d-conv-abort"] });
+  mountMainWithDock(convAbortMessages, true);
+  await settle();
+  steps.convLifecycleAbortedCard = card("conv-abort");
+  steps.convLifecycleAbortedStop = cardStop("conv-abort");
+  steps.convLifecycleAbortedDock = dockPresent();
+
   steps.passed =
     steps.mainCardCount === 1 &&
     JSON.stringify(steps.mainCardIds) === JSON.stringify(["nexus-main"]) &&
@@ -329,7 +449,23 @@ window.cardLifecycleProbe = async () => {
     steps.remountSeg2?.seconds >= seg2After?.seconds &&
     steps.remountCardCount === 2 &&
     steps.mainRemountCount === 1 &&
-    steps.mainRemountCard?.outcome === "running";
+    steps.mainRemountCard?.outcome === "running" &&
+    steps.convLiveEmptyCard?.outcome === "aborted" &&
+    steps.convLiveEmptyStop === false &&
+    steps.convLiveEmptyDock === false && steps.convLiveEmptyDockStop === false &&
+    steps.convIdleExecCard?.outcome === "running" && steps.convIdleExecCard?.status === "Running" &&
+    steps.convIdleExecStop === true &&
+    steps.convIdleExecDock === true && steps.convIdleExecDockStop === true &&
+    steps.convTicked >= 1 &&
+    steps.convUnknownLiveCard?.outcome === "running" && steps.convUnknownLiveStop === true &&
+    steps.convUnknownIdleCard?.outcome === "aborted" && steps.convUnknownIdleStop === false &&
+    steps.convTransitionEmptyCard?.outcome === "aborted" && steps.convTransitionEmptyStop === false &&
+    steps.convTransitionExecCard?.outcome === "running" && steps.convTransitionExecStop === true &&
+    steps.convTransitionDockStop === true &&
+    steps.convNamedTerminalCard?.outcome === "completed" &&
+    steps.convNamedTerminalStop === false && steps.convNamedTerminalDock === false &&
+    steps.convLifecycleAbortedCard?.outcome === "aborted" &&
+    steps.convLifecycleAbortedStop === false && steps.convLifecycleAbortedDock === false;
   return steps;
 };
 `;
@@ -403,5 +539,24 @@ test("nested Inspector card in Nexus panel follows the main-session card lifecyc
     assert.equal(result.bashSpanMs, 3000);
     assert.equal(result.remountSeg1.seconds, 90);
     assert.equal(result.mainRemountCount, 1);
+    assert.equal(result.convLiveEmptyCard.outcome, "aborted", JSON.stringify(result));
+    assert.equal(result.convLiveEmptyStop, false);
+    assert.equal(result.convLiveEmptyDock, false);
+    assert.equal(result.convIdleExecCard.outcome, "running", JSON.stringify(result));
+    assert.equal(result.convIdleExecStop, true);
+    assert.equal(result.convIdleExecDock, true);
+    assert.equal(result.convIdleExecDockStop, true);
+    assert.ok(result.convTicked >= 1, JSON.stringify(result));
+    assert.equal(result.convUnknownLiveCard.outcome, "running");
+    assert.equal(result.convUnknownIdleCard.outcome, "aborted");
+    assert.equal(result.convTransitionEmptyCard.outcome, "aborted");
+    assert.equal(result.convTransitionExecCard.outcome, "running");
+    assert.equal(result.convTransitionDockStop, true);
+    assert.equal(result.convNamedTerminalCard.outcome, "completed", JSON.stringify(result));
+    assert.equal(result.convNamedTerminalStop, false);
+    assert.equal(result.convNamedTerminalDock, false);
+    assert.equal(result.convLifecycleAbortedCard.outcome, "aborted", JSON.stringify(result));
+    assert.equal(result.convLifecycleAbortedStop, false);
+    assert.equal(result.convLifecycleAbortedDock, false);
   } finally { await rm(temp, { recursive: true, force: true }); }
 });

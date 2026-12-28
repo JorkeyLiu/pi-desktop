@@ -7,12 +7,6 @@ import {
 } from "react";
 import type { UiMessage } from "@pi-desktop/shared";
 import { reuseReadonlyMap } from "./assistant-turns";
-import { reuseReferences } from "./transcript-summary";
-import {
-  createSubagentTaskCallCache,
-  subagentTaskCallRows,
-  type SubagentTaskCallCache,
-} from "./subagent-task-rows";
 import { subagentTranscriptIndex } from "./subagent-index";
 
 /**
@@ -27,9 +21,13 @@ import { subagentTranscriptIndex } from "./subagent-index";
  * sides can agree on, the chain's earliest call id, so every card of an open
  * chain reports that panel as open and no other card does.
  *
- * `messages` only has to contain `Task` calls. The conversation's index
- * resolves each chain once, so the map is a lookup over an analysis that is
- * already cached for this messages snapshot rather than another walk of it.
+ * `messages` is the conversation itself, not a locally filtered copy: the
+ * canonical index over it sees the child-parent evidence a handleless error
+ * resume produced, so its acceptance and chain key here agree with the full
+ * index instead of being filtered away before the chain is judged. The
+ * conversation's index resolves each chain once, so the map is a lookup over
+ * an analysis that is already cached for this messages snapshot rather than
+ * another walk of it.
  */
 export function subagentChainKeysByIdentity(
   messages: readonly UiMessage[],
@@ -52,22 +50,14 @@ export function SubagentChainKeyProvider({
   messages: readonly UiMessage[];
   children: ReactNode;
 }) {
-  // Only a `Task` call can change a chain, so the projection keeps its identity
-  // across ordinary streaming updates and the index below is not re-read per
-  // token. The block cursor re-filters only the block a streamed frame
-  // touched instead of scanning the whole transcript per token. The map
-  // itself is reused while its entries are unchanged, which keeps every
-  // card's render boundary intact.
-  const relevantCacheRef = useRef<SubagentTaskCallCache | null>(null);
-  relevantCacheRef.current ??= createSubagentTaskCallCache();
-  const rawCalls = useMemo(
-    () => subagentTaskCallRows(messages, relevantCacheRef.current!),
+  // The canonical index is memoized on the source snapshot: an inert
+  // revision resolves to the very same index, so the map below does not move.
+  // The map itself is reused while its entries are unchanged, which keeps
+  // every card's render boundary intact.
+  const rawKeys = useMemo(
+    () => subagentChainKeysByIdentity(messages),
     [messages],
   );
-  const callsRef = useRef<UiMessage[]>([]);
-  const calls = reuseReferences(callsRef.current, rawCalls);
-  callsRef.current = calls;
-  const rawKeys = useMemo(() => subagentChainKeysByIdentity(calls), [calls]);
   const keysRef = useRef<ReadonlyMap<string, string>>(rawKeys);
   const keys = reuseReadonlyMap(keysRef.current, rawKeys);
   keysRef.current = keys;

@@ -445,6 +445,18 @@ export type UiMessage = {
    */
   childRunFacts?: ChildRunFacts;
   /**
+   * Bounded-latest cross-page chain title fact, present only on a retained
+   * eligible `Task` row of a bounded latest main (or legacy bounded
+   * latest) read: the earliest non-empty normalized `description` over
+   * the call's directed resume-reachable chain, derived by the host so a
+   * resume retained on the page keeps its root's title when the root row
+   * itself is off-page. Read-only projection — never persisted, never a
+   * source for agent context. Absent on every other read and whenever
+   * no unambiguous chain title is derivable; absence falls back to the
+   * renderer's own full-read derivation.
+   */
+  chainDescription?: string;
+  /**
    * Provider-hosted web search activity for this assistant turn, extracted
    * from the vendor stream by the pi-ai adapters. Present only when the
    * model binding opted into native web search and the provider actually

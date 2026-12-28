@@ -381,3 +381,104 @@ test("a refused tail cut and a failed full rewrite restore no draft", async () =
     stub.restore();
   }
 });
+
+test("the durable-rewrite boundary strips only chainDescription, never mutating kept rows", async () => {
+  const toolRow = {
+    id: "t2",
+    role: "tool",
+    content: "",
+    createdAt: "2026-10-01T00:00:00.000Z",
+    toolName: "Task",
+    toolCallId: "call-2",
+    toolArgs: { description: "Continue the work" },
+    chainDescription: "Fix the cache stampede",
+  };
+  const plain = assistant("a1");
+  const kept = [plain, toolRow];
+  const calls = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    piDesktop: {
+      invoke: async (channel, payload) => {
+        calls.push([channel, payload]);
+        return { ok: true, data: {} };
+      },
+    },
+  };
+  try {
+    await api.replaceSessionMessages("s1", kept);
+  } finally {
+    globalThis.window = previousWindow;
+  }
+  assert.equal(calls.length, 1);
+  const sent = calls[0][1].messages;
+  // The legitimate save lands: the read-only title fact is gone and every
+  // other field of the durable row is byte-identical.
+  assert.equal(sent[1].chainDescription, undefined);
+  assert.deepEqual({ ...sent[1], chainDescription: toolRow.chainDescription }, toolRow);
+  // Untouched rows keep their identity, and the caller's kept rows were
+  // never mutated: the stamped copy still lives in the renderer.
+  assert.equal(sent[0], plain);
+  assert.equal(kept[1], toolRow);
+  assert.equal(toolRow.chainDescription, "Fix the cache stampede");
+});
+
+test("the rewrite boundary never launders partial rows: host rejection markers stay", async () => {
+  const factsRow = {
+    id: "t3",
+    role: "tool",
+    content: "",
+    createdAt: "2026-10-01T00:00:00.000Z",
+    toolName: "Task",
+    toolCallId: "call-3",
+    chainDescription: "Fix the cache stampede",
+    childRunFacts: { hasRunFacts: true, hasAnswer: false },
+  };
+  const projectedRow = {
+    id: "t4",
+    role: "tool",
+    content: "",
+    createdAt: "2026-10-01T00:00:00.000Z",
+    toolName: "Task",
+    toolCallId: "call-4",
+    chainDescription: "Fix the cache stampede",
+    childPayloadSummary: { summary: "reduced" },
+  };
+  const calls = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    piDesktop: {
+      invoke: async (channel, payload) => {
+        calls.push(payload);
+        return { ok: true, data: {} };
+      },
+    },
+  };
+  try {
+    await api.replaceSessionMessages("s1", [factsRow, projectedRow]);
+    await api.saveSessionRevision({
+      sessionId: "s1",
+      rootUserId: "u1",
+      messages: [factsRow],
+    });
+    await api.activateSessionRevision({
+      sessionId: "s1",
+      rootUserId: "u1",
+      revisionIndex: 0,
+      prefix: [projectedRow],
+    });
+  } finally {
+    globalThis.window = previousWindow;
+  }
+  const sentRows = calls.flatMap((payload) => payload.messages ?? payload.prefix);
+  // Only the title fact is removed on every message-writing method; the
+  // partial-data markers pass through untouched, so the host still rejects
+  // these writes exactly as before.
+  for (const row of sentRows) assert.equal(row.chainDescription, undefined);
+  assert.equal(sentRows[0].childRunFacts, factsRow.childRunFacts);
+  assert.equal(sentRows[1].childPayloadSummary, projectedRow.childPayloadSummary);
+  assert.equal(sentRows[2].childRunFacts, factsRow.childRunFacts);
+  assert.equal(sentRows[3].childPayloadSummary, projectedRow.childPayloadSummary);
+  assert.equal(factsRow.chainDescription, "Fix the cache stampede");
+  assert.equal(projectedRow.chainDescription, "Fix the cache stampede");
+});

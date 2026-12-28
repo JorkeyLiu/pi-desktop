@@ -95,7 +95,7 @@ pub use record::SNAPSHOT_SCHEMA;
 pub(crate) use rewrite::{forget, plan_rewrite, prune_after_rewrite, RewriteOverlays};
 
 use append::append_snapshot_line;
-use cache::with_cache;
+use cache::{with_cache, with_resident_cache, ResidentCacheAccess};
 pub(crate) use fold::drain_snapshot_maintenance;
 use fold::maybe_fold_after_append;
 pub(crate) use lock::snapshot_write_guard;
@@ -131,6 +131,22 @@ use std::collections::HashSet;
 use std::fs;
 #[cfg(test)]
 use std::path::PathBuf;
+#[cfg(test)]
+thread_local! {
+    static OVERLAY_SNAPSHOT_CLONES_FOR_TESTS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_snapshot_clones_for_tests() -> u64 {
+    OVERLAY_SNAPSHOT_CLONES_FOR_TESTS.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn note_overlay_snapshot_clone() {
+    OVERLAY_SNAPSHOT_CLONES_FOR_TESTS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// Replace records with the newest accepted Task snapshot for their call.
 pub(crate) fn overlay(
     data_dir: &Path,
@@ -151,10 +167,109 @@ pub(crate) fn overlay(
             }
             if let Some(key) = record_key(record) {
                 if let Some(snapshot) = cache.by_key.get(&key) {
+                    #[cfg(test)]
+                    note_overlay_snapshot_clone();
                     *record = snapshot.clone();
                 }
             }
         }
+    })
+}
+
+/// Outcome of [`overlay_bounded_resident`]. `OverBudget` and
+/// `ResidentUnavailable` are the graceful-omission signals for an
+/// optional caller: nothing was cloned, and the records were left
+/// untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedOverlayOutcome {
+    /// Every applicable snapshot was cloned in, or none applied at all
+    /// (no running keyed record, or no sidecar exists).
+    Applied,
+    /// The exact live-line span bytes for the snapshots that would be
+    /// cloned exceed the caller's remaining budget. Checked from the
+    /// resident cache's span map before any clone, so no snapshot body
+    /// is materialized beyond budget.
+    OverBudget,
+    /// A sidecar exists but no current resident entry proves it (the
+    /// entry was evicted/reset, or the file moved past the parsed
+    /// length). The bounded path never reloads or rescans to recover —
+    /// the ordinary page read that ran before it already had that
+    /// opportunity under its own (existing, unbounded-by-this-API)
+    /// overlay; this optional work simply omits.
+    ResidentUnavailable,
+}
+
+/// [`overlay`] under a pre-clone byte budget and a resident-only cache
+/// rule, for optional derivations (chain titles) that must stay inside
+/// a per-read budget and must not trigger cache reloads.
+///
+/// `max_snapshot_bytes` is the caller's *remaining* budget: the caller
+/// charges its owner frames first and passes what is left. For every
+/// running record whose exact pair has a resident snapshot, the full
+/// live sidecar line bytes (`cache.spans`, the exact newest line for
+/// the key — zero-body metadata, no allocation proportional to the
+/// body) are summed before any record is cloned; if the total exceeds
+/// the budget the outcome is [`BoundedOverlayOutcome::OverBudget`]
+/// and nothing is cloned. Counting full line bytes is conservative:
+/// a snapshot whose live line is under budget still clones its whole
+/// parsed record, never more than its line produced. A missing span
+/// for a resident key (an invariant break) refuses as
+/// `ResidentUnavailable` rather than cloning uncharged.
+///
+/// Resident-only means [`cache::with_resident_cache`]: no sidecar
+/// scan, no reload on eviction. With no sidecar file at all the
+/// outcome is `Applied` with the records untouched — there is
+/// provably no snapshot to apply, so the cold no-sidecar shape needs
+/// no cache entry. Only a present-but-unprovable sidecar omits.
+pub(crate) fn overlay_bounded_resident(
+    data_dir: &Path,
+    session_id: &str,
+    records: &mut [MessageRecord],
+    max_snapshot_bytes: u64,
+) -> Result<BoundedOverlayOutcome> {
+    let keys: Vec<Option<String>> = records
+        .iter()
+        .map(|record| {
+            if record_status(record) != Some("running") {
+                None
+            } else {
+                record_key(record)
+            }
+        })
+        .collect();
+    if keys.iter().all(|key| key.is_none()) {
+        return Ok(BoundedOverlayOutcome::Applied);
+    }
+    let access = with_resident_cache(data_dir, session_id, |cache| {
+        // Pre-clone budget pass over span metadata only: no body is
+        // cloned or serialized before the total is known to fit.
+        let mut total: u64 = 0;
+        for key in keys.iter().flatten() {
+            if !cache.by_key.contains_key(key) {
+                continue;
+            }
+            let Some((_, _, live_bytes, _)) = cache.spans.get(key) else {
+                return BoundedOverlayOutcome::ResidentUnavailable;
+            };
+            total = total.saturating_add(*live_bytes);
+            if total > max_snapshot_bytes {
+                return BoundedOverlayOutcome::OverBudget;
+            }
+        }
+        for (record, key) in records.iter_mut().zip(keys.iter()) {
+            let Some(key) = key else { continue };
+            if let Some(snapshot) = cache.by_key.get(key) {
+                #[cfg(test)]
+                note_overlay_snapshot_clone();
+                *record = snapshot.clone();
+            }
+        }
+        BoundedOverlayOutcome::Applied
+    })?;
+    Ok(match access {
+        ResidentCacheAccess::NoSidecar => BoundedOverlayOutcome::Applied,
+        ResidentCacheAccess::ResidentUnavailable => BoundedOverlayOutcome::ResidentUnavailable,
+        ResidentCacheAccess::Resident(outcome) => outcome,
     })
 }
 

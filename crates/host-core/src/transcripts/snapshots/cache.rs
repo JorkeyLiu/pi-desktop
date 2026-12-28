@@ -508,6 +508,53 @@ pub(super) fn with_cache_in<R>(
     Ok(result)
 }
 
+/// Outcome of a resident-only cache access (see [`with_resident_cache`]).
+pub(super) enum ResidentCacheAccess<R> {
+    /// No sidecar file exists: no accepted snapshot can exist either.
+    NoSidecar,
+    /// A sidecar exists but no current resident entry proves its
+    /// complete contents; the caller must not guess from partial state.
+    ResidentUnavailable,
+    /// The resident entry is current against the sidecar's metadata.
+    Resident(R),
+}
+
+/// Run `f` against the resident cache entry only — never loading,
+/// refreshing, or scanning the sidecar. This is the bounded-optional
+/// access path: a caller that may gracefully omit its fact (chain
+/// titles) must not trigger a cold reload or full sidecar scan when
+/// the entry was evicted or reset since the ordinary page read loaded
+/// it. Currentness is validated cheaply against sidecar metadata:
+/// the file identity must match the entry's and the entry's parsed
+/// complete-line length must equal the file length (a torn tail or
+/// an appended-but-unparsed line therefore refuses, conservatively).
+/// A missing sidecar is distinguished from an absent/stale entry so
+/// the cold no-sidecar shape stays decidable without any cache entry.
+pub(super) fn with_resident_cache<R>(
+    data_dir: &Path,
+    session_id: &str,
+    f: impl FnOnce(&SnapshotCache) -> R,
+) -> Result<ResidentCacheAccess<R>> {
+    let path = snapshot_path(data_dir, session_id)?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResidentCacheAccess::NoSidecar);
+        }
+        Err(error) => return Err(error).with_context(|| format!("stat {}", path.display())),
+    };
+    let identity = file_identity(&path, &metadata);
+    let store = snapshot_cache();
+    let guard = store.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(entry) = guard.entries.get(&cache_key(data_dir, session_id)) else {
+        return Ok(ResidentCacheAccess::ResidentUnavailable);
+    };
+    if entry.identity != identity || entry.file_len != metadata.len() {
+        return Ok(ResidentCacheAccess::ResidentUnavailable);
+    }
+    Ok(ResidentCacheAccess::Resident(f(entry)))
+}
+
 /// Invalidate one session's derived in-memory state: resident overlay
 /// entry (charge released) and its decoupled fold-retry floor. This is
 /// the *file-changed/gone* path (successful fold, rewrite/prune,
