@@ -635,3 +635,164 @@ fn indexed_row_disagreeing_with_a_non_task_ref_reads_the_frame() {
         vec!["turn".to_string()]
     );
 }
+
+/// Seed a top-level Task with one packed assistant child before a late
+/// inline anchor turn. Returns (session_id, anchor_id).
+fn seed_packed_prefix_then_inline_anchor(db: &Database, prefix: &str) -> (String, String) {
+    let top_call = format!("{prefix}-topcall");
+    let anchor = format!("{prefix}-late-u1");
+    let messages = vec![
+        task_ui(
+            &format!("{prefix}-toptask"),
+            Some(&top_call),
+            Some(&format!("{prefix}-topdel")),
+            "completed",
+            0,
+            None,
+        ),
+        ui(json!({
+            "id": format!("{prefix}-child1"), "role": "assistant",
+            "content": "packed child body", "createdAt": ts(1),
+            "parentToolCallId": top_call,
+        })),
+        ui(json!({
+            "id": anchor, "role": "user", "content": "late ask", "createdAt": ts(2),
+        })),
+        ui(json!({
+            "id": format!("{prefix}-a1"), "role": "assistant",
+            "content": "late answer", "createdAt": ts(3),
+        })),
+    ];
+    let session = create_session(db, None, None, None, None, None).unwrap();
+    replace_messages(db, &session.id, &messages).unwrap();
+    let owner =
+        std::fs::read_to_string(transcripts::transcript_path(db.data_dir(), &session.id).unwrap())
+            .unwrap();
+    assert!(
+        owner.contains("\"child_ref\""),
+        "fixture must really be packed:\n{owner}"
+    );
+    (session.id, anchor)
+}
+
+#[test]
+fn packed_children_before_the_anchor_do_not_load_db_identities() {
+    let db = test_db();
+    let (session_id, anchor) = seed_packed_prefix_then_inline_anchor(&db, "preanchor");
+    // No snapshot sidecar exists (seed_packed... writes none), so the
+    // overlay is a no-op and no packed frame in the relevant window is
+    // retained. The pre-anchor packed child is outside that window
+    // entirely: the whole-session identities batch — the ~23k-row scan
+    // that dominated the delete menu on the reported transcript — must
+    // never run for this call.
+    let (got, frames_read, _) = fast_with_counts(&db, &session_id, &anchor);
+    assert_eq!(got.unwrap().scopes, vec!["turn".to_string()]);
+    assert_eq!(transcripts::read_stats::full_parses(), 0);
+    assert_eq!(frames_read, 0, "no relevant packed frame may be read");
+    assert_eq!(
+        super::db_identity_loads(),
+        0,
+        "pre-anchor packed children must not trigger the whole-session identities scan"
+    );
+    assert_eq!(
+        assert_parity(&db, &session_id, &anchor).unwrap().scopes,
+        vec!["turn".to_string()]
+    );
+}
+
+#[test]
+fn packed_children_after_the_boundary_do_not_load_db_identities() {
+    let db = test_db();
+    // Anchor turn first (inline), then a second top-level user turn
+    // (the boundary), then a packed Task+child run after that boundary.
+    // Everything packed sits past the relevant window.
+    let top_call = "postbnd-topcall".to_string();
+    let messages = vec![
+        ui(json!({
+            "id": "postbnd-u1", "role": "user", "content": "first ask", "createdAt": ts(0),
+        })),
+        ui(json!({
+            "id": "postbnd-a1", "role": "assistant",
+            "content": "first answer", "createdAt": ts(1),
+        })),
+        ui(json!({
+            "id": "postbnd-u2", "role": "user", "content": "second ask", "createdAt": ts(2),
+        })),
+        ui(json!({
+            "id": "postbnd-a2", "role": "assistant",
+            "content": "second answer", "createdAt": ts(3),
+        })),
+        task_ui(
+            "postbnd-toptask",
+            Some(&top_call),
+            Some("postbnd-topdel"),
+            "completed",
+            4,
+            None,
+        ),
+        ui(json!({
+            "id": "postbnd-child1", "role": "assistant",
+            "content": "packed child body", "createdAt": ts(5),
+            "parentToolCallId": top_call,
+        })),
+    ];
+    let session = create_session(&db, None, None, None, None, None).unwrap();
+    replace_messages(&db, &session.id, &messages).unwrap();
+    let owner =
+        std::fs::read_to_string(transcripts::transcript_path(db.data_dir(), &session.id).unwrap())
+            .unwrap();
+    assert!(
+        owner.contains("\"child_ref\""),
+        "fixture must really be packed:\n{owner}"
+    );
+    let (got, frames_read, _) = fast_with_counts(&db, &session.id, "postbnd-u1");
+    assert_eq!(
+        got.unwrap().scopes,
+        vec!["turn".to_string(), "after".to_string()]
+    );
+    assert_eq!(transcripts::read_stats::full_parses(), 0);
+    assert_eq!(frames_read, 0, "no relevant packed frame may be read");
+    assert_eq!(
+        super::db_identity_loads(),
+        0,
+        "packed children past the boundary must not trigger the whole-session identities scan"
+    );
+    assert_eq!(
+        assert_parity(&db, &session.id, "postbnd-u1")
+            .unwrap()
+            .scopes,
+        vec!["turn".to_string(), "after".to_string()]
+    );
+}
+
+#[test]
+fn packed_non_task_in_window_still_loads_identities_lazily_once() {
+    let db = test_db();
+    let seed = seed(&db, "lazywin", "running", true, true);
+    write_sidecar(
+        &db,
+        &seed.session_id,
+        &[snapshot_line(
+            &seed.session_id,
+            1,
+            "call-other",
+            "del-other",
+            task_message_value("lazywin-othertask", "call-other", "del-other", "running"),
+        )],
+    );
+    let (got, frames_read, frames_skipped) = fast_with_counts(&db, &seed.session_id, &seed.anchor);
+    assert_eq!(got.unwrap().scopes, vec!["turn".to_string()]);
+    assert_eq!(frames_read, 1);
+    assert_eq!(frames_skipped, seed.packed_count - 1);
+    assert_eq!(
+        super::db_identity_loads(),
+        1,
+        "a genuinely relevant packed child must still load identities exactly once"
+    );
+    assert_eq!(
+        assert_parity(&db, &seed.session_id, &seed.anchor)
+            .unwrap()
+            .scopes,
+        vec!["turn".to_string()]
+    );
+}
