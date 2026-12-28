@@ -131,6 +131,36 @@ pub fn prefix_digest_of(records: &[MessageRecord]) -> Result<String> {
     }
 }
 
+// Test-only count of rows actually serialized by the production
+// encoders below, per thread. Lets workload tests assert encoding
+// counts directly instead of inferring them from outputs. Compiled
+// only into test builds; production encoding pays nothing for it.
+// (Plain comment: rustdoc ignores doc comments on macro invocations.)
+#[cfg(test)]
+thread_local! {
+    static ROW_ENCODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset this thread's row-encode counter to zero.
+#[cfg(test)]
+pub(crate) fn reset_row_encode_count() {
+    ROW_ENCODE_COUNT.with(|count| count.set(0));
+}
+
+/// Take this thread's row-encode counter, resetting it to zero.
+#[cfg(test)]
+pub(crate) fn take_row_encode_count() -> usize {
+    ROW_ENCODE_COUNT.with(|count| count.take())
+}
+
+fn encode_row_for_digest(record: &MessageRecord) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    {
+        ROW_ENCODE_COUNT.with(|count| count.set(count.get() + 1));
+    }
+    serde_json::to_vec(record).context("encode transcript row for prefix digest")
+}
+
 /// Capture the prefix digest at each anchor in `anchors`, plus the
 /// digest of the whole list when `include_tail` is set, in a single
 /// pass over `records`.
@@ -149,9 +179,7 @@ pub fn prefix_digests(
     anchors: &[&str],
     include_tail: bool,
 ) -> Result<PrefixDigests> {
-    prefix_digests_with(records, anchors, include_tail, |record| {
-        serde_json::to_vec(record).context("encode transcript row for prefix digest")
-    })
+    prefix_digests_with(records, anchors, include_tail, encode_row_for_digest)
 }
 
 /// Capture main-only (v1) digests: the same single pass over the parent-only
@@ -166,9 +194,7 @@ pub fn prefix_digests_main(
     anchors: &[&str],
     include_tail: bool,
 ) -> Result<PrefixDigests> {
-    prefix_digests_scheme(records, anchors, include_tail, true, |record| {
-        serde_json::to_vec(record).context("encode transcript row for prefix digest")
-    })
+    prefix_digests_scheme(records, anchors, include_tail, true, encode_row_for_digest)
 }
 
 fn prefix_digests_with(

@@ -115,7 +115,7 @@ pub fn canonical_position_of(
 
 /// Durable model-context checkpoint. The visible message transcript remains
 /// untouched; this record only changes the context reconstructed for a model.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionRecord {
     pub id: String,

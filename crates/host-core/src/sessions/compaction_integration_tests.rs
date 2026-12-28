@@ -184,8 +184,13 @@ fn tampered_covered_row_recomputes_and_drops_the_stale_checkpoint() {
 
     transcripts::read_stats::reset();
     let after = bounded_tail(&db, &session_id);
+    // Not-from-memo evidence: answering from the memo would serve the
+    // pre-tamper result with zero validating reads. The recomputation
+    // re-reads the parent rows through the layout index (lines parsed
+    // >= 1); a sequential full parse is one way to recompute, no longer
+    // the only way, so the count asserts validating work, not its shape.
     assert!(
-        transcripts::read_stats::full_parses() >= 1,
+        transcripts::read_stats::lines_parsed() >= 1 || transcripts::read_stats::full_parses() >= 1,
         "tampered file was answered from the memo instead of recomputing"
     );
     assert!(

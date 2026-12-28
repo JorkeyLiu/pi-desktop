@@ -12,6 +12,7 @@ use crate::transcripts::{
     self, CanonicalPosition, CompactionRecord, MessageRecord, RevisionRecord,
 };
 
+mod bounded_checkpoint;
 mod bounded_compaction_memo;
 pub(crate) mod checkpoint_proof;
 pub(crate) mod child_facts;
@@ -2671,10 +2672,64 @@ fn reproject_through_coord(
         .as_deref()
         .and_then(|logical_id| coords.get(logical_id).copied());
 }
-fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
-    if compactions.is_empty() {
-        return;
+/// One first-occurrence projection of a physical enumeration: per id,
+/// the effective coord and canonical position of its first row, plus
+/// whether the enumeration overlaps (any coord differs from the raw
+/// stamp-or-physical rule). This is the single derivation every
+/// reprojection shares; callers build it either from records
+/// ([`projection_of_records`], the full-line reads) or from the layout
+/// over the parent rows ([`bounded_checkpoint`]'s fast path, only after
+/// its shape gate proves the layout rows are the records it read).
+pub(crate) struct CoordProjection {
+    coord_by_id: HashMap<String, i64>,
+    position_by_id: HashMap<String, CanonicalPosition>,
+    overlaps: bool,
+}
+
+impl CoordProjection {
+    /// Assemble from pre-derived first-occurrence maps (the fast
+    /// path's layout-derived twin). Callers must prove their maps are
+    /// first-occurrence over the same enumeration the full-line reads
+    /// would derive.
+    pub(crate) fn from_parts(
+        coord_by_id: HashMap<String, i64>,
+        position_by_id: HashMap<String, CanonicalPosition>,
+        overlaps: bool,
+    ) -> Self {
+        Self {
+            coord_by_id,
+            position_by_id,
+            overlaps,
+        }
     }
+
+    fn insert_first(&mut self, id: String, coord: i64, position: CanonicalPosition) {
+        self.coord_by_id.entry(id.clone()).or_insert(coord);
+        self.position_by_id.entry(id).or_insert(position);
+    }
+
+    /// Project served dividers onto this enumeration, in place.
+    pub(crate) fn apply(&self, compactions: &mut [CompactionRecord]) {
+        for compaction in compactions.iter_mut() {
+            // throughPosition is authoritative by id: project whenever the
+            // anchor row is known, overwriting any filed value.
+            if let Some(position) = self.position_by_id.get(&compaction.through_message_id) {
+                compaction.through_position = Some(*position);
+            }
+            // The logical position projects the same way from its own id; an
+            // unknown row or absent id serves no position (never stale filed).
+            compaction.logical_through_position = compaction
+                .logical_through_message_id
+                .as_deref()
+                .and_then(|logical_id| self.position_by_id.get(logical_id).copied());
+            reproject_through_coord(&self.coord_by_id, compaction, self.overlaps);
+        }
+    }
+}
+
+/// The [`CoordProjection`] of one physical-order enumeration of
+/// records - the derivation every full-line read has always used.
+fn projection_of_records(raw_physical: &[MessageRecord]) -> CoordProjection {
     let coords = effective_coords_of_records(raw_physical);
     let overlaps = raw_physical.iter().enumerate().any(|(idx, r)| {
         let raw_rule = match r.announce_order {
@@ -2683,32 +2738,30 @@ fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [Comp
         };
         coords[idx] != raw_rule
     });
-    let mut coord_map: HashMap<String, i64> = HashMap::new();
-    let mut position_map: HashMap<String, CanonicalPosition> = HashMap::new();
+    let mut projection = CoordProjection {
+        coord_by_id: HashMap::new(),
+        position_by_id: HashMap::new(),
+        overlaps,
+    };
     for (idx, r) in raw_physical.iter().enumerate() {
-        coord_map.entry(r.id.clone()).or_insert(coords[idx]);
-        position_map.entry(r.id.clone()).or_insert_with(|| {
+        projection.insert_first(
+            r.id.clone(),
+            coords[idx],
             transcripts::canonical_position_of(
                 r.announce_order.filter(|v| *v > 0),
                 r.context_anchor.filter(|v| *v > 0),
                 coords[idx],
-            )
-        });
+            ),
+        );
     }
-    for compaction in compactions.iter_mut() {
-        // throughPosition is authoritative by id: project whenever the
-        // anchor row is known, overwriting any filed value.
-        if let Some(position) = position_map.get(&compaction.through_message_id) {
-            compaction.through_position = Some(*position);
-        }
-        // The logical position projects the same way from its own id; an
-        // unknown row or absent id serves no position (never stale filed).
-        compaction.logical_through_position = compaction
-            .logical_through_message_id
-            .as_deref()
-            .and_then(|logical_id| position_map.get(logical_id).copied());
-        reproject_through_coord(&coord_map, compaction, overlaps);
+    projection
+}
+
+fn reproject_compactions(raw_physical: &[MessageRecord], compactions: &mut [CompactionRecord]) {
+    if compactions.is_empty() {
+        return;
     }
+    projection_of_records(raw_physical).apply(compactions);
 }
 fn fill_canonical_positions(
     messages: &mut [UiMessage],
@@ -5158,17 +5211,24 @@ pub(crate) fn compaction_source_finish(
                 .recv_timeout(COMPACTION_FINISH_GATE_TIMEOUT);
         }
     }
-    let (compactions, coords, main_records) = match capture {
+    // Main arm: resolution and capture judge the same parent slice, so
+    // they merge into one main-scheme pass (anchors + tail) instead of
+    // hashing that slice twice. Full arm: the proof slice (full mixed
+    // line) and the capture slice (parent rows) differ, so resolution
+    // and capture stay two steps over their own slices, exactly as
+    // before.
+    let (compactions, coords, main_records, source) = match capture {
         CompactionSourceCapture::Main {
             raw_main,
             main_records,
             filed,
             ..
         } => {
-            let mut compactions = checkpoint_proof::resolve_chain(&main_records, &filed)?;
+            let (mut compactions, source) =
+                checkpoint_proof::merged_resolve_and_capture(&main_records, &filed)?;
             reproject_compactions(&raw_main, &mut compactions);
             let coords = first_position_map(&raw_main);
-            (compactions, coords, main_records)
+            (compactions, coords, main_records, source)
         }
         CompactionSourceCapture::Full {
             proof_records,
@@ -5180,10 +5240,10 @@ pub(crate) fn compaction_source_finish(
             let mut compactions = checkpoint_proof::resolve_chain(&proof_records, &filed)?;
             reproject_compactions(&raw_full, &mut compactions);
             let coords = first_position_map(&raw_full);
-            (compactions, coords, main_records)
+            let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
+            (compactions, coords, main_records, source)
         }
     };
-    let source = checkpoint_proof::capture_source(&main_records, &compactions)?;
     let mut snap_messages: Vec<UiMessage> = main_records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
     Ok(CompactionSourceSnapshot {
@@ -5457,6 +5517,13 @@ fn bounded_window_compactions(
     let Some((first_row, last_row)) = page else {
         return Ok(Vec::new());
     };
+    // Eligibility before anything expensive: when either page edge is
+    // a packed-child row the parent projection is guaranteed to
+    // decline, so skip its read entirely and let the memo serve the
+    // oracle answer under its lightweight fingerprint domain (see
+    // `bounded_compaction_memo::FingerprintMode`). Pages that pass
+    // still pay the full gate inside the fast path.
+    let child_edge = bounded_checkpoint::page_edge_is_packed_child(layout, first_row, last_row);
     // Only this slow branch is memoized: a warm reopen of the same page
     // replays the verified dividers instead of re-reading the whole chain.
     // The helper returns the result plus its store gate (no running Task
@@ -5465,9 +5532,28 @@ fn bounded_window_compactions(
         data_dir,
         session_id,
         layout,
+        if child_edge {
+            bounded_compaction_memo::FingerprintMode::OracleLight
+        } else {
+            bounded_compaction_memo::FingerprintMode::MainFull
+        },
         (first_row, last_row),
         carried,
         || {
+            // Fast path: a chain the parent projection can vouch for
+            // (every proof main-scheme, anchors parent rows, no
+            // duplicate or colliding ids) resolves from that projection
+            // alone - no sequential full parse, no packed child bodies.
+            // Any doubt declines to the full-line oracle below, which
+            // stays the semantic authority for legacy, mixed, unknown,
+            // child-anchored, duplicate-id, and torn shapes.
+            if !child_edge {
+                if let Some(answer) = bounded_checkpoint::bounded_window_compactions_from_main(
+                    data_dir, session_id, layout, first_row, last_row, carried,
+                ) {
+                    return Ok(answer);
+                }
+            }
             let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
             // The chain and the layout must describe the same file: the page was
             // selected at a layout boundary, and the offsets below place that chain back
@@ -5479,37 +5565,14 @@ fn bounded_window_compactions(
             let store_gate =
                 !bounded_compaction_memo::overlay_may_change_records(&preimage.records);
             let resolved = resolve_compactions(&records, &preimage.compactions)?;
-            // `resolved` drops stale records, so a resolved position is not a chain
-            // position: map each accepted record back to its filing line (the same
-            // id + created-at match the legacy loop below uses) before its position
-            // is used as a compaction-offset index.
-            let resolved_chain: Vec<usize> = preimage
-                .compactions
-                .iter()
-                .enumerate()
-                .filter(|(_, filed)| {
-                    resolved
-                        .iter()
-                        .any(|valid| valid.id == filed.id && valid.created_at == filed.created_at)
-                })
-                .map(|(index, _)| index)
-                .collect();
+            // One selection rule for both bounded paths (see
+            // `select_bounded_dividers`): positions here are slots in
+            // the full live line. A page row missing from the live
+            // projection cannot be placed, so only what the chain still
+            // accepts is shown, never a divider this read cannot vouch
+            // for.
             let boundary = |id: &str| records.iter().position(|record| record.id == id);
-            // Placement boundary: a record carrying a distinct logical anchor sits
-            // after that row, not after its later physical filing row; the source
-            // proof itself stays keyed to the physical boundary above. An unknown
-            // logical row falls back to the physical boundary's known position.
-            let placement_boundary = |record: &CompactionRecord| {
-                record
-                    .logical_through_message_id
-                    .as_deref()
-                    .and_then(boundary)
-                    .or_else(|| boundary(&record.through_message_id))
-            };
             let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
-                // The page's own rows are missing from the live projection, so no
-                // boundary can be placed against them. Show only what the chain still
-                // accepts, and never a divider this read cannot vouch for.
                 let mut fallback: Vec<CompactionRecord> = carried
                     .iter()
                     .filter(|record| {
@@ -5521,46 +5584,19 @@ fn bounded_window_compactions(
                 reproject_compactions(&preimage.records, &mut fallback);
                 return Ok((fallback, store_gate));
             };
-            // The divider in force is the last accepted record whose boundary precedes
-            // the page. A stale newest record is already gone from `resolved`, which is
-            // what exposes the valid record it superseded.
-            let active = resolved.iter().rposition(|record| {
-                record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
-            });
-            // A record whose boundary falls inside the page sits below the row it names.
-            let inside: Vec<usize> = resolved
+            let lines_idx = select_bounded_dividers(
+                &preimage.compactions,
+                &resolved,
+                &boundary,
+                first,
+                last,
+                carried,
+            )
+            .ok_or_else(transcripts::layout::invalid_boundary)?;
+            let lines: Vec<u64> = lines_idx
                 .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    record.source.is_some()
-                        && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
-                })
-                .map(|(index, _)| index)
+                .map(|&index| layout.compaction_offsets[index])
                 .collect();
-            // Filing order is line order, so a chain index (`resolved_chain` for the
-            // accepted records) is a line offset and the read below presents the
-            // dividers in the order the chain filed them.
-            let mut lines: Vec<u64> = Vec::new();
-            for record in carried.iter().filter(|record| record.source.is_none()) {
-                let index = preimage
-                    .compactions
-                    .iter()
-                    .position(|filed| {
-                        filed.id == record.id && filed.created_at == record.created_at
-                    })
-                    .ok_or_else(transcripts::layout::invalid_boundary)?;
-                lines.push(layout.compaction_offsets[index]);
-            }
-            if let Some(active) = active {
-                lines.push(layout.compaction_offsets[resolved_chain[active]]);
-            }
-            lines.extend(
-                inside
-                    .iter()
-                    .map(|index| layout.compaction_offsets[resolved_chain[*index]]),
-            );
-            lines.sort_unstable();
-            lines.dedup();
             let read = transcripts::read_transcript_indices_with_layout(
                 data_dir,
                 session_id,
@@ -5573,6 +5609,89 @@ fn bounded_window_compactions(
             Ok((served, store_gate))
         },
     )
+}
+
+/// Select the filing-chain indexes a bounded page serves: every carried
+/// legacy divider, the validated source divider in force before the
+/// page, and every validated source divider inside it.
+///
+/// The one selection rule for both bounded paths, parameterized only by
+/// how a row id maps to a position (`boundary`: the full live line on
+/// the slow path, the parent slice on the fast path - the caller proves
+/// the two agree for every id either placement can reach). Filing order
+/// is line order, so the returned indexes are already in served order.
+///
+/// `None` exactly where the slow branch has always failed: an accepted
+/// record with no filing line, or a carried legacy record the chain
+/// does not hold (the layout-boundary error). Repeated `(id,
+/// created_at)` filing keys keep the slow branch's first-match
+/// semantics - the fast path declines such chains in its own gate, so
+/// this helper never has to choose between them.
+pub(crate) fn select_bounded_dividers(
+    filed: &[CompactionRecord],
+    resolved: &[CompactionRecord],
+    boundary: &dyn Fn(&str) -> Option<usize>,
+    first: usize,
+    last: usize,
+    carried: &[CompactionRecord],
+) -> Option<Vec<usize>> {
+    // `resolved` drops stale records, so a resolved position is not a
+    // chain position: map each accepted record back to its filing line
+    // (the same id + created-at match the legacy loop below uses)
+    // before its position is used as a compaction-offset index.
+    let resolved_chain: Vec<usize> = filed
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            resolved
+                .iter()
+                .any(|valid| valid.id == candidate.id && valid.created_at == candidate.created_at)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    // Placement boundary: a record carrying a distinct logical anchor
+    // sits after that row, not after its later physical filing row; the
+    // source proof itself stays keyed to the physical boundary. An
+    // unknown logical row falls back to the physical boundary's known
+    // position.
+    let placement_boundary = |record: &CompactionRecord| {
+        record
+            .logical_through_message_id
+            .as_deref()
+            .and_then(boundary)
+            .or_else(|| boundary(&record.through_message_id))
+    };
+    // The divider in force is the last accepted record whose boundary
+    // precedes the page. A stale newest record is already gone from
+    // `resolved`, which is what exposes the valid record it superseded.
+    let active = resolved.iter().rposition(|record| {
+        record.source.is_some() && placement_boundary(record).is_some_and(|at| at < first)
+    });
+    // A record whose boundary falls inside the page sits below the row
+    // it names.
+    let inside: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.source.is_some()
+                && placement_boundary(record).is_some_and(|at| at >= first && at <= last)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let mut indices: Vec<usize> = Vec::new();
+    for record in carried.iter().filter(|record| record.source.is_none()) {
+        let index = filed.iter().position(|candidate| {
+            candidate.id == record.id && candidate.created_at == record.created_at
+        })?;
+        indices.push(index);
+    }
+    if let Some(active) = active {
+        indices.push(resolved_chain[active]);
+    }
+    indices.extend(inside.iter().map(|index| resolved_chain[*index]));
+    indices.sort_unstable();
+    indices.dedup();
+    Some(indices)
 }
 
 /// The first and last durable row a page shows, which bound its dividers.
@@ -10290,7 +10409,11 @@ mod update_performance_tests;
 #[cfg(test)]
 mod announcement_order_tests;
 #[cfg(test)]
+mod bounded_checkpoint_fastpath_tests;
+#[cfg(test)]
 mod bounded_checkpoint_tests;
+#[cfg(test)]
+mod checkpoint_merge_tests;
 #[cfg(test)]
 mod child_storage_tests;
 #[cfg(test)]

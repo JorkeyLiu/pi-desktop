@@ -41,6 +41,7 @@ const [
   taskFlowCheckpoint,
   runtimeService,
   remoteBackend,
+  hostCheckpointProof,
 ] = await Promise.all([
   read("../../../packages/shared/src/protocol.ts"),
   readSharedTypesSource(),
@@ -70,6 +71,7 @@ const [
   read("../../../packages/host-runtime/src/task-flow-checkpoint.ts"),
   read("../../../packages/host-runtime/src/runtime-service.ts"),
   read("../electron/main/remote/remote-backend.ts"),
+  read("../../../crates/host-core/src/sessions/checkpoint_proof.rs"),
 ]);
 
 test("legacy compact surfaces stay registered as explicit retired errors (ADR 0355)", () => {
@@ -189,8 +191,10 @@ test("every checkpoint is durable, not just the newest one", () => {
   assert.match(hostSessions, /compaction: compactions\.last\(\)\.cloned\(\)/);
   // The chain is validated against the durable rows themselves: a record that
   // no longer matches the transcript is dropped instead of projected. The
-  // exact call site is private; the argument contract is the invariant.
-  assert.match(hostSessions, /compaction_valid_for_records\(record, records\)/);
+  // exact call site is private; the argument contract is the invariant. The
+  // call lives in checkpoint_proof.rs, not sessions.rs (which only defines
+  // the validator).
+  assert.match(hostCheckpointProof, /compaction_valid_for_records\(record, records\)/);
   assert.match(
     hostSessions,
     /\.filter_map\(\|record\| clone_compaction_for_fork\(record, &message_ids, &tool_call_ids\)\)/,
