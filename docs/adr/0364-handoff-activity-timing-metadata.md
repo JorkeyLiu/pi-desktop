@@ -1,4 +1,4 @@
-# ADR 0363: Persist optional handoff activity timing on installed checkpoints
+# ADR 0364: Persist optional handoff activity timing on installed checkpoints
 
 - Status: Accepted — runtime contract ready; renderer consumption and
   E2E re-verification follow against the final built change. Amends

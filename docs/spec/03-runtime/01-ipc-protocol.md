@@ -1094,7 +1094,7 @@ validated identity projection of the checkpoint's `details.mainHandoff`
 record, present on no other family (a manual rebuild in the same
 `task_flow`/`message_flow` family carries none) — so the handoff row can
 precede the manual-rebuild rendering without reading the record (ADR 0360).
-Since ADR 0363 the identity may also carry optional frozen
+Since ADR 0364 the identity may also carry optional frozen
 `handoffActivity` timing (`startedAt`/`endedAt`/`attempts`/`maxAttempts`
 plus the optional trigger-evidence numbers above, salvaged independently
 by `sanitizeDelegationHandoffActivityTiming` — a corrupt optional field

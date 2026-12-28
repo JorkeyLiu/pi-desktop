@@ -271,12 +271,12 @@ export async function runDelegateResumedChain({ keep, modeArg, visible = null })
         t1Checkpoint = t1.checkpoint;
         assert.ok(String(t1Checkpoint.summary ?? "").includes("RCH-T1-SUMMARY-V1"), "the durable T1 checkpoint summary carries the gen-1 marker");
         assert.ok(typeof t1Checkpoint.throughRowId === "string" && t1Checkpoint.throughRowId.length > 0, "the durable T1 checkpoint anchors at a real throughRowId");
-        // ADR 0363 durable timing: delegate installs now preserve the frozen
+        // ADR 0364 durable timing: delegate installs now preserve the frozen
         // operation timing. Required fields are asserted; the three trigger
         // snapshot numbers are optional independently, so only their
         // recorded presence/absence is evidence (never fabricated here).
         const timing = t1Checkpoint.handoffActivity;
-        assert.ok(timing && typeof timing === "object", `the durable T1 checkpoint preserves handoffActivity timing (ADR 0363), saw ${JSON.stringify(timing ?? null)}`);
+        assert.ok(timing && typeof timing === "object", `the durable T1 checkpoint preserves handoffActivity timing (ADR 0364), saw ${JSON.stringify(timing ?? null)}`);
         assert.ok(Number.isFinite(timing.startedAt) && Number.isFinite(timing.endedAt) && timing.endedAt >= timing.startedAt, `T1 timing startedAt/endedAt are real epoch-ms bounds, saw ${JSON.stringify(timing)}`);
         assert.ok(Number.isInteger(timing.attempts) && timing.attempts >= 1, `T1 timing attempts is a positive integer, saw ${JSON.stringify(timing)}`);
         assert.ok(Number.isInteger(timing.maxAttempts) && timing.maxAttempts >= timing.attempts, `T1 timing maxAttempts bounds attempts, saw ${JSON.stringify(timing)}`);
