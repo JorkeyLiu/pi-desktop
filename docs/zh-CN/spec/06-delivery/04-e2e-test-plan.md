@@ -10654,3 +10654,37 @@ id、嵌套与 contentLimit 行为，另有绑定测试
 `child_facts_stamped_frame_reads_as_plain_record`。规划本身不做 pack IO，
 每个被省略的帧都在该次读取上接受 SHA-256 + id + 提示绑定的校验；这就是
 上方已接受的边界。
+
+## E2E-RETAINED-PROOF：scoped turn/after 拼接的聚合保留证明（03-runtime §04 §2.1/§5，ADR session-storage-delegated-histories 补充）
+
+含保留 packed 子历史的转录上，普通显式 scoped `"turn"` / `"after"` 删除可复用进程内聚合保留证明而不重读保留帧。证明仅覆盖摘要（精确来源戳、有序 packed ref、派生索引列），永不落盘，且只能由本进程内独立完整验证建立。下列行为由 `crates/host-core/src/sessions/retained_proof_tests.rs` 的宿主级 Rust 测试以测试计数（`pack_bytes_read` / `pack_frames_read`）锁定；帧数只报计数，不作墙钟主张，不在此断言任何易变界值。
+
+### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames（热证明跳过保留帧）
+
+- **前提：** 首回合带 packed 子历史、其后有普通回合的转录；证明已热（发布写入、整史读取或先前严格拼接在同一进程建立）。
+- **动作：** 对后一回合做显式 scoped `"turn"` 删除（在另一份夹具副本上另做 `"after"`）。
+- **断言：** 删除成功且 scoped 答案精确；无关保留子历史零 pack 字节/帧读取；pack 文件逐字节不变；其后真正读取精确服务该保留子历史。拼接后源上的第二次连续 scoped 删除以重登记证明复用，仍零保留帧读取。
+
+### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict（冷证明与失配回退严格路径）
+
+- **冷进程：** 无活证明（新进程或缓存被弃）时，首次删除支付严格逐帧哈希+形状校验（保留帧被读），结果相同地成功，并建立供下次删除复用的证明。证明仅进程内：磁盘上不得出现证明形状的工件，重启回到冷路径。
+- **引用篡改：** 改钉保留引用的载荷哈希（或移动 pack 代）：证明失配，严格校验裁决，删除拒绝且不修改 owner 与 pack。
+- **哈希合法畸形帧：** 损坏保留帧正文并把引用哈希改钉到损坏字节：证明失配（ref 身份移动），严格形状校验恰如完整反序列化般拒绝；该行真正读取同样失败关闭。
+- **竞态源移动：** 在严格准备暂停时移动来源戳：不为移动后的源建立证明，拼接失配而重试/回退锁定路径；其后对活源的删除重新严格校验。
+
+### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection（仅正文损坏的延迟检出）
+
+- **前提：** 证明已热；同长度就地损坏一个保留帧正文，不改钉其引用、保留文件戳。
+- **动作：** 不触及该保留子历史的普通显式 scoped `"turn"`/`"after"` 删除。
+- **断言：** 删除基于证明推进且不读该无关帧——该子历史的损坏可见性由拼接时移至其下一次真正访问，本场景只断言这一移动，不作更强主张（不主张防篡改）。该保留行不被拼接服务陈旧内容、也不被改动，其后真正读取失败关闭。
+
+### E2E-RETAINED-PROOF-index-drift-refuses-and-reseats（索引漂移拒绝并重座）
+
+- **前提：** 热证明下，分别漂移保留 packed 幸存行与内联幸存行存储的索引列（`text`）。
+- **断言：** 证明命中拼接在列摘要复核时拒绝（内联漂移同遍逐行比较，永不被 packed 命中掩盖），不重命名任何文件，全量 reseat 把漂移行修复为精确幸存文本，scoped 答案不变。
+
+### E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter（作用域限制与菜单预筛）
+
+- **tail / legacy：** 证明已热时，tail 拼接（`session.deleteTailFrom`）与 legacy ids-only 删除仍走严格逐帧校验（保留帧被读）；证明仅限普通显式 scoped `turn`/`after`。带非空快照侧车的幸存为空 `"revision"` 切除仍保持排除，不因证明放宽。
+- **非空侧车：** 保留内联 `Task` 启动行上的生产者形状覆盖在 `"turn"` 拼接时就地折叠、保留 packed 帧零读取，其已决侧车条目在发布后修剪；垃圾/外国会话侧车行不接受任何覆盖，不强制读帧；packed 保留 `Task` 行永不走覆盖无关捷径。
+- **删除选项菜单：** `session.deleteMessageOptions` 对 packed 行只跳过所有来源一致证明为非 `Task` 的帧（ref、layout task 索引与索引行 role/toolName 一致）；packed `Task` 行与任何身份缺失/不一致都读帧并由既有覆盖校验决定，各情形下可观察菜单答案与完整结果一致。

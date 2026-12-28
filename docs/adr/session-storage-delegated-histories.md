@@ -176,7 +176,12 @@ existing full rewrite/reseat path, mutation-free:
   id match, derived index columns `role`/`tool_name`/`is_error`/`text`/
   `created_at`/`streaming`). A hash-valid but shape-malformed frame
   (wrong role/content shape) is rejected exactly as deserialization
-  would reject it; hash or id checks alone never widen acceptance;
+  would reject it; hash or id checks alone never widen acceptance.
+  The one exception is the aggregate retained proof (supplement below):
+  on the ordinary explicit scoped `turn`/`after` paths, retained frames
+  an independent complete verification in this process already proved
+  may be covered by that proof instead of being re-read, while every
+  other splice path keeps the per-frame acceptance above unchanged;
 - stored index rows match that projection for every survivor (drifted
   columns fall back to the reseat that repairs them);
 - no snapshot overlay changes a retained `Task` launch row, no retained
@@ -199,8 +204,18 @@ reacquires locks in the frozen AppState → session-write order, reruns the
 database guards fresh, and rechecks the stamp under the session write
 lock; a moved source retries or falls back, never publishes stale bytes.
 
-A nonempty Task snapshot sidecar makes the splice ineligible — snapshot
-semantics are never bypassed. For that case the expensive full
+A nonempty Task snapshot sidecar does not by itself make a `turn`/`after`
+splice ineligible — snapshot semantics are never bypassed, they are
+decided by the splice proof itself (this supersedes the earlier blanket
+exclusion recorded here): a producer-shaped overlay over a retained
+inline `Task` row folds in place and its decided entry is pruned after
+the publish, a discarded launch keeps its sidecar entry, and inline
+`Task` rows proven to have no accepted overlay entry need no Task-row
+read — packed `Task` rows never take that shortcut, because their
+`(callId, delegationId)` pair has no derivation independent of the owner
+ref. Any other overlay shape declines the proof. Survivor-empty
+`revision` splices keep the blanket sidecar exclusion. For the declined
+`turn`/`after` case the expensive full
 materialize/repack runs off-lock under the store flush admission instead:
 capture owned guard facts, materialize with the snapshot overlay off-lock,
 publish through the stamp-guarded rewrite funnel, and reseat the index in
@@ -208,7 +223,10 @@ a detached watcher so cancelling the caller cannot strand a published
 file with a stale index. Dropped revision families still take the locked
 archive path. This full path reads and repacks by design: it makes **no**
 zero-parse/zero-read claim. The zero retained-deserialization claim
-belongs only to the splice path above, pinned by test-only read counters
+belongs only to the splice path above (a proof-hit splice additionally
+reads no retained frame body), pinned by test-only read counters;
+it is not a claim about the full path, the strict fallback, or true
+reads, which verify the frames they touch,
 (`pack_bytes_read`, `pack_frames_read`, `pack_record_deserializes`) and
 barrier tests proving unrelated sessions/settings proceed while a large
 preparation is paused, a concurrent append forces retry, and cancellation
@@ -229,6 +247,65 @@ likewise never surfaced directly: captured DB facts (running-turn
 status, ownership) are not covered by the file stamp, so any preparation
 refusal falls back to the locked path, which re-decides with identical
 wording.
+
+#### Supplement: aggregate retained proof for scoped splices
+
+An ordinary explicit scoped `turn`/`after` delete may reuse an
+in-process aggregate proof over its retained packed frames instead of
+re-reading them. This supplement records that decision and its accepted
+visibility boundary; the normative predicates stay in
+`docs/spec/03-runtime/04-data-storage.md` §2.1/§5.
+
+- **Creation.** A proof is planted only by an independent complete
+  verification in this process: the rewrite funnel, where each frame was
+  serialized from the record being published and its index columns
+  projected from that same record; a whole-history read that hash/shape-
+  verified every packed frame it resolved; or a strict splice
+  preparation that ran the per-frame hash+shape verification. The key is
+  captured before that verification and a proof is stored only when an
+  immediate re-capture still equals it — a source that moved during the
+  work plants nothing.
+- **Evidence.** One bounded aggregate per session: the exact source key
+  (owner identity/length/mtime plus every pack generation stamp), a
+  digest over the ordered packed-ref identities `(id, gen, off, len,
+  pay)` in physical order, and a digest over the ordered derived index
+  columns. Digests only — no frame bodies and no copies of child history
+  are retained, resident size per session is constant, entry count and
+  aggregate evidence bytes hashed per lookup/store are bounded, and the
+  proof is never persisted (a cold process simply has none), never
+  trusted across a stamp change, and dropped with its session. The
+  database is a drift check, never the proof's source.
+- **Hit conditions.** A lookup recomputes the source key and the ordered
+  packed-ref digest from the current files and layout and compares; the
+  caller revalidates stored index rows against the columns digest before
+  committing (inline survivors are compared row by row in the same pass,
+  so a packed proof hit never masks inline drift). Any append, repack,
+  in-place edit that moves a stamp, or ref tamper moves the key or the
+  digest; any missed, stale, oversized, or mismatched proof runs the
+  original strict per-frame verification whose verdict is unchanged.
+- **Accepted visibility boundary.** A frame whose body alone is corrupted
+  in place at the same length with its reference and file stamp preserved
+  is not detected by a proof-hit splice; the splice neither serves nor
+  alters that body, and the row fails closed when it is next truly read,
+  resumed, or materialized. Corruption visibility therefore moves from
+  splice time to that later true access for a completely unrelated
+  retained sub-history — an explicit, user-accepted trade-off, not
+  tamper protection, and not a claim that any other path reads zero
+  frames. True reads keep full integrity on every path.
+- **Scope.** Only the ordinary explicit scoped `turn`/`after` paths that
+  revalidate stored columns against the proof may reuse it. The tail
+  splice, legacy ids-only deletes, and `revision` deletions are not
+  widened: tail and legacy keep strict per-frame verification, and
+  survivor-empty `revision` splices keep their sidecar exclusion.
+- **Delete-options menu.** The read-only delete-options light projection
+  prefilter-skips a packed frame only for a row proven non-`Task` by
+  every source (the ref says non-`Task`, no layout task entry claims the
+  row, and the indexed row agrees on role/tool name). Packed `Task` rows
+  are never prefiltered — their `(callId, delegationId)` pair has no
+  derivation independent of the owner file — and any missing, incomplete,
+  or disagreeing identity reads the frame and lets the existing overlay
+  validation decide, falling back to the full result on divergence. The
+  observable menu answer is unchanged.
 
 ### Database version gate 27 → 28
 
@@ -296,8 +373,12 @@ The invariants above are pinned by tests in the tree
 (`crates/host-core/src/transcripts_child_pack_tests.rs`,
 `crates/host-core/src/sessions/child_storage_tests.rs` — including the
 fork-through-a-packed-child regression with remapped ids —,
-`crates/host-core/src/rpc/runtime_projection_tests.rs`, and the runtime
-resume/fetch tests under `packages/agent-runtime/src/`).
+`crates/host-core/src/rpc/runtime_projection_tests.rs`,
+`crates/host-core/src/sessions/retained_proof_tests.rs` (the aggregate
+retained proof: warm/cold hits, ref tamper, hash-valid malformed frame,
+body-only delayed detection, index-column drift, and a raced source
+move), and the runtime resume/fetch tests under
+`packages/agent-runtime/src/`).
 
 Product-path evidence (base `366e3eb70`; tested source: uncommitted tree,
 host sha `c4956c6b…`, rust sources `c2ed574d…`, JS aggregate

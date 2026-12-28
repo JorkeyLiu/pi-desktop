@@ -25322,3 +25322,95 @@ plus the binding tests
 `child_facts_stamped_frame_reads_as_plain_record`. Planning does no
 pack IO, and every omitted frame gets its SHA-256 + id + hint-bind
 verification on the read itself; that is the accepted boundary above.
+
+## E2E-RETAINED-PROOF: aggregate retained proof for scoped turn/after splices (spec 03-runtime §04 §2.1/§5, ADR session-storage-delegated-histories supplement)
+
+Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
+with retained packed child sub-histories may reuse an in-process
+aggregate retained proof instead of re-reading the retained frames. The
+proof covers digests only (exact source stamp, ordered packed refs,
+derived index columns), is never persisted, and is planted only by an
+independent complete verification in this process. Host-level Rust tests
+in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
+behavior below with test-only read counters (`pack_bytes_read` /
+`pack_frames_read`); frame counts are reported as counts, never as
+wall-clock claims, and no volatile bound value is asserted here.
+
+### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames
+
+- **Setup:** a transcript whose first turn carries a packed child
+  sub-history, followed by further ordinary turns; the proof is warm
+  (established by the publishing write, a whole-history read, or an
+  earlier strict splice preparation in this process).
+- **Act:** explicit scoped `"turn"` delete of a later turn, and (on a
+  fresh copy of the fixture) explicit scoped `"after"`.
+- **Assert:** the delete succeeds with the exact scoped answer; zero
+  retained pack bytes/frames are read for the unrelated retained
+  sub-history; the pack file is byte-unchanged; a later true read serves
+  the retained sub-history exactly. A second consecutive scoped delete
+  over the spliced source reuses the re-registered proof at zero
+  retained frame reads.
+
+### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict
+
+- **Cold process:** with no live proof (fresh process or dropped cache)
+  the first scoped delete pays the strict per-frame hash+shape
+  verification (retained frames are read), succeeds identically, and
+  establishes the proof the next delete reuses. The proof is in-process
+  only: nothing proof-shaped may appear on disk, and a restart returns
+  to the cold path.
+- **Reference tamper:** re-pin a retained ref's payload hash (or move a
+  pack generation): the proof misses, strict verification decides, and
+  the delete refuses without mutating the owner or the pack.
+- **Hash-valid malformed frame:** corrupt a retained frame's body and
+  re-pin its ref hash to the corrupted bytes: the proof misses (the ref
+  identity moved) and strict shape validation refuses exactly as full
+  deserialization would; a true read of the row fails closed identically.
+- **Raced source move:** move the source stamp while a strict
+  preparation is paused: no proof is planted for the moved source, the
+  splice misses to retry/fallback locked, and the next delete over the
+  live source verifies strictly again.
+
+### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection
+
+- **Setup:** warm proof; corrupt one retained frame body in place at the
+  same length, without re-pinning its ref, preserving the file stamp.
+- **Act:** an ordinary explicit scoped `"turn"`/`"after"` delete that
+  does not touch that retained sub-history.
+- **Assert:** the delete proceeds on the proof without reading the
+  unrelated frame — corruption visibility for that sub-history moves
+  from splice time to its next true access, and this scenario asserts
+  exactly that move, nothing stronger (no tamper-protection claim). The
+  retained row is neither served stale nor altered by the splice, and a
+  later true read of it fails closed.
+
+### E2E-RETAINED-PROOF-index-drift-refuses-and-reseats
+
+- **Setup:** drift a stored index column (`text`) of a retained packed
+  survivor, and separately of an inline survivor, under a warm proof.
+- **Assert:** the proof-hit splice refuses on the columns-digest check
+  (inline drift is compared row by row in the same pass and is never
+  masked by a packed hit), nothing is renamed, and the full reseat
+  repairs the drifted row to the exact surviving text with the scoped
+  answer unchanged.
+
+### E2E-RETAINED-PROOF-scope-limits-and-menu-prefilter
+
+- **Tail / legacy:** with a warm proof, a tail splice
+  (`session.deleteTailFrom`) and a legacy ids-only delete still run the
+  strict per-frame verification (retained frames are read); the proof is
+  reserved for ordinary explicit scoped `turn`/`after`. A survivor-empty
+  `"revision"` cut with a nonempty snapshot sidecar keeps its exclusion
+  and is not widened by the proof.
+- **Nonempty sidecar:** a producer-shaped overlay over a retained inline
+  `Task` launch folds in place under a `"turn"` splice with zero
+  retained packed-frame reads and its decided sidecar entry pruned after
+  the publish; garbage/foreign-session sidecar lines accept no overlay
+  and do not force frame reads; a packed retained `Task` row never takes
+  the overlay-irrelevant shortcut.
+- **Delete-options menu:** `session.deleteMessageOptions` over packed
+  rows skips frames only for rows proven non-`Task` by every source
+  (ref, layout task index, and indexed role/tool name all agree); packed
+  `Task` rows and any missing/disagreeing identity read the frame and
+  let the existing overlay validation decide, with the observable menu
+  answer identical to the full result in every case.
