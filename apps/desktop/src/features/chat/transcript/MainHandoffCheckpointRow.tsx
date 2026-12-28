@@ -7,13 +7,9 @@ import type {
 } from "@pi-desktop/shared";
 import { IconChevronRight } from "../../../components/icons";
 import { api } from "../../../lib/api";
-import {
-  isExactHandoffSummary,
-  mainHandoffOf,
-  mainHandoffMetadata,
-} from "../../../lib/handoff-visibility";
+import { isExactHandoffSummary, mainHandoffOf } from "../../../lib/handoff-visibility";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
-import { HandoffMetadataList, HandoffSummaryBody } from "./HandoffSummaryBody";
+import { HandoffSummaryBody } from "./HandoffSummaryBody";
 import { disclosureKey, useAutomaticDisclosure } from "./disclosure";
 
 export type HandoffSummaryLoader = (
@@ -171,9 +167,8 @@ export function MainHandoffCheckpointRow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, identityKey]);
 
-  // The collapsed title states only which handoff this is. Everything the
-  // generation measured (duration, attempts, usage, savings, trigger
-  // snapshot) is expanded-only metadata below.
+  // The collapsed title states only which handoff this is; the expanded
+  // body likewise states no generation statistics, only the summary.
   const title = t("chat.mainHandoffRow", { generation });
 
   return (
@@ -208,7 +203,6 @@ export function MainHandoffCheckpointRow({
           ref={bodyRef}
           {...bodyEvents}
         >
-          <HandoffMetadataList metadata={mainHandoffMetadata(mark)} />
           {state.kind === "loaded" ? (
             <HandoffSummaryBody text={state.text} />
           ) : state.kind === "loading" ? (

@@ -1,12 +1,11 @@
 import { useTranslation } from "react-i18next";
 import { useId } from "react";
 import type { DelegationHandoffCheckpoint, UiMessage } from "@pi-desktop/shared";
-import { delegateHandoffMetadata } from "../../../lib/handoff-visibility";
 import { IconChevronRight } from "../../../components/icons";
 import { BlockHead } from "../../../components/tool/BlockHead";
 import { toolResultPayload } from "../../../lib/tool-presentation";
 import { disclosureKey, useAutomaticDisclosure } from "./disclosure";
-import { HandoffMetadataList, HandoffSummaryBody } from "./HandoffSummaryBody";
+import { HandoffSummaryBody } from "./HandoffSummaryBody";
 
 /**
  * The delegate-visible tool a subagent rolls its own context over through.
@@ -186,7 +185,6 @@ export function RuntimeHandoffCheckpointRow({
     times === undefined
       ? t("chat.subagentHandoffCheckpoint")
       : t("chat.subagentHandoffCheckpointCount", { times });
-  const metadata = delegateHandoffMetadata(checkpoint);
   return (
     <div
       className="transcript-handoff-row"
@@ -218,7 +216,6 @@ export function RuntimeHandoffCheckpointRow({
           ref={bodyRef}
           {...bodyEvents}
         >
-          <HandoffMetadataList metadata={metadata} />
           <HandoffSummaryBody text={checkpoint.summary} />
         </div>
       ) : null}

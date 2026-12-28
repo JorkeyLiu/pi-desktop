@@ -93,19 +93,34 @@ the operation settles. Live elapsed stays a derived clock readout
   optional frozen trigger evidence when actually available; old
   consumers remain compatible because the fields are optional.
 
+## Rendering amendment (expanded handoff history)
+
+The durable timing record above is unchanged, but expanded historical
+handoff rows (main and delegate) no longer render it — or any other
+diagnostic figure (duration, sends used, context usage, savings, or
+trigger snapshot) — even when a record fully populates those fields.
+The expanded body is only the section head naming the summary
+("Handoff summary") with its whole-text copy control over the
+rendered summary, exactly as the legacy delegate body has always
+drawn. Timing and snapshot figures remain visible only while an
+attempt is live, in the transient `handoff_activity` node (ADR 0360);
+they are not permanent transcript chrome. No persisted field, contract,
+or manual-rebuild behavior changes with this rendering decision.
+
 ## Consequences
 
 - Reopened/restarted historical handoff rows (main and delegate,
-  including a T1 anchor inside a resumed chain) can show frozen
-  attempt timing and trigger snapshot from durable state alone.
-- E2E asserts timing provenance from the durable records and the
-  reopened rendered rows; a missing optional field is an absence of
+  including a T1 anchor inside a resumed chain) carry the frozen
+  attempt timing and trigger snapshot durably, but their expanded
+  bodies state none of those figures (see the rendering amendment
+  above); the live activity node is the only surface that states them.
+- E2E asserts timing provenance from the durable records (not the
+  expanded rows); a missing optional field is an absence of
   evidence to report, not a license to fabricate values in the
   harness.
 - **Result rendering (both owners, shared shape):** a `completed`
   attempt never renders as a footer — its durable checkpoint row
-  (shared handoff title/metadata, e.g. generation) is the permanent
-  trace. A `failed`/`cancelled` terminal renders as a temporary
+  (shared handoff title/generation) is the permanent trace. A `failed`/`cancelled` terminal renders as a temporary
   activity result for `HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS` (10s from
   its `endedAt`), visible once per operation, surviving the end of its
   own turn, then expiring (expiry proof owned by the mounted UI test;

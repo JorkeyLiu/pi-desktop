@@ -24234,11 +24234,15 @@ recorded trees.
     after the durable append instead settles `completed`/`installed`
     with the checkpoint filed (postcommit truth).
   3. In the main transcript, assert the installed mark carries
-     `mainHandoff {version: 1, generation}` and the row states that
-     generation plus the recorded estimate's percent (nothing invented
-     when the estimate recorded no reduction). Expand the new row: the
-     summary is fetched only now, renders as safe Markdown (model markup
-     inert as HTML), and its copy control hands over the whole text.
+     `mainHandoff {version: 1, generation}` and the row states only that
+     generation. Expand the new row: it states no diagnostic stats
+     (duration, sends, usage, savings, or trigger snapshot) even when
+     the record fully populates them — only the "Handoff summary"
+     heading, its copy control, and the body; the summary is fetched
+     only now, renders as safe Markdown (model markup inert as HTML),
+     and its copy control hands over the whole text. The same
+     no-stats expectation holds for an expanded runtime-owned delegate
+     row (step 4).
      Collapse and reopen: the body is non-empty again. Assert no summary
      text was written to the transcript, settings, or any durable row
      (§8.4a — retained tail remains the only home).
@@ -24262,7 +24266,8 @@ recorded trees.
   the Electron summary-failures fixture is the weaker
   terminal-or-absent UI-level check — see the step 2 level split), the
   main row's identity/percent come from
-  the mark alone, expansion is lazy and non-empty on reopen, copy is
+  the mark alone (generation only, no figure), expansion is lazy,
+  states no diagnostic stats, and is non-empty on reopen, copy is
   whole-text, nothing is re-persisted, child rows exist only at actual
   boundaries, and the parent shows latest-only evidence.
 - **Specs linked:** ADR 0360; `03-runtime/02-agent-runtime.md` §5.1c and

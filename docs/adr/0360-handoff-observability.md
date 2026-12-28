@@ -225,8 +225,7 @@ accepted `SubagentHandoff` calls still draw theirs.
   failed, cancelled, stale, or disposed — so the row never claims work
   that is no longer running or an install that never committed.
 - A main handoff checkpoint is recognizable in the transcript by
-  identity, states the reduction its own recorded estimate proves (and
-  nothing when it recorded none), and opens — lazily, on demand — to the
+  identity and generation alone, and opens — lazily, on demand — to the
   exact summary that was installed, without the renderer ever holding a
   second durable copy or the host ever serving model context as display
   text.

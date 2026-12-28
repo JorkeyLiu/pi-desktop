@@ -36,7 +36,6 @@ async function loadLib() {
           `  mainHandoffActivities, delegateHandoffActivities,`,
           `  delegationHandoffCheckpointOf, runtimeHandoffCheckpoints,`,
           `  isHandoffActivityVisibleAt, visibleHandoffActivities,`,
-          `  mainHandoffMetadata, delegateHandoffMetadata,`,
           `  HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS, HANDOFF_ACTIVITY_MAX_TOMBSTONES,`,
           `  recordClosedHandoffRuns, isHandoffActivityRunClosed, HANDOFF_ACTIVITY_MAX_CLOSED_RUNS, terminalTaskSettlementParent,`,
           `} from "../src/lib/handoff-visibility.ts";`,
@@ -438,30 +437,6 @@ test("event-slice user path: main agent_end closes its run, delegate closes at t
   } finally { await vite.close(); }
 });
 
-test("expanded metadata: main and delegate read only validated present fields, missing omitted", async () => {
-  const lib = await loadLib();
-  const mainMark = mark({
-    contextUsage: { version: 1, measurement: "estimate", beforeTokens: 100000, afterTokens: 40000 },
-    mainHandoff: { version: 1, generation: 2, handoffActivity: { startedAt: 1000, endedAt: 4500, attempts: 2, maxAttempts: 3, thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000 } },
-  });
-  assert.deepEqual(lib.mainHandoffMetadata(mainMark), {
-    durationMs: 3500, attempts: 2, maxAttempts: 3, beforeTokens: 100000, afterTokens: 40000, savingsPercent: 60,
-    thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
-  });
-  assert.deepEqual(lib.mainHandoffMetadata(mark({ contextUsage: undefined, mainHandoff: { version: 1, generation: 2 } })), {}, "legacy main mark carries no fabricated metadata");
-  const cp = checkpoint({ contextTokens: 90000, handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 1, maxAttempts: 3, thresholdTokens: 50000 } });
-  assert.deepEqual(lib.delegateHandoffMetadata(cp), {
-    durationMs: 2000, attempts: 1, maxAttempts: 3, beforeTokens: 90000, thresholdTokens: 50000,
-  }, "delegate states scheduled occupancy alone: no after figure, no fabricated savings");
-  // Shared sanitizer salvage: valid core keeps valid optionals, corrupt ones drop.
-  const salvaged = checkpoint({ handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 2, maxAttempts: 3, thresholdTokens: -5, estimatedContextTokens: 42000 } });
-  assert.deepEqual(lib.delegateHandoffMetadata(salvaged), {
-    durationMs: 2000, attempts: 2, maxAttempts: 3, estimatedContextTokens: 42000,
-  }, "corrupt optional trigger field drops independently of the valid core");
-  assert.deepEqual(lib.delegateHandoffMetadata(checkpoint()), {}, "legacy delegate checkpoint has no timing metadata");
-  const hostile = checkpoint({ handoffActivity: { startedAt: -1, endedAt: 5, attempts: 99, maxAttempts: 3, thresholdTokens: -2 } });
-  assert.deepEqual(lib.delegateHandoffMetadata(hostile), {}, "malformed extended timing renders nothing");
-});
 
 test("trigger snapshot: optional fields validate whole, retry consistency is frozen", async () => {
   const lib = await loadLib();
@@ -888,36 +863,28 @@ test("real runtime child checkpoint anchors in the delegate tab and numbers with
   } finally { await vite.close(); }
 });
 
-test("expanded metadata list: labelled present fields only, shared by main and delegate rows", async () => {
+test("expanded handoff body: summary heading, copy and markdown only — no diagnostic stats even when fully populated", async () => {
   const { vite, mods, render } = await setup();
   try {
-    const full = render(createElement(mods.Body.HandoffMetadataList, {
-      metadata: {
-        durationMs: 65000, attempts: 2, maxAttempts: 3,
-        beforeTokens: 100000, afterTokens: 40000, savingsPercent: 60,
-        thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
-      },
-    }));
-    assert.match(full, /data-testid="handoff-metadata"/);
-    assert.match(full, /generation time 1m 5s/);
-    assert.match(full, /attempts 2\/3/);
-    assert.match(full, /context usage 100K → 40K/);
-    assert.match(full, /reduction ≈60%/);
-    assert.match(full, /trigger threshold 180K/);
-    assert.match(full, /estimated request context 200K/);
-    assert.match(full, /latest measured 24K/);
-    const empty = render(createElement(mods.Body.HandoffMetadataList, { metadata: {} }));
-    assert.equal(empty, "", "no stated metadata renders no metadata block");
-    const partial = render(createElement(mods.Body.HandoffMetadataList, {
-      metadata: { attempts: 1, maxAttempts: 3 },
-    }));
-    assert.match(partial, /attempts 1\/3/);
-    assert.doesNotMatch(partial, /generation time|context usage|reduction|trigger threshold/, "unstated fields are omitted, never fabricated");
-    const beforeOnly = render(createElement(mods.Body.HandoffMetadataList, {
-      metadata: { beforeTokens: 90000 },
-    }));
-    assert.match(beforeOnly, /context usage before 90K/, "delegate scheduled occupancy renders alone, without an invented after figure");
-    assert.doesNotMatch(beforeOnly, /→|reduction/, "no after arrow or savings without an after figure");
+    assert.equal(mods.Body.HandoffMetadataList, undefined, "no metadata list component remains for either row");
+    const body = render(createElement(mods.Body.HandoffSummaryBody, { text: "**Done** the thing." }));
+    assert.match(body, /Handoff summary/, "original section heading retained");
+    assert.match(body, /data-testid="handoff-summary-copy"/, "copy control retained");
+    assert.match(body, /data-testid="handoff-summary-body"/);
+    assert.match(body, /<strong>Done<\/strong>/, "readable Markdown retained");
+    assert.doesNotMatch(body, /handoff-metadata|generation time|attempts \d+\/\d+|context usage|reduction|trigger threshold|estimated request context|latest measured/,
+      "summary body itself states no diagnostic stats");
+    // Both expanded rows delegate to this same body and render no list
+    // above it: the runtime subagent row's fully-populated checkpoint
+    // (timing + trigger snapshot + occupancy) must not surface any of
+    // those figures in rendered markup, collapsed or otherwise.
+    const cp = checkpoint({
+      contextTokens: 90000,
+      handoffActivity: { startedAt: 1000, endedAt: 3000, attempts: 1, maxAttempts: 3, thresholdTokens: 50000, estimatedContextTokens: 42000, latestMeasuredContextTokens: 24000 },
+    });
+    const runtime = render(createElement(mods.Child.RuntimeHandoffCheckpointRow, { checkpoint: cp, times: 1 }));
+    assert.doesNotMatch(runtime, /handoff-metadata|generation time|attempts 1\/3|context usage|trigger threshold|estimated request context|latest measured/,
+      "runtime subagent row states no diagnostic stats even for a fully populated record");
   } finally { await vite.close(); }
 });
 
@@ -926,12 +893,18 @@ test("handoff i18n: zh live/activity wording and en parity", async () => {
   const en = flattenCatalog(catalogs.en);
   assert.equal(zh["chat.handoffActivityGenerating"], "正在交接上下文 · 第 {{generation}} 次");
   assert.equal(zh["chat.handoffActivityRetrying"], "正在重新生成交接摘要 · {{attempt}}/{{maxAttempts}}");
-  assert.match(zh["chat.handoffMetadataSavings"], /≈/);
+  for (const key of [
+    "chat.handoffMetadataDuration", "chat.handoffMetadataAttempts",
+    "chat.handoffMetadataUsage", "chat.handoffMetadataUsageBefore", "chat.handoffMetadataSavings",
+  ]) {
+    assert.equal(en[key], undefined, `en carries no expanded-metadata wording ${key}`);
+    assert.equal(zh[key], undefined, `zh carries no expanded-metadata wording ${key}`);
+  }
   for (const key of [
     "chat.handoffActivityGenerating", "chat.handoffActivityRetrying",
     "chat.handoffActivityFailed", "chat.handoffActivityCancelled",
-    "chat.handoffMetadataDuration", "chat.handoffMetadataAttempts",
-    "chat.handoffMetadataUsage", "chat.handoffMetadataSavings",
+    "chat.handoffActivityThreshold", "chat.handoffActivityEstimatedContext",
+    "chat.handoffActivityLatestMeasured",
     "chat.mainHandoffRow", "chat.subagentHandoffCheckpointCount",
   ]) {
     assert.ok(typeof en[key] === "string" && en[key], `en has ${key}`);
@@ -1273,6 +1246,7 @@ const READ = ${JSON.stringify(`(() => {
     generation: row ? row.getAttribute("data-generation") : null,
     text: body ? body.textContent : (row ? (row.querySelector(".handoff-summary-status")?.textContent ?? null) : null),
     rowText: row ? row.textContent : null,
+    html: row ? row.innerHTML : null,
     calls: window.__calls ? window.__calls.map((c) => c.checkpointId + ":" + c.generation + ":" + c.throughMessageId) : null,
     pending: window.__pending ? window.__pending.length : null,
   };
@@ -1353,15 +1327,13 @@ app.whenReady().then(async () => {
     assert.deepEqual(s.identitySwappedPending.calls, ["cpA:1:mA", "cpA:1:mA", "cpB:3:mB"]);
     assert.doesNotMatch(s.identitySwappedPending.text ?? "", /SECOND-RESPONSE-BODY/, "previous identity body not shown for new mark");
     assert.match(s.identityLoaded.text ?? "", /IDENTITY-B-BODY/);
-    // Expanded main metadata: labelled timing/attempts/usage/savings/snapshot
-    // from the mark's own records, inside the expanded body only.
-    assert.match(s.reopenedLoaded.rowText ?? "", /generation time 3s/, "expanded main row states generation duration");
-    assert.match(s.reopenedLoaded.rowText ?? "", /attempts 2\/3/);
-    assert.match(s.reopenedLoaded.rowText ?? "", /context usage 100K → 40K/);
-    assert.match(s.reopenedLoaded.rowText ?? "", /reduction ≈60%/);
-    assert.match(s.reopenedLoaded.rowText ?? "", /trigger threshold 180K/);
-    assert.match(s.reopenedLoaded.rowText ?? "", /estimated request context 200K/);
-    assert.match(s.reopenedLoaded.rowText ?? "", /latest measured 24K/);
+    // Expanded main row: even a fully populated mark (timing, attempts,
+    // usage, savings, trigger snapshot) states no diagnostic stats —
+    // only the Handoff summary heading, copy control and body.
+    assert.match(s.reopenedLoaded.rowText ?? "", /Handoff summary/, "expanded main row keeps the summary heading");
+    assert.doesNotMatch(s.reopenedLoaded.rowText ?? "", /generation time|attempts 2\/3|context usage|reduction|trigger threshold|estimated request context|latest measured/,
+      "expanded main row states no diagnostic stats even when fully populated");
+    assert.doesNotMatch(s.reopenedLoaded.html ?? "", /data-testid="handoff-metadata"/, "no metadata block remains in expanded markup");
     assert.doesNotMatch(s.mounted.rowText ?? "", /generation time|context usage/, "collapsed title carries no metadata");
   } finally { await rm(temp, { recursive: true, force: true }); }
 });

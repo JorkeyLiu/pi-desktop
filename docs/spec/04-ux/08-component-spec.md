@@ -2616,15 +2616,13 @@ message its checkpoint covers.
 `mainHandoff` identity is drawn instead of the generic rebuild row and
 takes precedence over it: one centred disclosure head in §8.4b's language
 (rebuild rows carry no other identity segment), collapsed by default,
-whose label states the handoff's generation and — only when the mark's
-recorded `contextUsage` estimate actually records a reduction — that
-reduction as a whole percent (§8.4a's rule: an older or metric-less
-checkpoint states no figure, never an invented one; the percent is the
-checkpoint's own before/after estimate, never a provider figure).
-Expanding the row first states the mark's recorded metadata —
-generation timing (`handoffActivity` duration and sends used) and the
-other recorded figures — only for fields actually present, and is the
-only moment the summary is fetched, through
+whose label states only the handoff's generation (no reduction figure
+and no other identity segment).
+Expanding the row states no generation statistics or other recorded
+figures — no duration, sends used, context usage, savings, or trigger
+snapshot — even when the mark fully populates them; the expanded body
+is only the summary, and expanding is the only moment the summary is
+fetched, through
 `pi-desktop/session/get-handoff-summary` with the mark's exact identity
 (`checkpointId`, `generation`, `throughMessageId`); the fetched text
 renders through the dedicated restricted-Markdown body (sanitized, no
@@ -2725,9 +2723,10 @@ synthesized parent-side history.
 - Body (runtime-owned rollovers): the summary exactly as installed, read
   from the durable checkpoint record (validated against the carrying
   `Task` row's delegation and source call, anchored at `throughRowId`
-  and drawn only while that row is loaded; when the record's validated
-  `handoffActivity` timing is present it states the generation duration
-  and sends used of its limit above the body) — the framing is runtime-fixed text,
+  and drawn only while that row is loaded) — no generation duration,
+  sends used, usage, or trigger-snapshot figures are stated above the
+  body, even when the record's validated `handoffActivity` timing is
+  present; the framing is runtime-fixed text,
   not delegate prose, so the body states the summary the rollover
   installed. It renders as safe Markdown (the renderer's sanitized path),
   not as raw HTML, under the same section head and whole-text copy control
