@@ -209,3 +209,300 @@ exposes no proof-use counters to JS or to this harness.
   DB rows − 2 at every stage; deletes were verified by ids/FTS.
   FTS integrity-check INSERT was not run (read-only measures);
   `ftsIntegrity` was skipped-readonly in the host probes.
+## Follow-up performance study — baseline `b3c3260f3` vs candidate `1eabe4cb83cd…`
+
+Scope: why a cold scoped delete is expensive at the frozen baseline,
+how far a SQLite-only visibility redesign could conceivably go, and one
+host-only ABBA pair (old baseline vs candidate) on the mixed heavy
+fixture, plus a formal rendered Electron ABBA+BAAB comparison
+(8 rounds, 4 per version). This section makes **no stable-speedup
+claim** — see the host-ABBA and rendered readings below.
+
+```text
+Tested source: baseline b3c3260f3 (frozen host 4fe66645…);
+               candidate release host 1eabe4cb83cd…
+Base:          b3c3260f3
+E2E suites:    formal rendered Electron ABBA (r1-r4) + BAAB (r5-r8),
+               8 rounds, 4 per host version, all PASS (27 phases);
+               host-only ABBA pair (1 pair, 4 cells, all pass);
+               baseline Electron G diagnosis (2 rounds, PASS);
+               SQLite transaction microbenchmark (scratch-only)
+Result:        correctness checks pass in every cell/run;
+               timing separation is not clean (see below)
+Environment:   Darwin arm64 (Apple M1), Node v24.12.0 for the
+               harness/host drivers; Python 3.13.7 with SQLite 3.50.4
+               for the microbenchmark (not necessarily the shipped
+               rusqlite-bundled SQLite); isolated synthetic data
+               directories only, loopback fixture, no real user data
+```
+
+### Method (reproducible, high level)
+
+1. **Baseline Electron G diagnosis (2 rounds).** Rendered
+   transcript-delete journey at `b3c3260f3` with a timing-instrumented
+   host (counts/durations only, no message bodies) plus an in-page
+   fine probe (`performance.now()` / MutationObserver). Host timing
+   lines carry no wall clock; alignment with the DOM segment is by
+   call order + durations.
+2. **Host ABBA (1 pair).** Byte-identical template copies per cell
+   (pack SHA-256 checked against the template manifest), order
+   old–new–new–old. Per cell: D1 cold `turn` delete of `u-mid` (no
+   proof sidecar in the template, verified per cell), D2 same-process
+   `after` delete of `u-anchor`, then a host restart and D3 `turn`
+   delete of `u-rev`; counts, search assertions, and a separate
+   verification process after each step. `deleteMs` is the wall time
+   of `session.deleteMessagesScoped` only; `deleteMessageOptions` is
+   timed separately and excluded.
+3. **SQLite microbenchmark.** Verbatim subset of the v28 schema
+   (trigram FTS5 external content + ai/ad/au triggers), synthetic
+   shapes (below), every timed delete in
+   `synchronous=FULL; BEGIN IMMEDIATE … COMMIT`, fresh DB copy per
+   rep, variant order rotated per rep, medians reported. Python
+   `fetchall`/`executemany` proxies the Rust loop, so within-run
+   ratios are the defensible signal, not cross-run absolutes.
+
+### Synthetic shape and its limits
+
+The heavy fixture is 6,000 delegated-child rows × 65,536 B =
+393,216,000 B of synthetic child bodies (6,016 presented messages),
+but the DB and the pack see different bytes: ~3,000 assistant
+children carry the full 65,536 B each in `messages.text`, while the
+~3,002 tool children carry 0 B in the DB (pack-only). Hence the
+mixed sample behind the ABBA pair: **196,608,196 B (187.5 MiB)
+DB-searchable text** and **395,542,606 B (377.2 MiB) child pack** —
+never pool DB-text scans with pack-frame reads. Bodies are synthetic
+repetitive filler, so trigram FTS costs for real prose/tool/CJK text
+will differ. All runs are single-machine, sequential, small-n, under
+concurrent load (loadavg ≈6 on 8 cores during the G rounds; ≈10 at
+the end of the microbenchmark's final run, which inflated its
+large-cell absolutes ~1.5–3× vs pilots). JS exposes no proof-hit
+signal: sidecar *presence* before D3 is recorded, but no D3 timing
+is attributed to a proof hit, and removing the template's seed
+sidecar guarantees only proof *absence* at D1, not its prior validity.
+
+### Baseline G (Electron): where the cold delete goes
+
+Both baseline rounds missed the proof (`packed_digest_mismatch`) and
+took the strict path. Shares below use the corresponding fine DOM
+confirm→row-gone segment (1181.9 / 1222.2 ms) as the denominator.
+Do **not** use the diagnostic host total (1177.8 / 1212.7 ms): that
+sum adds the `prep_commit_splice_total` subtotal on top of the
+individual `prep_commit_*` / `commit_*` phases it subtotalises, so
+it double-counts nested phases.
+
+| Round | strict verify | survivor `columns_match` | fine DOM confirm→row-gone | strict share | columns share |
+|---|---|---|---|---|---|
+| G r1 | 541.0 ms | 538.7 ms | 1181.9 ms | 45.8% | 45.6% |
+| G r2 | 580.6 ms | 534.1 ms | 1222.2 ms | 47.5% | 43.7% |
+
+Together the two scans are ~91% of that DOM segment in both rounds:
+strict verification re-reads/parses all 6,000 pack frames
+(`meta_len_sum` 395,213,714 B in both rounds), and the survivor check then
+re-reads the DB `text` column for all 6,008 physical rows and
+compares/hashes every value. The host-profile sequence at the same
+baseline shows the related shapes: a same-process second delete can
+skip the survivor scan (`cert_valid_skip`, ~0 ms), but the first
+delete after a restart with a durable proof hit still paid
+`proof_match` — the same full DB-text hash, 149.0 ms — because the
+in-memory certificate does not survive the restart. The remaining
+fixed floor per delete (staged owner rewrite+sync, intent
+write+sync, rename+dirsync, layout invalidate+reregister) is
+roughly 50–65 ms even when discarding 2 tiny inline rows.
+
+**Menu-stage misread — two different "opens".** The harness reports
+trigger→menu ≈299 ms in both rounds; that is its 250 ms geometry
+poll (`waitForMenuGeometry`), i.e. poll quantisation, not UI
+latency. The early external probe's 11.5 / 12.1 ms stamped the menu
+surface when it first mounted *hidden* (AnchoredMenu mounts
+`visibility: hidden` and only reveals after measuring/positioning),
+so it must never be called menu-ready. The repo fine-timing probe
+instead requires the `.is-open` class — logical open after
+positioning, still not first paint or a geometry pass
+(`scripts/e2e/transcript-delete-fine-timing.mjs`). On that
+definition the formal rounds below give trigger→menu-open ≈28.1 ms
+for both versions. (Row-gone harness polling is 25 ms.)
+
+### SQLite single-transaction study: a small upper bound, not a plan
+
+Shapes: `smalltext` 20,000 × ~512 B text (32.0 MB DB) and `largetext`
+6,000 × 16,384 B text (205.3 MB DB); delete 40 contiguous rows at the
+front (suffix must move) or the tail (nothing moves); medians,
+n=5 small / n=3 large. The visibility variants add a synthetic
+`messages.visible` column that does not exist in v28. Final-run
+medians (ms):
+
+| Shape / position | current fast (validation part) | set-based seq, no validation | visibility flag only | flag + FTS delete | flag + FTS + dense seq restored |
+|---|---|---|---|---|---|
+| small front | 122.0 (27.6) | 87.5 | 1.3 | 1.3 | 90.0 |
+| small tail | 29.4 (27.9) | 1.9 | 1.4 | 1.8 | 2.0 |
+| large front | 171.8 (51.6) | 148.5 | 3.0 | 32.4 | 1220.9 |
+| large tail | 112.4 (87.5) | 30.0 | 3.0 | 49.8 | 22.1 |
+
+Read as an **upper bound on the index-transaction slice only**: if
+readers/search accepted sequence gaps (`last_seq` = max seq, not a
+count), the SQL transaction could fall to ~1–3 ms (small) / ~30 ms
+(large, where deleting 40 × 16 KiB rows from FTS is the floor —
+visibility-only 3.0 ms becomes 32–50 ms once FTS rows are removed).
+That saving deletes the dense-sequence invariant, not just work:
+restoring dense seq costs ≈ the current set-based resequencing on
+smalltext (90.0 vs 87.5 ms) and measured far worse on largetext-front
+(436–1221 ms across formulations; parking tombstones in the wide
+table forces ~88 MB of survivor-row rewrites). At the tail, the
+current cost is ~95% the survivor-validation scan — skipping it
+means trusting immutability, which is exactly what the existing
+proof/certificate machinery exists to make safe. For scale, the
+reseat fallback (delete-all + re-insert, re-tokenizing FTS) measured
+6–18 s on the large shape; any proposal must be compared against the
+fast path, not reseat. Verification in every cell: visible count =
+n−40, dense variants contiguous `0..n−41`, deleted token absent from
+FTS (raw for current/flag+FTS, visibility-filtered for flag-only,
+where raw hits = 1), `quick_check=ok`, subprocess-restart reopen ok.
+File size is unchanged after delete in all variants (freelist grows;
+no vacuum/checkpoint timing is included).
+
+**Why the candidate does not adopt it now:**
+
+- *FTS is already synchronous.* The current fast path deletes the
+  obsolete range inside the same `BEGIN IMMEDIATE` /
+  `synchronous=FULL` transaction, and the AFTER DELETE trigger
+  removes the FTS rows atomically. A visibility flag alone leaves
+  deleted text searchable in raw FTS, so correctness would depend on
+  *every* read/search/snippet path filtering visibility — including
+  legacy search. Manual FTS deletes measured above are never free.
+- *Transaction / sequence semantics.* Dense `seq` `0..n−1` and
+  `last_seq` are consumed as a count/max by `messageCount`,
+  `announceSeed`, pagination/offset, revision roots, compaction
+  anchors, and fork/resume. Gap-tolerant ordinals plus a new
+  `visible` column are a schema-version/migration and downgrade
+  decision (older builds refuse newer `user_version` profiles), not
+  a local optimisation.
+- *Orphan recovery.* Production scoped delete publishes the
+  transcript file *before* the index transaction, guarded by the
+  scoped-delete intent journal: orphan bodies are harmless, dangling
+  references are fatal. A single transaction does not remove the
+  pack publish/dir-sync discipline, and crash/power-loss recovery
+  (vs the subprocess-restart check here) is untested at this layer.
+- *Reclamation.* Hidden would not mean erased: tombstone bytes
+  persist in the DB and immutable packs until a reclamation design
+  exists (physical reclaim is deferred to boot-time
+  `incremental_vacuum`, unmeasured here), and privacy/export/
+  backup/relocation must carry or expunge them.
+
+### Host ABBA pair (mixed fixture, 1 pair, 4 cells)
+
+`deleteMs` below is the scoped-delete call only. RSS is sampled via
+`ps` (KiB in the raw data, converted here to MiB): *pre* = median of
+3 samples after options, just before the delete; *peak* = max 10 ms
+poll during the delete only — a sampled lower bound that may miss
+transients. All four cells: verdict pass, pack hashes stable vs the
+template, counts 6016 → 6014 → 6012 → 6010, searches and final
+verification pass.
+
+| Cell | Host | D1 cold `u-mid` (del ms; RSS pre→peak MiB) | D2 same-process `u-anchor` | D3 after restart `u-rev` |
+|---|---|---|---|---|
+| 1 | old `b3c3260f3` | 718.3; 19.4 → 420.0 | 64.3; 422.0 → 423.8 | 582.2; 18.8 → 38.9 |
+| 2 | new `1eabe4cb83cd…` | 959.4; 20.0 → 37.9 | 70.3; 43.7 → 47.3 | 285.4; 19.1 → 45.5 |
+| 3 | new `1eabe4cb83cd…` | 2189.8; 20.1 → 43.7 | 300.7; 47.2 → 48.8 | 827.0; 19.7 → 46.2 |
+| 4 | old `b3c3260f3` | 1533.2; 19.4 → 420.3 | 79.0; 422.0 → 423.4 | 462.1; 20.1 → 46.4 |
+
+Pair means (ms): D1 old 1125.7 vs new 1574.6; D2 old 71.7 vs new
+185.5; D3 old 522.1 vs new 556.2. **Honest reading: in this pair the
+candidate's elapsed times are descriptively higher at every stage,
+and drift dominates the timing signal** — wall times trend upward
+across the run (cell 4 old D1 1533.2 ms exceeds cell 2 new D1
+959.4 ms; cell 3 is a generally slow period, options times included),
+cells run sequentially (page-cache/copy warming differ), and n=1
+pair cannot attribute differences to host identity. **No stable
+speedup is claimed.** What does separate consistently is D1 peak
+RSS: old ≈420 MiB in both cells (and ~422 MiB retained into D2 pre)
+vs new 37.9 / 43.7 MiB (D2 pre ~44–47 MiB), from similar ~19–20 MiB
+pre-D1 baselines. D3 (after restart) shows no consistent timing or
+RSS separation. RSS peak is a sampled lower bound, not a high-water
+mark, and D3 is not attributed to a proof hit (no JS signal).
+
+### Formal rendered Electron ABBA + BAAB (8 rounds)
+
+Versions: A = frozen baseline host `4fe66645…` (`b3c3260f3`),
+B = candidate release host `1eabe4cb83cd…`; same
+`b3c3260f39ec…` tree and main bundle in every round, harness script
+and fine-timing module SHA-256 verified stable start+end per round,
+host SHA-256 re-verified against the rotated binary. Order:
+ABBA r1–r4 (A, B, B, A), then BAAB r5–r8 (B, A, A, B) — 4 rounds per
+version. Heavy fixture per round: 6,000 child rows × 65,536 B
+(393,216,000 B), isolated HOME/TMPDIR, machine loaded
+(loadavg-1min at round start 5.19–10.72; absolute ms are
+loaded-machine values). All 8 rounds **PASS, 27 phases**, original
+assertions unrelaxed.
+
+| Round | Host | wall | open | trigger→menu-open (fine) | confirm→row DOM gone (fine) | confirm→gone (harness) | round max RSS* |
+|---|---|---|---|---|---|---|---|
+| r1 | A | 2461 | 620 | 24.9 | 1501.5 | 1516 | 1470.2 MiB |
+| r2 | B | 2211 | 634 | 28.1 | 1250.3 | 1266 | 1788.2 MiB |
+| r3 | B | 3791 | 1229 | 27.6 | 2210.9 | 2232 | 2085.9 MiB |
+| r4 | A | 2223 | 622 | 28.3 | 1265.4 | 1293 | 2054.4 MiB |
+| r5 | B | 2141 | 631 | 28.2 | 1197.1 | 1210 | 2086.3 MiB |
+| r6 | A | 2140 | 615 | 28.4 | 1209.9 | 1224 | 2157.1 MiB |
+| r7 | A | 2242 | 609 | 28.0 | 1313.4 | 1327 | 2338.8 MiB |
+| r8 | B | 2253 | 712 | 28.1 | 1208.6 | 1241 | 2086.4 MiB |
+
+\* Round max RSS is the maximum `ps` sample (250 ms poll) over
+*all* host processes in the whole round — a cross-process round
+peak, **not** a G-delete measurement. It must not be read as a
+G-stage upper bound or as an RSS increase/decrease: sample
+identity is by command-line substring, 250 ms polling can miss
+transients, and stages carry no wall-clock stamps to align samples
+to the confirm window. No G RSS conclusion is drawn from it.
+
+Arithmetic, re-checked from the per-round stage fields (all 8
+rounds reconcile exactly): harness trigger→menu =
+trigger-click + geometry-wait; confirm→gone = confirm-click +
+row-gone-wait; trigger→gone = trigger→menu + menu-item-click +
+confirmation-wait + confirm→gone. Fine confirm→row-DOM-gone tracks
+harness row-gone-wait within −17.4…+2.4 ms (different
+clock/dispatch/poll paths, same event). `wall` is the whole heavy
+segment and is not decomposed further here.
+
+**Medians (confirm click → target row DOM gone, fine, ms):**
+ABBA only — A 1383.5 (1501.5, 1265.4), B 1730.6 (1250.3, 2210.9);
+BAAB only — A 1261.7 (1209.9, 1313.4), B 1202.8 (1197.1, 1208.6);
+**ALL8 — A 1289.4 vs B 1229.4** (A: 1501.5, 1265.4, 1209.9, 1313.4;
+B: 1250.3, 2210.9, 1197.1, 1208.6). Excluding r3, B's median would
+be 1208.6 — a sensitivity figure only; r3 is retained in ALL8.
+Trigger→menu-open (`.is-open`, logical open — not paint, not a
+geometry pass, never "ready") medians: A 28.1 ms, B 28.1 ms, no
+label difference.
+
+**Reading — limited statistics, no stable conclusion.** n=4 per
+version on a loaded machine, sequential rounds: the descriptive
+ALL8 median delta (−60.0 ms for B) is well within round-to-round
+spread (A alone spans 1209.9–1501.5 ms) and supports **no speedup
+claim**. r3-B (open 1229 ms, confirm 2210.9 ms, trigger fine
+normal at 27.6 ms) is retained as recorded; no cause is asserted
+for it — load was present in every round, and correlation in one
+round is not attribution. Neither median approaches 500 ms:
+confirm→row-DOM-gone remains ~1.2–1.3 s on this fixture for both
+versions, so any 500 ms goal is **not met** by either.
+
+Correctness in every round: 27/27 phases PASS; after restart,
+`checkpointFirstTurnAfterRestart` (1 request, retained markers
+present, deleted absent, 0 intervening compaction ends),
+after-relaunch and Task-snapshot phases present, canonical G ids
+= 6006. The post-delete simulated model send
+(`postDeleteTurn`: 1 request, 7 deleted-history markers absent,
+no send-ms emitted) is an independent fixture *within the same
+suite* — it checks the first send after relaunch, is not the
+G delete, and carries no timing; do not pool it with the figures
+above.
+
+**Reproduce (actual entry points).** From the candidate tree, per
+round in an isolated HOME/TMPDIR with `NO_PROXY=127.0.0.1,localhost`:
+set `PI_DESKTOP_HOST_BIN` to the A or B host binary (verify its
+SHA-256 before and after), `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES=
+393216000`, `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_ROW_BYTES=65536`,
+`PI_TRANSCRIPT_DELETE_REQUIRE_REVISION=1`,
+`PI_TRANSCRIPT_DELETE_TASK_SNAPSHOT=1`, then run
+`node scripts/e2e-transcript-delete.mjs`. Fine timing is installed
+by the harness from `scripts/e2e/transcript-delete-fine-timing.mjs`
+(its unit test: `pnpm test:e2e:transcript-delete:test`); rotate
+A/B as ABBA then BAAB and record loadavg at round start. No real
+user profile or provider is used (loopback fixture only).
