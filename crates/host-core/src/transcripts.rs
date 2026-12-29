@@ -2494,7 +2494,13 @@ pub(crate) struct SpliceProof {
     /// Projected index columns of every retained packed frame, keyed by
     /// id — proven during preparation from the same single frame read
     /// that hash/shape-verified it, so commit can refuse on DB column
-    /// drift exactly as the full reseat path would repair it.
+    /// drift exactly as the full reseat path would repair it. Populated
+    /// only when preparation folded no reusable digests (tail/revision
+    /// and legacy preparations, an over-bound retained set, or an
+    /// empty one): an eligible strict pass folds `retained_digests`
+    /// in the same verification and leaves this map empty, so a cold
+    /// scoped delete does not keep every retained frame's projected
+    /// text resident beside the digest that replaces it.
     pub(crate) retained_columns: std::collections::HashMap<String, child_pack::IndexColumns>,
     /// Aggregate proof over the retained packed refs, when preparation
     /// reused a previously established proof instead of re-reading the
@@ -2504,9 +2510,13 @@ pub(crate) struct SpliceProof {
     /// Both aggregate digests over the retained packed set, folded during
     /// preparation's single pass (proof-hit digests, or the strict loop's
     /// incremental fold) — commit re-registers these directly instead of
-    /// re-hashing every retained column under the write lock. `None` when
-    /// the retained set is empty or outside the evidence bound (nothing
-    /// to plant; the strict columns still ride `retained_columns`).
+    /// re-hashing every retained column under the write lock, and an
+    /// eligible strict miss's caller revalidates the stored rows
+    /// against these same-pass, frame-derived digests instead of the
+    /// retained columns map. `None` when the retained set is empty,
+    /// outside the evidence bound, or outside the explicit scoped
+    /// turn/after paths (nothing to plant; the strict columns still
+    /// ride `retained_columns`).
     pub(crate) retained_digests: Option<retained_proof::RetainedProof>,
     /// Retained packed-ref metas in physical order, for the proof
     /// revalidation at commit.
@@ -3081,8 +3091,14 @@ pub(crate) fn prepare_splice_discard(
     // this preparation may plant (explicit scoped turn/after, within
     // the evidence bound): each frame's verified columns are hashed
     // once, here, instead of again from the retained map at plant /
-    // commit time. `retained_columns` is still collected unchanged for
-    // the direct per-row DB comparison at commit.
+    // commit time. When folding, the verified columns are consumed by
+    // the fold and dropped per frame — never inserted into
+    // `retained_columns` — because the caller revalidates the stored
+    // rows against these same-pass digests; retaining the full map
+    // beside them kept every retained frame's projected text resident
+    // for no remaining consumer. Every non-folding preparation
+    // (tail/revision/legacy, over-bound, empty) collects the map
+    // exactly as before.
     let fold_digests = allow_retained_proof
         && !retained_metas.is_empty()
         && retained_proof::within_evidence_bound(&retained_metas);
@@ -3108,8 +3124,11 @@ pub(crate) fn prepare_splice_discard(
                             &meta.id,
                             &columns,
                         );
+                        // `columns` drops here, per frame: the fold is
+                        // the retained evidence (see `fold_digests`).
+                    } else {
+                        retained_columns.insert(meta.id.clone(), columns);
                     }
-                    retained_columns.insert(meta.id.clone(), columns);
                 }
                 Err(_) => {
                     let _ = fs::remove_file(&tmp);

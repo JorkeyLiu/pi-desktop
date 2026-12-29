@@ -7472,6 +7472,169 @@ fn light_discard_guard(
     Ok(())
 }
 
+/// The stored-row projection both survivor gates stream: one SQL
+/// text and one decode shared by the digest pass and the per-row
+/// columns comparison, so row count, sequence/id order, column
+/// decoding (including the borrowed `text`), and discarded-row
+/// handling exist exactly once.
+const SURVIVOR_ROW_SQL: &str = "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC";
+
+/// One decoded stored `messages` row. `text` borrows the row's
+/// stored value (valid until the next row step, consumed inside
+/// the iteration); every other field is owned.
+struct StoredSurvivorRow<'a> {
+    seq: i64,
+    id: String,
+    role: String,
+    tool_name: Option<String>,
+    is_error: i64,
+    text: Option<&'a str>,
+    created_at: i64,
+    streaming: Option<i64>,
+}
+
+/// Decode every selected column of one row, in column order. Any
+/// read error, a non-text stored `text` (a BLOB/integer/real never
+/// decodes as the owned String read did), or invalid UTF-8 refuses
+/// (`None`) exactly as the former collecting comparisons refused.
+fn decode_stored_survivor_row<'a>(row: &'a rusqlite::Row<'_>) -> Option<StoredSurvivorRow<'a>> {
+    Some(StoredSurvivorRow {
+        seq: row.get(0).ok()?,
+        id: row.get(1).ok()?,
+        role: row.get(2).ok()?,
+        tool_name: row.get(3).ok()?,
+        is_error: row.get(4).ok()?,
+        text: match row.get_ref(5).ok()? {
+            rusqlite::types::ValueRef::Null => None,
+            rusqlite::types::ValueRef::Text(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+            _ => return None,
+        },
+        created_at: row.get(6).ok()?,
+        streaming: row.get(7).ok()?,
+    })
+}
+
+/// Stream every stored row for the session in `seq` order, once:
+/// full decode per row, exact count/sequence/id-order validation
+/// against the physical ids, and the discarded range skipped
+/// after decode (a read error on a discarded row still refuses,
+/// as the collecting read did). Each surviving row is handed to
+/// `visit` with its `text` borrowed; a `false` verdict stops the
+/// walk and refuses. Returns `false` on any refusal.
+fn for_each_survivor_row<F>(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    mut visit: F,
+) -> bool
+where
+    F: FnMut(&StoredSurvivorRow<'_>) -> bool,
+{
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(SURVIVOR_ROW_SQL) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let mut rows = match stmt.query(params![session_id]) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut position = 0usize;
+    loop {
+        let Some(row) = (match rows.next() {
+            Ok(row) => row,
+            Err(_) => return false,
+        }) else {
+            break;
+        };
+        let Some(stored) = decode_stored_survivor_row(row) else {
+            return false;
+        };
+        if position >= physical_ids.len()
+            || stored.seq != position as i64
+            || stored.id != physical_ids[position]
+        {
+            return false;
+        }
+        position += 1;
+        if discarded.contains(stored.id.as_str()) {
+            continue;
+        }
+        if !visit(&stored) {
+            return false;
+        }
+    }
+    position == physical_ids.len()
+}
+
+/// One streamed stored-row pass shared by the digest-based survivor
+/// checks, over [`for_each_survivor_row`]: inline survivors are
+/// compared row-by-row in this same pass, and packed survivors are
+/// folded into the columns hasher in physical order. Returns the
+/// hasher and the packed fold count, or `None` on any mismatch,
+/// drift, or read error (the caller refuses the splice exactly as
+/// the collecting comparison did).
+fn survivor_stream_pass(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+) -> Option<(sha2::Sha256, usize)> {
+    let packed_ids: std::collections::HashSet<&str> =
+        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
+    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+    let mut packed_hashed = 0usize;
+    // Every inline survivor is compared in this same pass, proof or no
+    // proof: a packed proof hit can never mask inline drift.
+    let complete = for_each_survivor_row(db, session_id, physical_ids, discarded, |stored| {
+        if !packed_ids.contains(stored.id.as_str()) {
+            let Some(columns) = inline.get(stored.id.as_str()) else {
+                return false;
+            };
+            stored.role == columns.role
+                && stored.tool_name == columns.tool_name
+                && stored.is_error == i64::from(columns.is_error)
+                && stored.text == columns.text.as_deref()
+                && stored.created_at == columns.created_at_ms
+                && stored.streaming == Some(columns.streaming)
+        } else {
+            let Some(streaming) = stored.streaming else {
+                return false;
+            };
+            // The schema carries no CHECK on `is_error`: a stored
+            // value outside 0/1 is drift, never a boolean. Folding
+            // it as `!= 0` would let `2` digest as `true` and match
+            // a frame-derived `true` (a false positive the former
+            // proof-hit coercion accepted); every digest path now
+            // refuses it instead. The per-row comparison below
+            // already refused it by exact equality.
+            if stored.is_error != 0 && stored.is_error != 1 {
+                return false;
+            }
+            transcripts::retained_proof::update_columns_digest_borrowed(
+                &mut hasher,
+                &stored.id,
+                &stored.role,
+                stored.tool_name.as_deref(),
+                stored.is_error != 0,
+                stored.text,
+                stored.created_at,
+                streaming,
+            );
+            packed_hashed += 1;
+            true
+        }
+    });
+    if complete {
+        Some((hasher, packed_hashed))
+    } else {
+        None
+    }
+}
+
 /// Whether every survivor's stored `messages` columns already equal
 /// their transcript projections (inline columns from the plan stream,
 /// packed columns from the splice proof). The scoped fast path refuses
@@ -7486,86 +7649,17 @@ fn survivor_inline_and_proof_match(
     proof: Option<transcripts::retained_proof::RetainedProof>,
     retained_metas: &[transcripts::child_pack::ChildRefMeta],
 ) -> bool {
-    let conn = db.conn();
-    let mut stmt = match conn.prepare_cached(
-        "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
-         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return false,
-    };
-    let rows = match stmt.query_map(params![session_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-        ))
-    }) {
-        Ok(rows) => rows,
-        Err(_) => return false,
-    };
     use sha2::Digest as _;
-    let packed_ids: std::collections::HashSet<&str> =
-        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
-    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
-    let mut position = 0usize;
-    let mut packed_hashed = 0usize;
-    for row in rows {
-        let Ok((seq, id, role, tool_name, is_error, text, created_at, streaming)) = row else {
-            return false;
-        };
-        if position >= physical_ids.len() || seq != position as i64 || id != physical_ids[position]
-        {
-            return false;
-        }
-        position += 1;
-        if discarded.contains(id.as_str()) {
-            continue;
-        }
-        let stored_packed = packed_ids.contains(id.as_str());
-        // Every inline survivor is compared in this same pass, proof or no
-        // proof: a packed proof hit can never mask inline drift. Compared
-        // before the packed hashing moves the stored fields.
-        if !stored_packed {
-            let Some(columns) = inline.get(id.as_str()) else {
-                return false;
-            };
-            if role != columns.role
-                || tool_name != columns.tool_name
-                || is_error != i64::from(columns.is_error)
-                || text != columns.text
-                || created_at != columns.created_at_ms
-                || streaming != Some(columns.streaming)
-            {
-                return false;
-            }
-        } else {
-            let Some(streaming) = streaming else {
-                return false;
-            };
-            transcripts::retained_proof::update_columns_digest(
-                &mut hasher,
-                &id,
-                &transcripts::child_pack::IndexColumns {
-                    role,
-                    tool_name,
-                    is_error: is_error != 0,
-                    text,
-                    created_at_ms: created_at,
-                    streaming,
-                },
-            );
-            packed_hashed += 1;
-        }
-    }
-    if position != physical_ids.len() {
+    let Some((hasher, packed_hashed)) = survivor_stream_pass(
+        db,
+        session_id,
+        physical_ids,
+        discarded,
+        inline,
+        retained_metas,
+    ) else {
         return false;
-    }
+    };
     if retained_metas.is_empty() {
         // No packed rows at all: the inline pass above IS the whole check
         // (every survivor had an inline entry and matched, or the pass
@@ -7588,6 +7682,100 @@ fn survivor_inline_and_proof_match(
         && <[u8; 32]>::from(hasher.finalize()) == proof.columns_digest
 }
 
+/// Survivor check for an eligible strict miss: preparation verified
+/// every retained frame in its sole pass and folded both digests
+/// from those frame-derived columns, so commit revalidates the
+/// stored rows against that same-pass digest — streamed one row at
+/// a time, inline survivors compared row-by-row in the same pass —
+/// instead of against a retained per-row columns map. The database
+/// is never the digest's source: the packed digest is recomputed
+/// from the retained refs and must equal the folded one, every
+/// retained packed row must fold, and the stored columns digest
+/// must equal the frame-derived one; any doubt refuses the splice
+/// for the full reseat, exactly as the per-row comparison refused
+/// on drift. No live-proof lookup is required: the digests being
+/// checked are this preparation's own, already fenced by its
+/// end-of-preparation stamp recheck.
+fn survivor_inline_and_digest_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+    digests: transcripts::retained_proof::RetainedProof,
+) -> bool {
+    use sha2::Digest as _;
+    if retained_metas.is_empty() {
+        return false;
+    }
+    if transcripts::retained_proof::packed_refs_digest_of(retained_metas) != digests.packed_digest {
+        return false;
+    }
+    let Some((hasher, packed_hashed)) = survivor_stream_pass(
+        db,
+        session_id,
+        physical_ids,
+        discarded,
+        inline,
+        retained_metas,
+    ) else {
+        return false;
+    };
+    packed_hashed == retained_metas.len()
+        && <[u8; 32]>::from(hasher.finalize()) == digests.columns_digest
+}
+
+/// The survivor-column gate both scoped splice commit points share:
+/// a valid certificate skips the scan entirely, a proof hit
+/// revalidates against the live proof, an eligible strict miss
+/// revalidates against its same-pass folded digests, and every
+/// other preparation (tail/revision-style, over-bound, empty)
+/// keeps the per-row columns comparison.
+fn splice_survivor_columns_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    proof: &transcripts::SpliceProof,
+    certified_skip: bool,
+) -> bool {
+    if certified_skip {
+        return true;
+    }
+    if proof.retained_proof.is_some() {
+        survivor_inline_and_proof_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            proof.retained_proof,
+            &proof.retained_metas,
+        )
+    } else if let Some(digests) = proof.retained_digests {
+        survivor_inline_and_digest_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            &proof.retained_metas,
+            digests,
+        )
+    } else {
+        survivor_columns_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            &proof.retained_columns,
+        )
+    }
+}
+
 fn survivor_columns_match(
     db: &Database,
     session_id: &str,
@@ -7596,61 +7784,27 @@ fn survivor_columns_match(
     inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
     packed: &HashMap<String, transcripts::child_pack::IndexColumns>,
 ) -> bool {
-    let conn = db.conn();
-    let mut stmt = match conn.prepare_cached(
-        "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming
-         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return false,
-    };
-    let rows = match stmt.query_map(params![session_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, Option<i64>>(7)?,
-        ))
-    }) {
-        Ok(rows) => rows,
-        Err(_) => return false,
-    };
-    let mut stored = Vec::new();
-    for row in rows {
-        match row {
-            Ok(row) => stored.push(row),
-            Err(_) => return false,
-        }
-    }
-    if stored.len() != physical_ids.len() {
-        return false;
-    }
-    for (position, row) in stored.iter().enumerate() {
-        let id = &physical_ids[position];
-        if row.0 != position as i64 || row.1 != *id {
-            return false;
-        }
-        if discarded.contains(id.as_str()) {
-            continue;
-        }
-        let Some(columns) = packed.get(id).or_else(|| inline.get(id)) else {
+    // Same streamed traversal and verdicts as the former
+    // whole-column materialization (exact row count, sequence and
+    // id order, per-survivor column equality against the packed
+    // map first and then the inline map, any read error refuses
+    // — including a stored `is_error` outside 0/1, which exact
+    // equality with a boolean column already refused), without
+    // holding every stored text resident.
+    for_each_survivor_row(db, session_id, physical_ids, discarded, |stored| {
+        let Some(columns) = packed
+            .get(stored.id.as_str())
+            .or_else(|| inline.get(stored.id.as_str()))
+        else {
             return false;
         };
-        if row.2 != columns.role
-            || row.3 != columns.tool_name
-            || row.4 != i64::from(columns.is_error)
-            || row.5 != columns.text
-            || row.6 != columns.created_at_ms
-            || row.7 != Some(columns.streaming)
-        {
-            return false;
-        }
-    }
-    true
+        stored.role == columns.role
+            && stored.tool_name == columns.tool_name
+            && stored.is_error == i64::from(columns.is_error)
+            && stored.text == columns.text.as_deref()
+            && stored.created_at == columns.created_at_ms
+            && stored.streaming == Some(columns.streaming)
+    })
 }
 
 /// Prove a scoped turn/after (or survivor-empty revision) discard from
@@ -8981,28 +9135,15 @@ pub(crate) fn commit_prepared_scoped_splice(
     let (cert_status, baseline) = scoped_cert_decision(db, session_id);
     let discard_set: std::collections::HashSet<String> =
         prepared.plan.discarded_ids.iter().cloned().collect();
-    let columns_match = if baseline.is_some() && cert_status == crate::db::CertStatus::Valid {
-        true
-    } else if prepared.proof.retained_proof.is_some() {
-        survivor_inline_and_proof_match(
-            db,
-            session_id,
-            &prepared.plan.physical_ids,
-            &discard_set,
-            &prepared.plan.index_columns,
-            prepared.proof.retained_proof,
-            &prepared.proof.retained_metas,
-        )
-    } else {
-        survivor_columns_match(
-            db,
-            session_id,
-            &prepared.plan.physical_ids,
-            &discard_set,
-            &prepared.plan.index_columns,
-            &prepared.proof.retained_columns,
-        )
-    };
+    let columns_match = splice_survivor_columns_match(
+        db,
+        session_id,
+        &prepared.plan.physical_ids,
+        &discard_set,
+        &prepared.plan.index_columns,
+        &prepared.proof,
+        baseline.is_some() && cert_status == crate::db::CertStatus::Valid,
+    );
     if !columns_match {
         return Ok(PreparedCommit::Fallback);
     }
@@ -9547,29 +9688,15 @@ pub fn delete_messages_scoped(
                 // (rows proven by the counters + source stamp), but
                 // the baseline token still bounds the commit
                 // transaction.
-                let columns_match =
-                    if baseline.is_some() && cert_status == crate::db::CertStatus::Valid {
-                        true
-                    } else if proof.retained_proof.is_some() {
-                        survivor_inline_and_proof_match(
-                            db,
-                            session_id,
-                            &plan.physical_ids,
-                            &discard_set,
-                            &plan.index_columns,
-                            proof.retained_proof,
-                            &proof.retained_metas,
-                        )
-                    } else {
-                        survivor_columns_match(
-                            db,
-                            session_id,
-                            &plan.physical_ids,
-                            &discard_set,
-                            &plan.index_columns,
-                            &proof.retained_columns,
-                        )
-                    };
+                let columns_match = splice_survivor_columns_match(
+                    db,
+                    session_id,
+                    &plan.physical_ids,
+                    &discard_set,
+                    &plan.index_columns,
+                    &proof,
+                    baseline.is_some() && cert_status == crate::db::CertStatus::Valid,
+                );
                 if columns_match {
                     cert_race_hook(db, session_id, CertRaceStage::AfterValidation);
                     if proof.intent.is_none() {

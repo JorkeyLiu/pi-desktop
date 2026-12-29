@@ -606,13 +606,40 @@ fn update_packed_refs_digest(hasher: &mut Sha256, meta: &ChildRefMeta) {
 /// (columns read back from the `messages` table), so both sides hash the
 /// identical encoding.
 pub(crate) fn update_columns_digest(hasher: &mut Sha256, id: &str, columns: &IndexColumns) {
+    update_columns_digest_borrowed(
+        hasher,
+        id,
+        &columns.role,
+        columns.tool_name.as_deref(),
+        columns.is_error,
+        columns.text.as_deref(),
+        columns.created_at_ms,
+        columns.streaming,
+    );
+}
+
+/// Borrowed-field form of [`update_columns_digest`]: identical digest
+/// encoding, but no `IndexColumns` (and no owned `text` copy) needs to
+/// exist for the row being folded — the stored-row revalidation feeds
+/// each streamed column slice straight into the hasher.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_columns_digest_borrowed(
+    hasher: &mut Sha256,
+    id: &str,
+    role: &str,
+    tool_name: Option<&str>,
+    is_error: bool,
+    text: Option<&str>,
+    created_at_ms: i64,
+    streaming: i64,
+) {
     digest_part(hasher, id.as_bytes());
-    digest_part(hasher, columns.role.as_bytes());
-    digest_opt_str(hasher, columns.tool_name.as_deref());
-    hasher.update([u8::from(columns.is_error)]);
-    digest_opt_str(hasher, columns.text.as_deref());
-    digest_i64(hasher, columns.created_at_ms);
-    digest_i64(hasher, columns.streaming);
+    digest_part(hasher, role.as_bytes());
+    digest_opt_str(hasher, tool_name);
+    hasher.update([u8::from(is_error)]);
+    digest_opt_str(hasher, text);
+    digest_i64(hasher, created_at_ms);
+    digest_i64(hasher, streaming);
 }
 
 pub(crate) fn columns_digest_hasher() -> Sha256 {
@@ -622,7 +649,6 @@ pub(crate) fn columns_digest_hasher() -> Sha256 {
 }
 
 /// Digest over the ordered packed-ref identities `metas` (physical order).
-#[cfg(test)]
 pub(crate) fn packed_refs_digest_of(metas: &[ChildRefMeta]) -> [u8; 32] {
     packed_refs_digest(metas)
 }

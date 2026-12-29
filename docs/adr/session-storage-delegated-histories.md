@@ -358,6 +358,22 @@ visibility boundary; the normative predicates stay in
   stamps exactly the current packs, stored packed digest exactly
   the current refs' digest) before that same columns revalidation
   applies.
+  The same streamed revalidation serves an eligible strict miss:
+  preparation folds both digests during its sole verification pass
+  and retains no packed columns map, and commit streams the stored
+  rows (borrowing each text value for one row at a time), compares
+  inline survivors row-by-row in the same pass, and checks the stored
+  packed columns against the same-pass, frame-derived columns
+  digest — refusing to the full reseat on any mismatch, so the
+  database remains a drift check and never the digest's source.
+  Preparations that fold no digests (tail/revision, legacy,
+  over-bound, or empty retained sets) keep the per-row columns
+  comparison exactly as before. One tightening rides along: on
+  every digest path a stored packed `is_error` outside 0/1 refuses
+  as drift (the schema has no CHECK on the column, and folding any
+  nonzero value as `true` would let a stored `2` match a
+  frame-derived `true` digest); the former proof-hit coercion
+  accepted that case, and no digest path accepts it now.
 - **Accepted visibility boundary.** A frame whose body alone is corrupted
   in place at the same length with its reference and file stamp preserved
   is not detected by a proof-hit splice; the splice neither serves nor

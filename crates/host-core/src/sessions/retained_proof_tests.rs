@@ -1432,3 +1432,328 @@ fn non_regular_durable_sidecar_and_source_stamp_are_refused() {
     std::fs::remove_dir(&owner_path).unwrap();
     std::fs::rename(&parked, &owner_path).unwrap();
 }
+
+/// Memory-work regression: an eligible cold strict preparation folds
+/// both aggregate digests during its sole verification pass, so the
+/// returned proof must carry those digests WITHOUT the full packed
+/// columns map (every retained frame's projected text) — retaining
+/// it kept hundreds of MB resident for a digest the same pass had
+/// already computed. The retained set is still described by its
+/// metas and digests, and no pre-existing proof is claimed.
+#[test]
+fn cold_strict_preparation_retains_no_packed_columns_but_keeps_digests() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Cold: neither a memory nor a durable proof may hit.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    let discarded: std::collections::HashSet<String> =
+        ["u2".to_string(), "a2".to_string()].into_iter().collect();
+    let proof = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session_id,
+        &discarded,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .unwrap()
+    .expect("eligible cold strict preparation applies");
+    assert!(
+        proof.retained_proof.is_none(),
+        "cold preparation claimed a proof hit"
+    );
+    assert!(
+        proof.retained_digests.is_some(),
+        "strict pass did not fold digests"
+    );
+    assert_eq!(
+        proof.retained_metas.len(),
+        1,
+        "fixture retains one packed child"
+    );
+    assert_eq!(proof.retained_metas[0].id, "child1");
+    assert!(
+        proof.retained_columns.is_empty(),
+        "eligible strict miss retained the full packed columns map: {} entr(ies)",
+        proof.retained_columns.len()
+    );
+}
+
+/// The ineligible strict paths (tail/revision-style preparations,
+/// over-bound evidence, empty retained sets) keep their exact
+/// pre-existing shape: no digests are folded and the per-row packed
+/// columns ride the proof for the caller's strict comparison.
+#[test]
+fn ineligible_strict_preparation_still_retains_columns_without_digests() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // No snapshot sidecar on disk: the Fold overlay gate then keeps
+    // this preparation on the strict path deterministically.
+    let snapshot_path = transcripts::transcript_path(db.data_dir(), &session_id)
+        .unwrap()
+        .with_extension("snapshots.jsonl");
+    let _ = std::fs::remove_file(snapshot_path);
+    let discarded: std::collections::HashSet<String> =
+        ["u2".to_string(), "a2".to_string()].into_iter().collect();
+    let proof = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session_id,
+        &discarded,
+        false,
+        transcripts::SpliceOverlayPolicy::Fold,
+    )
+    .unwrap()
+    .expect("ineligible strict preparation still applies");
+    assert!(proof.retained_proof.is_none());
+    assert!(
+        proof.retained_digests.is_none(),
+        "ineligible preparation folded digests"
+    );
+    let columns = proof
+        .retained_columns
+        .get("child1")
+        .expect("ineligible preparation dropped the packed columns");
+    assert_eq!(columns.text.as_deref(), Some("retained child body"));
+}
+
+/// User-path equivalence on the cold strict path: a drifted packed
+/// survivor's stored text must refuse the splice with the same
+/// fallback and repair as the per-row comparison did — the digest
+/// check is against this pass's frame-derived digest, never a
+/// DB-supplied value, so DB drift cannot self-certify.
+#[test]
+fn cold_strict_packed_drift_refuses_digest_path_and_reseat_repairs() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted packed' WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert!(
+        transcripts::read_stats::pack_frames_read() > 0,
+        "cold strict path did not verify the retained frame"
+    );
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("retained child body"),
+        "packed drift was not repaired by the fallback reseat"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+}
+
+/// Inline survivors are still compared row by row on the cold
+/// strict digest path: packed-digest checking must not mask
+/// inline drift behind a frame-derived aggregate.
+#[test]
+fn cold_strict_inline_drift_is_not_masked_by_packed_digest() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted inline' WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+        )
+        .unwrap();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("root ask"),
+        "inline drift survived behind the packed digest"
+    );
+}
+
+/// False-positive regression for the packed `is_error` coercion:
+/// the schema has no CHECK, so a stored value of 2 must never
+/// digest as `true`. Craft the frame-derived digest with
+/// `is_error = true` (every other packed field read back from the
+/// stored row): stored 1 matches, stored 0 refuses, and stored 2
+/// must refuse too — folding `!= 0` would have accepted 2 as true
+/// on every digest path.
+#[test]
+fn digest_match_rejects_non_boolean_packed_is_error() {
+    use sha2::Digest as _;
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, _bytes, _pack) = owner_and_pack(&db, &session_id);
+    let meta = child1_ref(&owner).meta_index();
+    let plan = try_splice_scoped_plan(&db, &session_id, "u2", "turn", None)
+        .expect("scoped plan applies")
+        .unwrap();
+    let discarded: std::collections::HashSet<String> = plan.discarded_ids.iter().cloned().collect();
+    let (role, tool_name, text, created_at, streaming): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<i64>,
+    ) = db
+        .conn()
+        .query_row(
+            "SELECT role, tool_name, text, created_at, streaming FROM messages
+             WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    let columns_digest = {
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        transcripts::retained_proof::update_columns_digest_borrowed(
+            &mut hasher,
+            "child1",
+            &role,
+            tool_name.as_deref(),
+            true,
+            text.as_deref(),
+            created_at,
+            streaming.expect("packed survivor streaming"),
+        );
+        hasher.finalize().into()
+    };
+    let digests = transcripts::retained_proof::RetainedProof {
+        packed_digest: transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(
+            &meta,
+        )),
+        columns_digest,
+    };
+    let matches = |db: &Database| {
+        survivor_inline_and_digest_match(
+            db,
+            &session_id,
+            &plan.physical_ids,
+            &discarded,
+            &plan.index_columns,
+            std::slice::from_ref(&meta),
+            digests,
+        )
+    };
+    for (stored, expected) in [(1i64, true), (0, false), (2, false), (-1, false)] {
+        db.conn()
+            .execute(
+                "UPDATE messages SET is_error = ?1 WHERE session_id = ?2 AND id = 'child1'",
+                params![stored, session_id],
+            )
+            .unwrap();
+        assert_eq!(matches(&db), expected, "stored is_error {stored} verdict");
+    }
+}
+
+/// A BLOB-typed stored `text` is drift on every survivor path:
+/// the borrowed decode refuses it (the former owned String read
+/// errored identically), the cold strict splice falls back, and
+/// the reseat repairs the column to TEXT with the frame's bytes —
+/// even when the BLOB bytes equal the expected text exactly.
+#[test]
+fn cold_strict_blob_text_is_refused_and_reseat_repairs_to_text() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = CAST('retained child body' AS BLOB)
+             WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+    let typeof_before: String = db
+        .conn()
+        .query_row(
+            "SELECT typeof(text) FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(typeof_before, "blob", "fixture did not store a BLOB");
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let (text, typeof_after): (Option<String>, String) = db
+        .conn()
+        .query_row(
+            "SELECT text, typeof(text) FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("retained child body"));
+    assert_eq!(
+        typeof_after, "text",
+        "BLOB survivor was not repaired to TEXT"
+    );
+}
+
+/// The off-lock prepared path on a cold strict miss: preparation
+/// verifies strictly once and folds digests, and the prepared
+/// commit's digest revalidation applies the splice directly —
+/// no Fallback, no Retry, and no frame reads at commit.
+#[test]
+fn cold_prepared_splice_applies_on_digest_revalidation() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    let capture = capture_scoped_splice(&db, &session_id).unwrap();
+    let prepared = prepare_scoped_splice(&db, db.data_dir(), &session_id, "u2", "turn", &capture)
+        .unwrap()
+        .unwrap();
+    assert!(
+        prepared.proof.retained_proof.is_none(),
+        "cold prep claimed a hit"
+    );
+    assert!(
+        prepared.proof.retained_digests.is_some(),
+        "cold prep folded no digests"
+    );
+    assert!(
+        prepared.proof.retained_columns.is_empty(),
+        "cold prepared proof retained the packed columns map"
+    );
+    transcripts::read_stats::reset();
+    let outcome = commit_prepared_scoped_splice(&db, &session_id, prepared).unwrap();
+    let result = match outcome {
+        PreparedCommit::Applied(result) => result,
+        PreparedCommit::Retry => panic!("cold prepared splice retried instead of applying"),
+        PreparedCommit::Fallback => panic!("cold prepared splice fell back instead of applying"),
+    };
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        0,
+        "prepared commit re-read retained frames during digest revalidation"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+}
