@@ -597,6 +597,7 @@ fn proof_store_with_stale_captured_key_never_plants() {
         transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta)),
         columns_digest_value,
         &captured,
+        true,
     );
     assert!(
         transcripts::retained_proof::lookup(
@@ -712,4 +713,1047 @@ fn revision_delete_never_uses_or_plants_the_retained_proof() {
         "revision preparation planted a retained proof"
     );
     assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}
+
+fn durable_sidecar(db: &Database, session_id: &str) -> std::path::PathBuf {
+    transcripts::retained_proof::durable_path(db.data_dir(), session_id)
+        .expect("durable retained-proof sidecar path")
+}
+
+#[test]
+fn durable_proof_survives_restart_and_keeps_delete_context_correct() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(
+        std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) > 0,
+        "seeded proof was not persisted to its durable sidecar"
+    );
+
+    // Simulate a restart: only the in-memory entry is gone, exactly as
+    // after a process restart. The first scoped delete must reuse the
+    // durable proof — zero retained frame reads — with the same
+    // deletion and retained context as the in-memory hit.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "durable proof was not reused after restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // The splice commit re-registers the proof under the post-rename
+    // key; that registration is durable too, so a second restart still
+    // hits at zero frame reads.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "post-rename durable proof was not reused after a second restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn missing_durable_sidecar_falls_back_to_strict_verification() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    std::fs::remove_file(&sidecar).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "missing durable sidecar must fall back to strict verification"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    // The strict pass + commit re-plant the proof durably.
+    assert!(
+        std::fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0) > 0,
+        "strict fallback did not re-plant the durable sidecar"
+    );
+}
+
+#[test]
+fn corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    std::fs::write(&sidecar, "{\"schema\":1,\"sessionId\":").unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "corrupt durable sidecar must fall back to strict verification"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // The strict fallback re-planted a valid sidecar; a version from
+    // the future must likewise miss rather than be interpreted.
+    let mut value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    value["schema"] = json!(999);
+    std::fs::write(&sidecar, value.to_string()).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "wrong-schema durable sidecar must fall back to strict verification"
+    );
+    assert_eq!(detail_ids(&db, &session_id), vec!["u1", "task1", "child1"]);
+}
+
+#[test]
+fn owner_stamp_only_change_after_restart_still_reuses_durable_proof() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Move ONLY the owner stamp without changing any bytes: the owner
+    // stamp is not part of the reusable evidence (packs + ordered refs
+    // are unchanged), so the durable proof must still hit at zero
+    // frame reads — the splice's own full operation stamp is captured
+    // fresh by the caller and fences the operation itself.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&owner_path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "owner-stamp-only change defeated the durable proof"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+fn checkpoint_record(id: &str, created_at: &str) -> CompactionRecord {
+    CompactionRecord {
+        id: id.into(),
+        summary: format!("summary {id}"),
+        first_kept_message_id: Some("u1".into()),
+        through_message_id: "u1".into(),
+        through_coord: None,
+        through_position: None,
+        logical_through_message_id: None,
+        logical_through_coord: None,
+        logical_through_position: None,
+        tokens_before: 42_000,
+        usage: None,
+        retained_tail: Some(json!([{ "id": "u1", "role": "user", "content": "root ask" }])),
+        details: Some(json!({ "strategy": "task_flow" })),
+        provider_id: None,
+        model_id: None,
+        source: None,
+        created_at: created_at.into(),
+    }
+}
+
+#[test]
+fn durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(sidecar.exists(), "seeded proof sidecar must exist");
+    let sidecar_before = std::fs::read_to_string(&sidecar).unwrap();
+
+    // Three owner-only `appendCompaction` writes: each moves the owner
+    // stamp but touches neither the packs nor the ordered child refs,
+    // so none of them may defeat the durable proof.
+    for (id, created_at) in [
+        ("cp-carry-1", "2026-10-11T01:00:00.000Z"),
+        ("cp-carry-2", "2026-10-11T01:00:01.000Z"),
+        ("cp-carry-3", "2026-10-11T01:00:02.000Z"),
+    ] {
+        append_compaction(&db, &session_id, &checkpoint_record(id, created_at)).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).unwrap(),
+        sidecar_before,
+        "checkpoint appends rewrote the durable proof sidecar"
+    );
+
+    // Cold memory reset (simulated restart), then the scoped delete
+    // must reuse the durable proof at zero retained frame reads, with
+    // the checkpoints (filed before the deleted range) surviving.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "durable proof was defeated by owner-only checkpoint appends across a restart"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+    assert_eq!(
+        detail
+            .compactions
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-carry-1", "cp-carry-2", "cp-carry-3"],
+        "surviving checkpoints were not preserved across the proof-hit splice"
+    );
+}
+
+#[test]
+fn pack_stamp_change_after_restart_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Move ONLY a pack stamp: pack generations+stamps ARE part of the
+    // reusable evidence, so the proof must miss even though the pack
+    // bytes and refs are unchanged.
+    let (_, _, pack) = owner_and_pack(&db, &session_id);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "durable proof survived a pack-stamp change"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn ref_metadata_change_after_restart_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    // Rewrite ONLY the child ref's call-id metadata in the owner: the
+    // packs and the ref identity fields are unchanged, but the ordered
+    // refs no longer hash to the proven digest, so the proof must
+    // miss and the strict pass must read the retained frame.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let owner = std::fs::read_to_string(&owner_path).unwrap();
+    let mut rewritten = String::new();
+    let mut changed = false;
+    for line in owner.lines() {
+        let mut value: Value = serde_json::from_str(line).unwrap();
+        if value.get("type").and_then(Value::as_str) == Some("child_ref")
+            && value.get("id").and_then(Value::as_str) == Some("child1")
+        {
+            value["callId"] = json!("call-bogus");
+            changed = true;
+            rewritten.push_str(&value.to_string());
+        } else {
+            rewritten.push_str(line);
+        }
+        rewritten.push('\n');
+    }
+    assert!(changed, "child_ref line for child1 not found in owner");
+    std::fs::write(&owner_path, rewritten).unwrap();
+
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "durable proof survived a ref metadata change"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn session_removal_deletes_the_durable_sidecar_and_its_temp_files() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    assert!(sidecar.exists(), "seeded proof sidecar must exist");
+    // A crashed persist leaves exactly the shape the REAL publication
+    // helper generates: `unique_tmp_path` over the preferred temp name
+    // (`<id>.retained-proof.tmp`, i.e. the sidecar with its extension
+    // replaced by "tmp") plus its `.tmp<pid>-<counter>-<nanos>` suffix.
+    // Generating the name through the real helper pins helper and
+    // sweep to the same shape — a hand-built literal could drift from
+    // both and pass while the publication temp leaked.
+    let leftover = transcripts::child_pack::unique_tmp_path(&sidecar.with_extension("tmp"));
+    assert!(
+        leftover
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&format!("{session_id}.retained-proof.tmp.tmp"))),
+        "publication temp shape drifted from the sweep shape: {}",
+        leftover.display()
+    );
+    std::fs::write(&leftover, b"{\"schema\":1,\"torn\":").unwrap();
+    assert!(leftover.exists(), "planted temp leftover must exist");
+    // Look-alikes the sweep must NOT touch: another session's
+    // correctly-shaped temp, this session's bare preferred temp name,
+    // and near-prefix variants whose suffix is not exactly
+    // `.tmp<pid>-<counter>-<nanos>` in decimal.
+    let sessions_dir = db.data_dir().join("sessions");
+    let survivor_names: Vec<String> = vec![
+        "00000000-0000-0000-0000-000000000000.retained-proof.tmp.tmp4242-0-123456789".into(),
+        "retained-proof-lookalike.retained-proof.tmp.tmp4242-0-123456789".into(),
+        format!("{session_id}.retained-proof.tmp"),
+        format!("{session_id}.retained-proof.tmpxyz"),
+        format!("{session_id}.retained-proof.tmp.tmp"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0-123456789-extra"),
+        format!("{session_id}.retained-proof.tmp.tmp4242--123456789"),
+        format!("{session_id}.retained-proof.tmp.tmpabc-0-123456789"),
+        format!("{session_id}.retained-proof.tmp.tmp4242-0-123456789.json"),
+    ];
+    let survivors: Vec<std::path::PathBuf> = survivor_names
+        .iter()
+        .map(|name| sessions_dir.join(name))
+        .collect();
+    for survivor in &survivors {
+        std::fs::write(survivor, b"keep me").unwrap();
+    }
+    transcripts::remove_session_files(db.data_dir(), &session_id);
+    assert!(!sidecar.exists(), "durable sidecar outlived its session");
+    assert!(
+        !leftover.exists(),
+        "crashed-persist temp leftover outlived its session"
+    );
+    for survivor in &survivors {
+        assert_eq!(
+            std::fs::read(survivor).unwrap().as_slice(),
+            b"keep me".as_slice(),
+            "look-alike file was swept: {}",
+            survivor.display()
+        );
+    }
+}
+
+/// Rewrite one digest field of the canonical sidecar with a different
+/// but still well-formed lowercase hex digest: shape and schema stay
+/// valid, only the proven value moves.
+fn tamper_sidecar_digest(db: &Database, session_id: &str, field: &str) -> String {
+    let sidecar = durable_sidecar(db, session_id);
+    let mut value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar).unwrap()).unwrap();
+    let original = value[field].as_str().expect("digest field").to_string();
+    assert_eq!(original.len(), 64, "sidecar digest must be a sha256 hex");
+    let (head, rest) = original.split_at(1);
+    let replacement = format!("{}{rest}", if head == "0" { "1" } else { "0" });
+    assert_ne!(replacement, original);
+    value[field] = json!(replacement);
+    std::fs::write(&sidecar, value.to_string()).unwrap();
+    original
+}
+
+#[test]
+fn tampered_packed_digest_in_durable_sidecar_falls_back_to_strict() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    tamper_sidecar_digest(&db, &session_id, "packed_digest");
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    // The sidecar is canonical but its packed digest no longer equals
+    // the current ordered refs: durable lookup must miss, the strict
+    // pass decides once, and the delete/context stay exact.
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "tampered packed_digest must fall back to strict verification"
+    );
+    assert!(transcripts::read_stats::pack_bytes_read() > 0);
+    let detail = get_session(&db, &session_id).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+    assert_eq!(detail.messages[2].content, "retained child body");
+}
+
+#[test]
+fn tampered_columns_digest_in_durable_sidecar_refuses_proof_and_recovers() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    tamper_sidecar_digest(&db, &session_id, "columns_digest");
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    // A durable packed hit carrying a wrong columns digest is caught
+    // by the caller's stored-rows revalidation, exactly like stored
+    // column drift: the splice refuses, the strict/reseat path reads
+    // the retained frame and repairs to the exact surviving answer
+    // instead of trusting the tampered proof at zero reads.
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert!(
+        transcripts::read_stats::pack_frames_read() > 0,
+        "tampered columns_digest was trusted without the strict fallback"
+    );
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("retained child body"));
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+}
+
+#[test]
+fn durable_body_only_corruption_after_memory_clear_keeps_delayed_detection() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    assert!(
+        durable_sidecar(&db, &session_id).exists(),
+        "seeded proof sidecar must exist"
+    );
+    let (owner, bytes, pack) = owner_and_pack(&db, &session_id);
+    let reference = child1_ref(&owner);
+    let meta = reference.meta_index();
+    // Same length, in-place body corruption, ref not re-pinned, and
+    // the pack mtime restored: owner+pack stamps are byte-identical to
+    // the durable proof's key, so this is exactly the accepted
+    // delayed-detection boundary — now across a simulated restart
+    // (memory entry cleared, sidecar kept).
+    let mut corrupted = bytes.clone();
+    let start = (meta.off as usize) + 10;
+    corrupted[start] = if corrupted[start] == b'X' { b'Y' } else { b'X' };
+    assert_eq!(corrupted.len(), bytes.len());
+    let mtime = std::fs::metadata(&pack).unwrap().modified().unwrap();
+    std::fs::write(&pack, &corrupted).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&pack)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+
+    // The durable proof still hits on the unchanged stamps: the
+    // scoped delete proceeds WITHOUT reading the retained frame, so
+    // the corruption is not discovered at splice time. This asserts
+    // that delay only — nothing here claims early detection.
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_bytes_read(),
+        0,
+        "durable proof was not reused after memory clear"
+    );
+    assert_eq!(transcripts::read_stats::pack_frames_read(), 0);
+    // The splice neither served nor altered the retained body.
+    assert_eq!(
+        std::fs::read(&pack).unwrap(),
+        corrupted,
+        "pack mutated by splice"
+    );
+
+    // Detection happens only at the next true read, which fails
+    // closed: the corrupted child body is never served (and so never
+    // fed onward as a message), exactly as in the warm-proof case.
+    assert!(
+        get_session(&db, &session_id).is_err(),
+        "corrupted retained body was served after the durable-proof delete"
+    );
+}
+
+#[test]
+fn off_lock_prep_store_does_not_publish_durable_sidecar() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    let (owner, _bytes, _pack) = owner_and_pack(&db, &session_id);
+    let meta = child1_ref(&owner).meta_index();
+    // Cold state: neither memory nor durable proof survives.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    assert!(!sidecar.exists(), "forget left the durable sidecar behind");
+
+    let captured =
+        transcripts::retained_proof::capture_key(db.data_dir(), &session_id).expect("capturable");
+    let columns_digest_value = {
+        use sha2::Digest as _;
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        transcripts::retained_proof::update_columns_digest(
+            &mut hasher,
+            &meta.id,
+            &transcripts::child_pack::IndexColumns {
+                role: "assistant".into(),
+                tool_name: None,
+                is_error: false,
+                text: Some("retained child body".into()),
+                created_at_ms: 0,
+                streaming: 0,
+            },
+        );
+        hasher.finalize().into()
+    };
+    let packed = transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(&meta));
+
+    // Off-lock preparation semantics: the proof is kept in memory but
+    // must not reach disk, so a commit that never lands cannot leave
+    // a durable proof behind for a splice that did not happen.
+    transcripts::retained_proof::store_digest_with_captured_key(
+        db.data_dir(),
+        &session_id,
+        std::slice::from_ref(&meta),
+        packed,
+        columns_digest_value,
+        &captured,
+        false,
+    );
+    assert!(
+        !sidecar.exists(),
+        "off-lock prep store published the durable sidecar"
+    );
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_some(),
+        "memory-only prep proof was not kept in memory"
+    );
+    // A restart (memory cleared) must miss: nothing was published.
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_none(),
+        "memory-only prep proof survived a restart without durable publication"
+    );
+
+    // Locked-commit semantics (same still-valid captured key, source
+    // unchanged): durable publication happens only now.
+    transcripts::retained_proof::store_digest_with_captured_key(
+        db.data_dir(),
+        &session_id,
+        std::slice::from_ref(&meta),
+        packed,
+        columns_digest_value,
+        &captured,
+        true,
+    );
+    assert!(sidecar.exists(), "locked-commit store did not publish");
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    assert!(
+        transcripts::retained_proof::lookup(
+            db.data_dir(),
+            &session_id,
+            std::slice::from_ref(&meta)
+        )
+        .is_some(),
+        "durably published proof did not survive a restart"
+    );
+}
+
+#[test]
+fn oversize_and_non_utf8_durable_sidecar_fall_back_to_strict() {
+    // Oversize: one byte past the durable bound must be refused
+    // unread (bounded read), never loaded whole.
+    {
+        let db = test_db();
+        let session_id = seeded(&db);
+        let sidecar = durable_sidecar(&db, &session_id);
+        let mut oversize = vec![b' '; 1024 * 1024];
+        oversize.push(b' ');
+        std::fs::write(&sidecar, &oversize).unwrap();
+        transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+        transcripts::read_stats::reset();
+        let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+        assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+        assert_eq!(
+            transcripts::read_stats::pack_frames_read(),
+            1,
+            "oversize durable sidecar was honoured instead of strict verification"
+        );
+        assert_eq!(
+            detail_ids(&db, &session_id),
+            vec!["u1", "task1", "child1", "u3", "a3"]
+        );
+    }
+    // Non-UTF-8: a bounded read must reject the bytes as a miss, not
+    // lossy-convert them into a parseable shape.
+    {
+        let db = test_db();
+        let session_id = seeded(&db);
+        let sidecar = durable_sidecar(&db, &session_id);
+        std::fs::write(&sidecar, [0xffu8, 0xfe, 0x00, 0x7b]).unwrap();
+        transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+        transcripts::read_stats::reset();
+        let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+        assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+        assert_eq!(
+            transcripts::read_stats::pack_frames_read(),
+            1,
+            "non-UTF-8 durable sidecar was honoured instead of strict verification"
+        );
+        assert_eq!(
+            detail_ids(&db, &session_id),
+            vec!["u1", "task1", "child1", "u3", "a3"]
+        );
+    }
+}
+
+#[test]
+fn non_regular_durable_sidecar_and_source_stamp_are_refused() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    let sidecar = durable_sidecar(&db, &session_id);
+    // A directory where the sidecar belongs is non-regular: the
+    // bounded loader must miss (strict path decides), never read it.
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    transcripts::retained_proof::forget_in_memory_only_for_test(db.data_dir(), &session_id);
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        1,
+        "directory sidecar replaced the strict verification"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+
+    // Source stamps likewise require a regular file: with the owner
+    // replaced by a directory no proof key can be captured at all.
+    let owner_path = transcripts::transcript_path(db.data_dir(), &session_id).unwrap();
+    let parked = owner_path.with_extension("parked-for-stamp-test");
+    std::fs::rename(&owner_path, &parked).unwrap();
+    std::fs::create_dir(&owner_path).unwrap();
+    assert!(
+        transcripts::retained_proof::capture_key(db.data_dir(), &session_id).is_none(),
+        "a directory owner produced a usable proof source stamp"
+    );
+    std::fs::remove_dir(&owner_path).unwrap();
+    std::fs::rename(&parked, &owner_path).unwrap();
+}
+
+/// Memory-work regression: an eligible cold strict preparation folds
+/// both aggregate digests during its sole verification pass, so the
+/// returned proof must carry those digests WITHOUT the full packed
+/// columns map (every retained frame's projected text) — retaining
+/// it kept hundreds of MB resident for a digest the same pass had
+/// already computed. The retained set is still described by its
+/// metas and digests, and no pre-existing proof is claimed.
+#[test]
+fn cold_strict_preparation_retains_no_packed_columns_but_keeps_digests() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // Cold: neither a memory nor a durable proof may hit.
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    let discarded: std::collections::HashSet<String> =
+        ["u2".to_string(), "a2".to_string()].into_iter().collect();
+    let proof = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session_id,
+        &discarded,
+        true,
+        transcripts::SpliceOverlayPolicy::Preserve,
+    )
+    .unwrap()
+    .expect("eligible cold strict preparation applies");
+    assert!(
+        proof.retained_proof.is_none(),
+        "cold preparation claimed a proof hit"
+    );
+    assert!(
+        proof.retained_digests.is_some(),
+        "strict pass did not fold digests"
+    );
+    assert_eq!(
+        proof.retained_metas.len(),
+        1,
+        "fixture retains one packed child"
+    );
+    assert_eq!(proof.retained_metas[0].id, "child1");
+    assert!(
+        proof.retained_columns.is_empty(),
+        "eligible strict miss retained the full packed columns map: {} entr(ies)",
+        proof.retained_columns.len()
+    );
+}
+
+/// The ineligible strict paths (tail/revision-style preparations,
+/// over-bound evidence, empty retained sets) keep their exact
+/// pre-existing shape: no digests are folded and the per-row packed
+/// columns ride the proof for the caller's strict comparison.
+#[test]
+fn ineligible_strict_preparation_still_retains_columns_without_digests() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    // No snapshot sidecar on disk: the Fold overlay gate then keeps
+    // this preparation on the strict path deterministically.
+    let snapshot_path = transcripts::transcript_path(db.data_dir(), &session_id)
+        .unwrap()
+        .with_extension("snapshots.jsonl");
+    let _ = std::fs::remove_file(snapshot_path);
+    let discarded: std::collections::HashSet<String> =
+        ["u2".to_string(), "a2".to_string()].into_iter().collect();
+    let proof = transcripts::prepare_splice_discard(
+        db.data_dir(),
+        &session_id,
+        &discarded,
+        false,
+        transcripts::SpliceOverlayPolicy::Fold,
+    )
+    .unwrap()
+    .expect("ineligible strict preparation still applies");
+    assert!(proof.retained_proof.is_none());
+    assert!(
+        proof.retained_digests.is_none(),
+        "ineligible preparation folded digests"
+    );
+    let columns = proof
+        .retained_columns
+        .get("child1")
+        .expect("ineligible preparation dropped the packed columns");
+    assert_eq!(columns.text.as_deref(), Some("retained child body"));
+}
+
+/// User-path equivalence on the cold strict path: a drifted packed
+/// survivor's stored text must refuse the splice with the same
+/// fallback and repair as the per-row comparison did — the digest
+/// check is against this pass's frame-derived digest, never a
+/// DB-supplied value, so DB drift cannot self-certify.
+#[test]
+fn cold_strict_packed_drift_refuses_digest_path_and_reseat_repairs() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted packed' WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+    transcripts::read_stats::reset();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert!(
+        transcripts::read_stats::pack_frames_read() > 0,
+        "cold strict path did not verify the retained frame"
+    );
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("retained child body"),
+        "packed drift was not repaired by the fallback reseat"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
+}
+
+/// Inline survivors are still compared row by row on the cold
+/// strict digest path: packed-digest checking must not mask
+/// inline drift behind a frame-derived aggregate.
+#[test]
+fn cold_strict_inline_drift_is_not_masked_by_packed_digest() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = 'drifted inline' WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+        )
+        .unwrap();
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let text: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT text FROM messages WHERE session_id = ?1 AND id = 'u1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("root ask"),
+        "inline drift survived behind the packed digest"
+    );
+}
+
+/// False-positive regression for the packed `is_error` coercion:
+/// the schema has no CHECK, so a stored value of 2 must never
+/// digest as `true`. Craft the frame-derived digest with
+/// `is_error = true` (every other packed field read back from the
+/// stored row): stored 1 matches, stored 0 refuses, and stored 2
+/// must refuse too — folding `!= 0` would have accepted 2 as true
+/// on every digest path.
+#[test]
+fn digest_match_rejects_non_boolean_packed_is_error() {
+    use sha2::Digest as _;
+    let db = test_db();
+    let session_id = seeded(&db);
+    let (owner, _bytes, _pack) = owner_and_pack(&db, &session_id);
+    let meta = child1_ref(&owner).meta_index();
+    let plan = try_splice_scoped_plan(&db, &session_id, "u2", "turn", None)
+        .expect("scoped plan applies")
+        .unwrap();
+    let discarded: std::collections::HashSet<String> = plan.discarded_ids.iter().cloned().collect();
+    let (role, tool_name, text, created_at, streaming): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<i64>,
+    ) = db
+        .conn()
+        .query_row(
+            "SELECT role, tool_name, text, created_at, streaming FROM messages
+             WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    let columns_digest = {
+        let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+        transcripts::retained_proof::update_columns_digest_borrowed(
+            &mut hasher,
+            "child1",
+            &role,
+            tool_name.as_deref(),
+            true,
+            text.as_deref(),
+            created_at,
+            streaming.expect("packed survivor streaming"),
+        );
+        hasher.finalize().into()
+    };
+    let digests = transcripts::retained_proof::RetainedProof {
+        packed_digest: transcripts::retained_proof::packed_refs_digest_of(std::slice::from_ref(
+            &meta,
+        )),
+        columns_digest,
+    };
+    let matches = |db: &Database| {
+        survivor_inline_and_digest_match(
+            db,
+            &session_id,
+            &plan.physical_ids,
+            &discarded,
+            &plan.index_columns,
+            std::slice::from_ref(&meta),
+            digests,
+        )
+    };
+    for (stored, expected) in [(1i64, true), (0, false), (2, false), (-1, false)] {
+        db.conn()
+            .execute(
+                "UPDATE messages SET is_error = ?1 WHERE session_id = ?2 AND id = 'child1'",
+                params![stored, session_id],
+            )
+            .unwrap();
+        assert_eq!(matches(&db), expected, "stored is_error {stored} verdict");
+    }
+}
+
+/// A BLOB-typed stored `text` is drift on every survivor path:
+/// the borrowed decode refuses it (the former owned String read
+/// errored identically), the cold strict splice falls back, and
+/// the reseat repairs the column to TEXT with the frame's bytes —
+/// even when the BLOB bytes equal the expected text exactly.
+#[test]
+fn cold_strict_blob_text_is_refused_and_reseat_repairs_to_text() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    db.conn()
+        .execute(
+            "UPDATE messages SET text = CAST('retained child body' AS BLOB)
+             WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+        )
+        .unwrap();
+    let typeof_before: String = db
+        .conn()
+        .query_row(
+            "SELECT typeof(text) FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(typeof_before, "blob", "fixture did not store a BLOB");
+    let result = delete_messages_scoped(&db, &session_id, "u2", Some("turn"), None).unwrap();
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    let (text, typeof_after): (Option<String>, String) = db
+        .conn()
+        .query_row(
+            "SELECT text, typeof(text) FROM messages WHERE session_id = ?1 AND id = 'child1'",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(text.as_deref(), Some("retained child body"));
+    assert_eq!(
+        typeof_after, "text",
+        "BLOB survivor was not repaired to TEXT"
+    );
+}
+
+/// The off-lock prepared path on a cold strict miss: preparation
+/// verifies strictly once and folds digests, and the prepared
+/// commit's digest revalidation applies the splice directly —
+/// no Fallback, no Retry, and no frame reads at commit.
+#[test]
+fn cold_prepared_splice_applies_on_digest_revalidation() {
+    let db = test_db();
+    let session_id = seeded(&db);
+    transcripts::retained_proof::forget(db.data_dir(), &session_id);
+    let capture = capture_scoped_splice(&db, &session_id).unwrap();
+    let prepared = prepare_scoped_splice(&db, db.data_dir(), &session_id, "u2", "turn", &capture)
+        .unwrap()
+        .unwrap();
+    assert!(
+        prepared.proof.retained_proof.is_none(),
+        "cold prep claimed a hit"
+    );
+    assert!(
+        prepared.proof.retained_digests.is_some(),
+        "cold prep folded no digests"
+    );
+    assert!(
+        prepared.proof.retained_columns.is_empty(),
+        "cold prepared proof retained the packed columns map"
+    );
+    transcripts::read_stats::reset();
+    let outcome = commit_prepared_scoped_splice(&db, &session_id, prepared).unwrap();
+    let result = match outcome {
+        PreparedCommit::Applied(result) => result,
+        PreparedCommit::Retry => panic!("cold prepared splice retried instead of applying"),
+        PreparedCommit::Fallback => panic!("cold prepared splice fell back instead of applying"),
+    };
+    assert_eq!(result.deleted_ids, vec!["u2", "a2"]);
+    assert_eq!(
+        transcripts::read_stats::pack_frames_read(),
+        0,
+        "prepared commit re-read retained frames during digest revalidation"
+    );
+    assert_eq!(
+        detail_ids(&db, &session_id),
+        vec!["u1", "task1", "child1", "u3", "a3"]
+    );
 }

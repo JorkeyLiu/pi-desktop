@@ -34,7 +34,7 @@ impl FileIdentity {
         }
     }
 
-    pub(super) fn from_tokens(platform: &str, volume_id: &str, file_id: &str) -> Option<Self> {
+    pub(crate) fn from_tokens(platform: &str, volume_id: &str, file_id: &str) -> Option<Self> {
         let expected_platform = if cfg!(unix) {
             "unix"
         } else if cfg!(windows) {

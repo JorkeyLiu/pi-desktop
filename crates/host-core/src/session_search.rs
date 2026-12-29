@@ -75,29 +75,59 @@ fn register_contains(db: &Database) -> Result<()> {
 /// per page. On a 40k-message corpus, serving six pages that way was 11 host
 /// calls and 27.4 ms against 6 calls and 19.0 ms for one call per page.
 pub fn search(db: &Database, query: &str, offset: i64, limit: i64) -> Result<SearchPage> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(SearchPage {
-            hits: vec![],
-            next_offset: None,
-        });
-    }
-    let offset = offset.max(0);
-    let limit = limit.clamp(1, MAX_SEARCH_PAGE) as usize;
-    register_contains(db)?;
-    let quoted = format!("\"{}\"", query.replace('"', "\"\""));
-    let fts = if query.chars().count() >= 3
-        && !query.contains('\u{0307}')
-        && query
-            .chars()
-            .all(|ch| ch.is_ascii() || (!ch.is_lowercase() && !ch.is_uppercase()))
-    {
-        "AND m.mid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2)"
-    } else {
-        "AND ?2 IS NOT NULL"
-    };
-    let sql = format!(
-        "WITH matched AS (
+    // Never serve stale index rows behind a published scoped-delete
+    // transcript: recover this connection's tracked intents first,
+    // and exclude any still-unresolved session from hits below
+    // (localized fail-closed: its rows are never served stale, and
+    // unrelated sessions still search). Targeted reads of an
+    // unresolved session fail closed until recovery completes.
+    // Two rounds at most: if a hit candidate carried an untracked
+    // intent file, its replay (attempted between rounds) either
+    // reconciled the index (fresh hits are then authoritative) or
+    // fenced the session (tracked exclusion drops it next round).
+    let mut hits: Vec<SessionMatch> = Vec::new();
+    let mut next_offset: Option<i64> = None;
+    for round in 0..2 {
+        // Attempt tracked recovery only on the first round; the
+        // second round merely lists still-tracked sessions for
+        // exclusion, so a failure injected for this call is not
+        // retried (and consumed) within the same search.
+        let unresolved = if round == 0 {
+            crate::sessions::recover_tracked_scoped_intents(db)
+        } else {
+            crate::sessions::tracked_unresolved_sessions(db)
+        };
+        let exclusion = if unresolved.is_empty() {
+            String::new()
+        } else {
+            let placeholders: Vec<String> = (0..unresolved.len())
+                .map(|index| format!("?{}", index + 5))
+                .collect();
+            format!(" AND s.id NOT IN ({})", placeholders.join(", "))
+        };
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchPage {
+                hits: vec![],
+                next_offset: None,
+            });
+        }
+        let offset = offset.max(0);
+        let limit = limit.clamp(1, MAX_SEARCH_PAGE) as usize;
+        register_contains(db)?;
+        let quoted = format!("\"{}\"", query.replace('"', "\"\""));
+        let fts = if query.chars().count() >= 3
+            && !query.contains('\u{0307}')
+            && query
+                .chars()
+                .all(|ch| ch.is_ascii() || (!ch.is_lowercase() && !ch.is_uppercase()))
+        {
+            "AND m.mid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2)"
+        } else {
+            "AND ?2 IS NOT NULL"
+        };
+        let sql = format!(
+            "WITH matched AS (
            SELECT m.session_id, COUNT(*) AS count FROM messages m
            WHERE m.role IN ('user', 'assistant') AND pi_search_contains(m.text, ?1) {fts}
            GROUP BY m.session_id
@@ -111,26 +141,51 @@ pub fn search(db: &Database, query: &str, offset: i64, limit: i64) -> Result<Sea
                 EXISTS (SELECT 1 FROM task_runs r WHERE r.session_id = s.id) AS scheduled_run
          FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
          LEFT JOIN matched ON matched.session_id = s.id
-         WHERE s.deleted_at IS NULL AND (matched.count > 0 OR metadata_match)
+         WHERE s.deleted_at IS NULL AND (matched.count > 0 OR metadata_match){exclusion}
          ORDER BY s.updated_at DESC, s.id ASC LIMIT ?4 OFFSET ?3"
-    );
-    let mut hits = db
-        .conn()
-        .prepare_cached(&sql)?
-        .query_map(params![query, quoted, offset, limit as i64 + 1], |row| {
-            Ok(SessionMatch {
-                session: sessions::summary_from_row(row)?,
-                project_name: row.get(12)?,
-                message_count: row.get(13)?,
-                metadata_match: row.get(14)?,
-                matches: vec![],
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // One extra row is fetched so the caller learns whether the next page
-    // exists without a second query.
-    let next_offset = (hits.len() > limit).then(|| offset.saturating_add(limit as i64));
-    hits.truncate(limit);
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(query.to_string()),
+            rusqlite::types::Value::Text(quoted),
+            rusqlite::types::Value::Integer(offset),
+            rusqlite::types::Value::Integer(limit as i64 + 1),
+        ];
+        args.extend(
+            unresolved
+                .iter()
+                .map(|id| rusqlite::types::Value::Text(id.clone())),
+        );
+        hits = db
+            .conn()
+            .prepare_cached(&sql)?
+            .query_map(rusqlite::params_from_iter(args), |row| {
+                Ok(SessionMatch {
+                    session: sessions::summary_from_row(row)?,
+                    project_name: row.get(12)?,
+                    message_count: row.get(13)?,
+                    metadata_match: row.get(14)?,
+                    matches: vec![],
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // One extra row is fetched so the caller learns whether the next page
+        // exists without a second query.
+        next_offset = (hits.len() > limit).then(|| offset.saturating_add(limit as i64));
+        hits.truncate(limit);
+        let candidates: Vec<String> = hits.iter().map(|hit| hit.session.id.clone()).collect();
+        let (attempted, still_unresolved) =
+            crate::sessions::catalog_recover_candidates(db, &candidates);
+        if attempted.is_empty() {
+            break;
+        }
+        if round == 1 {
+            // Defensive: never serve hits for a session whose replay was
+            // attempted this round or that remains unresolved.
+            hits.retain(|hit| {
+                !attempted.contains(&hit.session.id) && !still_unresolved.contains(&hit.session.id)
+            });
+        }
+    }
     let mut snippets = db.conn().prepare_cached(
         "SELECT id, role, created_at, text FROM messages
          WHERE session_id = ?1 AND role IN ('user', 'assistant') AND pi_search_contains(text, ?2)
@@ -273,6 +328,10 @@ pub fn context(
     direction: &str,
     query: &str,
 ) -> Result<Option<SearchContext>> {
+    // Adjacency reads index existence against physical positions;
+    // fence first so a pending scoped-delete replay is never served
+    // as stale adjacency.
+    crate::sessions::ensure_scoped_delete_recovered(db, session_id)?;
     register_contains(db)?;
     let exists = db
         .conn()

@@ -401,7 +401,7 @@ fn rewrite_pack_session(owner: &Path, session_id: &str, roots: &Roots) -> Result
     }
     if saw_ref {
         child_pack::publish_rewrite(
-            data_dir, session_id, generation, true, &pack_tmp, &owner_tmp,
+            data_dir, session_id, generation, true, &pack_tmp, &owner_tmp, false,
         )?;
     } else {
         let _ = fs::remove_file(&pack_tmp);

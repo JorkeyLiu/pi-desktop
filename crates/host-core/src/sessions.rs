@@ -2123,6 +2123,22 @@ fn attach_worktrees(db: &Database, summaries: &mut [SessionSummary]) -> Result<(
 // ---- sessions ---------------------------------------------------------------
 
 pub fn list_sessions(db: &Database) -> Result<Vec<SessionSummary>> {
+    // Recover tracked scoped deletes first; a session whose replay
+    // still fails stays listed (localized) rather than failing the
+    // whole catalog or vanishing — its row fields (id, title, model,
+    // timestamps) come from the `sessions` row, not the transcript,
+    // so they remain safe to show, and whole-session deletion stays
+    // reachable — its `last_seq`-derived count stays the actual
+    // last committed DB value (never fabricated: consumers treat a
+    // zero count as an empty/reusable session). The summary carries
+    // no message content, so a possibly-stale count while fenced
+    // serves no stale transcript data. Targeted reads/search of that
+    // session fail closed until recovery completes. An
+    // intent file appearing after startup for a session this
+    // connection never tracked is caught by targeted entrypoints'
+    // exact-path check (and by search hit candidates); listing is
+    // the one reader that does not stat every listed session.
+    let _unresolved_sessions = recover_tracked_scoped_intents(db);
     let sql = format!("{SUMMARY_SELECT} ORDER BY s.updated_at DESC");
     let mut stmt = db.conn().prepare_cached(&sql)?;
     let rows = stmt.query_map([], summary_from_row)?;
@@ -2599,6 +2615,7 @@ pub fn get_session_with_options(
     id: &str,
     options: SessionReadOptions,
 ) -> Result<Option<SessionDetail>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
@@ -4183,6 +4200,9 @@ pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
         transcripts::remove_session_files(db.data_dir(), id);
         bounded_compaction_memo::invalidate_session(db.data_dir(), id);
         transcripts::delegation_runs::invalidate(db.data_dir(), id);
+        let _ = transcripts::scoped_intent::clear_intent(db.data_dir(), id);
+        db.clear_pending_intent(id);
+        db.clear_session_fence(id);
     }
     Ok(n > 0)
 }
@@ -4390,6 +4410,7 @@ pub fn append_message(
     message: &UiMessage,
     turn_id: Option<&str>,
 ) -> Result<()> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     model_system::validate(message)?;
     let message = crate::session_collaboration::prepare_append(db, session_id, message, turn_id)?;
     let session_created = ensure_session_for_append(db, session_id)?;
@@ -4928,6 +4949,7 @@ fn append_record(
     text: Option<&str>,
     turn_id: Option<&str>,
 ) -> Result<()> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     // Host fallback for the announcement coordinate: a writer that did not
     // stamp one (a legacy renderer) receives the next coordinate after the
     // stored maximum, so file-append order alone can never move a row behind
@@ -5037,6 +5059,7 @@ pub fn recover_inflight_message(
     session_id: &str,
     include_completed: bool,
 ) -> Result<Option<UiMessage>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let Some(inflight) = transcripts::read_inflight(db.data_dir(), session_id)? else {
         return Ok(None);
     };
@@ -6123,6 +6146,857 @@ fn rewrite_transcript_from(
         &[],
         None,
     )
+    .map(|_| ())
+}
+
+/// Re-sync the session directory namespace during recovery only:
+/// a crash (or a returned dir-sync error) after the owner rename
+/// can leave the post-owner/pack namespace merely OS-cached even
+/// though the new file is readable. Checked directory sync on Unix
+/// (best-effort legacy sync where unsupported, e.g. Windows — an
+/// app crash there stays best-effort; no power-loss claim). A
+/// failure propagates so the intent and fence stay in place.
+fn sync_session_namespace(db: &Database, session_id: &str) -> Result<()> {
+    let owner = transcripts::transcript_path(db.data_dir(), session_id)?;
+    let Some(parent) = owner.parent() else {
+        return Ok(());
+    };
+    if transcripts::child_pack::dir_sync_checked_supported() {
+        transcripts::child_pack::fsync_dir_checked(parent).map_err(|error| {
+            anyhow!(
+                "recovery namespace sync failed for session {session_id};                  scoped-delete intent retained: {error}"
+            )
+        })?;
+    } else {
+        transcripts::child_pack::fsync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Clear a session's scoped-delete intent only after its database
+/// commit is durable, then drop fence/pending marks. Callers reach
+/// here only after the intent-carrying transaction committed under
+/// `synchronous = FULL` (see `ImmediateGuard::begin_full_sync` at
+/// the fast-path, reseat, splice-commit, tail, and replay sites):
+/// that scoped commit is the durability barrier, so no global WAL
+/// checkpoint (which waits on every reader and truncates the WAL
+/// for every session) runs here. A lost unlink is covered by
+/// idempotent replay, so clearing stays best-effort-fast.
+fn finish_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
+    transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)?;
+    db.clear_pending_intent(session_id);
+    db.clear_session_fence(session_id);
+    Ok(())
+}
+
+/// [`finish_scoped_intent`] for already-committed success paths: a
+/// failure keeps the operation's (committed) result but fences the
+/// session so the next entrypoint retries idempotent replay.
+fn finish_scoped_intent_logging(db: &Database, session_id: &str) {
+    if let Err(error) = finish_scoped_intent(db, session_id) {
+        db.fence_session(session_id);
+        tracing::warn!(%error, %session_id, "scoped-delete intent finish deferred; session fenced");
+    }
+}
+
+/// Certificate validity plus the exact counter sample its decision
+/// was made from — the splice transaction's baseline token, bound
+/// before the row/status decision and never recaptured after it.
+fn scoped_cert_decision(
+    db: &Database,
+    session_id: &str,
+) -> (crate::db::CertStatus, Option<crate::db::CertCounters>) {
+    match transcripts::transcript_source_stamp(db.data_dir(), session_id) {
+        Some(stamp) => db.scoped_certificate_decision(session_id, &stamp.encode()),
+        None => (crate::db::CertStatus::Invalid, None),
+    }
+}
+
+/// Plant after a strict successful validation + committed known-local
+/// transition. `expected_stamp` is the source stamp captured for the
+/// exact published transition and `expected_counters` the settled
+/// token captured inseparably with that transition's COMMIT; the
+/// plant requires exact counter equality (never resampling/rebasing),
+/// so any intervening same-connection or external write refuses.
+/// Any failure plants nothing (strict fallback).
+fn plant_scoped_certificate(
+    db: &Database,
+    session_id: &str,
+    expected_stamp: Option<&str>,
+    expected_counters: Option<crate::db::CertCounters>,
+) {
+    let Some(expected_stamp) = expected_stamp else {
+        return;
+    };
+    db.plant_scoped_certificate(session_id, expected_stamp.to_string(), expected_counters);
+}
+
+/// Build the durable intent payload for one scoped deletion from the
+/// exact pre-delete physical sequence: discarded ids carry their
+/// pre-index positions (the pre sequence is reconstructible, never
+/// duplicated), survivors form the post sequence.
+fn scoped_intent_payload(
+    pre_stamp: Option<&transcripts::TranscriptSourceStamp>,
+    physical_ids: &[String],
+    discarded_ids: &[String],
+    retired_roots: &[String],
+) -> transcripts::scoped_intent::Payload {
+    let discarded_set: std::collections::HashSet<&str> =
+        discarded_ids.iter().map(String::as_str).collect();
+    let discarded: Vec<(String, u64)> = physical_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| discarded_set.contains(id.as_str()))
+        .map(|(position, id)| (id.clone(), position as u64))
+        .collect();
+    let post_ids: Vec<String> = physical_ids
+        .iter()
+        .filter(|id| !discarded_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    transcripts::scoped_intent::Payload::new(
+        pre_stamp.map(|stamp| stamp.encode()).unwrap_or_default(),
+        discarded,
+        post_ids,
+        retired_roots.to_vec(),
+    )
+}
+
+/// Deterministic certificate-race seams for tests: a one-shot write
+/// landing either after validation but before the splice transaction
+/// (`PreCommit`) or after that transaction commits but before the
+/// certificate is planted (`PostCommit`). Kinds: `same_conn`poisons a
+/// survivor's stored text on this connection, `external` does the same
+/// from a second connection, `append_file` appends a file-only row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CertRaceStage {
+    /// Immediately after the independent validation decision.
+    AfterValidation,
+    PreCommit,
+    PostCommit,
+    /// Inside the splice commit transaction (`BEGIN IMMEDIATE`
+    /// held), before its counter revalidation reads.
+    InSpliceTx,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct CertRaceArm {
+    stage: CertRaceStage,
+    kind: String,
+    target_id: String,
+}
+
+#[cfg(test)]
+static CERT_RACE_ARMS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, CertRaceArm>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_cert_race_for_test(
+    session_id: &str,
+    stage: CertRaceStage,
+    kind: &str,
+    target_id: &str,
+) {
+    CERT_RACE_ARMS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(
+            session_id.to_string(),
+            CertRaceArm {
+                stage,
+                kind: kind.to_string(),
+                target_id: target_id.to_string(),
+            },
+        );
+}
+
+#[cfg(test)]
+static GATE_WRITE_PROBES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Result<(), String>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static INTENT_STATE_PROBES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (bool, bool)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn take_gate_write_probe_for_test(session_id: &str) -> Option<Result<(), String>> {
+    GATE_WRITE_PROBES
+        .get()
+        .and_then(|probes| probes.lock().ok())
+        .and_then(|mut probes| probes.remove(session_id))
+}
+
+#[cfg(test)]
+pub(crate) fn take_intent_state_probe_for_test(session_id: &str) -> Option<(bool, bool)> {
+    INTENT_STATE_PROBES
+        .get()
+        .and_then(|probes| probes.lock().ok())
+        .and_then(|mut probes| probes.remove(session_id))
+}
+
+#[cfg(test)]
+fn cert_race_hook(db: &Database, session_id: &str, stage: CertRaceStage) {
+    let arm = CERT_RACE_ARMS.get().and_then(|arms| {
+        let mut arms = arms.lock().ok()?;
+        match arms.get(session_id) {
+            Some(arm) if arm.stage == stage => arms.remove(session_id),
+            _ => None,
+        }
+    });
+    let Some(arm) = arm else { return };
+    match arm.kind.as_str() {
+        "same_conn" => {
+            db.conn()
+                .execute(
+                    "UPDATE messages SET text = 'racepoisonterm' WHERE id = ?1",
+                    params![arm.target_id],
+                )
+                .unwrap();
+        }
+        "external" => {
+            let external = Database::open(&db.data_dir().join("test.sqlite")).unwrap();
+            external
+                .conn()
+                .execute(
+                    "UPDATE messages SET text = 'racepoisonterm' WHERE id = ?1",
+                    params![arm.target_id],
+                )
+                .unwrap();
+        }
+        "shadow" => {
+            shadow_delete_fts_entry_for_test(db, &arm.target_id);
+        }
+        "external_shadow" => {
+            let external = Database::open(&db.data_dir().join("test.sqlite")).unwrap();
+            shadow_delete_fts_entry_for_test(&external, &arm.target_id);
+        }
+        "append_file" => {
+            let created = session_created_at(db, session_id).unwrap();
+            let message: UiMessage = serde_json::from_value(json!({
+                "id": "u9postcommit",
+                "role": "user",
+                "content": "postcommitappendterm question",
+                "createdAt": "2026-01-01T00:00:20Z"
+            }))
+            .unwrap();
+            let (record, _) = ui_to_record(&message);
+            transcripts::append_message(db.data_dir(), session_id, &created, &record).unwrap();
+        }
+        "external_write_attempt" => {
+            // Record whether a second connection can write at this
+            // instant (busy_timeout=0: success means no write lock is
+            // held across the seam the hook sits on). A raw
+            // connection, not `Database::open`: open-time maintenance
+            // itself writes, and would fail (or worse, intervene)
+            // precisely when the transaction lock it probes is held.
+            let external = rusqlite::Connection::open(db.data_dir().join("test.sqlite")).unwrap();
+            external.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+            let outcome = external
+                .execute(
+                    "UPDATE messages SET text = 'gateprobeexternalterm' WHERE id = ?1",
+                    params![arm.target_id],
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            if let Ok(mut probes) = GATE_WRITE_PROBES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+            {
+                probes.insert(session_id.to_string(), outcome);
+            }
+        }
+        "record_intent_state" => {
+            // Record (durable intent file present, pending-or-fenced
+            // knowledge present) at this seam, for ordering proofs.
+            let file_present = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
+                .is_some_and(|path| path.exists());
+            let known_present = db.pending_intent_ids().iter().any(|id| id == session_id)
+                || db.fenced_session_ids().iter().any(|id| id == session_id);
+            if let Ok(mut probes) = INTENT_STATE_PROBES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+            {
+                probes.insert(session_id.to_string(), (file_present, known_present));
+            }
+        }
+        other => panic!("unknown cert race kind {other}"),
+    }
+}
+
+#[cfg(test)]
+fn shadow_delete_fts_entry_for_test(db: &Database, message_id: &str) {
+    let (mid, text): (i64, String) = db
+        .conn()
+        .query_row(
+            "SELECT mid, text FROM messages WHERE id = ?1",
+            params![message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', ?1, ?2)",
+            params![mid, text],
+        )
+        .unwrap();
+}
+
+#[cfg(not(test))]
+fn cert_race_hook(_db: &Database, _session_id: &str, _stage: CertRaceStage) {}
+
+/// Whether every live-file row's stored index columns match the
+/// projection of the current file records. Stored rows for ids the
+/// file no longer carries (the intent's discarded ids, pre-replay)
+/// are ignored; a file row with no stored row is drift.
+fn stored_survivors_match_live_file(
+    conn: &crate::db::Connection,
+    session_id: &str,
+    messages: &[UiMessage],
+    file_ids: &[String],
+) -> bool {
+    let (records, _texts) = records_and_texts(messages);
+    let inline: std::collections::HashMap<String, transcripts::child_pack::IndexColumns> = records
+        .iter()
+        .map(|record| (record.id.clone(), index_columns_of(record)))
+        .collect();
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT id, role, tool_name, is_error, text, created_at, streaming
+         FROM messages WHERE session_id = ?1",
+    ) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    }) else {
+        return false;
+    };
+    type StoredColumns = (
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+        i64,
+        Option<i64>,
+    );
+    let mut stored: std::collections::HashMap<String, StoredColumns> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let Ok((id, role, tool_name, is_error, text, created_at, streaming)) = row else {
+            return false;
+        };
+        stored.insert(id, (role, tool_name, is_error, text, created_at, streaming));
+    }
+    for id in file_ids {
+        let Some(columns) = inline.get(id) else {
+            return false;
+        };
+        let Some((role, tool_name, is_error, text, created_at, streaming)) = stored.get(id) else {
+            return false;
+        };
+        if *role != columns.role
+            || *tool_name != columns.tool_name
+            || *is_error != i64::from(columns.is_error)
+            || *text != columns.text
+            || *created_at != columns.created_at_ms
+            || *streaming != Some(columns.streaming)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Replay one scoped-delete intent by exact pre/post digest
+/// classification. Every by-id branch (Apply / AlreadyApplied)
+/// re-verifies, inside its own `BEGIN IMMEDIATE` transaction and
+/// against the live authoritative file, that the stored sequences
+/// and every survivor's stored columns still match the classified
+/// state before deleting/resequencing anything; any drift rolls
+/// back and falls through to a strict reseat re-read from the live
+/// file at that moment, so appended work is preserved and a stale
+/// plan is never applied. Retired revision roots apply only when
+/// the root is absent from the live file (a revived survivor
+/// family is never stripped), on every branch.
+fn replay_loaded_intent(
+    db: &Database,
+    session_id: &str,
+    intent: &transcripts::scoped_intent::Loaded,
+) -> Result<()> {
+    let fail = |db: &Database, error: anyhow::Error| -> anyhow::Error {
+        db.fence_session(session_id);
+        error
+    };
+    if session_summary(db, session_id)?.is_none() {
+        // Intent-only orphan: clear only when the transcript is gone
+        // too (session removal owns that cleanup); a live file with no
+        // session row stays fenced rather than guessing.
+        let transcript_gone = transcripts::transcript_path(db.data_dir(), session_id)
+            .map(|path| !path.exists())
+            .unwrap_or(true);
+        if transcript_gone {
+            transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)?;
+            db.clear_session_fence(session_id);
+            db.clear_pending_intent(session_id);
+            return Ok(());
+        }
+        return Err(fail(
+            db,
+            anyhow!("scoped-delete intent for a missing session; fenced"),
+        ));
+    }
+    let preimage = TranscriptPreimage::read(db, session_id)
+        .map_err(|error| fail(db, error).context("recovery transcript unreadable"))?;
+    let messages = preimage
+        .messages(db, session_id)
+        .map_err(|error| fail(db, error).context("recovery transcript unreadable"))?;
+    let file_ids: Vec<String> = messages.iter().map(|message| message.id.clone()).collect();
+    let read_db_ids = |conn: &crate::db::Connection| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    };
+    let db_ids = read_db_ids(db.conn())?;
+    // Classification by ordered-identity digests (the durable intent
+    // stores constant pre/post digests + counts, never the survivor
+    // list): recompute over the transient live sequences, full or
+    // exact prefix when a newer-append suffix follows on both sides.
+    let pre_count = intent.pre_count as usize;
+    let post_count = intent.post_count as usize;
+    let digest_of = |ids: &[String]| hex::encode(transcripts::scoped_intent::seq_digest(ids));
+    let db_is_pre = db_ids.len() == pre_count && digest_of(&db_ids) == intent.pre_digest;
+    let db_is_post = db_ids.len() == post_count && digest_of(&db_ids) == intent.post_digest;
+    let file_is_pre = file_ids.len() == pre_count && digest_of(&file_ids) == intent.pre_digest;
+    let file_is_post = file_ids.len() == post_count && digest_of(&file_ids) == intent.post_digest;
+    enum Replay {
+        Apply,
+        AlreadyApplied,
+        NotPublished,
+        Reseat,
+    }
+    let mut replay = Replay::Reseat;
+    let mut newer_suffix: Vec<String> = Vec::new();
+    if db_is_pre && file_is_post {
+        replay = Replay::Apply;
+    } else if db_is_post && file_is_post {
+        replay = Replay::AlreadyApplied;
+    } else if db_is_pre && file_is_pre {
+        replay = Replay::NotPublished;
+    } else if db_ids.len() > pre_count
+        && file_ids.len() > post_count
+        && digest_of(&db_ids[..pre_count]) == intent.pre_digest
+        && digest_of(&file_ids[..post_count]) == intent.post_digest
+        && db_ids[pre_count..] == file_ids[post_count..]
+    {
+        replay = Replay::Apply;
+        newer_suffix = db_ids[pre_count..].to_vec();
+    } else if db_ids.len() > post_count
+        && file_ids.len() > post_count
+        && digest_of(&db_ids[..post_count]) == intent.post_digest
+        && digest_of(&file_ids[..post_count]) == intent.post_digest
+        && db_ids[post_count..] == file_ids[post_count..]
+    {
+        replay = Replay::AlreadyApplied;
+        newer_suffix = db_ids[post_count..].to_vec();
+    }
+    let live_stamp =
+        transcripts::transcript_source_stamp(db.data_dir(), session_id).map(|stamp| stamp.encode());
+    // Stamp guard: with no newer-append suffix excusing a moved stamp,
+    // a post stamp mismatch means the file moved in ways ids cannot
+    // see — go through strict live-file reconciliation instead.
+    if matches!(replay, Replay::Apply | Replay::AlreadyApplied)
+        && newer_suffix.is_empty()
+        && !intent.post_stamp.is_empty()
+        && live_stamp.as_deref() != Some(intent.post_stamp.as_str())
+    {
+        replay = Replay::Reseat;
+    }
+    if matches!(replay, Replay::NotPublished)
+        && !intent.pre_stamp.is_empty()
+        && live_stamp.as_deref() != Some(intent.pre_stamp.as_str())
+    {
+        replay = Replay::Reseat;
+    }
+    // Structural proof on every by-id branch: well-formed positions,
+    // discarded ids disjoint from the live (post) file, discarded
+    // positions matching the DB pre sequence on Apply, and the
+    // pre sequence reconstructed from the live post prefix plus the
+    // discarded insertions digesting to the stored pre digest. Any
+    // hole takes the strict reseat against the live file.
+    if matches!(replay, Replay::Apply | Replay::AlreadyApplied) {
+        let post_prefix = &file_ids[..post_count.min(file_ids.len())];
+        let mut reconstructed: Vec<String> = post_prefix.to_vec();
+        let mut by_position: Vec<&(String, u64)> = intent.discarded.iter().collect();
+        by_position.sort_by_key(|(_, position)| std::cmp::Reverse(*position));
+        for (id, position) in &by_position {
+            let at = *position as usize;
+            if at > reconstructed.len() {
+                reconstructed.clear();
+                break;
+            }
+            reconstructed.insert(at, (*id).clone());
+        }
+        let positions_ok = intent.well_formed()
+            && reconstructed.len() == pre_count
+            && digest_of(&reconstructed) == intent.pre_digest
+            && intent
+                .discarded
+                .iter()
+                .all(|(id, _)| !file_ids.contains(id));
+        let apply_positions_ok = !matches!(replay, Replay::Apply)
+            || intent.discarded.iter().all(|(id, position)| {
+                db_ids
+                    .get(*position as usize)
+                    .is_some_and(|db_id| db_id == id)
+            });
+        if !positions_ok || !apply_positions_ok {
+            replay = Replay::Reseat;
+        }
+    }
+    // Survivor contents are verified on ALL by-id branches (not only
+    // the empty-stamp/suffix shapes): id digests alone cannot prove
+    // same-id survivor edits, so every live-file row's stored
+    // columns must match the current file authority. Drift (or a
+    // file-only suffix row) takes the strict reseat, which preserves
+    // DB-only turn ownership and newer appends.
+    if matches!(replay, Replay::Apply | Replay::AlreadyApplied)
+        && !stored_survivors_match_live_file(db.conn(), session_id, &messages, &file_ids)
+    {
+        replay = Replay::Reseat;
+    }
+    // Only roots absent from the live file may retire, on every
+    // branch and on both the durable and evidence paths: a root the
+    // current file still contains may belong to a revived family.
+    let absent_retired_roots = |ids: &[String]| -> Vec<String> {
+        let mut roots: Vec<String> = Vec::new();
+        for root in &intent.retired_roots {
+            if !ids.contains(root) && !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        roots
+    };
+    if matches!(replay, Replay::Apply | Replay::AlreadyApplied) {
+        // Replay durability fence: the crash or failure being
+        // recovered from may have occurred before the post-owner
+        // directory sync succeeded, leaving the new owner/pack
+        // namespace merely OS-cached. Make that namespace durable
+        // BEFORE any DB replay commit and before unlinking the
+        // intent. Recovery-only: the normal certified fast path is
+        // untouched. A failure here fences and retains the intent.
+        sync_session_namespace(db, session_id).map_err(|error| fail(db, error))?;
+        let apply_deletions = matches!(replay, Replay::Apply);
+        // Verify + write under one IMMEDIATE transaction (FULL sync:
+        // this commit is the durable barrier for the intent clear
+        // that follows). The DB sequence, the file stamp, and every
+        // survivor's stored columns are re-read inside the write
+        // lock; an external commit or file append landing after
+        // classification rolls back to the fresh strict reseat
+        // below instead of applying a stale plan. A failed COMMIT
+        // rolls back inside the guard before reuse and fences here.
+        let tx = ImmediateGuard::begin_full_sync(db.conn())
+            .map_err(|error| fail(db, error).context("replay transaction begin failed"))?;
+        let verified = read_db_ids(&tx).map(|now| now == db_ids).unwrap_or(false)
+            && transcripts::transcript_source_stamp(db.data_dir(), session_id)
+                .map(|stamp| stamp.encode())
+                == live_stamp
+            && stored_survivors_match_live_file(&tx, session_id, &messages, &file_ids);
+        if verified {
+            let work = (|| -> Result<()> {
+                if apply_deletions {
+                    let mut delete = tx
+                        .prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
+                    for (id, _) in &intent.discarded {
+                        // By id only, never a seq range: newer rows
+                        // appended after the crash keep their identity.
+                        delete.execute(params![session_id, id])?;
+                    }
+                }
+                {
+                    let mut resequence = tx.prepare_cached(
+                        "UPDATE messages SET seq = ?1 WHERE session_id = ?2 AND id = ?3",
+                    )?;
+                    for (seq, id) in file_ids.iter().enumerate() {
+                        resequence.execute(params![seq as i64, session_id, id])?;
+                    }
+                }
+                let roots = absent_retired_roots(&file_ids);
+                if !roots.is_empty() {
+                    let mut retire = tx.prepare_cached(
+                        "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+                    )?;
+                    for root in &roots {
+                        retire.execute(params![session_id, root])?;
+                    }
+                }
+                tx.prepare_cached(
+                    "UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3",
+                )?
+                .execute(params![file_ids.len() as i64, now_ms(), session_id])?;
+                Ok(())
+            })();
+            match work {
+                Ok(()) => {
+                    tx.commit()
+                        .map_err(|error| fail(db, error).context("replay commit failed"))?;
+                }
+                Err(error) => {
+                    let _ = tx.rollback();
+                    return Err(fail(db, error).context("replay apply failed"));
+                }
+            }
+        } else {
+            tx.rollback()
+                .map_err(|error| fail(db, error).context("replay rollback failed"))?;
+            replay = Replay::Reseat;
+        }
+    }
+    match replay {
+        // By-id branches already committed above (or fell through to
+        // Reseat on revalidation drift); not-published clears only.
+        Replay::Apply | Replay::AlreadyApplied | Replay::NotPublished => {}
+        Replay::Reseat => {
+            // Same namespace-durability fence as the by-id branches:
+            // the post-rename namespace must be durable before the
+            // reseat's DB commit and the intent clear that follows.
+            sync_session_namespace(db, session_id).map_err(|error| fail(db, error))?;
+            // Strict live-file reconciliation, re-read fresh at
+            // reseat time so work appended after classification is
+            // preserved instead of overwritten by a stale preimage:
+            // the file is authority, survivor turn ownership carries
+            // across the reseat, and only roots absent from the
+            // fresh live file retire with it.
+            let preimage = TranscriptPreimage::read(db, session_id)
+                .map_err(|error| fail(db, error).context("recovery transcript unreadable"))?;
+            let messages = preimage
+                .messages(db, session_id)
+                .map_err(|error| fail(db, error).context("recovery transcript unreadable"))?;
+            let fresh_ids: Vec<String> =
+                messages.iter().map(|message| message.id.clone()).collect();
+            let retired_roots = absent_retired_roots(&fresh_ids);
+            rewrite_transcript_from_retiring(
+                db,
+                session_id,
+                &preimage,
+                &messages,
+                &[],
+                &retired_roots,
+                None,
+            )
+            .map_err(|error| fail(db, error).context("strict recovery reseat failed"))?;
+        }
+    }
+    finish_scoped_intent(db, session_id)
+        .map_err(|error| fail(db, error).context("intent clear after replay failed"))?;
+    Ok(())
+}
+
+/// Replay one session's outstanding scoped-delete intent (durable
+/// file, or this connection's pending evidence when the file is
+/// missing) by exact pre/post digest classification. Corrupt/missing
+/// payloads fence fail-closed; nothing stale is ever served.
+fn recover_one_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
+    let loaded = match transcripts::scoped_intent::load_intent(db.data_dir(), session_id) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            db.fence_session(session_id);
+            return Err(error.context("scoped-delete intent is unreadable; session fenced"));
+        }
+    };
+    let Some(intent) = loaded else {
+        // No durable intent file. With no in-process knowledge this is
+        // the ordinary state and nothing is owed. But pending/fenced
+        // knowledge means this connection published (or tried to) a
+        // scoped delete whose crash coverage is absent — an
+        // unavailable-platform publish, a refused intent write, or a
+        // lost file. That knowledge must never dissolve the fence
+        // into stale service: reconcile strictly against the live
+        // file and clear the marks only on success.
+        let known = db.fenced_session_ids().iter().any(|id| id == session_id)
+            || db.pending_intent_ids().iter().any(|id| id == session_id);
+        if !known {
+            return Ok(());
+        }
+        if session_summary(db, session_id)?.is_none() {
+            let transcript_gone = transcripts::transcript_path(db.data_dir(), session_id)
+                .map(|path| !path.exists())
+                .unwrap_or(true);
+            if transcript_gone {
+                db.clear_session_fence(session_id);
+                db.clear_pending_intent(session_id);
+                return Ok(());
+            }
+            db.fence_session(session_id);
+            return Err(anyhow!(
+                "scoped-delete recovery pending without an intent for a missing session; fenced"
+            ));
+        }
+        // Pending evidence (this connection recorded the operation's
+        // payload before publishing): replay it by exact digests
+        // even without the file, so discarded ids and retired roots
+        // apply only where the classification proves the transition.
+        // No evidence: strict live-file reconciliation below.
+        if let Some(evidence) = db.pending_intent_evidence(session_id) {
+            if !evidence.well_formed() {
+                db.fence_session(session_id);
+                return Err(anyhow!(
+                    "scoped-delete pending evidence is malformed; session fenced"
+                ));
+            }
+            return replay_loaded_intent(db, session_id, &evidence);
+        }
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let messages = preimage.messages(db, session_id)?;
+        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)
+            .map_err(|error| {
+                db.fence_session(session_id);
+                error.context("strict recovery without an intent file failed")
+            })?;
+        db.clear_session_fence(session_id);
+        db.clear_pending_intent(session_id);
+        return Ok(());
+    };
+    if intent.session_id != session_id {
+        db.fence_session(session_id);
+        return Err(anyhow!("scoped-delete intent session mismatch; fenced"));
+    }
+    replay_loaded_intent(db, session_id, &intent)
+}
+
+/// Sessions this connection still owes scoped-delete recovery for:
+/// fenced or pending-tracked ids only. Intent discovery happens
+/// once at open (see `recover_scoped_intents_at_open`); operations
+/// never rescan the sessions directory, so one session's intent can
+/// never add work — or a failure — to another session's operation.
+/// Tracked candidates without attempting recovery (catalog
+/// second-round listing: sessions already attempted and failed
+/// during this same call stay excluded without a duplicate retry).
+pub(crate) fn tracked_unresolved_sessions(db: &Database) -> Vec<String> {
+    tracked_recovery_candidates(db)
+}
+
+fn tracked_recovery_candidates(db: &Database) -> Vec<String> {
+    let mut candidates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    candidates.extend(db.fenced_session_ids());
+    candidates.extend(db.pending_intent_ids());
+    let mut out: Vec<String> = candidates.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// Retry scoped-delete recovery for exactly this session before a
+/// direct entrypoint serves or mutates it. Discovery is by tracked
+/// pending/fence knowledge, plus one exact-path existence check for
+/// this session's intent file (covers a file this connection has
+/// not tracked, e.g. written before an in-process publish) — never
+/// a directory scan. A still-failing replay returns `Err` for this
+/// session only; stale index data for it is never served, and no
+/// other session is touched.
+pub(crate) fn ensure_scoped_delete_recovered(db: &Database, session_id: &str) -> Result<()> {
+    let tracked = db.session_is_fenced(session_id) || db.session_has_pending_intent(session_id);
+    if !tracked {
+        let on_disk = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
+            .is_some_and(|path| path.exists());
+        if !on_disk {
+            return Ok(());
+        }
+    }
+    recover_one_scoped_intent(db, session_id)
+}
+
+/// Recover every session this connection tracks (startup discovery
+/// plus its own operations), localizing failures: each candidate is
+/// attempted, failures stay fenced, and the still-unresolved
+/// session ids are returned so catalog-wide readers (list, search)
+/// can exclude exactly those sessions instead of failing — or
+/// serving stale rows — for every session. A session whose intent
+/// this connection never tracked and whose id the caller did not
+/// target is not discovered here; targeted entrypoints use the
+/// exact-path check in `ensure_scoped_delete_recovered`.
+pub(crate) fn recover_tracked_scoped_intents(db: &Database) -> Vec<String> {
+    for candidate in tracked_recovery_candidates(db) {
+        if let Err(error) = recover_one_scoped_intent(db, &candidate) {
+            db.fence_session(&candidate);
+            tracing::warn!(%error, %candidate, "scoped-delete recovery deferred; session fenced");
+        }
+    }
+    tracked_recovery_candidates(db)
+}
+
+/// Catalog-reader discovery bounded to the exact candidate sessions a
+/// query already returned (a search page's hits, never the whole
+/// catalog): for each candidate this connection does not already
+/// track, one exact-path intent check; a standing intent file is
+/// marked pending and replayed for that session only. Returns
+/// (`attempted`, `unresolved`): sessions whose replay was attempted
+/// (callers re-run stale-prone reads or drop their rows) and
+/// candidates still fenced/pending afterwards. Tracked candidates
+/// are reported unresolved without a second attempt (the caller's
+/// `recover_tracked_scoped_intents` pass already tried them).
+/// Never scans the sessions directory.
+pub(crate) fn catalog_recover_candidates(
+    db: &Database,
+    candidates: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut attempted: Vec<String> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for session_id in candidates {
+        if !seen.insert(session_id.as_str()) {
+            continue;
+        }
+        let tracked = db.session_is_fenced(session_id) || db.session_has_pending_intent(session_id);
+        if !tracked {
+            let on_disk = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
+                .is_some_and(|path| path.exists());
+            if !on_disk {
+                continue;
+            }
+            db.mark_pending_intent(session_id, None);
+            attempted.push(session_id.clone());
+            if let Err(error) = recover_one_scoped_intent(db, session_id) {
+                db.fence_session(session_id);
+                tracing::warn!(%error, candidate = %session_id, "scoped-delete catalog recovery deferred; session fenced");
+            }
+        }
+        if db.session_is_fenced(session_id) || db.session_has_pending_intent(session_id) {
+            unresolved.push(session_id.clone());
+        }
+    }
+    (attempted, unresolved)
+}
+
+/// Open-time discovery and replay (end of `Database::open`, after
+/// boot/collaboration maintenance): the one directory scan of
+/// intent filenames happens here. Discovered sessions are marked
+/// pending first, so a corrupt or failing intent stays tracked and
+/// fenced for targeted retry instead of being forgotten; each is
+/// then replayed by its exact path. Failures fence their session
+/// instead of failing the open itself.
+pub(crate) fn recover_scoped_intents_at_open(db: &Database) {
+    transcripts::scoped_intent::cleanup_stale_temps(db.data_dir());
+    for session_id in transcripts::scoped_intent::list_intent_sessions(db.data_dir()) {
+        db.mark_pending_intent(&session_id, None);
+    }
+    let _ = recover_tracked_scoped_intents(db);
 }
 
 /// Bounded scoped rewrite: like [`rewrite_transcript_from`], plus the
@@ -6138,7 +7012,7 @@ fn rewrite_transcript_from_retiring(
     already_stored: &[String],
     retired_roots: &[String],
     fast_discarded: Option<&[String]>,
-) -> Result<()> {
+) -> Result<RewritePlantInfo> {
     // The guard writes from the OLD transcript, which is the preimage read
     // before this rewrite replaces it — and it only runs when a family is
     // actually dropped, so a rewrite that drops nothing pays no extra projection.
@@ -6153,6 +7027,39 @@ fn rewrite_transcript_from_retiring(
         messages,
         retired_roots,
         fast_discarded,
+        None,
+    )
+}
+
+/// [`rewrite_transcript_from_retiring`] carrying a durable
+/// scoped-delete intent: the intent is marked pending (with its
+/// in-memory evidence) and rides the rewrite funnel's guarded
+/// publish, so a crash between the file swap and the index commit
+/// replays by exact pre/post digests. Returns the replaceable
+/// (post-publish stamp, post-transaction token) plant pair.
+fn rewrite_transcript_body_retiring_intent(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+    retired_roots: &[String],
+    fast_discarded: Option<&[String]>,
+    intent: Option<transcripts::scoped_intent::Payload>,
+) -> Result<RewritePlantInfo> {
+    // The guard writes from the OLD transcript, exactly as the
+    // non-intent entry above.
+    if !dropped_revision_roots(db, session_id, messages, &[])?.is_empty() {
+        let before = preimage.messages(db, session_id)?;
+        archive_dropped_live_branches(db, session_id, &before, messages, &[])?;
+    }
+    rewrite_transcript_body_retiring_impl(
+        db,
+        session_id,
+        preimage,
+        messages,
+        retired_roots,
+        fast_discarded,
+        intent,
     )
 }
 
@@ -6164,7 +7071,28 @@ fn rewrite_transcript_body_retiring(
     messages: &[UiMessage],
     retired_roots: &[String],
     fast_discarded: Option<&[String]>,
-) -> Result<()> {
+    intent: Option<transcripts::scoped_intent::Payload>,
+) -> Result<RewritePlantInfo> {
+    rewrite_transcript_body_retiring_impl(
+        db,
+        session_id,
+        preimage,
+        messages,
+        retired_roots,
+        fast_discarded,
+        intent,
+    )
+}
+
+fn rewrite_transcript_body_retiring_impl(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    messages: &[UiMessage],
+    retired_roots: &[String],
+    fast_discarded: Option<&[String]>,
+    intent: Option<transcripts::scoped_intent::Payload>,
+) -> Result<RewritePlantInfo> {
     let session_created = session_created_at(db, session_id)?;
     crate::session_collaboration::validate_replacement(messages, &preimage.records)?;
     let (records, texts) = records_and_texts(messages);
@@ -6172,13 +7100,33 @@ fn rewrite_transcript_body_retiring(
         &records,
         &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
     );
-    transcripts::write_transcript_with_compactions(
-        db.data_dir(),
-        session_id,
-        &session_created,
-        &records,
-        &compactions,
-    )?;
+    // Exact pre-transition source for the intent and the plant pair:
+    // sampled before this publish, while the preimage still stands.
+    let pre_stamp = transcripts::transcript_source_stamp(db.data_dir(), session_id);
+    let post_stamp = if let Some(mut payload) = intent {
+        if payload.pre_stamp.is_empty() {
+            if let Some(stamp) = &pre_stamp {
+                payload.pre_stamp = stamp.encode();
+            }
+        }
+        db.mark_pending_intent(session_id, Some(&payload));
+        transcripts::write_transcript_with_compactions_intent(
+            db.data_dir(),
+            session_id,
+            &session_created,
+            &records,
+            &compactions,
+            payload,
+        )?
+    } else {
+        transcripts::write_transcript_with_compactions_stamped(
+            db.data_dir(),
+            session_id,
+            &session_created,
+            &records,
+            &compactions,
+        )?
+    };
     let conn = db.conn();
     // Ordinary scoped turn/after deletes may keep every validated survivor
     // row in place (see scoped_delete_fast_path). The file above is already
@@ -6194,11 +7142,12 @@ fn rewrite_transcript_body_retiring(
             retired_roots,
             now_ms(),
         )?;
-        if outcome == scoped_delete_fast_path::FastDeleteOutcome::Applied {
-            return Ok(());
+        if let scoped_delete_fast_path::FastDeleteOutcome::Applied(token) = outcome {
+            return Ok((post_stamp, token));
         }
     }
-    reseat_live_rows(db, session_id, &records, &texts, retired_roots)
+    let token = reseat_live_rows(db, session_id, &records, &texts, retired_roots)?;
+    Ok((post_stamp, token))
 }
 
 /// Reseat every index row from the already-rewritten transcript records,
@@ -6211,15 +7160,23 @@ fn reseat_live_rows(
     records: &[MessageRecord],
     texts: &[Option<String>],
     retired_roots: &[String],
-) -> Result<()> {
+) -> Result<Option<crate::db::CertCounters>> {
     let conn = db.conn();
+    // Scoped FULL commit: this reseat is the index half of an
+    // intent-carrying publish, so its commit is the durable barrier
+    // that lets the caller unlink the intent afterwards. No FTS
+    // integrity scan runs here: survivor rows are dropped and
+    // reinserted from the transcript, and their INSERT triggers
+    // maintain the index exactly as the baseline path always did.
+    let tx = ImmediateGuard::begin_full_sync(conn)?;
     // A rewrite reseats every index row, so the turn each surviving message was
     // produced in has to be carried across it. Dropping it here cost the whole
-    // session its turn/token attribution on any regenerate.
+    // session its turn/token attribution on any regenerate. Snapshot
+    // under the write lock so no survivor turn can move mid-reseat.
     let mut owning_turns: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT id, turn_id FROM messages
              WHERE session_id = ?1 AND turn_id IS NOT NULL",
         )?;
@@ -6231,7 +7188,6 @@ fn reseat_live_rows(
             owning_turns.insert(id, turn_id);
         }
     }
-    let tx = conn.unchecked_transaction()?;
     tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
         .execute(params![session_id])?;
     for (seq, record) in records.iter().enumerate() {
@@ -6254,8 +7210,14 @@ fn reseat_live_rows(
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![records.len() as i64, now_ms(), session_id])?;
-    tx.commit()?;
-    Ok(())
+    // In-transaction fence sample, after this transaction's own
+    // mutations; the plant token is the settled sample captured by
+    // `commit` inseparably with COMMIT (which already includes the
+    // commit's own FTS flush), admitted only when the external
+    // fences did not move in between. See `settle_cert_token`.
+    let in_tx = Database::cert_counters_on(&tx);
+    let settled = tx.commit()?;
+    Ok(settle_cert_token(in_tx, settled))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6510,6 +7472,169 @@ fn light_discard_guard(
     Ok(())
 }
 
+/// The stored-row projection both survivor gates stream: one SQL
+/// text and one decode shared by the digest pass and the per-row
+/// columns comparison, so row count, sequence/id order, column
+/// decoding (including the borrowed `text`), and discarded-row
+/// handling exist exactly once.
+const SURVIVOR_ROW_SQL: &str = "SELECT seq, id, role, tool_name, is_error, text, created_at, streaming FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC";
+
+/// One decoded stored `messages` row. `text` borrows the row's
+/// stored value (valid until the next row step, consumed inside
+/// the iteration); every other field is owned.
+struct StoredSurvivorRow<'a> {
+    seq: i64,
+    id: String,
+    role: String,
+    tool_name: Option<String>,
+    is_error: i64,
+    text: Option<&'a str>,
+    created_at: i64,
+    streaming: Option<i64>,
+}
+
+/// Decode every selected column of one row, in column order. Any
+/// read error, a non-text stored `text` (a BLOB/integer/real never
+/// decodes as the owned String read did), or invalid UTF-8 refuses
+/// (`None`) exactly as the former collecting comparisons refused.
+fn decode_stored_survivor_row<'a>(row: &'a rusqlite::Row<'_>) -> Option<StoredSurvivorRow<'a>> {
+    Some(StoredSurvivorRow {
+        seq: row.get(0).ok()?,
+        id: row.get(1).ok()?,
+        role: row.get(2).ok()?,
+        tool_name: row.get(3).ok()?,
+        is_error: row.get(4).ok()?,
+        text: match row.get_ref(5).ok()? {
+            rusqlite::types::ValueRef::Null => None,
+            rusqlite::types::ValueRef::Text(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+            _ => return None,
+        },
+        created_at: row.get(6).ok()?,
+        streaming: row.get(7).ok()?,
+    })
+}
+
+/// Stream every stored row for the session in `seq` order, once:
+/// full decode per row, exact count/sequence/id-order validation
+/// against the physical ids, and the discarded range skipped
+/// after decode (a read error on a discarded row still refuses,
+/// as the collecting read did). Each surviving row is handed to
+/// `visit` with its `text` borrowed; a `false` verdict stops the
+/// walk and refuses. Returns `false` on any refusal.
+fn for_each_survivor_row<F>(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    mut visit: F,
+) -> bool
+where
+    F: FnMut(&StoredSurvivorRow<'_>) -> bool,
+{
+    let conn = db.conn();
+    let mut stmt = match conn.prepare_cached(SURVIVOR_ROW_SQL) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let mut rows = match stmt.query(params![session_id]) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    let mut position = 0usize;
+    loop {
+        let Some(row) = (match rows.next() {
+            Ok(row) => row,
+            Err(_) => return false,
+        }) else {
+            break;
+        };
+        let Some(stored) = decode_stored_survivor_row(row) else {
+            return false;
+        };
+        if position >= physical_ids.len()
+            || stored.seq != position as i64
+            || stored.id != physical_ids[position]
+        {
+            return false;
+        }
+        position += 1;
+        if discarded.contains(stored.id.as_str()) {
+            continue;
+        }
+        if !visit(&stored) {
+            return false;
+        }
+    }
+    position == physical_ids.len()
+}
+
+/// One streamed stored-row pass shared by the digest-based survivor
+/// checks, over [`for_each_survivor_row`]: inline survivors are
+/// compared row-by-row in this same pass, and packed survivors are
+/// folded into the columns hasher in physical order. Returns the
+/// hasher and the packed fold count, or `None` on any mismatch,
+/// drift, or read error (the caller refuses the splice exactly as
+/// the collecting comparison did).
+fn survivor_stream_pass(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+) -> Option<(sha2::Sha256, usize)> {
+    let packed_ids: std::collections::HashSet<&str> =
+        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
+    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
+    let mut packed_hashed = 0usize;
+    // Every inline survivor is compared in this same pass, proof or no
+    // proof: a packed proof hit can never mask inline drift.
+    let complete = for_each_survivor_row(db, session_id, physical_ids, discarded, |stored| {
+        if !packed_ids.contains(stored.id.as_str()) {
+            let Some(columns) = inline.get(stored.id.as_str()) else {
+                return false;
+            };
+            stored.role == columns.role
+                && stored.tool_name == columns.tool_name
+                && stored.is_error == i64::from(columns.is_error)
+                && stored.text == columns.text.as_deref()
+                && stored.created_at == columns.created_at_ms
+                && stored.streaming == Some(columns.streaming)
+        } else {
+            let Some(streaming) = stored.streaming else {
+                return false;
+            };
+            // The schema carries no CHECK on `is_error`: a stored
+            // value outside 0/1 is drift, never a boolean. Folding
+            // it as `!= 0` would let `2` digest as `true` and match
+            // a frame-derived `true` (a false positive the former
+            // proof-hit coercion accepted); every digest path now
+            // refuses it instead. The per-row comparison below
+            // already refused it by exact equality.
+            if stored.is_error != 0 && stored.is_error != 1 {
+                return false;
+            }
+            transcripts::retained_proof::update_columns_digest_borrowed(
+                &mut hasher,
+                &stored.id,
+                &stored.role,
+                stored.tool_name.as_deref(),
+                stored.is_error != 0,
+                stored.text,
+                stored.created_at,
+                streaming,
+            );
+            packed_hashed += 1;
+            true
+        }
+    });
+    if complete {
+        Some((hasher, packed_hashed))
+    } else {
+        None
+    }
+}
+
 /// Whether every survivor's stored `messages` columns already equal
 /// their transcript projections (inline columns from the plan stream,
 /// packed columns from the splice proof). The scoped fast path refuses
@@ -6524,84 +7649,17 @@ fn survivor_inline_and_proof_match(
     proof: Option<transcripts::retained_proof::RetainedProof>,
     retained_metas: &[transcripts::child_pack::ChildRefMeta],
 ) -> bool {
-    let conn = db.conn();
-    let mut stmt = match conn.prepare_cached(
-        "SELECT id, role, tool_name, is_error, text, created_at, streaming
-         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return false,
-    };
-    let rows = match stmt.query_map(params![session_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<i64>>(6)?,
-        ))
-    }) {
-        Ok(rows) => rows,
-        Err(_) => return false,
-    };
     use sha2::Digest as _;
-    let packed_ids: std::collections::HashSet<&str> =
-        retained_metas.iter().map(|meta| meta.id.as_str()).collect();
-    let mut hasher = transcripts::retained_proof::columns_digest_hasher();
-    let mut position = 0usize;
-    let mut packed_hashed = 0usize;
-    for row in rows {
-        let Ok((id, role, tool_name, is_error, text, created_at, streaming)) = row else {
-            return false;
-        };
-        if position >= physical_ids.len() || id != physical_ids[position] {
-            return false;
-        }
-        position += 1;
-        if discarded.contains(id.as_str()) {
-            continue;
-        }
-        let stored_packed = packed_ids.contains(id.as_str());
-        // Every inline survivor is compared in this same pass, proof or no
-        // proof: a packed proof hit can never mask inline drift. Compared
-        // before the packed hashing moves the stored fields.
-        if !stored_packed {
-            let Some(columns) = inline.get(id.as_str()) else {
-                return false;
-            };
-            if role != columns.role
-                || tool_name != columns.tool_name
-                || is_error != i64::from(columns.is_error)
-                || text != columns.text
-                || created_at != columns.created_at_ms
-                || streaming != Some(columns.streaming)
-            {
-                return false;
-            }
-        } else {
-            let Some(streaming) = streaming else {
-                return false;
-            };
-            transcripts::retained_proof::update_columns_digest(
-                &mut hasher,
-                &id,
-                &transcripts::child_pack::IndexColumns {
-                    role,
-                    tool_name,
-                    is_error: is_error != 0,
-                    text,
-                    created_at_ms: created_at,
-                    streaming,
-                },
-            );
-            packed_hashed += 1;
-        }
-    }
-    if position != physical_ids.len() {
+    let Some((hasher, packed_hashed)) = survivor_stream_pass(
+        db,
+        session_id,
+        physical_ids,
+        discarded,
+        inline,
+        retained_metas,
+    ) else {
         return false;
-    }
+    };
     if retained_metas.is_empty() {
         // No packed rows at all: the inline pass above IS the whole check
         // (every survivor had an inline entry and matched, or the pass
@@ -6624,6 +7682,100 @@ fn survivor_inline_and_proof_match(
         && <[u8; 32]>::from(hasher.finalize()) == proof.columns_digest
 }
 
+/// Survivor check for an eligible strict miss: preparation verified
+/// every retained frame in its sole pass and folded both digests
+/// from those frame-derived columns, so commit revalidates the
+/// stored rows against that same-pass digest — streamed one row at
+/// a time, inline survivors compared row-by-row in the same pass —
+/// instead of against a retained per-row columns map. The database
+/// is never the digest's source: the packed digest is recomputed
+/// from the retained refs and must equal the folded one, every
+/// retained packed row must fold, and the stored columns digest
+/// must equal the frame-derived one; any doubt refuses the splice
+/// for the full reseat, exactly as the per-row comparison refused
+/// on drift. No live-proof lookup is required: the digests being
+/// checked are this preparation's own, already fenced by its
+/// end-of-preparation stamp recheck.
+fn survivor_inline_and_digest_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    retained_metas: &[transcripts::child_pack::ChildRefMeta],
+    digests: transcripts::retained_proof::RetainedProof,
+) -> bool {
+    use sha2::Digest as _;
+    if retained_metas.is_empty() {
+        return false;
+    }
+    if transcripts::retained_proof::packed_refs_digest_of(retained_metas) != digests.packed_digest {
+        return false;
+    }
+    let Some((hasher, packed_hashed)) = survivor_stream_pass(
+        db,
+        session_id,
+        physical_ids,
+        discarded,
+        inline,
+        retained_metas,
+    ) else {
+        return false;
+    };
+    packed_hashed == retained_metas.len()
+        && <[u8; 32]>::from(hasher.finalize()) == digests.columns_digest
+}
+
+/// The survivor-column gate both scoped splice commit points share:
+/// a valid certificate skips the scan entirely, a proof hit
+/// revalidates against the live proof, an eligible strict miss
+/// revalidates against its same-pass folded digests, and every
+/// other preparation (tail/revision-style, over-bound, empty)
+/// keeps the per-row columns comparison.
+fn splice_survivor_columns_match(
+    db: &Database,
+    session_id: &str,
+    physical_ids: &[String],
+    discarded: &std::collections::HashSet<String>,
+    inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
+    proof: &transcripts::SpliceProof,
+    certified_skip: bool,
+) -> bool {
+    if certified_skip {
+        return true;
+    }
+    if proof.retained_proof.is_some() {
+        survivor_inline_and_proof_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            proof.retained_proof,
+            &proof.retained_metas,
+        )
+    } else if let Some(digests) = proof.retained_digests {
+        survivor_inline_and_digest_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            &proof.retained_metas,
+            digests,
+        )
+    } else {
+        survivor_columns_match(
+            db,
+            session_id,
+            physical_ids,
+            discarded,
+            inline,
+            &proof.retained_columns,
+        )
+    }
+}
+
 fn survivor_columns_match(
     db: &Database,
     session_id: &str,
@@ -6632,60 +7784,27 @@ fn survivor_columns_match(
     inline: &HashMap<String, transcripts::child_pack::IndexColumns>,
     packed: &HashMap<String, transcripts::child_pack::IndexColumns>,
 ) -> bool {
-    let conn = db.conn();
-    let mut stmt = match conn.prepare_cached(
-        "SELECT id, role, tool_name, is_error, text, created_at, streaming
-         FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-    ) {
-        Ok(stmt) => stmt,
-        Err(_) => return false,
-    };
-    let rows = match stmt.query_map(params![session_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, Option<i64>>(6)?,
-        ))
-    }) {
-        Ok(rows) => rows,
-        Err(_) => return false,
-    };
-    let mut stored = Vec::new();
-    for row in rows {
-        match row {
-            Ok(row) => stored.push(row),
-            Err(_) => return false,
-        }
-    }
-    if stored.len() != physical_ids.len() {
-        return false;
-    }
-    for (position, row) in stored.iter().enumerate() {
-        let id = &physical_ids[position];
-        if row.0 != *id {
-            return false;
-        }
-        if discarded.contains(id.as_str()) {
-            continue;
-        }
-        let Some(columns) = packed.get(id).or_else(|| inline.get(id)) else {
+    // Same streamed traversal and verdicts as the former
+    // whole-column materialization (exact row count, sequence and
+    // id order, per-survivor column equality against the packed
+    // map first and then the inline map, any read error refuses
+    // — including a stored `is_error` outside 0/1, which exact
+    // equality with a boolean column already refused), without
+    // holding every stored text resident.
+    for_each_survivor_row(db, session_id, physical_ids, discarded, |stored| {
+        let Some(columns) = packed
+            .get(stored.id.as_str())
+            .or_else(|| inline.get(stored.id.as_str()))
+        else {
             return false;
         };
-        if row.1 != columns.role
-            || row.2 != columns.tool_name
-            || row.3 != i64::from(columns.is_error)
-            || row.4 != columns.text
-            || row.5 != columns.created_at_ms
-            || row.6 != Some(columns.streaming)
-        {
-            return false;
-        }
-    }
-    true
+        stored.role == columns.role
+            && stored.tool_name == columns.tool_name
+            && stored.is_error == i64::from(columns.is_error)
+            && stored.text == columns.text.as_deref()
+            && stored.created_at == columns.created_at_ms
+            && stored.streaming == Some(columns.streaming)
+    })
 }
 
 /// Prove a scoped turn/after (or survivor-empty revision) discard from
@@ -6695,8 +7814,9 @@ fn survivor_columns_match(
 /// -authoritative metadata the turn bound needs. Returns `None` on any
 /// doubt (caller runs the full preimage path, mutation-free), and
 /// `Some(Err)` only for refusals proven identical to the full path.
-/// The database sequence is validated against the physical ids here so
-/// the splice commit never has to guess the index state; turn ownership
+/// The database sequence is validated against the physical ids by the
+/// caller's survivor comparison before any rename, so the splice
+/// commit never has to guess the index state; turn ownership
 /// is read from the DB but every row field it is combined with comes
 /// from the transcript lines just streamed.
 fn try_splice_scoped_plan(
@@ -6784,32 +7904,12 @@ fn try_splice_scoped_plan(
     if !header_done || offset != layout.file_len || rows.len() != layout.message_offsets.len() {
         return None;
     }
-    // The stored index sequence must be exactly the physical sequence;
-    // any drift takes the full reseat path, which repairs it.
-    {
-        let conn = db.conn();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-            )
-            .ok()?;
-        let stored = stmt
-            .query_map(params![session_id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .ok()?;
-        let mut position = 0usize;
-        for row in stored {
-            let (seq, id) = row.ok()?;
-            if seq != position as i64 || id != physical_ids[position] {
-                return None;
-            }
-            position += 1;
-        }
-        if position != physical_ids.len() {
-            return None;
-        }
-    }
+    // No standalone seq/id scan here: the stored sequence is proven
+    // against these physical ids by the survivor all-column comparison
+    // every splice caller runs before renaming (it reads seq in that
+    // same pass), and revalidated independently inside the commit
+    // transaction. Any drift refuses the splice and takes the full
+    // reseat path, which repairs it.
     let anchor_slot = rows.iter().position(|row| row.id == message_id)?;
     let anchor = &rows[anchor_slot];
     // Anchor rule, in the full path's order and wording.
@@ -6859,22 +7959,7 @@ fn try_splice_scoped_plan(
     // payload write this splice never does, so any such root (other
     // than the revision root a survivor-empty revision deletion clears
     // itself) makes the plan fall back, mutation-free.
-    let indexed_roots: Vec<String> = {
-        let conn = db.conn();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
-            )
-            .ok()?;
-        let qr = stmt
-            .query_map(params![session_id], |row| row.get::<_, String>(0))
-            .ok()?;
-        let mut roots = Vec::new();
-        for row in qr {
-            roots.push(row.ok()?);
-        }
-        roots
-    };
+    let indexed_roots = fresh_indexed_roots(db, session_id).ok()?;
     let kept_has_branch_start = |kept: &[delete_options::LightProjection], root: &str| {
         kept.iter().any(|row| {
             row.id == root || (row.role == "user" && row.revision_root_id.as_deref() == Some(root))
@@ -6982,6 +8067,159 @@ fn try_splice_scoped_plan(
     }
 }
 
+/// A manual `BEGIN IMMEDIATE` transaction on a shared `&Connection`
+/// (rusqlite offers no unchecked immediate transaction on `&self`):
+/// validation and mutation commit atomically against other writers,
+/// and drop without commit rolls back.
+///
+/// `begin_full_sync` additionally raises `PRAGMA synchronous` to
+/// `FULL` for the transaction's own commit — the scoped durability
+/// barrier for intent-carrying scoped deletes, replacing any global
+/// WAL checkpoint — and restores the exact prior mode on every exit
+/// path (commit, rollback, commit failure, drop). A failed COMMIT
+/// rolls the transaction back before the guard is released, so the
+/// connection is never reused with a transaction still open.
+struct ImmediateGuard<'a> {
+    conn: &'a crate::db::Connection,
+    done: bool,
+    restore_synchronous: Option<i64>,
+}
+
+fn read_synchronous_mode(conn: &crate::db::Connection) -> Result<i64> {
+    conn.query_row(
+        "PRAGMA synchronous",
+        [],
+        |row| match row.get::<_, rusqlite::types::Value>(0)? {
+            rusqlite::types::Value::Integer(n) => Ok(n),
+            rusqlite::types::Value::Text(text) => Ok(match text.trim() {
+                "OFF" => 0,
+                "NORMAL" => 1,
+                "FULL" => 2,
+                "EXTRA" => 3,
+                other => other
+                    .parse::<i64>()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            }),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        },
+    )
+    .map_err(Into::into)
+}
+
+/// Settle an in-transaction counter sample against the post-COMMIT
+/// settled sample. The settled token is adopted only when both
+/// samples exist and the external-write fences
+/// (`data_version`/`schema_version`) are unchanged: an external
+/// commit/DDL landing between COMMIT and the settled sample (or a
+/// failed counter read) yields `None`, so planting is refused and
+/// the next delete revalidates strictly. `total_changes` is taken
+/// from the settled sample — the commit's own flush is part of it,
+/// inseparably, with no tolerated delta.
+fn settle_cert_token(
+    in_tx: Option<crate::db::CertCounters>,
+    settled: Option<crate::db::CertCounters>,
+) -> Option<crate::db::CertCounters> {
+    let in_tx = in_tx?;
+    let settled = settled?;
+    (settled.1 == in_tx.1 && settled.2 == in_tx.2).then_some(settled)
+}
+
+impl<'a> ImmediateGuard<'a> {
+    /// `begin` under a scoped `synchronous = FULL` commit barrier:
+    /// the prior mode is read first and restored exactly after the
+    /// COMMIT (or rollback), including on failure.
+    fn begin_full_sync(conn: &'a crate::db::Connection) -> Result<Self> {
+        let prior = read_synchronous_mode(conn)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        match conn.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => Ok(Self {
+                conn,
+                done: false,
+                restore_synchronous: Some(prior),
+            }),
+            Err(error) => {
+                let _ = conn.execute_batch(&format!("PRAGMA synchronous = {prior};"));
+                Err(error.into())
+            }
+        }
+    }
+
+    fn restore_sync_mode(&mut self) {
+        if let Some(prior) = self.restore_synchronous.take() {
+            let _ = self
+                .conn
+                .execute_batch(&format!("PRAGMA synchronous = {prior};"));
+        }
+    }
+
+    /// Commit and, inseparably with the successful COMMIT, capture
+    /// the settled certificate counters: sampled immediately after
+    /// COMMIT returns, before the synchronous mode is restored and
+    /// before any hook or other work can run on this connection.
+    /// The sample therefore already includes this commit's own
+    /// deferred FTS flush (no guessed tolerance is needed) and
+    /// cannot absorb a later write. `None` means a counter read
+    /// failed (treated as invalidation, never as trust).
+    fn commit(mut self) -> Result<Option<crate::db::CertCounters>> {
+        match self.conn.execute_batch("COMMIT") {
+            Ok(()) => {
+                let settled = Database::cert_counters_on(self.conn);
+                self.done = true;
+                self.restore_sync_mode();
+                Ok(settled)
+            }
+            Err(error) => {
+                // Roll back before reuse: a failed COMMIT can leave
+                // the transaction open, and the connection must
+                // never carry it into the next operation.
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.done = true;
+                self.restore_sync_mode();
+                Err(error.into())
+            }
+        }
+    }
+
+    fn rollback(mut self) -> Result<()> {
+        let result = self.conn.execute_batch("ROLLBACK");
+        self.done = true;
+        self.restore_sync_mode();
+        result.map_err(Into::into)
+    }
+}
+
+impl std::ops::Deref for ImmediateGuard<'_> {
+    type Target = crate::db::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
+impl Drop for ImmediateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.restore_sync_mode();
+        }
+    }
+}
+
+/// Outcome of [`commit_splice_scoped_db`]: the applied transaction's
+/// settled post-COMMIT counter token, or a strict reseat of the live file
+/// (which already rewrote the transcript, so its own plant info is
+/// authoritative for any outer plant).
+enum SpliceDbOutcome {
+    Applied {
+        token: Option<crate::db::CertCounters>,
+    },
+    RepairedViaReseat(Option<RewritePlantInfo>),
+}
+
+/// (post-transition stamp, post-transaction counter token) of one
+/// rewritten transition — the only pair a certificate plant may use.
+type RewritePlantInfo = (String, Option<crate::db::CertCounters>);
+
 /// Commit a proven splice plan against the database: delete exactly the
 /// discarded index rows (their trigger clears FTS), resequence the
 /// suffix with seq-only updates, retire/clear revision families, and
@@ -6991,9 +8229,30 @@ fn try_splice_scoped_plan(
 /// state lock and the plan was proven against the same sequence) the
 /// transaction rolls back and the file the splice just published is
 /// reseated through the ordinary retiring rewrite.
-fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedPlan) -> Result<()> {
+fn commit_splice_scoped_db(
+    db: &Database,
+    session_id: &str,
+    plan: &SpliceScopedPlan,
+    baseline: Option<crate::db::CertCounters>,
+) -> Result<SpliceDbOutcome> {
     let conn = db.conn();
-    let tx = conn.unchecked_transaction()?;
+    // Scoped FULL commit (see `reseat_live_rows`): this transaction
+    // is the durable barrier for the splice's intent.
+    let tx = ImmediateGuard::begin_full_sync(conn)?;
+    // Test seam proving the write lock is held from here on: an
+    // external writer with busy_timeout=0 must be refused inside
+    // the transaction that revalidates the counters below.
+    cert_race_hook(db, session_id, CertRaceStage::InSpliceTx);
+    // Proof-token revalidation inside the write transaction: the
+    // baseline token (bound before any validation/status decision)
+    // must still describe this connection's counter state — checked
+    // here, under the write lock, so no external commit can land
+    // between the check and the commit. Any same-connection or
+    // external write in that window — survivor text poisoning and
+    // direct FTS shadow writes alike — moves a counter and takes
+    // the strict reseat below. `None` baseline (no counter
+    // readable) never certifies and always reseats.
+    let counters_ok = baseline.is_some_and(|token| Database::cert_counters_on(&tx) == Some(token));
     let stored_ok = {
         let mut stmt = tx.prepare_cached(
             "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
@@ -7016,7 +8275,7 @@ fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedP
         }
         ok && position == plan.physical_ids.len()
     };
-    if !stored_ok {
+    if !stored_ok || !counters_ok {
         tx.rollback()?;
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let kept = preimage.messages(db, session_id)?;
@@ -7024,15 +8283,19 @@ fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedP
         if let Some(root) = &plan.revision_root {
             retired.push(root.clone());
         }
-        return rewrite_transcript_from_retiring(
+        let info = rewrite_transcript_body_retiring_intent(
             db,
             session_id,
             &preimage,
             &kept,
-            &[],
             &retired,
             Some(&plan.discarded_ids),
-        );
+            // The splice already published its intent under the write
+            // lock before this transaction; nothing new is owed here,
+            // and the outer caller finishes/plants from `info`.
+            None,
+        )?;
+        return Ok(SpliceDbOutcome::RepairedViaReseat(Some(info)));
     }
     {
         let mut delete =
@@ -7047,11 +8310,18 @@ fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedP
         let mut resequence =
             tx.prepare_cached("UPDATE messages SET seq = ?1 WHERE session_id = ?2 AND id = ?3")?;
         let mut target: i64 = 0;
-        for id in &plan.physical_ids {
+        for (position, id) in plan.physical_ids.iter().enumerate() {
             if discard_set.contains(id.as_str()) {
                 continue;
             }
-            resequence.execute(params![target, session_id, id])?;
+            // The in-transaction revalidation above proved the stored
+            // seq equals the physical position, so a survivor already
+            // at its target needs no write. Ascending targets cannot
+            // collide: each new seq was freed by a deleted discard or
+            // vacated by an earlier (lower) survivor already moved.
+            if position as i64 != target {
+                resequence.execute(params![target, session_id, id])?;
+            }
             target += 1;
         }
     }
@@ -7070,8 +8340,16 @@ fn commit_splice_scoped_db(db: &Database, session_id: &str, plan: &SpliceScopedP
     let kept_count = (plan.physical_ids.len() - plan.discarded_ids.len()) as i64;
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![kept_count, now_ms(), session_id])?;
-    tx.commit()?;
-    Ok(())
+    // In-transaction fence sample after this commit's own mutations,
+    // still under the write lock; the plant token is the settled
+    // sample captured inseparably with COMMIT by `tx.commit()`,
+    // admitted only when the external fences did not move (see
+    // `settle_cert_token` at `reseat_live_rows`).
+    let in_tx = Database::cert_counters_on(&tx);
+    let settled = tx.commit()?;
+    Ok(SpliceDbOutcome::Applied {
+        token: settle_cert_token(in_tx, settled),
+    })
 }
 
 /// Outcome of committing a splice prepared off-lock: applied, retry
@@ -7162,35 +8440,6 @@ fn light_rows_stream(data_dir: &std::path::Path, session_id: &str) -> Option<Lig
         return None;
     }
     Some((rows, physical_ids, index_columns))
-}
-
-/// The turn bound over light rows, mirroring `turn_range_end` combined
-/// with DB turn ownership.
-fn light_turn_end(
-    rows: &[delete_options::LightProjection],
-    anchor_slot: usize,
-    ownership: &HashMap<String, String>,
-) -> usize {
-    let anchor_owner = ownership.get(&rows[anchor_slot].id);
-    let mut turn_end = anchor_slot + 1;
-    while turn_end < rows.len() {
-        let row = &rows[turn_end];
-        if row.role == "user" && !(row.parent_present || row.nested_present) {
-            let same_turn = match (anchor_owner, ownership.get(&row.id)) {
-                (Some(a), Some(r)) => Some(a == r),
-                _ => None,
-            };
-            let boundary = match same_turn {
-                Some(same) => !same,
-                None => row.steering != Some(true),
-            };
-            if boundary {
-                break;
-            }
-        }
-        turn_end += 1;
-    }
-    turn_end
 }
 
 /// The scoped anchor rule over a light row, in the full path's order
@@ -7395,8 +8644,11 @@ pub(crate) fn prepare_tail_splice(
 pub(crate) fn commit_prepared_tail_splice(
     db: &Database,
     session_id: &str,
-    prepared: PreparedTailSplice,
+    mut prepared: PreparedTailSplice,
 ) -> Result<PreparedCommit<DeleteTailFromResult>> {
+    // Resolve any prior pending intent before this publication can
+    // mark/publish its own (the intent seam below).
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Ok(PreparedCommit::Fallback);
     }
@@ -7431,12 +8683,46 @@ pub(crate) fn commit_prepared_tail_splice(
     if transcripts::read_inflight(db.data_dir(), session_id)?.is_some() {
         return Ok(PreparedCommit::Fallback);
     }
-    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
-        transcripts::SpliceOutcome::Applied => {}
-        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    // Durable intent at the rename seam: marked pending (with
+    // evidence) before the splice publishes, finished only after
+    // the DB commit is durable (scoped FULL commit) below.
+    if prepared.proof.intent.is_none() {
+        prepared.proof.intent = Some(scoped_intent_payload(
+            Some(&prepared.proof.stamp),
+            &prepared.proof.physical_ids,
+            &prepared.proof.discarded_ids,
+            &[],
+        ));
     }
+    // Ownership of this attempt's pending install, undone only on
+    // `Stale`: that outcome is decided before any intent write or
+    // rename, so this attempt provably published nothing. `Err`
+    // keeps the fence (a swap may already have happened).
+    let marked_intent = prepared
+        .proof
+        .intent
+        .as_ref()
+        .map(|intent| db.mark_pending_intent_evidence(session_id, intent));
+    let outcome =
+        match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                db.fence_session(session_id);
+                return Err(error);
+            }
+        };
+    match outcome {
+        transcripts::SpliceOutcome::Applied { .. } => {}
+        transcripts::SpliceOutcome::Stale => {
+            if let Some(marked) = &marked_intent {
+                db.undo_pending_intent_mark(session_id, marked);
+            }
+            return Ok(PreparedCommit::Retry);
+        }
+    };
     let deleted_ids = prepared.proof.discarded_ids.clone();
-    let tx = db.conn().unchecked_transaction()?;
+    // Scoped FULL commit: the durable barrier for this intent.
+    let tx = ImmediateGuard::begin_full_sync(db.conn())?;
     {
         let mut delete =
             tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
@@ -7451,7 +8737,15 @@ pub(crate) fn commit_prepared_tail_splice(
     )?;
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![kept_count, now_ms(), session_id])?;
-    tx.commit()?;
+    if let Err(error) = tx.commit() {
+        db.fence_session(session_id);
+        return Err(error);
+    }
+    // The tail path plants no certificate: it runs no survivor
+    // validation of its own, so pre-existing index state must
+    // survive un-certified for the next ordinary delete to judge
+    // strictly. Intent handling above already carried the finish.
+    finish_scoped_intent_logging(db, session_id);
     Ok(PreparedCommit::Applied(DeleteTailFromResult {
         ok: true,
         session_id: session_id.to_string(),
@@ -7461,38 +8755,44 @@ pub(crate) fn commit_prepared_tail_splice(
     }))
 }
 
-/// Small owned DB capture for off-lock scoped planning: turn ownership
-/// and indexed revision roots. It only plans the range; commit
-/// re-derives everything from fresh reads and retries on any move.
+/// Small owned DB capture for off-lock scoped planning: indexed
+/// revision roots only. Turn ownership is never loaded whole on the
+/// async splice path: the turn bound is resolved by targeted point
+/// lookups in a brief intermediate reacquisition, and commit
+/// re-resolves it fresh (Retry on drift, Fallback on ambiguous
+/// ownership).
 pub(crate) struct ScopedSpliceCapture {
-    ownership: HashMap<String, String>,
-    indexed_roots: Vec<String>,
+    pub(crate) indexed_roots: Vec<String>,
+}
+
+/// Fresh indexed revision roots for a session. Commit revalidation
+/// reads only the roots, so it uses this directly instead of another
+/// full scoped capture (whose ownership re-read would prove nothing
+/// the fresh ownership read above it did not already prove).
+fn fresh_indexed_roots(db: &Database, session_id: &str) -> Result<Vec<String>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
+    )?;
+    let qr = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+    let mut roots = Vec::new();
+    for row in qr {
+        roots.push(row?);
+    }
+    Ok(roots)
 }
 
 pub(crate) fn capture_scoped_splice(
     db: &Database,
     session_id: &str,
 ) -> Option<ScopedSpliceCapture> {
-    let ownership = reliable_turn_ownership(db, session_id).ok()?;
-    let conn = db.conn();
-    let mut stmt = conn
-        .prepare_cached("SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1")
-        .ok()?;
-    let qr = stmt
-        .query_map(params![session_id], |row| row.get::<_, String>(0))
-        .ok()?;
-    let mut indexed_roots = Vec::new();
-    for row in qr {
-        indexed_roots.push(row.ok()?);
-    }
     Some(ScopedSpliceCapture {
-        ownership,
-        indexed_roots,
+        indexed_roots: fresh_indexed_roots(db, session_id).ok()?,
     })
 }
 
 /// A scoped turn/after splice prepared off-lock from the light stream,
-/// a captured ownership map, and captured indexed roots. Revision
+/// a targeted turn bound, and captured indexed roots. Revision
 /// scope is deliberately not prepared here: its survivor materialization
 /// stays on the locked path (which still splices the survivor-empty
 /// case via `try_splice_scoped_plan`).
@@ -7504,14 +8804,27 @@ pub(crate) struct PreparedScopedSplice {
     turn_end: usize,
 }
 
-pub(crate) fn prepare_scoped_splice(
+/// Phase 1 of the async scoped splice, off-lock: the single light
+/// stream under a source fence, plus the anchor verdict. No DB reads.
+/// Carries the rows and fence into the brief boundary reacquisition
+/// and the off-lock staging phase, so the transcript is streamed
+/// exactly once. `None` is any doubt (ineligible shape, moved source,
+/// unknown anchor); `Some(Err)` is an anchor refusal proven after the
+/// fence recheck, with the locked path's exact wording.
+pub(crate) struct ScopedSpliceStream {
+    fence: transcripts::TranscriptSourceStamp,
+    rows: Vec<delete_options::LightProjection>,
+    physical_ids: Vec<String>,
+    index_columns: HashMap<String, transcripts::child_pack::IndexColumns>,
+    anchor_slot: usize,
+}
+
+pub(crate) fn stream_scoped_splice(
     data_dir: &std::path::Path,
     session_id: &str,
     message_id: &str,
     scope: &str,
-    capture: &ScopedSpliceCapture,
-) -> Option<Result<PreparedScopedSplice>> {
-    use std::collections::HashSet;
+) -> Option<Result<ScopedSpliceStream>> {
     // Trimmed up front, matching the locked path; an empty id is
     // doubt here — the locked path answers INVALID_PARAMS.
     let message_id = message_id.trim();
@@ -7536,7 +8849,54 @@ pub(crate) fn prepare_scoped_splice(
     if let Err(e) = light_anchor_check(&rows[anchor_slot]) {
         return Some(Err(e));
     }
-    let turn_end = light_turn_end(&rows, anchor_slot, &capture.ownership);
+    Some(Ok(ScopedSpliceStream {
+        fence,
+        rows,
+        physical_ids,
+        index_columns,
+        anchor_slot,
+    }))
+}
+
+/// Phase 2 of the async scoped splice, under a brief AppState
+/// reacquisition: the targeted turn bound for a streamed anchor.
+/// Point ownership lookups only (see
+/// `delete_options::targeted_turn_end`); `None` is ambiguous or
+/// erroneous ownership, and the caller falls back to the full oracle.
+pub(crate) fn resolve_scoped_splice_turn_end(
+    db: &Database,
+    session_id: &str,
+    stream: &ScopedSpliceStream,
+) -> Option<usize> {
+    delete_options::targeted_turn_end(db, session_id, &stream.rows, stream.anchor_slot)
+}
+
+/// Phase 3 of the async scoped splice, off-lock: stage the
+/// pure-discard proof for the already-resolved range over the carried
+/// stream. No DB reads and no second stream. `None` is any doubt
+/// (empty discard, dropped indexed root on the captured roots, proof
+/// ineligible, or a proof that does not describe the fenced stream);
+/// commit re-proves roots and the stamp fresh.
+pub(crate) fn stage_scoped_splice(
+    data_dir: &std::path::Path,
+    session_id: &str,
+    scope: &str,
+    stream: ScopedSpliceStream,
+    turn_end: usize,
+    indexed_roots: &[String],
+) -> Option<PreparedScopedSplice> {
+    use std::collections::HashSet;
+    let scope = scope.trim();
+    if scope != "turn" && scope != "after" {
+        return None;
+    }
+    let ScopedSpliceStream {
+        fence,
+        rows,
+        physical_ids,
+        index_columns,
+        anchor_slot,
+    } = stream;
     let discard: Vec<delete_options::LightProjection> = match scope {
         "turn" => rows[anchor_slot..turn_end].to_vec(),
         _ => rows[turn_end..].to_vec(),
@@ -7549,7 +8909,7 @@ pub(crate) fn prepare_scoped_splice(
         .filter(|row| !discard.iter().any(|d| d.id == row.id))
         .cloned()
         .collect();
-    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+    if any_dropped_root(indexed_roots, &kept, None) {
         return None;
     }
     let discard_set: HashSet<String> = discard.iter().map(|r| r.id.clone()).collect();
@@ -7566,7 +8926,7 @@ pub(crate) fn prepare_scoped_splice(
     if proof.stamp != fence || proof.physical_ids != physical_ids {
         return None;
     }
-    Some(Ok(PreparedScopedSplice {
+    Some(PreparedScopedSplice {
         plan: SpliceScopedPlan {
             discarded_ids: proof.discarded_ids.clone(),
             physical_ids,
@@ -7578,21 +8938,133 @@ pub(crate) fn prepare_scoped_splice(
         projections: rows,
         anchor_slot,
         turn_end,
-    }))
+    })
+}
+
+/// Synchronous composition of the three async phases (stream, brief
+/// targeted boundary, staging) for tests that already hold the
+/// database. The RPC path drives the phases separately so the
+/// AppState lock is released between the off-lock stream/staging and
+/// the brief boundary reacquisition.
+#[cfg(test)]
+pub(crate) fn prepare_scoped_splice(
+    db: &Database,
+    data_dir: &std::path::Path,
+    session_id: &str,
+    message_id: &str,
+    scope: &str,
+    capture: &ScopedSpliceCapture,
+) -> Option<Result<PreparedScopedSplice>> {
+    let stream = stream_scoped_splice(data_dir, session_id, message_id, scope)?;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => return Some(Err(error)),
+    };
+    let turn_end = resolve_scoped_splice_turn_end(db, session_id, &stream)?;
+    stage_scoped_splice(
+        data_dir,
+        session_id,
+        scope,
+        stream,
+        turn_end,
+        &capture.indexed_roots,
+    )
+    .map(Ok)
+}
+
+/// Outcome of the targeted running-turn guard at splice commit.
+enum TargetedDiscardGuard {
+    Clear,
+    Fallback,
+}
+
+/// The `guard_scoped_discard` running-turn refusal for the async
+/// splice commit, with targeted point ownership lookups only and the
+/// full path's exact wording. Protected rows refuse first. The fresh
+/// running-turn set is queried next: when it is empty the discard is
+/// clear and no discarded id is looked up at all. Only when running
+/// turns exist is every discarded id (hidden, assistant, and tool
+/// rows included, short-circuiting on the first conflict) looked up
+/// by point query, freshly, never from an earlier phase. Ambiguous
+/// ownership or a failed running-set read is `Fallback`, never a
+/// guess.
+fn targeted_light_discard_guard(
+    db: &Database,
+    session_id: &str,
+    discarded: &[delete_options::LightProjection],
+) -> Result<TargetedDiscardGuard> {
+    if discarded.iter().any(|row| row.session_message_present) {
+        return Err(anyhow!(
+            "PERMISSION_DENIED: session messages cannot be deleted"
+        ));
+    }
+    let conn = db.conn();
+    let mut stmt = match conn
+        .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")
+    {
+        Ok(stmt) => stmt,
+        Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+    };
+    let rows = match stmt.query_map(params![session_id], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+    };
+    let mut running = std::collections::HashSet::new();
+    for row in rows {
+        match row {
+            Ok(id) => {
+                running.insert(id);
+            }
+            Err(_) => return Ok(TargetedDiscardGuard::Fallback),
+        }
+    }
+    if running.is_empty() {
+        return Ok(TargetedDiscardGuard::Clear);
+    }
+    for row in discarded {
+        match delete_options::targeted_owner(db, session_id, &row.id) {
+            delete_options::OwnerLookup::Ambiguous => {
+                return Ok(TargetedDiscardGuard::Fallback);
+            }
+            delete_options::OwnerLookup::Absent => {}
+            delete_options::OwnerLookup::One(turn_id) => {
+                if running.contains(&turn_id) {
+                    return Err(anyhow!(
+                        "CONFLICT: cannot delete messages owned by a running turn"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(TargetedDiscardGuard::Clear)
 }
 
 /// Commit a prepared scoped splice under a fresh exclusive lock:
-/// session existence, turn ownership + bound, discard guards, dropped
+/// session existence, the targeted turn bound, discard guards, dropped
 /// revision roots, and the stored DB sequence are all re-queried fresh;
 /// the staged rename then rechecks the exact source stamp inside the
 /// session write lock. A moved input is `Retry`, a shape this splice
 /// does not prove is `Fallback`, and a proven refusal is `Err` with the
 /// full path's wording.
+/// Retired revision roots a splice plan carries (its revision root
+/// included), for intent payloads.
+fn plan_retired_roots(plan: &SpliceScopedPlan) -> Vec<String> {
+    let mut roots = plan.retired_roots.clone();
+    if let Some(root) = &plan.revision_root {
+        roots.push(root.clone());
+    }
+    roots
+}
+
 pub(crate) fn commit_prepared_scoped_splice(
     db: &Database,
     session_id: &str,
-    prepared: PreparedScopedSplice,
+    mut prepared: PreparedScopedSplice,
 ) -> Result<PreparedCommit<DeleteMessagesResult>> {
+    // Resolve any prior pending intent before this publication can
+    // mark/publish its own (a previous delete may have published
+    // and aborted its DB commit, leaving its intent standing).
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Ok(PreparedCommit::Fallback);
     }
@@ -7603,10 +9075,20 @@ pub(crate) fn commit_prepared_scoped_splice(
     ) {
         return Ok(PreparedCommit::Retry);
     }
-    let ownership = reliable_turn_ownership(db, session_id)?;
-    let fresh_turn_end = light_turn_end(&prepared.projections, prepared.anchor_slot, &ownership);
-    // For "after", turn_end is the discard start; either way a moved
-    // bound means the captured ownership no longer proves this range.
+    // Fresh targeted bound (point lookups only, never a whole-session
+    // ownership load). Ambiguous ownership falls back to the full
+    // oracle; a moved bound means the earlier resolution no longer
+    // proves this range. For "after", turn_end is the discard start,
+    // so either scope retries on the same drift.
+    let fresh_turn_end = match delete_options::targeted_turn_end(
+        db,
+        session_id,
+        &prepared.projections,
+        prepared.anchor_slot,
+    ) {
+        Some(end) => end,
+        None => return Ok(PreparedCommit::Fallback),
+    };
     if fresh_turn_end != prepared.turn_end {
         return Ok(PreparedCommit::Retry);
     }
@@ -7616,10 +9098,14 @@ pub(crate) fn commit_prepared_scoped_splice(
         .filter(|row| prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
         .cloned()
         .collect();
-    light_discard_guard(db, session_id, &ownership, &discard)?;
-    let capture = capture_scoped_splice(db, session_id);
-    let Some(capture) = capture else {
-        return Ok(PreparedCommit::Retry);
+    match targeted_light_discard_guard(db, session_id, &discard)? {
+        TargetedDiscardGuard::Clear => {}
+        TargetedDiscardGuard::Fallback => return Ok(PreparedCommit::Fallback),
+    }
+    // Only the roots are still needed here, read fresh.
+    let indexed_roots = match fresh_indexed_roots(db, session_id) {
+        Ok(roots) => roots,
+        Err(_) => return Ok(PreparedCommit::Retry),
     };
     let kept: Vec<delete_options::LightProjection> = prepared
         .projections
@@ -7627,68 +9113,90 @@ pub(crate) fn commit_prepared_scoped_splice(
         .filter(|row| !prepared.plan.discarded_ids.iter().any(|id| id == &row.id))
         .cloned()
         .collect();
-    if any_dropped_root(&capture.indexed_roots, &kept, None) {
+    if any_dropped_root(&indexed_roots, &kept, None) {
         return Ok(PreparedCommit::Fallback);
     }
-    // Stored sequence revalidation against the proven physical ids.
-    {
-        let conn = db.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq, id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
-        )?;
-        let qr = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut position = 0usize;
-        for row in qr {
-            let (seq, id) = row?;
-            if position >= prepared.plan.physical_ids.len()
-                || seq != position as i64
-                || id != prepared.plan.physical_ids[position]
-            {
-                return Ok(PreparedCommit::Fallback);
-            }
-            position += 1;
-        }
-        if position != prepared.plan.physical_ids.len() {
-            return Ok(PreparedCommit::Fallback);
-        }
-    }
+    // Stored sequence revalidation rides on the survivor comparison
+    // below: it reads seq in the same pass and refuses on any drift
+    // (sequence, id order, or column), yielding the same Fallback
+    // this separate scan produced.
     // Survivor column drift refuses the splice for the locked full
     // reseat, which repairs the index — never a stale-commit retry,
     // because the file stamp still matches.
+    // Certificate decision bound BEFORE the row/status decision:
+    // one counter sample serves both the validity call and the
+    // splice transaction's baseline below — never recaptured after
+    // validation, so a write landing after the decision mismatches
+    // inside the committing transaction and takes the strict path.
+    // A Valid arm performs no survivor scan at all (the counters +
+    // stamp recheck in the transaction are the whole proof); every
+    // other arm runs the strict survivor comparison. No FTS scan
+    // runs on either arm: the trigger invariant is the FTS premise.
+    let (cert_status, baseline) = scoped_cert_decision(db, session_id);
     let discard_set: std::collections::HashSet<String> =
         prepared.plan.discarded_ids.iter().cloned().collect();
-    let columns_match = if prepared.proof.retained_proof.is_some() {
-        survivor_inline_and_proof_match(
-            db,
-            session_id,
-            &prepared.plan.physical_ids,
-            &discard_set,
-            &prepared.plan.index_columns,
-            prepared.proof.retained_proof,
-            &prepared.proof.retained_metas,
-        )
-    } else {
-        survivor_columns_match(
-            db,
-            session_id,
-            &prepared.plan.physical_ids,
-            &discard_set,
-            &prepared.plan.index_columns,
-            &prepared.proof.retained_columns,
-        )
-    };
+    let columns_match = splice_survivor_columns_match(
+        db,
+        session_id,
+        &prepared.plan.physical_ids,
+        &discard_set,
+        &prepared.plan.index_columns,
+        &prepared.proof,
+        baseline.is_some() && cert_status == crate::db::CertStatus::Valid,
+    );
     if !columns_match {
         return Ok(PreparedCommit::Fallback);
     }
-    match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof)? {
-        transcripts::SpliceOutcome::Applied => {}
-        transcripts::SpliceOutcome::Stale => return Ok(PreparedCommit::Retry),
+    cert_race_hook(db, session_id, CertRaceStage::AfterValidation);
+    cert_race_hook(db, session_id, CertRaceStage::PreCommit);
+    // Durable intent at the rename seam, marked before publish.
+    if prepared.proof.intent.is_none() {
+        prepared.proof.intent = Some(scoped_intent_payload(
+            Some(&prepared.proof.stamp),
+            &prepared.proof.physical_ids,
+            &prepared.proof.discarded_ids,
+            &plan_retired_roots(&prepared.plan),
+        ));
     }
+    // Ownership of this attempt's pending install (see the
+    // prepared-tail seam): undone only on pre-publication `Stale`.
+    let marked_intent = prepared
+        .proof
+        .intent
+        .as_ref()
+        .map(|intent| db.mark_pending_intent_evidence(session_id, intent));
+    let outcome =
+        match transcripts::commit_splice_discard(db.data_dir(), session_id, &prepared.proof) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                db.fence_session(session_id);
+                return Err(error);
+            }
+        };
+    let post_stamp = match outcome {
+        transcripts::SpliceOutcome::Applied { post_stamp } => post_stamp,
+        transcripts::SpliceOutcome::Stale => {
+            if let Some(marked) = &marked_intent {
+                db.undo_pending_intent_mark(session_id, marked);
+            }
+            return Ok(PreparedCommit::Retry);
+        }
+    };
     let deleted_ids = prepared.proof.discarded_ids.clone();
     let kept_count = (prepared.proof.physical_ids.len() - deleted_ids.len()) as i64;
-    commit_splice_scoped_db(db, session_id, &prepared.plan)?;
+    let db_outcome = commit_splice_scoped_db(db, session_id, &prepared.plan, baseline)?;
+    cert_race_hook(db, session_id, CertRaceStage::PostCommit);
+    finish_scoped_intent_logging(db, session_id);
+    match db_outcome {
+        SpliceDbOutcome::Applied { token } => {
+            plant_scoped_certificate(db, session_id, Some(&post_stamp), token);
+        }
+        SpliceDbOutcome::RepairedViaReseat(info) => {
+            if let Some((stamp, token)) = info {
+                plant_scoped_certificate(db, session_id, Some(&stamp), token);
+            }
+        }
+    }
     Ok(PreparedCommit::Applied(DeleteMessagesResult {
         ok: true,
         session_id: session_id.to_string(),
@@ -7724,20 +9232,7 @@ pub(crate) fn capture_scoped_full(db: &Database, session_id: &str) -> Option<Sco
             running_turns.insert(row.ok()?);
         }
     }
-    let mut indexed_roots = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT DISTINCT root_user_id FROM message_revisions WHERE session_id = ?1",
-            )
-            .ok()?;
-        let qr = stmt
-            .query_map(params![session_id], |row| row.get::<_, String>(0))
-            .ok()?;
-        for row in qr {
-            indexed_roots.push(row.ok()?);
-        }
-    }
+    let indexed_roots = fresh_indexed_roots(db, session_id).ok()?;
     Some(ScopedFullCapture {
         ownership,
         running_turns,
@@ -7923,6 +9418,7 @@ pub(crate) fn validate_prepared_scoped_full(
     session_id: &str,
     prepared: &PreparedScopedFull,
 ) -> Result<PreparedCommit<()>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Ok(PreparedCommit::Fallback);
     }
@@ -7931,12 +9427,13 @@ pub(crate) fn validate_prepared_scoped_full(
     }
     let ownership = reliable_turn_ownership(db, session_id)?;
     guard_scoped_discard(db, session_id, &ownership, &prepared.discarded)?;
-    let capture = capture_scoped_full(db, session_id);
-    let Some(capture) = capture else {
-        return Ok(PreparedCommit::Fallback);
+    // Fresh ownership was read above (and fed the discard guard);
+    // only the roots are still needed here.
+    let indexed_roots = match fresh_indexed_roots(db, session_id) {
+        Ok(roots) => roots,
+        Err(_) => return Ok(PreparedCommit::Fallback),
     };
-    if capture
-        .indexed_roots
+    if indexed_roots
         .iter()
         .any(|root| live_branch_start(&prepared.kept, root).is_none())
     {
@@ -7945,6 +9442,11 @@ pub(crate) fn validate_prepared_scoped_full(
     if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
         return Ok(PreparedCommit::Fallback);
     }
+    // No FTS premise is established here: validation proves the
+    // stored sequence and the guards only. The publish/reseat pair
+    // re-derives its own stamp/token under its own locks before
+    // anything is planted, and the reseat maintains FTS through
+    // the ordinary row triggers.
     Ok(PreparedCommit::Applied(()))
 }
 
@@ -7956,20 +9458,27 @@ pub(crate) fn publish_prepared_scoped_full(
     data_dir: &std::path::Path,
     session_id: &str,
     prepared: &PreparedScopedFull,
-) -> Result<transcripts::SpliceOutcome> {
-    let applied = transcripts::write_transcript_with_compactions_if_stamp(
+) -> Result<Option<String>> {
+    // The durable intent rides the stamp-guarded publish inside the
+    // funnel's write lock (only when the stamp still matches — a
+    // stale source publishes and writes nothing). The returned
+    // protected post-publish stamp is the ONLY stamp a later plant
+    // may use; it is never resampled after the lock releases.
+    let intent = scoped_intent_payload(
+        Some(&prepared.stamp),
+        &prepared.physical_ids,
+        &prepared.deleted_ids,
+        &[],
+    );
+    transcripts::write_transcript_with_compactions_if_stamp_intent(
         data_dir,
         session_id,
         &prepared.session_created,
         &prepared.records,
         &prepared.compactions,
         &prepared.stamp,
-    )?;
-    Ok(if applied {
-        transcripts::SpliceOutcome::Applied
-    } else {
-        transcripts::SpliceOutcome::Stale
-    })
+        intent,
+    )
 }
 
 /// Reseat the index after a scoped-full publish. The stored sequence
@@ -7981,6 +9490,7 @@ pub(crate) fn reseat_prepared_scoped_full(
     db: &Database,
     session_id: &str,
     prepared: &PreparedScopedFull,
+    expected_stamp: Option<String>,
 ) -> Result<DeleteMessagesResult> {
     if prepared.deleted_ids.is_empty() {
         // Revalidated at reseat, not merely at the earlier validate: an
@@ -8001,7 +9511,12 @@ pub(crate) fn reseat_prepared_scoped_full(
         }
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let messages = preimage.messages(db, session_id)?;
-        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let info =
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        if !prepared.deleted_ids.is_empty() {
+            finish_scoped_intent_logging(db, session_id);
+            plant_scoped_certificate(db, session_id, Some(&info.0), info.1);
+        }
         let kept_count = messages.len() as i64;
         return Ok(DeleteMessagesResult {
             ok: true,
@@ -8014,7 +9529,10 @@ pub(crate) fn reseat_prepared_scoped_full(
     if !stored_sequence_matches(db, session_id, &prepared.physical_ids) {
         let preimage = TranscriptPreimage::read(db, session_id)?;
         let messages = preimage.messages(db, session_id)?;
-        rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        let info =
+            rewrite_transcript_from_retiring(db, session_id, &preimage, &messages, &[], &[], None)?;
+        finish_scoped_intent_logging(db, session_id);
+        plant_scoped_certificate(db, session_id, Some(&info.0), info.1);
         let kept_count = messages.len() as i64;
         return Ok(DeleteMessagesResult {
             ok: true,
@@ -8034,9 +9552,19 @@ pub(crate) fn reseat_prepared_scoped_full(
         &[],
         now_ms(),
     )?;
-    if outcome != scoped_delete_fast_path::FastDeleteOutcome::Applied {
-        reseat_live_rows(db, session_id, &prepared.records, &prepared.texts, &[])?;
-    }
+    let token = match outcome {
+        scoped_delete_fast_path::FastDeleteOutcome::Applied(token) => token,
+        scoped_delete_fast_path::FastDeleteOutcome::NotEligible => {
+            reseat_live_rows(db, session_id, &prepared.records, &prepared.texts, &[])?
+        }
+    };
+    finish_scoped_intent_logging(db, session_id);
+    // Plant only against the protected publish stamp (never a
+    // resample): a file append after publish refuses the plant at
+    // the next decision, and any DB write after publish moved the
+    // counters the in-transaction token was sampled from, refusing
+    // the plant here.
+    plant_scoped_certificate(db, session_id, expected_stamp.as_deref(), token);
     let kept_count = prepared.kept.len() as i64;
     Ok(DeleteMessagesResult {
         ok: true,
@@ -8095,9 +9623,18 @@ pub fn delete_messages_scoped(
             "INVALID_PARAMS: expectedRevision applies only to revision deletions"
         ));
     }
+    // Pending scoped-delete recovery first: no validation, plan, or
+    // rewrite below may observe (or revive) an unreconciled delete.
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
     }
+    // Certificate decision (status + baseline token), bound once
+    // before any row/status decision on the splice path below and
+    // never recaptured after validation. The full path proves its
+    // survivors inside its own IMMEDIATE transaction instead and
+    // never reads this token.
+    let (cert_status, baseline) = scoped_cert_decision(db, session_id);
     // Splice retention for scoped discards: a light-projection plan proven
     // against the transcript plus a staged retained-lines splice commits
     // without materializing retained rows. Any doubt falls through to the
@@ -8109,14 +9646,19 @@ pub fn delete_messages_scoped(
         {
             let plan = plan?;
             if plan.discarded_ids.is_empty() {
-                let kept_count = plan.physical_ids.len() as i64;
-                return Ok(DeleteMessagesResult {
-                    ok: true,
-                    session_id: session_id.to_string(),
-                    deleted_ids: Vec::new(),
-                    kept_count,
-                    last_seq: kept_count,
-                });
+                // An empty discard runs no survivor comparison, so
+                // prove the stored sequence here; drift falls through
+                // to the full reseat below instead of returning stale.
+                if stored_sequence_matches(db, session_id, &plan.physical_ids) {
+                    let kept_count = plan.physical_ids.len() as i64;
+                    return Ok(DeleteMessagesResult {
+                        ok: true,
+                        session_id: session_id.to_string(),
+                        deleted_ids: Vec::new(),
+                        kept_count,
+                        last_seq: kept_count,
+                    });
+                }
             }
             let discard_set: std::collections::HashSet<String> =
                 plan.discarded_ids.iter().cloned().collect();
@@ -8132,7 +9674,7 @@ pub fn delete_messages_scoped(
             } else {
                 transcripts::SpliceOverlayPolicy::Fold
             };
-            if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+            if let Ok(Some(mut proof)) = transcripts::prepare_splice_discard(
                 db.data_dir(),
                 session_id,
                 &discard_set,
@@ -8141,43 +9683,79 @@ pub fn delete_messages_scoped(
             ) {
                 // Drifted survivor columns refuse the splice exactly as
                 // they refuse the fast path: nothing has been renamed
-                // yet, so the full reseat below repairs the index.
-                let columns_match = if proof.retained_proof.is_some() {
-                    survivor_inline_and_proof_match(
-                        db,
-                        session_id,
-                        &plan.physical_ids,
-                        &discard_set,
-                        &plan.index_columns,
-                        proof.retained_proof,
-                        &proof.retained_metas,
-                    )
-                } else {
-                    survivor_columns_match(
-                        db,
-                        session_id,
-                        &plan.physical_ids,
-                        &discard_set,
-                        &plan.index_columns,
-                        &proof.retained_columns,
-                    )
-                };
-                if columns_match
-                    && matches!(
-                        transcripts::commit_splice_discard(db.data_dir(), session_id, &proof),
-                        Ok(transcripts::SpliceOutcome::Applied)
-                    )
-                {
-                    let deleted_ids = proof.discarded_ids.clone();
-                    let kept_count = (proof.physical_ids.len() - deleted_ids.len()) as i64;
-                    commit_splice_scoped_db(db, session_id, &plan)?;
-                    return Ok(DeleteMessagesResult {
-                        ok: true,
-                        session_id: session_id.to_string(),
-                        deleted_ids,
-                        kept_count,
-                        last_seq: kept_count,
-                    });
+                // yet, so the full reseat below repairs the index. A
+                // Valid certificate skips the survivor comparison
+                // (rows proven by the counters + source stamp), but
+                // the baseline token still bounds the commit
+                // transaction.
+                let columns_match = splice_survivor_columns_match(
+                    db,
+                    session_id,
+                    &plan.physical_ids,
+                    &discard_set,
+                    &plan.index_columns,
+                    &proof,
+                    baseline.is_some() && cert_status == crate::db::CertStatus::Valid,
+                );
+                if columns_match {
+                    cert_race_hook(db, session_id, CertRaceStage::AfterValidation);
+                    if proof.intent.is_none() {
+                        proof.intent = Some(scoped_intent_payload(
+                            Some(&proof.stamp),
+                            &proof.physical_ids,
+                            &proof.discarded_ids,
+                            &plan_retired_roots(&plan),
+                        ));
+                    }
+                    // Ownership of this attempt's pending install
+                    // (see the prepared-tail seam): undone only on
+                    // pre-publication `Stale`, so the fallthrough
+                    // rewrite's own mark is never blocked by stale
+                    // evidence from this attempt.
+                    let marked_intent = proof
+                        .intent
+                        .as_ref()
+                        .map(|intent| db.mark_pending_intent_evidence(session_id, intent));
+                    let applied =
+                        match transcripts::commit_splice_discard(db.data_dir(), session_id, &proof)
+                        {
+                            Ok(transcripts::SpliceOutcome::Applied { post_stamp }) => {
+                                Some(post_stamp)
+                            }
+                            Ok(transcripts::SpliceOutcome::Stale) => {
+                                if let Some(marked) = &marked_intent {
+                                    db.undo_pending_intent_mark(session_id, marked);
+                                }
+                                None
+                            }
+                            Err(error) => {
+                                db.fence_session(session_id);
+                                return Err(error);
+                            }
+                        };
+                    if let Some(post_stamp) = applied {
+                        let deleted_ids = proof.discarded_ids.clone();
+                        let kept_count = (proof.physical_ids.len() - deleted_ids.len()) as i64;
+                        let db_outcome = commit_splice_scoped_db(db, session_id, &plan, baseline)?;
+                        finish_scoped_intent_logging(db, session_id);
+                        match db_outcome {
+                            SpliceDbOutcome::Applied { token } => {
+                                plant_scoped_certificate(db, session_id, Some(&post_stamp), token);
+                            }
+                            SpliceDbOutcome::RepairedViaReseat(info) => {
+                                if let Some((stamp, token)) = info {
+                                    plant_scoped_certificate(db, session_id, Some(&stamp), token);
+                                }
+                            }
+                        }
+                        return Ok(DeleteMessagesResult {
+                            ok: true,
+                            session_id: session_id.to_string(),
+                            deleted_ids,
+                            kept_count,
+                            last_seq: kept_count,
+                        });
+                    }
                 }
             }
         }
@@ -8234,18 +9812,23 @@ pub fn delete_messages_scoped(
             // `messages` is already owned, so the survivors stay in place:
             // draining the discarded range moves only those rows out instead
             // of deep-cloning every kept message into a second Vec.
+            let physical_ids: Vec<String> =
+                messages.iter().map(|message| message.id.clone()).collect();
             let discarded: Vec<UiMessage> = messages.drain(index..end).collect();
             let retired = retired_family_roots(db, session_id, &messages, &discarded)?;
             guard_retired_families(db, session_id, &retired)?;
-            rewrite_transcript_from_retiring(
+            let intent = scoped_intent_payload(None, &physical_ids, &deleted_ids, &retired);
+            let info = rewrite_transcript_body_retiring_intent(
                 db,
                 session_id,
                 &preimage,
                 &messages,
-                &[],
                 &retired,
                 Some(&deleted_ids),
+                Some(intent),
             )?;
+            finish_scoped_intent_logging(db, session_id);
+            plant_scoped_certificate(db, session_id, Some(&info.0), info.1);
             let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -8272,21 +9855,26 @@ pub fn delete_messages_scoped(
                 .iter()
                 .map(|message| message.id.clone())
                 .collect();
+            let physical_ids: Vec<String> =
+                messages.iter().map(|message| message.id.clone()).collect();
             let retired =
                 retired_family_roots(db, session_id, &messages[..turn_end], &messages[turn_end..])?;
             guard_retired_families(db, session_id, &retired)?;
+            let intent = scoped_intent_payload(None, &physical_ids, &deleted_ids, &retired);
             // Same owned-Vec reuse as the turn scope: truncate in place
             // instead of cloning the surviving prefix into a second Vec.
             messages.truncate(turn_end);
-            rewrite_transcript_from_retiring(
+            let info = rewrite_transcript_body_retiring_intent(
                 db,
                 session_id,
                 &preimage,
                 &messages,
-                &[],
                 &retired,
                 Some(&deleted_ids),
+                Some(intent),
             )?;
+            finish_scoped_intent_logging(db, session_id);
+            plant_scoped_certificate(db, session_id, Some(&info.0), info.1);
             let kept_count = messages.len() as i64;
             Ok(DeleteMessagesResult {
                 ok: true,
@@ -8552,6 +10140,7 @@ pub fn delete_tail_from(
     if anchor_message_id.is_empty() {
         return Err(anyhow!("INVALID_PARAMS: anchorMessageId required"));
     }
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("NOT_FOUND: session not found"));
     }
@@ -8680,23 +10269,50 @@ pub fn delete_tail_from(
     // `prepare_splice_discard`), the staged retained-lines owner replaces
     // the transcript without deserializing or repacking retained children.
     // Any doubt falls through to the existing branches below unchanged.
+    // The tail path runs no survivor validation, so nothing below
+    // plants a certificate over pre-existing index state.
     let mut spliced = false;
     if !has_revisions {
         let discard_set: HashSet<String> = tail_ids.iter().map(|id| id.to_string()).collect();
         // Tail keeps the pre-existing fold behavior (`Fold`): a changed
         // retained overlay falls back to the full rewrite below.
-        if let Ok(Some(proof)) = transcripts::prepare_splice_discard(
+        if let Ok(Some(mut proof)) = transcripts::prepare_splice_discard(
             data_dir,
             session_id,
             &discard_set,
             false,
             transcripts::SpliceOverlayPolicy::Fold,
         ) {
-            if matches!(
-                transcripts::commit_splice_discard(data_dir, session_id, &proof),
-                Ok(transcripts::SpliceOutcome::Applied)
-            ) {
-                spliced = true;
+            if proof.intent.is_none() {
+                let stamp = transcripts::transcript_source_stamp(data_dir, session_id);
+                proof.intent = Some(scoped_intent_payload(
+                    stamp.as_ref(),
+                    &proof.physical_ids,
+                    &proof.discarded_ids,
+                    &[],
+                ));
+            }
+            // Ownership of this attempt's pending install (see the
+            // prepared-tail seam): undone only on pre-publication
+            // `Stale`, so the packed/plain fallthrough marks its
+            // own intent evidence unblocked.
+            let marked_intent = proof
+                .intent
+                .as_ref()
+                .map(|intent| db.mark_pending_intent_evidence(session_id, intent));
+            match transcripts::commit_splice_discard(data_dir, session_id, &proof) {
+                Ok(transcripts::SpliceOutcome::Applied { .. }) => {
+                    spliced = true;
+                }
+                Ok(transcripts::SpliceOutcome::Stale) => {
+                    if let Some(marked) = &marked_intent {
+                        db.undo_pending_intent_mark(session_id, marked);
+                    }
+                }
+                Err(error) => {
+                    db.fence_session(session_id);
+                    return Err(error);
+                }
             }
         }
     }
@@ -8722,23 +10338,81 @@ pub fn delete_tail_from(
         .messages;
         let session_created = session_created_at(db, session_id)?;
         let compactions = restamp_for_rewrite(&survivors, &compactions);
-        transcripts::write_transcript_with_compactions(
+        // Packed-child cut: the full survivor sequence is survivors +
+        // tail; the intent rides the funnel publish.
+        let mut full_ids: Vec<String> = survivors.iter().map(|record| record.id.clone()).collect();
+        full_ids.extend(tail_records.iter().map(|record| record.id.clone()));
+        let tail_discarded: Vec<String> = tail_records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        let tail_stamp = transcripts::transcript_source_stamp(data_dir, session_id);
+        let tail_intent =
+            scoped_intent_payload(tail_stamp.as_ref(), &full_ids, &tail_discarded, &[]);
+        db.mark_pending_intent(session_id, Some(&tail_intent));
+        transcripts::write_transcript_with_compactions_intent(
             data_dir,
             session_id,
             &session_created,
             &survivors,
             &compactions,
+            tail_intent,
         )?;
     } else {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(transcripts::transcript_path(data_dir, session_id)?)?;
-        file.set_len(cut_offset)?;
-        file.sync_all()?;
+        // Plain cut: journal BEFORE mutating the file, exactly like
+        // the splice/packed branches. A crash or commit failure
+        // between the truncation and the index transaction below
+        // must replay from this intent on a cold connection (no
+        // in-process marks), not strand stale index rows. Reached
+        // when revisions exist, when the splice declined/stale, and
+        // there are no packed child rows. The full pre sequence is
+        // the index's seq-ordered ids (no survivor text is read);
+        // any file/index drift makes replay classify to the strict
+        // reseat against the live file, never a stale plan.
+        let tail_discarded: Vec<String> = tail_records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        let tail_stamp = transcripts::transcript_source_stamp(data_dir, session_id);
+        let full_ids: Vec<String> = {
+            let mut stmt = db.conn().prepare_cached(
+                "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+            )?;
+            let qr = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in qr {
+                ids.push(row?);
+            }
+            ids
+        };
+        let tail_intent =
+            scoped_intent_payload(tail_stamp.as_ref(), &full_ids, &tail_discarded, &[]);
+        // Durable journal first: a write failure returns before the
+        // file is touched, and nothing has been marked or fenced.
+        transcripts::scoped_intent::write_intent(data_dir, session_id, &tail_intent)?;
+        db.mark_pending_intent(session_id, Some(&tail_intent));
+        let truncate = (|| -> Result<()> {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(transcripts::transcript_path(data_dir, session_id)?)?;
+            file.set_len(cut_offset)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = truncate {
+            // Journal is durable: replay (live-file classification
+            // covers truncated, untouched, and drifted files alike)
+            // owns recovery; fence until it runs.
+            db.fence_session(session_id);
+            return Err(error);
+        }
     }
     transcripts::layout::invalidate(data_dir, session_id);
 
-    let tx = db.conn().unchecked_transaction()?;
+    // Scoped FULL commit: the durable barrier for this intent. The
+    // guard rolls back on any failed COMMIT before the connection
+    // is reused, and the fence below retains replay.
+    let tx = ImmediateGuard::begin_full_sync(db.conn())?;
     {
         let mut delete =
             tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND id = ?2")?;
@@ -8756,7 +10430,14 @@ pub fn delete_tail_from(
     )?;
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![kept_count, now_ms(), session_id])?;
-    tx.commit()?;
+    if let Err(error) = tx.commit() {
+        db.fence_session(session_id);
+        return Err(error);
+    }
+    // No certificate plant here (see `spliced`): the tail path runs
+    // no survivor validation, so the next ordinary delete must
+    // revalidate strictly.
+    finish_scoped_intent_logging(db, session_id);
 
     Ok(DeleteTailFromResult {
         ok: true,
@@ -8799,6 +10480,7 @@ pub fn truncate_from(
     from_message_id: Option<&str>,
     truncate_before: Option<i64>,
 ) -> Result<TruncateFromResult> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     // One parsed preimage: the cut is selected from its live projection and the
     // same parse answers the provenance check and the checkpoint filter below.
     if session_summary(db, session_id)?.is_none() {
@@ -8999,6 +10681,7 @@ pub fn save_message_revision(
     messages: &[UiMessage],
     make_active: bool,
 ) -> Result<MessageRevisionSummary> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     if root_user_id.trim().is_empty() {
         return Err(anyhow!("rootUserId required"));
     }
@@ -9104,6 +10787,7 @@ pub fn refresh_message_revision(
     revision_index: i64,
     messages: &[UiMessage],
 ) -> Result<MessageRevisionSummary> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     if messages.is_empty() {
         return Err(anyhow!("messages required"));
     }
@@ -9342,6 +11026,7 @@ pub fn save_active_branch_revision(
     db: &Database,
     session_id: &str,
 ) -> Result<Option<ActiveRevisionSave>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let Some(detail) = get_session(db, session_id)? else {
         return Ok(None);
     };
@@ -9855,6 +11540,7 @@ pub fn activate_message_revision(
     revision_index: i64,
     prefix: &[UiMessage],
 ) -> Result<Vec<UiMessage>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let session_created = session_created_at(db, session_id)?;
     {
         let conn = db.conn();
@@ -10309,6 +11995,18 @@ pub fn end_turn_settling(
 // ---- search -----------------------------------------------------------------
 
 pub fn search_messages(db: &Database, query: &str, limit: i64) -> Result<Vec<SearchHit>> {
+    // Localized recovery: sessions whose scoped-delete replay still
+    // fails are excluded from hits below (never served stale, never
+    // failing unrelated sessions' searches).
+    let unresolved = recover_tracked_scoped_intents(db);
+    let exclusion = if unresolved.is_empty() {
+        String::new()
+    } else {
+        let placeholders: Vec<String> = (0..unresolved.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect();
+        format!(" AND m.session_id NOT IN ({})", placeholders.join(", "))
+    };
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
@@ -10330,13 +12028,13 @@ pub fn search_messages(db: &Database, query: &str, limit: i64) -> Result<Vec<Sea
         // instead of the window around the hit. The two forms were compared row
         // for row: with the repeated MATCH, id, order and snippet
         // text are identical; without it, 0 of 20 snippets match.
-        let mut stmt = db.conn().prepare_cached(
+        let sql = format!(
             "WITH hits AS (
                SELECT m.id, m.mid, m.session_id, s.title, m.role, m.created_at
                FROM messages_fts
                JOIN messages m ON m.mid = messages_fts.rowid
                JOIN sessions s ON s.id = m.session_id
-               WHERE messages_fts MATCH ?1
+               WHERE messages_fts MATCH ?1{exclusion}
                ORDER BY m.created_at DESC LIMIT ?2
              )
              SELECT hits.id, hits.session_id, hits.title, hits.role,
@@ -10345,9 +12043,19 @@ pub fn search_messages(db: &Database, query: &str, limit: i64) -> Result<Vec<Sea
                      FROM messages_fts
                      WHERE messages_fts MATCH ?1
                        AND messages_fts.rowid = hits.mid)
-             FROM hits",
-        )?;
-        let rows = stmt.query_map(params![quoted, limit], |row| {
+             FROM hits"
+        );
+        let mut stmt = db.conn().prepare_cached(&sql)?;
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(quoted),
+            rusqlite::types::Value::Integer(limit),
+        ];
+        args.extend(
+            unresolved
+                .iter()
+                .map(|id| rusqlite::types::Value::Text(id.clone())),
+        );
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
             Ok(SearchHit {
                 message_id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -10357,21 +12065,50 @@ pub fn search_messages(db: &Database, query: &str, limit: i64) -> Result<Vec<Sea
                 snippet: row.get(5)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows: Vec<SearchHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Bounded exact-path discovery over just the returned
+        // sessions: a standing intent this connection never tracked
+        // is replayed for that session only, and its rows are never
+        // served from the pre-replay snapshot (dropped here; the
+        // next search sees the reconciled index).
+        let candidates: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            rows.iter()
+                .filter(|row| seen.insert(row.session_id.clone()))
+                .map(|row| row.session_id.clone())
+                .collect()
+        };
+        let (attempted, unresolved) = catalog_recover_candidates(db, &candidates);
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                !attempted.contains(&row.session_id) && !unresolved.contains(&row.session_id)
+            })
+            .collect())
     } else {
         let escaped = query
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
-        let mut stmt = db.conn().prepare_cached(
+        let sql = format!(
             "SELECT m.id, m.session_id, s.title, m.role, m.created_at,
                     substr(m.text, 1, 160)
              FROM messages m
              JOIN sessions s ON s.id = m.session_id
-             WHERE m.text LIKE '%' || ?1 || '%' ESCAPE '\\'
-             ORDER BY m.created_at DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![escaped, limit], |row| {
+             WHERE m.text LIKE '%' || ?1 || '%' ESCAPE '\\'{exclusion}
+             ORDER BY m.created_at DESC LIMIT ?2"
+        );
+        let mut stmt = db.conn().prepare_cached(&sql)?;
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(escaped),
+            rusqlite::types::Value::Integer(limit),
+        ];
+        args.extend(
+            unresolved
+                .iter()
+                .map(|id| rusqlite::types::Value::Text(id.clone())),
+        );
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
             Ok(SearchHit {
                 message_id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -10381,7 +12118,26 @@ pub fn search_messages(db: &Database, query: &str, limit: i64) -> Result<Vec<Sea
                 snippet: row.get(5)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows: Vec<SearchHit> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Bounded exact-path discovery over just the returned
+        // sessions: a standing intent this connection never tracked
+        // is replayed for that session only, and its rows are never
+        // served from the pre-replay snapshot (dropped here; the
+        // next search sees the reconciled index).
+        let candidates: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            rows.iter()
+                .filter(|row| seen.insert(row.session_id.clone()))
+                .map(|row| row.session_id.clone())
+                .collect()
+        };
+        let (attempted, unresolved) = catalog_recover_candidates(db, &candidates);
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                !attempted.contains(&row.session_id) && !unresolved.contains(&row.session_id)
+            })
+            .collect())
     }
 }
 
@@ -10676,7 +12432,11 @@ mod compaction_integration_tests;
 #[cfg(test)]
 mod delegation_runs_tests;
 #[cfg(test)]
+mod delete_durability_recovery_tests;
+#[cfg(test)]
 mod delete_fast_path_tests;
+#[cfg(test)]
+mod delete_locality_work_tests;
 #[cfg(test)]
 mod delete_options_tests;
 #[cfg(test)]

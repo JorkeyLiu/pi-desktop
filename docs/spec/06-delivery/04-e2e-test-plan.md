@@ -192,6 +192,51 @@
   and Rust `data_relocation` tests cover rollback and path/filesystem boundaries.
 
 
+### E2E-STORAGE-scoped-delete-crash-window-fencing
+
+- **Preconditions:** Built desktop/host with an isolated temporary
+  data directory seeded through public session APIs with two sessions:
+  A (unrelated) and B (target of a scoped turn delete), each carrying
+  a unique searchable term and a known last committed message count.
+  No real profile, provider, or running desktop is used.
+- **Steps:** 1) Before host open, seed B's pending scoped-delete
+  intent state in the isolated fixture. 2) Start the host/Electron
+  app; open the session list and run catalog search, legacy search,
+  and search-context for terms unique to A and to B. 3) While B is
+  fenced, attempt to open B, append to B, and scoped-delete from B;
+  repeat the same operations on A. 4) Resolve B's pending state and
+  restart the host; repeat the list, search, open, and append checks
+  for both sessions. 5) Finally whole-session delete B and confirm
+  the list no longer contains it.
+- **Expected:** While B's intent is pending or B is fenced, B stays
+  discoverable in `session.list` with its actual last committed
+  count (never a fabricated zero) and remains whole-session
+  deletable, but catalog and legacy search exclude B instead of
+  serving stale hits and search-context fails closed for B; targeted
+  reads, appends, and further scoped deletes on B fail closed or
+  recover first, while A lists, searches, opens, appends, and deletes
+  normally throughout. After pending-state resolution and restart
+  recovery, list counts, search results, and history agree with the
+  published transcript (survivors only, newer appends preserved),
+  appends land after the recovered tail, and a completed delete
+  leaves no intent behind.
+- **Coverage boundary:** The crash window itself — death or abort
+  between transcript publish/rename and the index commit — is
+  fault-injected and tested in Rust host-core
+  (`crates/host-core/src/sessions/delete_durability_recovery_tests.rs`,
+  e.g. `post_swap_crash_then_reopen_search_and_append_are_consistent`,
+  `corrupt_intent_localizes_to_affected_session_only`,
+  `list_sessions_recovers_pending_delete_before_serving_counts`, and
+  `legacy_search_context_and_inflight_are_fenced_until_recovery`).
+  This E2E scenario covers only the observable list/search/recovery
+  semantics over a seeded pending-intent fixture and real
+  host/Electron processes; it does not claim E2E exercised fault
+  injection.
+- **Specs:** [Data Storage](../03-runtime/04-data-storage.md) §2.1/§3/§4.8/§5;
+  [ADR session-storage-delegated-histories](../../adr/session-storage-delegated-histories.md).
+- **Status:** Documented plan only; no existing E2E suite run is
+  claimed for this scenario.
+
 ### E2E-LEGACY-DICTATION-idle-model-release
 
 - **Preconditions:** Exercise the retained local Dictation service through its
@@ -8084,6 +8129,28 @@ window; opening a normal panel afterward must still work.
   IPC, loopback fixture only, small synthetic data in isolated
   temporary data/profile/project trees, no `verify:ui:*`, no user
   instance, profile, or real history.
+
+- **Heavy-child delete fine timing (session G, opt-in)**:
+  `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES > 0` seeds session G, whose
+  unrelated heavy child payload precedes the target turn; the rendered
+  path is a single trigger click and a single confirm click (no cancel
+  attempt). The existing 250 ms `waitForMenuGeometry` poll stays the
+  menu-geometry gate and its stage timing. Additive in-page evidence
+  (`scripts/e2e/transcript-delete-fine-timing.mjs`, one capture click
+  listener + one `MutationObserver`, renderer clock; unit-tested by
+  `scripts/e2e/transcript-delete-fine-timing.test.mjs`) records exactly
+  two durations in `phases.heavyChildDelete.fineTiming` (and in the
+  failure diagnostic): `triggerClickToMenuOpenMs` — trigger click to
+  menu logical open, stamped only when `.message-delete-menu-popover`
+  gains `.is-open` (AnchoredMenu adds it after rAF positioning; the
+  hidden first mount, first paint, and any geometry pass never stamp
+  it) — and `confirmClickToRowDomGoneMs` — confirm click to the target
+  row's `[data-message-id]` DOM disappearance. Both durations must be
+  valid on a successful delete: unstamped or out-of-order stamp pairs
+  summarize to `null` (never clamped), and the runner requires both to
+  be finite before the heavy phase is reported; collection never throws
+  or masks the original error, and the probe is always removed.
+  Wall/stage timings remain descriptive, never a budget.
 
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
@@ -25753,21 +25820,62 @@ verification on the read itself; that is the accepted boundary above.
 ## E2E-RETAINED-PROOF: aggregate retained proof for scoped turn/after splices (spec 03-runtime §04 §2.1/§5, ADR session-storage-delegated-histories supplement)
 
 Ordinary explicit scoped `"turn"` / `"after"` deletes over a transcript
-with retained packed child sub-histories may reuse an in-process
-aggregate retained proof instead of re-reading the retained frames. The
-proof covers digests only (exact source stamp, ordered packed refs,
-derived index columns), is never persisted, and proofs are established
-by a publishing rewrite in this process or by a strict explicit
+with retained packed child sub-histories may reuse an aggregate
+retained proof instead of re-reading the retained frames. The proof
+covers digests only (the exact planting source key captured before
+verification, ordered packed refs by identity plus
+call/tool/lineage/hint metadata, derived index columns). A planted
+proof is also persisted as a versioned, self-checked schema-2
+sidecar holding only the session id, the pack generation stamps,
+its digests, and an unkeyed checksum over them — no owner stamp,
+no paths (`<session_id>.retained-proof.json`, atomically replaced)
+— so it survives a restart, including across owner-only appends
+(inline/checkpoint rows, e.g. repeated `appendCompaction` writes;
+the owner stamp is deliberately not part of the reusable evidence,
+while the splice's own full owner+packs+snapshot operation stamp
+still fences the operation itself); a durable hit is admitted only
+through the same pack-stamp plus packed-digest fence as a memory
+hit (valid self-check, stored packs exactly the current packs,
+current ordered refs hashing to the stored packed digest), subject
+to the caller's stored-columns revalidation, and a missing,
+corrupt, wrong-schema (including schema 1), self-check-failing, or
+pack/digest-mismatched sidecar is a plain miss to strict
+verification. Schema-1 sidecars are never migrated or seeded into
+schema 2 (no conversion on load, startup, or ordinary read): the
+strict path runs until the next durable publication (locked splice
+commit after its rename succeeds, or locked rewrite funnel)
+rewrites the sidecar as schema 2 — off-lock preparation plants in
+memory only and never publishes, so a commit that never lands
+leaves no sidecar behind — and re-planting identical schema-2
+evidence does not rewrite it. The sidecar is read only through a
+bounded regular-file read (symlink final component, non-regular
+path, oversize, non-UTF-8, and growth past the bound during the
+read are plain misses; source stamps likewise require regular
+files). The sidecar is derived state, never a message
+fact. The self-check is an unkeyed checksum, not a MAC or
+signature — it catches corruption and single-field edits that do
+not recompute it, while a local writer who recomputes it is inside
+the same trusted local boundary as the transcript files — and a
+proof hit is never evidence about a retained body it did not read:
+frame bodies are hash/shape-verified only at plant time, on the
+strict fallback, and on true reads, so body-only corruption of a
+retained frame is detected at its next true read, not at splice
+time. Proofs are established by a publishing rewrite or by a strict
+explicit
 `turn`/`after` preparation (no ordinary read path seeds one): strict
-preparation establishes the digests under the original source key once
-its end-of-preparation stamp recheck passes, before any commit — even
-if that commit never happens the proof still points at the original
-unchanged source — and a successful commit re-registers them under the
-post-rename key. Host-level Rust tests
+preparation establishes the digests in memory only under the original
+source key once its end-of-preparation stamp recheck passes (off-lock
+preparation never publishes durably, so a commit that never lands
+leaves no sidecar behind), and the locked commit — after its rename
+succeeds — durably re-registers them under the post-rename key. Host-level Rust tests
 in `crates/host-core/src/sessions/retained_proof_tests.rs` pin the
 behavior below with test-only read counters (`pack_bytes_read` /
 `pack_frames_read`); frame counts are reported as counts, never as
 wall-clock claims, and no volatile bound value is asserted here.
+Status for the schema-2 contract: rendered Electron e2e is NOT RUN
+in this revision and no e2e success is claimed for it; the scenarios
+below are pinned at host level by the named Rust tests, not by a
+rendered-path run.
 
 ### E2E-RETAINED-PROOF-warm-hit-skips-retained-frames
 
@@ -25787,15 +25895,19 @@ wall-clock claims, and no volatile bound value is asserted here.
 
 ### E2E-RETAINED-PROOF-cold-and-miss-fall-back-to-strict
 
-- **Cold process:** with no live proof (fresh process or dropped cache)
-  the first scoped delete pays the strict per-frame hash+shape
-  verification (retained frames are read), succeeds identically; the
-  preparation establishes the proof under the original source key once
-  its end-of-preparation stamp recheck passes (before commit), and the
-  successful commit re-registers it under the post-rename key for the
-  next delete. The
-  proof is in-process only: nothing proof-shaped may appear on disk, and a restart returns
-  to the cold path.
+- **Cold process:** with no live proof (fresh process without a valid
+  durable sidecar, or dropped memory and sidecar) the first scoped
+  delete pays the strict per-frame hash+shape verification (retained
+  frames are read), succeeds identically; the preparation establishes
+  the proof in memory only under the original source key once its
+  end-of-preparation stamp recheck passes (off-lock preparation never
+  publishes durably), and the locked commit, after its rename
+  succeeds, durably re-registers it under the post-rename key for the
+  next delete. After a restart, a surviving schema-2 sidecar whose
+  self-check is valid and whose pack stamps and digests still match
+  exactly yields the same zero-read hit; a missing, corrupt,
+  wrong-schema (including schema 1), self-check-failing, or
+  pack-mismatched sidecar returns to this cold strict path.
 - **Reference tamper:** re-pin a retained ref's payload hash (or move a
   pack generation): the proof misses, strict verification decides, and
   the delete refuses without mutating the owner or the pack.
@@ -25807,6 +25919,36 @@ wall-clock claims, and no volatile bound value is asserted here.
   preparation is paused: no proof is planted for the moved source, the
   splice misses to retry/fallback locked, and the next delete over the
   live source verifies strictly again.
+- **Owner-only appends carry the proof (schema 2):** after the
+  in-memory proof is dropped (cold restart), move only the owner
+  stamp, or file three `appendCompaction` checkpoint appends (owner
+  moves, packs and ordered refs untouched) and then reset memory:
+  the scoped delete still reuses the durable proof at zero retained
+  pack bytes/frames read, and the appended checkpoints survive.
+  Covered by
+  `owner_stamp_only_change_after_restart_still_reuses_durable_proof`
+  and
+  `durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset`.
+  The splice operation itself keeps its full owner+packs+snapshot
+  operation fence; only the reusable evidence excludes the owner
+  stamp.
+- **Pack-stamp and ref-metadata misses:** move only a pack stamp, or
+  rewrite only a retained ref's metadata (e.g. its call id) in the
+  owner, after a memory clear: the proof misses, the strict path
+  reads the retained frame, and the scoped answer is unchanged.
+  Covered by `pack_stamp_change_after_restart_falls_back_to_strict`
+  and `ref_metadata_change_after_restart_falls_back_to_strict`.
+- **Schema-1 and self-check misses, no migration seeding:** a
+  schema-1 sidecar, a corrupt sidecar, or a digest tampered without
+  recomputing the self-check is a plain miss to the strict path; no
+  load, startup, or ordinary read converts or seeds a schema-1
+  proof into schema 2 — only the next durable publication (locked
+  splice commit after its rename succeeds, or locked rewrite funnel)
+  rewrites the sidecar as schema 2; off-lock preparation alone never
+  publishes. Covered by
+  `corrupt_and_wrong_schema_durable_sidecar_fall_back_to_strict` and
+  the `tampered_*_in_durable_sidecar_*` tests. Rendered-path e2e for
+  this schema-2 behavior is NOT RUN; no e2e success is claimed.
 
 ### E2E-RETAINED-PROOF-body-only-corruption-delayed-detection
 

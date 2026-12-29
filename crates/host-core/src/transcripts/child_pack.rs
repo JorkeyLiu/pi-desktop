@@ -819,6 +819,96 @@ pub(crate) fn fsync_dir(dir: &Path) {
     }
 }
 
+/// Checked directory sync for durability-ordered publish sequences
+/// (scoped-delete intent): unlike [`fsync_dir`], which swallows every
+/// failure, this reports them so the caller can refuse to rename on a
+/// failed sync (nothing has been published yet) instead of silently
+/// claiming durability it does not have.
+///
+/// Unix: open the directory and `sync_all`. Windows: there is no
+/// in-tree verified portable directory-flush primitive (opening a
+/// directory handle for flushing needs `CreateFileW` with
+/// `FILE_FLAG_BACKUP_SEMANTICS`, whose NTFS flush semantics are not
+/// established here), so this returns an unsupported error and
+/// callers fall back to the legacy best-effort [`fsync_dir`] path —
+/// never a refusal to delete, and never a false durability claim.
+/// The Windows branch choice is escalated to the caller of the
+/// scoped-delete work; see the phase report.
+pub(crate) fn fsync_dir_checked(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if dir_sync_failure_armed_for(dir) {
+        anyhow::bail!("injected directory sync failure for {}", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        let handle =
+            File::open(dir).with_context(|| format!("open directory {}", dir.display()))?;
+        handle
+            .sync_all()
+            .with_context(|| format!("sync directory {}", dir.display()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Err(anyhow!(
+            "directory sync unsupported on windows; legacy best-effort path required"
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(anyhow!("directory sync unsupported on this platform"))
+    }
+}
+
+/// Whether the checked directory sync is supported-and-checked on
+/// this platform (Unix today). Callers that must not silently lose
+/// durability use this to choose the legacy fallback explicitly.
+pub(crate) fn dir_sync_checked_supported() -> bool {
+    cfg!(unix)
+}
+
+#[cfg(test)]
+static DIR_SYNC_FAILURES: std::sync::OnceLock<std::sync::Mutex<Vec<(String, usize)>>> =
+    std::sync::OnceLock::new();
+
+/// Test-only one-shot directory-sync failure, keyed by a path
+/// fragment so parallel tests never consume another's injection.
+/// `skip` matching checked syncs pass first; the next one fails.
+#[cfg(test)]
+pub(crate) fn arm_dir_sync_failure_for_test(path_fragment: &str) {
+    arm_dir_sync_failure_after_for_test(path_fragment, 0);
+}
+
+#[cfg(test)]
+pub(crate) fn arm_dir_sync_failure_after_for_test(path_fragment: &str, skip: usize) {
+    DIR_SYNC_FAILURES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .push((path_fragment.to_string(), skip));
+}
+
+#[cfg(test)]
+fn dir_sync_failure_armed_for(dir: &Path) -> bool {
+    let Some(registered) = DIR_SYNC_FAILURES.get() else {
+        return false;
+    };
+    let text = dir.to_string_lossy().into_owned();
+    let mut registered = registered.lock().unwrap();
+    let Some(index) = registered
+        .iter()
+        .position(|(fragment, _)| text.contains(fragment.as_str()))
+    else {
+        return false;
+    };
+    if registered[index].1 > 0 {
+        registered[index].1 -= 1;
+        return false;
+    }
+    registered.remove(index);
+    true
+}
 /// Refuse a symlinked pack path: pack files are app-owned siblings, and a
 /// planted link must not redirect frame writes or reads outside the
 /// sessions directory.
@@ -1404,7 +1494,9 @@ fn migrate_locked(data_dir: &Path, session_id: &str, session_created_at: &str) -
         let _ = fs::remove_file(&owner_tmp);
         return Err(error);
     }
-    publish_generation(data_dir, session_id, gen, &path, &pack_tmp, &owner_tmp)
+    publish_generation(
+        data_dir, session_id, gen, &path, &pack_tmp, &owner_tmp, false,
+    )
 }
 
 fn publish_generation(
@@ -1414,16 +1506,25 @@ fn publish_generation(
     owner_path: &Path,
     pack_tmp: &Path,
     owner_tmp: &Path,
+    checked: bool,
 ) -> Result<()> {
     let pack = pack_path(data_dir, session_id, gen)?;
     fs::rename(pack_tmp, &pack)
         .with_context(|| format!("publish child pack {}", pack.display()))?;
     if let Some(parent) = owner_path.parent() {
-        fsync_dir(parent);
+        if checked && dir_sync_checked_supported() {
+            fsync_dir_checked(parent)?;
+        } else {
+            fsync_dir(parent);
+        }
     }
     swap_into_place(owner_tmp, owner_path)?;
     if let Some(parent) = owner_path.parent() {
-        fsync_dir(parent);
+        if checked && dir_sync_checked_supported() {
+            fsync_dir_checked(parent)?;
+        } else {
+            fsync_dir(parent);
+        }
     }
     delete_gens_except(data_dir, session_id, Some(gen));
     super::layout::invalidate(data_dir, session_id);
@@ -1643,14 +1744,21 @@ pub(crate) fn publish_rewrite(
     has_children: bool,
     pack_tmp: &Path,
     owner_tmp: &Path,
+    checked: bool,
 ) -> Result<()> {
     let path = super::transcript_path(data_dir, session_id)?;
     if has_children {
-        publish_generation(data_dir, session_id, gen, &path, pack_tmp, owner_tmp)?;
+        publish_generation(
+            data_dir, session_id, gen, &path, pack_tmp, owner_tmp, checked,
+        )?;
     } else {
         swap_into_place(owner_tmp, &path)?;
         if let Some(parent) = path.parent() {
-            fsync_dir(parent);
+            if checked && dir_sync_checked_supported() {
+                fsync_dir_checked(parent)?;
+            } else {
+                fsync_dir(parent);
+            }
         }
         delete_gens_except(data_dir, session_id, None);
         super::layout::invalidate(data_dir, session_id);

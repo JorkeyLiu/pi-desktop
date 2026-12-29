@@ -465,7 +465,7 @@ impl OffsetReader {
     }
 }
 
-enum OwnerLookup {
+pub(super) enum OwnerLookup {
     Absent,
     One(String),
     /// More than one distinct owning turn (or a database failure): the
@@ -477,7 +477,7 @@ enum OwnerLookup {
 /// The reliable owning turn for one message id, by the same join the
 /// whole-session ownership load uses. Duplicate index rows naming the same
 /// turn stay unambiguous; distinct turns refuse.
-fn targeted_owner(db: &Database, session_id: &str, message_id: &str) -> OwnerLookup {
+pub(super) fn targeted_owner(db: &Database, session_id: &str, message_id: &str) -> OwnerLookup {
     let conn = db.conn();
     let mut stmt = match conn.prepare_cached(
         "SELECT m.turn_id
@@ -568,23 +568,73 @@ fn compute_boundary(
     anchor_owner: &Option<String>,
     owner_cache: &mut HashMap<String, Option<String>>,
 ) -> Option<Option<usize>> {
-    for (slot, candidate) in rows.iter().enumerate().skip(anchor_slot + 1) {
-        let row = &candidate.projection;
-        if row.role != "user" || is_hidden(row) {
-            continue;
-        }
-        let boundary = match anchor_owner.as_deref() {
-            Some(_) => {
-                let row_owner = owner_for(db, session_id, &row.id, owner_cache)?;
-                is_boundary(row, anchor_owner.as_deref(), row_owner.as_deref())
+    let end = compute_turn_end(
+        rows,
+        anchor_slot,
+        anchor_owner.as_deref(),
+        |row| &row.projection,
+        |id| owner_for(db, session_id, id, owner_cache),
+    )?;
+    Some((end < rows.len()).then_some(end))
+}
+
+/// The shared turn-bound loop: successive top-level visible user rows
+/// after the anchor, until the first genuine boundary (inclusive).
+/// `is_boundary` is the single owner of the steering rule: proven
+/// owners override steering in both directions, and a missing owner on
+/// either side falls back to the non-steering rule. When the anchor
+/// owner is absent the resolver is never called, so successors cost
+/// zero ownership queries. The resolver returns outer `None` on
+/// ambiguous ownership, which propagates as caller fallback. Returns
+/// the boundary slot, or `rows.len()` when the turn runs to the end.
+fn compute_turn_end<T>(
+    rows: &[T],
+    anchor_slot: usize,
+    anchor_owner: Option<&str>,
+    projection: impl Fn(&T) -> &LightProjection,
+    mut owner_for_row: impl FnMut(&str) -> Option<Option<String>>,
+) -> Option<usize> {
+    let mut turn_end = anchor_slot + 1;
+    while turn_end < rows.len() {
+        let row = projection(&rows[turn_end]);
+        if row.role == "user" && !is_hidden(row) {
+            let row_owner = match anchor_owner {
+                Some(_) => owner_for_row(&row.id)?,
+                None => None,
+            };
+            if is_boundary(row, anchor_owner, row_owner.as_deref()) {
+                break;
             }
-            None => is_boundary(row, None, None),
-        };
-        if boundary {
-            return Some(Some(slot));
         }
+        turn_end += 1;
     }
-    Some(None)
+    Some(turn_end)
+}
+
+/// The turn end for one anchor over completed light projections,
+/// resolved with targeted point ownership lookups only (anchor, then
+/// each visible successor until the boundary). `None` is ambiguous
+/// or erroneous ownership: the caller falls back to the full oracle
+/// instead of guessing.
+pub(super) fn targeted_turn_end(
+    db: &Database,
+    session_id: &str,
+    rows: &[LightProjection],
+    anchor_slot: usize,
+) -> Option<usize> {
+    let anchor_owner = match targeted_owner(db, session_id, &rows[anchor_slot].id) {
+        OwnerLookup::Absent => None,
+        OwnerLookup::One(turn_id) => Some(turn_id),
+        OwnerLookup::Ambiguous => return None,
+    };
+    let mut owner_cache: HashMap<String, Option<String>> = HashMap::new();
+    compute_turn_end(
+        rows,
+        anchor_slot,
+        anchor_owner.as_deref(),
+        |row| row,
+        |id| owner_for(db, session_id, id, &mut owner_cache),
+    )
 }
 
 /// Whether the snapshot sidecar holds any bytes. A missing or empty sidecar
