@@ -18,7 +18,7 @@ import { parseProbe, probed, propsProbe, slotMounts, slotSsr } from "./helpers/s
 
 const { chat } = catalogs.en;
 const USER_KEYS = [chat.copy, chat.editMessage, chat.deleteMessage];
-const REPLY_KEYS = [chat.copy, chat.forkResponse, chat.retry];
+const REPLY_KEYS = [chat.copy, chat.forkResponse, chat.retry, chat.rebuildContextHere];
 
 const USER = {
   id: "u1",

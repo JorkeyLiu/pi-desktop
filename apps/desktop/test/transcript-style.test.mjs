@@ -355,11 +355,38 @@ test("stopping a turn undoes an unanswered prompt or settles the partial reply",
     /const merged = mergeLiveSessionMessages\(fullMessages, get\(\)\.messages\)/,
   );
   assert.match(storeSource, /resolveComposerSmartStop\(merged, submittedDraft\)/);
-  // The rewrite is a committed transaction the local undo waits for: the
-  // restore publishes only once the host holds the surviving rows.
+  // The withdrawal prefers the scoped physical tail cut and only falls back
+  // to the full durable rewrite when the host refuses that anchor; either
+  // way the draft restore publishes only after the durable write succeeds.
+  const durableHelper = storeSource.slice(
+    storeSource.indexOf("async function replaceSessionMessagesDurably("),
+    storeSource.indexOf("export function createTranscriptSlice"),
+  );
+  assert.ok(durableHelper.length > 0, "the durable rewrite helper must be present");
+  assert.match(durableHelper, /await api\.replaceSessionMessages\(sessionId, kept\);[\s\S]*?return true;/);
+  assert.match(durableHelper, /catch \{[\s\S]*?return false;/, "a failed durable rewrite reports failure instead of throwing past the publish gate");
+  const tailAttempt = durableHelper.indexOf("await api.deleteSessionTailFrom(sessionId, anchorMessageId);");
+  const durableFallback = durableHelper.indexOf("return replaceSessionMessagesDurably(sessionId, kept);");
+  assert.ok(tailAttempt >= 0, "the scoped tail cut names its anchor");
+  assert.ok(durableFallback > tailAttempt, "the full durable rewrite is only the fallback after the scoped tail cut");
+  assert.match(durableHelper, /if \(kept\.length >= merged\.length\) return true;/);
+  assert.match(durableHelper, /const anchorMessageId = merged\[kept\.length\]\?\.id;/);
   assert.match(
     storeSource,
-    /const withdrawn =\s*fullStop\.kept\.length >= merged\.length \|\|\s*\(await replaceSessionMessagesDurably\(sessionId, fullStop\.kept\)\)/,
+    /const withdrawn =\s*fullStop\.kept\.length >= merged\.length \|\|\s*\(await deleteWithdrawnTailDurably\(sessionId, merged, fullStop\.kept\)\)/,
+  );
+  const publishTest = storeSource.slice(storeSource.indexOf("const withdrawn ="));
+  const withdrawnGuard = publishTest.indexOf("if (withdrawn) {");
+  const draftPublish = publishTest.indexOf("composerPrefill: { ...fullStop.draft, sessionId }", withdrawnGuard);
+  const keptRowsFallthrough = publishTest.indexOf("// The host kept the rows, so the transcript keeps them too");
+  assert.ok(
+    withdrawnGuard >= 0 && draftPublish > withdrawnGuard && keptRowsFallthrough > draftPublish,
+    "on durable failure nothing publishes: the transcript keeps its rows and the stop settles without a restore",
+  );
+  assert.match(
+    storeSource,
+    /\.\.\.\(withdrawn\s*\?\s*\{ composerPrefill: \{ \.\.\.fullStop\.draft, sessionId \} \}\s*:\s*\{\}\)/,
+    "even after leaving the session mid-write, the prefill publishes only when withdrawn",
   );
   // Settling a partial reply is renderer-only: the runtime's aborted final row
   // (or its checkpoint) is the durable copy, and a rewrite from this snapshot
@@ -618,7 +645,27 @@ test("conversation minimap hides until content overflows one viewport", () => {
     minimapSource,
     /window\.addEventListener\("resize", scheduleResize\)/,
   );
-  assert.match(minimapSource, /new ResizeObserver\(scheduleResize\)/);
+  // Content resizes settle instead of measuring per token: the settle timer
+  // restarts on each fire, the 1s cap starts at the first unmeasured resize
+  // and is not restarted, and window resize still measures directly.
+  assert.match(minimapSource, /const CONTENT_SETTLE_MS = 250;/);
+  assert.match(minimapSource, /const CONTENT_MAX_WAIT_MS = 1000;/);
+  assert.match(minimapSource, /new ResizeObserver\(scheduleContentSettle\)/);
+  assert.match(
+    minimapSource,
+    /const scheduleContentSettle = \(\) => \{[\s\S]*?if \(contentSettleTimer\) clearTimeout\(contentSettleTimer\);[\s\S]*?contentSettleTimer = setTimeout\(runContentMeasure, CONTENT_SETTLE_MS\);[\s\S]*?contentMaxWaitTimer \?\?= setTimeout\(runContentMeasure, CONTENT_MAX_WAIT_MS\);[\s\S]*?\};/,
+    "the settle window restarts per fire while the max wait is set once and never reset",
+  );
+  assert.match(
+    minimapSource,
+    /const runContentMeasure = \(\) => \{[\s\S]*?clearContentTimers\(\);[\s\S]*?scheduleResize\(\);[\s\S]*?\};/,
+    "a settle/cap firing runs the same direct measure as a window resize",
+  );
+  assert.doesNotMatch(
+    minimapSource,
+    /contentMaxWaitTimer = setTimeout/,
+    "the cap must not be restarted by later content fires",
+  );
   assert.match(minimapSource, /updateOverflow/);
 });
 

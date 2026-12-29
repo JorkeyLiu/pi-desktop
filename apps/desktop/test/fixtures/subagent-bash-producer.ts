@@ -39,12 +39,22 @@ export type BashProducerOptions = {
 
 export type BashProducerResult = {
   envelopes: AgentEventEnvelope[];
-  /** Envelope ts of each tool_start, the host's durable createdAt source. */
+  /** Envelope ts of each tool_start by RAW provider id, the host's durable createdAt source. */
   starts: Record<string, number>;
-  /** Envelope ts of each tool_end. */
+  /** Envelope ts of each tool_end by RAW provider id. */
   ends: Record<string, number>;
   /** Every envelope ts in emission order. */
   timeline: number[];
+  /**
+   * Raw provider id -> execution id actually emitted on tool_prepare/
+   * tool_start/tool_update/tool_end. Production mints a random execution
+   * UUID per call (subagent-tool-identity) and carries the raw id only as
+   * top-level `providerToolCallId` on tool_end; consumers must map through
+   * this relation, never assume envelope toolCallId equals the raw id.
+   */
+  executionByProvider: Record<string, string>;
+  /** Execution id -> raw provider id (reverse of the above). */
+  providerByExecution: Record<string, string>;
 };
 
 const PROVIDER = {
@@ -209,13 +219,35 @@ export function produceParallelBashEnvelopes(options: BashProducerOptions = {}):
     Date.now = realNow;
   }
 
+  // Two passes: tool_end is the only frame carrying the raw provider id
+  // (`providerToolCallId`), and tool_start precedes it — so bind the
+  // execution<->provider relation from tool_end first, then rekey the
+  // earlier start stamps through that final authority. Times stay exact.
+  const executionByProvider: Record<string, string> = {};
+  const providerByExecution: Record<string, string> = {};
+  for (const envelope of envelopes) {
+    const event = envelope.event as {
+      type: string;
+      toolCallId?: string;
+      providerToolCallId?: string;
+    };
+    if (event.type !== "tool_end" || typeof event.toolCallId !== "string" || !event.providerToolCallId) continue;
+    executionByProvider[event.providerToolCallId] = event.toolCallId;
+    providerByExecution[event.toolCallId] = event.providerToolCallId;
+  }
   const starts: Record<string, number> = {};
   const ends: Record<string, number> = {};
   const timeline: number[] = [];
   for (const envelope of envelopes) {
     timeline.push(envelope.ts);
-    if (envelope.event.type === "tool_start") starts[envelope.event.toolCallId] = envelope.ts;
-    if (envelope.event.type === "tool_end") ends[envelope.event.toolCallId] = envelope.ts;
+    const event = envelope.event as {
+      type: string;
+      toolCallId?: string;
+    };
+    if (!("toolCallId" in event) || typeof event.toolCallId !== "string") continue;
+    const rawId = providerByExecution[event.toolCallId] ?? event.toolCallId;
+    if (event.type === "tool_start") starts[rawId] = envelope.ts;
+    if (event.type === "tool_end") ends[rawId] = envelope.ts;
   }
-  return { envelopes, starts, ends, timeline };
+  return { envelopes, starts, ends, timeline, executionByProvider, providerByExecution };
 }

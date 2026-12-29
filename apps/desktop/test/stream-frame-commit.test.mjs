@@ -62,6 +62,10 @@ function baseState(overrides = {}) {
     sessionOutcomes: {},
     latestTurnResults: {},
     pendingContextRebuilds: {},
+    // Production initial state (initial-state.ts) always initializes these
+    // records; events-slice reads `handoffActivities[sessionId]` unguarded.
+    handoffActivities: {},
+    handoffClosedRuns: {},
     pendingPlans: {},
     planCheckpoints: {},
     planningStates: {},

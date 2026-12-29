@@ -58,8 +58,8 @@ const growthAnchors = [
   // three-line context is unique to upsertLiveSessionMessage (the same
   // `normalized.slice()` line also serves the preparing/execution paths).
   [sessionTranscriptPath, "session-transcript.ts",
-    "  const next = normalized.slice();\n  next[index] = preserveChildRunFacts(preservePlanHistory(\n    preserveAnnounceOrder(message, normalized[index]),",
-    "  __growth.sourceArrayCopyCalls += 1; __growth.sourceArrayCopiedRefs += normalized.length;\n  const next = normalized.slice();\n  next[index] = preserveChildRunFacts(preservePlanHistory(\n    preserveAnnounceOrder(message, normalized[index]),"],
+    "  const next = normalized.slice();\n  next[index] = preserveChainDescription(preserveChildRunFacts(preservePlanHistory(\n    preserveAnnounceOrder(message, normalized[index]),",
+    "  __growth.sourceArrayCopyCalls += 1; __growth.sourceArrayCopiedRefs += normalized.length;\n  const next = normalized.slice();\n  next[index] = preserveChainDescription(preserveChildRunFacts(preservePlanHistory(\n    preserveAnnounceOrder(message, normalized[index]),"],
   // session-transcript-updates.ts — block-list clones, one per registration
   // path (`snapshot.blocks.slice()` alone occurs twice).
   [updatesPath, "session-transcript-updates.ts",

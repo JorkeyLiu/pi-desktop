@@ -7,6 +7,10 @@ const sidecarSource = await readFile(
   new URL("../../../packages/host-runtime/src/agent-sidecar.ts", import.meta.url),
   "utf8",
 );
+const frameWriterSource = await readFile(
+  new URL("../../../packages/host-runtime/src/sidecar-frame-writer.ts", import.meta.url),
+  "utf8",
+);
 const runtimeSidecarSource = await readFile(
   new URL("../electron/main/runtime/sidecar.ts", import.meta.url),
   "utf8",
@@ -49,15 +53,25 @@ const apiSource = await readFile(
 );
 
 test("stdio RPC readers split frames on LF only", () => {
-  for (const [name, source] of [
-    ["host-process", hostSource],
-    ["agent-sidecar", sidecarSource],
-    ["runtime sidecar", agentSidecarEntrySource],
-    ["e2e host harness", e2eHostSource],
-    ["e2e smoke host", e2eSmokeSource],
-    ["codex importer", codexImporterSource],
+  // Both readers are LF-only framing in packages/shared/src/ndjson.ts; the
+  // transports that consume parsed values use the values reader, the ones
+  // that dispatch raw lines use the lines reader. Each source must name
+  // exactly its own reader and none may fall back to readline.
+  for (const [name, source, reader] of [
+    ["host-process", hostSource, "readNdjsonValues"],
+    ["agent-sidecar", sidecarSource, "readNdjsonLines"],
+    ["runtime sidecar", agentSidecarEntrySource, "readNdjsonValues"],
+    ["e2e host harness", e2eHostSource, "readNdjsonLines"],
+    ["e2e smoke host", e2eSmokeSource, "readNdjsonLines"],
+    ["codex importer", codexImporterSource, "readNdjsonLines"],
   ]) {
-    assert.match(source, /readNdjsonLines/, `${name} must use LF NDJSON framing`);
+    const otherReader = reader === "readNdjsonValues" ? "readNdjsonLines" : "readNdjsonValues";
+    assert.match(source, new RegExp(reader), `${name} must use ${reader}`);
+    assert.doesNotMatch(
+      source,
+      new RegExp(otherReader),
+      `${name} must not use ${otherReader}`,
+    );
     assert.doesNotMatch(
       source,
       /from ["']node:readline["']/,
@@ -75,13 +89,44 @@ test("sidecar detaches host listeners and gates every child write", () => {
   assert.match(sidecarSource, /private closeTransport\(error: Error\)/);
   assert.match(sidecarSource, /unsubscribeHostExit/);
   assert.match(sidecarSource, /private writeToChild\(payload: string\)/);
+  assert.match(sidecarSource, /this\.frameWriter\.writeFrame\(payload\)/);
   assert.match(sidecarSource, /private localToolTimers = new Set/);
   assert.match(sidecarSource, /this\.localToolTimers\.clear\(\)/);
-  assert.match(sidecarSource, /this\.child\.stdin\.destroyed/);
-  assert.doesNotMatch(
-    sidecarSource.replace(/private writeToChild\([\s\S]*?\n  \}/, ""),
-    /this\.child\.stdin\.write\(/,
+  // Listener detach coverage is preserved at the transport seam: closing
+  // settles the frame writer first, then unsubscribes both host links.
+  const closeTransport = sidecarSource.slice(
+    sidecarSource.indexOf("private closeTransport(error: Error)"),
+    sidecarSource.indexOf("private notifyExit("),
   );
+  assert.ok(closeTransport.length > 0, "closeTransport must be present");
+  assert.ok(
+    closeTransport.indexOf("this.frameWriter.close(error);") <
+      closeTransport.indexOf("this.unsubscribeHost?.();") &&
+      closeTransport.indexOf("this.unsubscribeHost?.();") <
+        closeTransport.indexOf("this.unsubscribeHostExit?.();"),
+    "closing settles in-flight frames before detaching the host listeners",
+  );
+  assert.match(closeTransport, /this\.child\.removeAllListeners\("exit"\);/);
+  assert.match(closeTransport, /this\.child\.removeAllListeners\("error"\);/);
+  // The agent sidecar itself never touches the child's stdin: every frame
+  // goes through the serialized writer, the sole physical write site.
+  assert.doesNotMatch(sidecarSource, /child\.stdin\.write\(/);
+  assert.doesNotMatch(sidecarSource, /child\.stdin\.destroyed/);
+  assert.match(frameWriterSource, /export class SidecarFrameWriter \{/);
+  assert.equal(
+    frameWriterSource.split("this.sink.write(").length - 1,
+    1,
+    "the frame writer has exactly one physical write site",
+  );
+  assert.ok(
+    frameWriterSource.split("this.sink.destroyed").length - 1 >= 2,
+    "both the chunk and single-write paths gate on a destroyed sink",
+  );
+  assert.match(frameWriterSource, /sink\.destroyed \|\| this\.sink\.writable === false/);
+  const writerClose = frameWriterSource.slice(frameWriterSource.indexOf("close(error?: Error): void {"));
+  assert.match(writerClose, /this\.sink\.destroy\(this\.closeError\);/);
+  assert.match(writerClose, /rejectActive\?\.\(this\.closeError\);/);
+  assert.match(writerClose, /const rest = this\.queue\.splice\(0\);/);
 });
 
 test("tool diagnostics emit one bounded outcome instead of start/end spam", () => {

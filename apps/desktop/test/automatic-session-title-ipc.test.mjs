@@ -60,6 +60,7 @@ const registerImports = {
   "./provider-ipc": { registerProviderIpc: noopRegister },
   "./scheduled-ipc": { registerScheduledIpc: noopRegister },
   "./session-ipc": { registerSessionIpc: noopRegister },
+  "./session-handoff-summary-ipc": { registerSessionHandoffSummaryIpc: noopRegister },
   "./fast-model-title-ipc": fastModelTitle,
   "./settings-ipc": { registerSettingsIpc: noopRegister },
   "../storage/ipc": { registerStorageIpc: noopRegister },
