@@ -140,7 +140,8 @@ export type CheckpointPreparationFailureReason =
   | "anchor-not-found"
   | "nothing-to-undo"
   | "frozen-boundary-invalid"
-  | "provenance-mismatch";
+  | "provenance-mismatch"
+  | "source-unavailable";
 
 /** The host pricing/rendering readers preparation phrases against. */
 export type CheckpointPreparationReaders = {
@@ -202,12 +203,12 @@ export function baselineFromChain(
  * One fully prepared checkpoint: everything the single commit step needs,
  * with source proof and provenance already decided and validated.
  *
- * `source` is stamped only when the plan's boundary is the capture's own
- * boundary — the host verifies a source against the checkpoint boundary it
- * names, so a source naming a later row must never ride on an earlier
- * (anchored) boundary; such a plan files source-less, exactly like a legacy
- * anchor-only record. `base` is the capture's base whenever a capture was
- * taken, anchored or not: it is the generation the checkpoint continues from.
+ * `source` is mandatory (ADR 0365): the tail source for a tail boundary,
+ * the same snapshot's `anchorSource` for an anchored boundary. Preparation
+ * refuses (`source-unavailable`) when the capture cannot supply the filing
+ * source at the plan's own boundary — no source-less filing ever reaches
+ * commit. `base` is the capture's base: the generation the checkpoint
+ * continues from.
  */
 export type PreparedCheckpoint = {
   operation: "rebuild" | "undo" | "main-handoff";
@@ -223,7 +224,7 @@ export type PreparedCheckpoint = {
   logicalThroughMessageId?: string;
   summary: string;
   details: unknown;
-  source?: CompactionSource;
+  source: CompactionSource;
   base?: ContextCompactionRecord;
   capture?: CompactionCapture;
   /** Durable user rows the installed tail renders, in tail order. */
@@ -245,14 +246,35 @@ function fail(
   return { ok: false, reason, message };
 }
 
-/** The source proof a plan may stamp: the capture's, only at its own boundary. */
+/**
+ * The source proof a plan may stamp, or `undefined` when the capture cannot
+ * supply one at the plan's boundary. A tail (or frozen, or undo) boundary
+ * takes the capture's tail source; an anchored boundary takes the same
+ * snapshot's `anchorSource`, whose base must be the tail source's base —
+ * a missing, null, mismatched, or differently-based anchor source is
+ * unavailable, never replaced by the tail proof. The capture's base record
+ * must also be the checkpoint the source names as its base.
+ */
 function sourceForBoundary(
   view: CheckpointTransactionView,
   throughMessageId: string,
+  anchored: boolean,
 ): CompactionSource | undefined {
-  const source = view.capture?.source;
-  return source && source.throughMessageId === throughMessageId ? source : undefined;
+  const capture = view.capture;
+  if (!capture?.source) return undefined;
+  const source = anchored ? capture.anchorSource : capture.source;
+  if (!source || source.throughMessageId !== throughMessageId) return undefined;
+  if (anchored && source.baseCheckpointId !== capture.source.baseCheckpointId) {
+    return undefined;
+  }
+  if ((capture.base?.id ?? null) !== (source.baseCheckpointId ?? null)) {
+    return undefined;
+  }
+  return source;
 }
+
+const SOURCE_UNAVAILABLE_MESSAGE =
+  "Context operation has no captured source proof for its boundary; nothing was applied";
 
 /**
  * The physical boundary a frozen rebuild files at: the capture's own
@@ -603,6 +625,18 @@ export function prepareRebuild(
   if (!throughId) {
     return fail("no-boundary", "Context rebuild has no durable transcript boundary");
   }
+  // The filing proof: the tail source at the capture boundary (frozen and
+  // unanchored alike), or the same snapshot's anchorSource at an explicit
+  // anchor. Without it the rebuild installs nothing — a source-less filing
+  // at the live boundary is not a fallback.
+  const filingSource = sourceForBoundary(
+    view,
+    throughId,
+    anchoredThroughId !== undefined && !frozenBoundary,
+  );
+  if (!filingSource) {
+    return fail("source-unavailable", SOURCE_UNAVAILABLE_MESSAGE);
+  }
   // Provenance is computed and validated now, before anything is created:
   // a mismatch is a typed failure with no mutation behind it.
   const renderedUserRowIds = renderedProjectedUserRowIds(
@@ -752,7 +786,7 @@ export function prepareRebuild(
         retainedTailShape: TASK_FLOW_RETAINED_TAIL_SHAPE,
         retainedTailMode: "completed_turn",
       },
-      source: sourceForBoundary(view, throughId),
+      source: filingSource,
       base: view.capture?.base,
       capture: view.capture,
       renderedUserRowIds,
@@ -790,6 +824,10 @@ export function prepareUndo(
   if (!throughId) {
     return fail("no-boundary", "Context undo has no durable transcript boundary");
   }
+  const filingSource = sourceForBoundary(view, throughId, false);
+  if (!filingSource) {
+    return fail("source-unavailable", SOURCE_UNAVAILABLE_MESSAGE);
+  }
   const renderedUserRowIds = renderedReplayedUserRowIds(
     source.messages,
     source.ids ?? [],
@@ -821,7 +859,7 @@ export function prepareUndo(
         retainedTailShape: CONTEXT_RESTORE_RETAINED_TAIL_SHAPE,
         retainedTailMode: "completed_turn",
       },
-      source: sourceForBoundary(view, throughId),
+      source: filingSource,
       base: view.capture?.base,
       capture: view.capture,
       renderedUserRowIds,
@@ -879,6 +917,10 @@ export function prepareMainHandoff(
     } as AgentMessage,
   ];
   const throughId = capture.throughMessageId;
+  const filingSource = sourceForBoundary(view, throughId, false);
+  if (!filingSource) {
+    return fail("source-unavailable", SOURCE_UNAVAILABLE_MESSAGE);
+  }
   return {
     ok: true,
     prepared: {
@@ -929,7 +971,7 @@ export function prepareMainHandoff(
             : {}),
         },
       },
-      source: sourceForBoundary(view, throughId),
+      source: filingSource,
       base: capture.base,
       capture,
       renderedUserRowIds,

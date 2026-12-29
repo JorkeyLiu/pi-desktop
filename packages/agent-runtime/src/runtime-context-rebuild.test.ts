@@ -30,6 +30,7 @@ import {
   HYBRID_BOUNDARY_NOTICE,
   TASK_FLOW_BOUNDARY_NOTICE,
 } from "./task-flow-rebuild.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
 import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
 import { replayRetainedTail } from "./compaction-tail.js";
 
@@ -95,17 +96,60 @@ function createRuntime(overrides: {
   provider?: RuntimeProviderConfig;
   pluginTools?: PluginToolDef[];
 } = {}) {
-  return new DesktopAgentRuntime({
-    host: (overrides.host ?? {
-      call: vi.fn(
-        compactionSourceResponder({
-          messages: overrides.history ?? history,
-          compactions:
-            overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
-        }),
-      ),
-      onNotification: vi.fn(() => () => {}),
-    }) as never,
+  // The durable read is the host's, not the fake's: a provided fake still
+  // has its `getCompactionSource` answered from the same line the runtime
+  // was seeded with, so captures phrase against durable rows.
+  // The durable line is the test's own copy: rows a scenario sends after
+  // construction are persisted (pushed here) exactly when the runtime
+  // transcript takes them, modeling Main's own write.
+  const durableMessages = [...(overrides.history ?? history)];
+  const durable = compactionSourceResponder({
+    messages: durableMessages,
+    // Main stores the rows this runtime writes through
+    // `session.appendMessage` (prompts, system frames), and the durable
+    // line has to carry them for later captures to phrase against.
+    persistSystemRows: true,
+    compactions:
+      overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
+  });
+  const provided = overrides.host;
+  // Once the fake answers the durable read itself, its own line owns
+  // appends too; feeding them to this seeded line as well would verify
+  // them against the wrong rows.
+  let hostServesLine = false;
+  const call = provided
+    ? vi.fn(async (method: string, payload: Record<string, unknown>, ...rest: unknown[]) => {
+        // The fake sees every method first (order probes, capture faults,
+        // gates). A fake that answers the durable read itself (its own
+        // responder) keeps its answer; a fake that answers `undefined`
+        // has no line, so the seeded durable line answers instead.
+        const result = await (provided.call as unknown as (
+          method: string,
+          payload: Record<string, unknown>,
+          ...rest: unknown[]
+        ) => Promise<unknown>)(method, payload, ...rest);
+        if (method === COMPACTION_SOURCE_METHOD) {
+          if (result !== undefined) hostServesLine = true;
+          return result !== undefined ? result : durable(method, payload);
+        }
+        if (hostServesLine) return result;
+        if (method === "session.appendMessage") {
+          await durable(method, payload);
+        }
+        if (method === "session.appendCompaction") {
+          // An accepted append joins the durable chain the next capture
+          // reads, exactly as the host persists it.
+          await durable(method, payload);
+        }
+        return result;
+      })
+    : vi.fn(durable);
+  const runtime = new DesktopAgentRuntime({
+    host: {
+      ...provided,
+      call,
+      onNotification: provided?.onNotification ?? vi.fn(() => () => {}),
+    } as never,
     sessionId: "session-1",
     provider: overrides.provider ?? provider,
     commandShell,
@@ -113,6 +157,7 @@ function createRuntime(overrides: {
     history: overrides.history ?? history,
     compaction: overrides.compaction,
     compactions: overrides.compactions,
+    compactionProvenance: true,
     projectPath: undefined,
     onDiagnostic: overrides.onDiagnostic as never,
     workspaceRoot: undefined,
@@ -120,6 +165,8 @@ function createRuntime(overrides: {
     pluginTools: overrides.pluginTools,
     onEvent: overrides.onEvent ?? vi.fn(),
   });
+  (runtime as any).durableMessagesForTest = durableMessages;
+  return runtime;
 }
 
 /** Past the hard boundary, so a checkpoint cannot be installed as-is. */
@@ -146,6 +193,11 @@ function plainCheckpoint(): ContextCompactionRecord {
     id: "plain-1",
     summary: "plain summary",
     throughMessageId: "recent-user",
+    source: {
+      throughMessageId: "recent-user",
+      prefixDigest: `sha256:${"a".repeat(64)}`,
+      baseCheckpointId: null,
+    },
     tokensBefore: 100,
     retainedTail: [],
     details: { strategy: "summary", generation: 1 },
@@ -789,6 +841,13 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       content: [{ type: "text", text: "new work after the rebuild" }],
       timestamp: 9_000,
     } as AgentMessage);
+    (runtime as any).durableMessagesForTest.push({
+      id: "later-user",
+      role: "user",
+      content: "new work after the rebuild",
+      createdAt: "2026-07-28T00:00:03Z",
+      status: "complete",
+    });
     expect(await runtime.rebuildContext()).toBe(true);
 
     const third = usageOf(appendedCheckpoints(host)[2]!);
@@ -950,6 +1009,11 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       id: "checkpoint-1",
       summary: HYBRID_FLOW_SUMMARY_MARKER,
       throughMessageId: "recent-user",
+      source: {
+        throughMessageId: "recent-user",
+        prefixDigest: `sha256:${"c".repeat(64)}`,
+        baseCheckpointId: null,
+      },
       tokensBefore: 120,
       retainedTail,
       details: {
@@ -1049,6 +1113,22 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       ],
       timestamp: 9_000,
     } as AgentMessage);
+    (runtime as any).durableMessagesForTest.push({
+      id: "later-user",
+      role: "user",
+      content: "see the new screenshot",
+      createdAt: "2026-07-28T00:00:02Z",
+      status: "complete",
+      attachments: [
+        {
+          kind: "image",
+          name: "screenshot.png",
+          ref: "attachments/screenshot",
+          mimeType: "image/png",
+          data: "NEWIMAGEDATA",
+        },
+      ],
+    });
     const live = (runtime as any).liveSessionContext().messages as AgentMessage[];
     const tail = live.slice(noticeIndexes(live)[0]! + 1);
     expect(tail).toHaveLength(1);
@@ -1128,6 +1208,25 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
         "live-user",
         "turn-live",
       );
+      // Main persists the prompt row it sent; the durable line carries it
+      // (with its attachment metadata) for the rebuild capture below.
+      (runtime as any).durableMessagesForTest.push({
+        id: "live-user",
+        role: "user",
+        content: "swap @/scratch/live.png for red",
+        createdAt: "2026-07-28T00:00:00Z",
+        status: "complete",
+        attachments: [
+          {
+            kind: "image",
+            name: "live.png",
+            ref: "attachments/live",
+            mimeType: "image/png",
+            inlinePath: "@/scratch/live.png",
+            data: "LIVEIMAGEBYTES",
+          },
+        ],
+      });
       // The live request placed the image block where the user wrote the chip.
       expect((requests[0]!.at(-1) as { content?: unknown[] }).content).toEqual([
         { type: "text", text: "swap " },
@@ -1135,6 +1234,13 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
         { type: "text", text: " for red" },
       ]);
 
+      (runtime as any).durableMessagesForTest.push({
+        id: "live-answer",
+        role: "assistant",
+        content: "ok",
+        createdAt: "2026-07-28T00:00:01Z",
+        status: "complete",
+      });
       expect(await runtime.rebuildContext()).toBe(true);
       const messages = (runtime as any).liveSessionContext()
         .messages as AgentMessage[];
@@ -1271,8 +1377,11 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
         status: "complete",
       },
     ];
+    const hostCompactions: ContextCompactionRecord[] = [];
     const host = {
-      call: vi.fn(compactionSourceResponder({ messages: durableRows })),
+      call: vi.fn(
+        compactionSourceResponder({ messages: durableRows, compactions: hostCompactions }),
+      ),
     };
     const runtime = createRuntime({ host, history: [] });
     // The live record holds the model copy: the paste already hydrated into
@@ -1292,6 +1401,9 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(taskTail).toContain("please");
     expect(taskTail.split(pastedRef).length - 1).toBe(1);
 
+    // The first rebuild's checkpoint now stands on the host line (the fake
+    // accepted it), so the second capture validates against it.
+    expect(hostCompactions).toHaveLength(1);
     expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
     const messageTail = JSON.stringify(
       appendedCheckpoints(host).at(-1)!.retainedTail,
@@ -1300,6 +1412,12 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(messageTail.split(pastedRef).length - 1).toBe(1);
 
     // Undo is not a rebuild: it replays the live view, hydrated body included.
+    // The undo capture reads the durable line, so the host row for this
+    // boundary carries the hydrated form the live model saw.
+    durableRows[0] = {
+      ...durableRows[0]!,
+      content: `summarize ${body} please`,
+    };
     expect(await runtime.undoContextRebuild()).toBe(true);
     expect(JSON.stringify(appendedCheckpoints(host).at(-1)!.retainedTail)).toContain(
       body,
@@ -1589,6 +1707,21 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       content: [{ type: "image", data: "BAREIMAGE", mimeType: "image/png" }],
       timestamp: 5_000,
     } as AgentMessage);
+    (runtime as any).durableMessagesForTest.push({
+      id: "bare-image",
+      role: "user",
+      content: "",
+      createdAt: "1970-01-01T00:00:05Z",
+      status: "complete",
+      attachments: [
+        {
+          kind: "image",
+          name: "bare.png",
+          mimeType: "image/png",
+          data: "BAREIMAGE",
+        } as NonNullable<UiMessage["attachments"]>[number],
+      ],
+    });
 
     expect(await runtime.rebuildContext()).toBe(true);
     const messages = (runtime as any).liveSessionContext()
@@ -1598,6 +1731,49 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       JSON.stringify(message).includes(TASK_FLOW_IMAGE_OMISSION_MARKER),
     );
     // No path is invented for an image whose row recorded none.
+    expect((projected as { content?: unknown[] }).content).toEqual([
+      { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
+    ]);
+    await runtime.dispose();
+  });
+
+  it("keeps a whitespace-only recorded image reference behind the omission marker", async () => {
+    const host = { call: vi.fn().mockResolvedValue(undefined) };
+    const runtime = createRuntime({ host });
+    (runtime as any).transcript.appendMessage("ws-image", {
+      role: "user",
+      content: [{ type: "image", data: "WSIMAGE", mimeType: "image/png" }],
+      timestamp: 5_000,
+    } as AgentMessage);
+    (runtime as any).durableMessagesForTest.push({
+      id: "ws-image",
+      role: "user",
+      content: "",
+      createdAt: "1970-01-01T00:00:05Z",
+      status: "complete",
+      attachments: [
+        {
+          kind: "image",
+          name: "bare.png",
+          mimeType: "image/png",
+          data: "WSIMAGE",
+          ref: "   ",
+          inlinePath: "  ",
+        },
+      ],
+    });
+    expect(await runtime.rebuildContext()).toBe(true);
+    const messages = (runtime as any).liveSessionContext()
+      .messages as AgentMessage[];
+    const serialized = JSON.stringify(messages);
+    expect(serialized).not.toContain("WSIMAGE");
+    // A whitespace path computes to a lone "@"; that invented marker must
+    // never be named as the image's reference.
+    expect(serialized).not.toContain('"@"');
+    expect(serialized).not.toContain("@\" \"");
+    const projected = messages.find((message) =>
+      JSON.stringify(message).includes(TASK_FLOW_IMAGE_OMISSION_MARKER),
+    );
     expect((projected as { content?: unknown[] }).content).toEqual([
       { type: "text", text: TASK_FLOW_IMAGE_OMISSION_MARKER },
     ]);
@@ -1624,6 +1800,23 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     (runtime as any).transcript.appendMessage("late-image", prompt, [
       "@/scratch/late.png",
     ]);
+    (runtime as any).durableMessagesForTest.push({
+      id: "late-image",
+      role: "user",
+      content: "swap @/scratch/late.png for red",
+      createdAt: "1970-01-01T00:00:05Z",
+      status: "complete",
+      attachments: [
+        {
+          kind: "image",
+          name: "late.png",
+          ref: "attachments/late",
+          mimeType: "image/png",
+          inlinePath: "@/scratch/late.png",
+          data: "LATEIMAGEBYTES",
+        },
+      ],
+    });
 
     try {
       expect(transcriptEntries(runtime)).toHaveLength(1);
@@ -2002,6 +2195,11 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
       id: "checkpoint-1",
       summary: TASK_FLOW_SUMMARY_MARKER,
       throughMessageId: "recent-user",
+      source: {
+        throughMessageId: "recent-user",
+        prefixDigest: `sha256:${"c".repeat(64)}`,
+        baseCheckpointId: null,
+      },
       tokensBefore: 120,
       retainedTail: retainedTail as unknown as AgentMessage[],
       details: {
@@ -2410,6 +2608,10 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     expect(checkpoints).toHaveLength(1);
     const checkpoint = checkpoints[0]!;
     expect(checkpoint.throughMessageId).toBe("anchor-t2");
+    // The anchored filing carries the anchorSource proof from the same
+    // snapshot: it names the anchor boundary itself, never the tail.
+    expect(checkpoint.source?.throughMessageId).toBe("anchor-t2");
+    expect(checkpoint.source?.prefixDigest).toMatch(/^sha256/);
     // An explicit anchor is its own logical boundary: no separate stamp.
     expect(checkpoint).not.toHaveProperty("logicalThroughMessageId");
     expect(contextUsageOf(checkpoint).afterTokens).toBeGreaterThan(0);
@@ -2447,6 +2649,43 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
     const ends = eventsOf(onEvent).filter((event) => event.type === "compaction_end");
     expect(ends).toHaveLength(1);
     expect(ends[0]).toMatchObject({ ok: true, strategy: "task_flow" });
+    await runtime.dispose();
+  });
+
+  it("splices an anchored tool-result checkpoint at the anchor when the live transcript names it by call id", async () => {
+    const host = { call: vi.fn(compactionSourceResponder({ messages: anchoredHistory() })) };
+    const runtime = createRuntime({ host, history: anchoredHistory() });
+
+    // Model the live-settled namespace: the live transcript recorded the
+    // tool result under its provider call id, while the durable row (and
+    // therefore the anchor) names it anchor-t2. The install splice cannot
+    // find the anchor by id and must fall back to the capture's anchor
+    // ordinal — the tail ordinal would hide every row after the anchor
+    // behind the checkpoint until a restart re-derives the splice.
+    const transcript = (runtime as any).transcript;
+    const position = transcript.positions.get("anchor-t2");
+    expect(position).toBeDefined();
+    transcript.records[position] = { ...transcript.records[position], id: "call-raw" };
+    transcript.positions.delete("anchor-t2");
+    transcript.positions.set("call-raw", position);
+    transcript.cachedEntries = undefined;
+
+    expect(await runtime.rebuildContext(undefined, "anchor-t2")).toBe(true);
+
+    const checkpoint = appendedCheckpoints(host)[0]!;
+    expect(checkpoint.throughMessageId).toBe("anchor-t2");
+    expect(checkpoint.source?.throughMessageId).toBe("anchor-t2");
+    // Replayable rows through the anchor: u1, a1, u2, a2, tool result.
+    expect((runtime as any).durableBoundary).toEqual({
+      throughMessageId: "anchor-t2",
+      ordinal: 5,
+    });
+
+    // The rows after the anchor remain part of the installed context.
+    const messages = (runtime as any).liveSessionContext().messages as AgentMessage[];
+    const installedJson = JSON.stringify(messages);
+    expect(installedJson).toContain("Log inspected: all clear.");
+    expect(installedJson).toContain("thanks, summarize");
     await runtime.dispose();
   });
 
@@ -2499,6 +2738,12 @@ describe("DesktopAgentRuntime task-flow context rebuild", () => {
 
     const checkpoint = appendedCheckpoints(host)[0]!;
     expect(checkpoint.throughMessageId).toBe("anchor-a2");
+    // truncatedTail is a partition decision only: preparation reads the
+    // rows after the anchor to decide the cut, but the anchorSource proof
+    // and the retained tail cover the anchor prefix alone (asserted
+    // below: no after-anchor content rides in the tail).
+    expect(checkpoint.source?.throughMessageId).toBe("anchor-a2");
+    expect(checkpoint.source?.prefixDigest).toMatch(/^sha256/);
     const tail = checkpoint.retainedTail as AgentMessage[];
     const tailJson = JSON.stringify(tail);
     expect(tailJson).toContain("older answer");
@@ -2867,6 +3112,32 @@ describe("rebuild settlement at the durable boundary", () => {
     expect(events.filter((event) => event.type === "compaction_start")).toHaveLength(1);
     expect((runtime as any).activeCompaction).toBeUndefined();
     expect(diagnostics).toEqual([]);
+    await runtime.dispose();
+  });
+
+  it("an idle capture fault refuses instead of downgrading to the live line", async () => {
+    const host = {
+      call: vi.fn(async (method: string) => {
+        if (method === "session.getCompactionSource") {
+          throw new Error("capture fault with SECRET-DETAIL");
+        }
+        return undefined;
+      }),
+      onNotification: vi.fn(() => () => {}),
+    };
+    const onEvent = vi.fn();
+    const runtime = createRuntime({ host, onEvent });
+
+    await expect(runtime.rebuildContext()).resolves.toBe(false);
+
+    expect(appendedCheckpoints(host)).toEqual([]);
+    const events = eventsOf(onEvent);
+    const ends = events.filter((event) => event.type === "compaction_end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ ok: false, strategy: "task_flow" });
+    expect(JSON.stringify(events)).not.toContain("SECRET-DETAIL");
+    // The raw transcript text is untouched by the refusal.
+    expect(JSON.stringify((runtime as any).liveSessionContext().messages)).toContain("older task context");
     await runtime.dispose();
   });
 

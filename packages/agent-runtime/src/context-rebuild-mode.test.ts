@@ -120,23 +120,41 @@ function createRuntime(
 ) {
   // Rebuilds read the durable line before they phrase a checkpoint, so a fake
   // host has to answer that read with the same rows it handed the runtime.
+  // The durable line is the test's own copy: rows a scenario sends after
+  // construction are persisted (pushed here) exactly when the runtime
+  // transcript takes them, modeling Main's own write.
+  const durableMessages = [...(overrides.history ?? history)];
   const durable = compactionSourceResponder({
-    messages: overrides.history ?? history,
+    messages: durableMessages,
+    persistSystemRows: true,
     compactions:
       overrides.compactions ??
       (overrides.compaction ? [overrides.compaction] : []),
   });
-  const call = overrides.host
-    ? vi.fn(async (method: string, payload: Record<string, unknown>) =>
-        method === COMPACTION_SOURCE_METHOD
-          ? durable(method, payload)
-          : (overrides.host!.call as unknown as (
-              method: string,
-              payload: Record<string, unknown>,
-            ) => Promise<unknown>)(method, payload),
-      )
+  const provided = overrides.host;
+  let hostServesLine = false;
+  const call = provided
+    ? vi.fn(async (method: string, payload: Record<string, unknown>, ...rest: unknown[]) => {
+        const result = await (provided.call as unknown as (
+          method: string,
+          payload: Record<string, unknown>,
+          ...rest: unknown[]
+        ) => Promise<unknown>)(method, payload, ...rest);
+        if (method === COMPACTION_SOURCE_METHOD) {
+          if (result !== undefined) hostServesLine = true;
+          return result !== undefined ? result : durable(method, payload);
+        }
+        if (hostServesLine) return result;
+        if (method === "session.appendMessage") {
+          await durable(method, payload);
+        }
+        if (method === "session.appendCompaction") {
+          await durable(method, payload);
+        }
+        return result;
+      })
     : vi.fn(durable);
-  return new DesktopAgentRuntime({
+  const runtime = new DesktopAgentRuntime({
     host: {
       call,
       onNotification: vi.fn(() => () => {}),
@@ -148,11 +166,14 @@ function createRuntime(
     history: overrides.history ?? history,
     compaction: overrides.compaction,
     compactions: overrides.compactions,
+    compactionProvenance: true,
     projectPath: undefined,
     workspaceRoot: undefined,
     scratchDir: undefined,
     onEvent: vi.fn(),
   });
+  (runtime as any).durableMessagesForTest = durableMessages;
+  return runtime;
 }
 
 function appendedCheckpoints(host: {
@@ -621,6 +642,35 @@ function unfinishedTurn(status: "error" | "aborted"): UiMessage[] {
   ];
 }
 
+/**
+ * The durable rows a live prompt + streamed reply settle as, mirroring
+ * `unfinishedTurn` (system journal row first): Main persists exactly
+ * these when the turn settles, so the capture reads them.
+ */
+function liveTurnRows(status: "error" | "aborted"): UiMessage[] {
+  return [
+    // No system row: the prompt's own request already journaled and
+    // persisted it through `session.appendMessage` (the harness feeds
+    // that to this line), so only the settled rows are added here.
+    {
+      id: "live-user",
+      role: "user",
+      content: "explain",
+      createdAt: "2026-07-28T00:00:00Z",
+      status: "complete",
+    },
+    {
+      id: "live-answer",
+      role: "assistant",
+      content: "half an answer",
+      createdAt: "2026-07-28T00:00:01Z",
+      status,
+      responseFinality: "non_final",
+      ...(status === "error" ? { isError: true } : {}),
+    },
+  ];
+}
+
 describe("hybrid rebuild and the visible history provider replay drops", () => {
   it("keeps a live failed turn's visible text as plain history when no response ever finalized", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
@@ -629,7 +679,7 @@ describe("hybrid rebuild and the visible history provider replay drops", () => {
 
     try {
       await runtime.prompt({ text: "explain" }, "live-user", "turn-live");
-
+      (runtime as any).durableMessagesForTest.push(...liveTurnRows("error"));
 
       expect(await runtime.requestTaskFlowRebuild("message_flow")).toBe(true);
 
@@ -683,6 +733,7 @@ describe("hybrid rebuild and the visible history provider replay drops", () => {
 
     try {
       await runtime.prompt({ text: "explain" }, "live-user", "turn-live");
+      (runtime as any).durableMessagesForTest.push(...liveTurnRows("error"));
       expect(await runtime.requestTaskFlowRebuild()).toBe(true);
 
       const checkpoint = appendedCheckpoints(host)[0]!;
@@ -708,6 +759,7 @@ describe("hybrid rebuild and the visible history provider replay drops", () => {
     let liveCheckpoint: ContextCompactionRecord;
     try {
       await live.prompt({ text: "explain" }, "live-user", "turn-live");
+      (live as any).durableMessagesForTest.push(...liveTurnRows("error"));
       expect(await live.requestTaskFlowRebuild("message_flow")).toBe(true);
       liveCheckpoint = appendedCheckpoints(liveHost)[0]!;
     } finally {
@@ -742,6 +794,7 @@ describe("hybrid rebuild and the visible history provider replay drops", () => {
     let liveStats: unknown;
     try {
       await live.prompt({ text: "explain" }, "live-user", "turn-live");
+      (live as any).durableMessagesForTest.push(...liveTurnRows("aborted"));
       expect(await live.requestTaskFlowRebuild("message_flow")).toBe(true);
       const checkpoint = appendedCheckpoints(liveHost)[0]!;
       liveTail = JSON.stringify(
@@ -789,6 +842,13 @@ describe("hybrid rebuild and the visible history provider replay drops", () => {
       { role: "assistant", content: [], timestamp: 1 } as unknown as AgentMessage,
       failedRow,
     );
+    (runtime as any).durableMessagesForTest.push({
+      id: "retried-row",
+      role: "assistant",
+      content: "the whole answer",
+      createdAt: "2026-07-28T00:00:01Z",
+      status: "complete",
+    });
     (runtime as any).transcript.appendAssistant(
       "retried-row",
       {

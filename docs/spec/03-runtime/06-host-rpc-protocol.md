@@ -529,7 +529,24 @@ to later refresh and inference; the vendor picker does not collect them.
   field and answers the legacy full span, which the renderer detects by
   the absent discriminant.
   `session.get` also accepts `runtimeProjection: true` (ADR
-  session-storage-delegated-histories), the sidecar cold-start opt-in. It is
+  session-storage-delegated-histories), the sidecar cold-start opt-in, and
+  `compactionProvenance: true` (ADR 0365), the sidecar's cold-start
+  provenance opt-in. The provenance flag opts in only as the literal
+  boolean `true` on the runtime-projection shape (the unbounded, unscoped
+  read honouring `runtimeProjection`); any other value or shape is simply
+  not opted in — never an error — and answers with the exact legacy shape.
+  When opted in, the Host echoes the literal `compactionProvenance: true`
+  in the session detail only when that same read actually served a
+  non-empty validated chain: never beside an empty chain, never beside a
+  legacy or quarantined (source-less) chain, and never on a
+  non-runtime-projection read. The echo alone never authenticates the
+  chain shape — the runtime re-checks every record's mandatory `source`,
+  its boundary agreement, established digest tag, and base chain naming
+  the previous record (null for the first), with the active checkpoint
+  equal to the chain tail; a non-empty chain without the echo, or with an
+  invalid shape, refuses the boot (fail closed, never truncated to a
+  valid prefix), while an empty chain needs no echo because the complete
+  raw history serves instead. It is
   honoured only on the ordinary unbounded, unscoped read — literal boolean
   `true`, no `historyScope`, no `messageLimit`/`messageBefore`/
   `messageAround`, no effective `contentLimit`, no `announceOrder: true`.
@@ -806,14 +823,38 @@ to later refresh and inference; the vendor picker does not collect them.
   next model-context checkpoint is derived from. It returns `{ messages,
   compactions, source }`: `messages` is the persisted logical transcript in
   message-row form (deduplicated keep-last, in transcript order), not a
-  display window; `compactions` is every still-valid checkpoint, oldest
-  first; `source` is opaque to the caller and carries `throughMessageId` (the
+  display window; `compactions` is the validated checkpoint chain only,
+  oldest first (ADR 0365): a filed source-less record is isolated and
+  excluded, and every record based on an invalid record is excluded with
+  it, because its `baseCheckpointId` no longer names the last validated
+  record. Isolation never rewrites or erases the filed lines — opening a
+  session or upgrading leaves them on disk untouched, and the full raw
+  `messages` remain the served history; `source` is opaque to the caller and carries `throughMessageId` (the
   durable row the snapshot ends on), `prefixDigest` (the Host's digest of the
   logical message prefix through that row), and `baseCheckpointId` (the
   checkpoint in force at that row, or null when none). `source` is null when
   the session holds no durable row to anchor a checkpoint to; the runtime
   refuses rather than inventing a boundary. A missing session is `NOT_FOUND`.
-  Additive read. Under ADR session-storage-delegated-histories the returned
+  The read optionally takes `throughMessageId`. Omitted, the reply is exactly
+  `{ messages, compactions, source }`. Present, the same single snapshot —
+  the same `messages`, `compactions`, and tail `source`, read at one base —
+  additionally carries `anchorSource: CompactionSource | null`: the source
+  computed in that snapshot at the requested boundary, with
+  `throughMessageId` equal to the requested boundary, `prefixDigest` over
+  the snapshot's parent-slice logical prefix through it (under the same
+  scheme rules below), and `baseCheckpointId` the tail `source`'s base
+  verbatim — the same snapshot's base, never an anchor-local
+  re-resolution, so an anchor before the tail checkpoint's boundary still
+  carries the tail base (null only when the tail base itself is null). `anchorSource` is null when the snapshot holds no usable capture
+  at that boundary — an unknown row, a child row (not on the parent
+  snapshot slice), an empty-string anchor, or an empty session — and a
+  non-string `throughMessageId` parameter is `INVALID_PARAMS` (1002);
+  nothing downgrades an anchored request to the tail shape. A checkpoint
+  filed at that boundary carries `anchorSource` under the same rule as a
+  tail filing (see `session.appendCompaction`). An older Host that does not
+  serve `anchorSource` cannot support an anchored filing: the runtime
+  fails that operation rather than falling back (ADR 0365, upgrade as a
+  set). Additive read. Under ADR session-storage-delegated-histories the returned
   snapshot is main-only (parent rows) and new captures carry the
   `sha256-main-v1:` proof tag anchored at the last parent row; legacy
   `sha256:` source-bearing checkpoints keep their mixed meaning and take
@@ -828,8 +869,10 @@ to later refresh and inference; the vendor picker does not collect them.
   its pre-overlay bytes. Base-chain, through-anchor, and first-kept
   structure are still judged on the live slice; tampering with durable
   bytes changes both derivations and rejects. Capture and candidate
-  verification are unchanged (no schema or algorithm change), and undo
-  semantics are unchanged.
+  verification are unchanged (no schema or algorithm change). Undo is not
+  unchanged in filing: it files only against a trusted persistent snapshot
+  source at its restore boundary (tail `source`, or `anchorSource` for an
+  anchored boundary) and has no source-less fallback (ADR 0365).
 - `session.getHandoffSummary` — Electron-main-internal read (ADR 0360):
   `{ sessionId, checkpointId, generation, throughMessageId }` → `null`
   or `{ checkpointId, generation, throughMessageId, text }`. A missing
@@ -852,8 +895,9 @@ to later refresh and inference; the vendor picker does not collect them.
   compatibility/security guard, not a
   widening: it reaches no arbitrary persisted record and no database
   shortcut — a record dropped as stale by that same full-live projection,
-  including one an undo/restore filed after it displaced, is absent there
-  too — and in either chain its `details.mainHandoff`
+  including one an undo/restore filed after it displaced, and a source-less
+  or otherwise invalid record with its dependent suffix (ADR 0365
+  isolation), is absent there too — and in either chain its `details.mainHandoff`
   record is valid with `{ version: 1, generation }` equal to the
   requested generation under the shared structural rule (a legacy
   `text`, when present, must be a non-blank string and is never read),
@@ -926,27 +970,44 @@ to later refresh and inference; the vendor picker does not collect them.
   leftovers so the outbox can append first. Returns `{ ok, count }`.
 - `session.appendCompaction` — sidecar-only append of the newest typed
   model-context checkpoint. It requires non-empty checkpoint/summary/
-  boundary ids and non-negative `tokensBefore`. A checkpoint that carries the
-  opaque `source` returned by `session.getCompactionSource` is written
-  conditionally; the record's `throughMessageId` must equal the source
-  boundary. Under the state lock the Host recomputes the digest of the
+  boundary ids and non-negative `tokensBefore`. Every checkpoint must carry
+  the opaque `source` (or, for an anchored boundary, `anchorSource`) returned
+  by `session.getCompactionSource`; a checkpoint with no `source` is refused
+  with 1008 / `CONFLICT` and writes nothing, whoever the producer is, and
+  the Host never invents one (ADR 0365). A checkpoint that carries a
+  `source` is written conditionally; the record's `throughMessageId` must
+  equal the source boundary. Under the state lock the Host recomputes the digest of the
   current logical prefix through that boundary and compares it with
   `source.prefixDigest`. It appends when the covered prefix still matches,
   including when new messages were appended after the boundary since the
   snapshot (a tail append). It refuses with 1008 / `CONFLICT` and writes
   nothing when a covered message changed, when the boundary no longer exists,
-  or when the checkpoint in force there is not `source.baseCheckpointId` (a
-  base change). A `source` whose shape does not decode is `INVALID_PARAMS`
+  or when the last validated record is not `source.baseCheckpointId` (a
+  base change — for an anchored filing this compares against the snapshot
+  tail base `anchorSource` carries, at the snapshot tail, not an
+  anchor-local base). A `source` whose shape does not decode is `INVALID_PARAMS`
   (1002); a decoded `source` that no longer matches the durable line is one of
-  the 1008 / `CONFLICT` refusals above, never `INVALID_PARAMS`. A checkpoint
-  with no `source` from another producer, such as a record written before this
-  contract, is written under the legacy anchor rule. The current runtime never
-  sends one: when the read is unavailable or returns a null `source` it fails
-  the compaction instead of appending a source-less record. The call does not
+  the 1008 / `CONFLICT` refusals above, never `INVALID_PARAMS` — a missing
+  `source` is a `CONFLICT` refusal, not a shape error. The current runtime
+  never sends one: when the read is unavailable or returns a null `source`
+  (or a null `anchorSource` for an anchored boundary) it fails the
+  compaction instead of appending a source-less record. Host and Runtime
+  upgrade as a set: a new Host refuses source-less appends from an older
+  runtime, and a new runtime refuses to file anchored boundaries against
+  an older Host that cannot serve `anchorSource`; neither side degrades to
+  an anchor-only rule (the startup pairing signal is the
+  `compactionProvenance` opt-in/echo on `session.get`, below; no
+  protocol-version number is claimed). The call does not
   insert a
   message/search row or change the visible transcript projection. A written
-  record keeps its `source`, so a later read can re-verify it; records
-  written before this contract carry none and remain readable and unverified.
+  record keeps its `source`, so a later read can re-verify it. Records
+  written before this contract carry none: they stay on disk untouched
+  (opening or upgrading never migrates or erases them), are isolated from
+  service (never the active checkpoint, a drawn divider, restored context,
+  a `getCompactionSource` chain member, or a `getHandoffSummary` member),
+  and cannot be restored as the original model summary or re-proven after
+  the fact; the full raw messages remain served, and a rebuild whose
+  installed view exceeds its budget may be refused, installing nothing.
 - `session.replaceMessages` — atomic transcript rewrite (temp-file rename +
   one index transaction, D119) used by unanswered renderer smart-stop undo;
   it preserves the

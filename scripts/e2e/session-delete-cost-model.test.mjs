@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  attachCompactionSource,
+  COMPACTION_FIXTURE_BASIS,
   buildCompactionRecords,
   buildDeleteCostFixtureRows,
   buildRevisionFamilyMessages,
@@ -85,19 +87,102 @@ test("buildRevisionFamilyMessages: v1 archived, v2 reproduces seeded rows", () =
   assert.equal(v1[0].content, "REV-FIRST-QUESTION");
 });
 
-test("buildCompactionRecords: 15 legacy records anchored at existing rows", () => {
+test("buildCompactionRecords: 15 source-less templates on real parent anchors only; only a proven anchorSource attaches", () => {
   const fixture = smallFixture();
   const rowIds = new Set(fixture.rows.map((r) => r.id));
   const records = buildCompactionRecords(fixture, 15);
   assert.equal(records.length, 15);
+  // The host issues new proofs for parent rows only: a child row anchor
+  // reads back anchorSource null and can never become a valid record.
+  // Every template anchor must therefore be a real parent row of the
+  // seeded fixture (deduplicated; task-0 appears twice in producer
+  // order), never a bulk child id.
+  const childIds = new Set(fixture.ids.bulkChildIds);
+  const parentIds = [];
+  for (const row of fixture.rows) {
+    if (!childIds.has(row.id) && !parentIds.includes(row.id)) parentIds.push(row.id);
+  }
+  const anchors = records.map((r) => r.throughMessageId);
+  for (const anchor of anchors) {
+    assert.ok(parentIds.includes(anchor), `anchor ${anchor} is a real parent row`);
+    assert.ok(!childIds.has(anchor), `anchor ${anchor} is not a bulk child row`);
+  }
+  // All anchors file before every case cut (the earliest cut is the
+  // bulk turn's own a-bulk row), in non-decreasing parent order with
+  // adjacent repeats — the chain a real parent-only history builds.
+  const bulkEndIndex = parentIds.indexOf("a-bulk");
+  assert.ok(bulkEndIndex > 0, "fixture parent rows include a-bulk");
+  const parentPool = parentIds.slice(0, bulkEndIndex + 1);
+  assert.deepEqual(parentPool, [
+    "u0", "a0", "u-bulk", "carrier-0", "task-0", "tail-carrier", "tail-wait", "a-bulk",
+  ]);
+  let previousIndex = -1;
+  for (const anchor of anchors) {
+    const index = parentIds.indexOf(anchor);
+    assert.ok(index <= bulkEndIndex, `anchor ${anchor} files before every case cut`);
+    assert.ok(index >= previousIndex, `anchor ${anchor} is in non-decreasing parent order`);
+    previousIndex = index;
+  }
+  // Pinned distribution for the default 15: spread evenly over the
+  // parent pool (counts 2,2,2,2,2,2,2,1), never cycling into children.
+  const expectedAnchors = Array.from(
+    { length: 15 },
+    (_, i) => parentPool[Math.floor((i * parentPool.length) / 15)],
+  );
+  assert.deepEqual(anchors, expectedAnchors);
   for (const [i, record] of records.entries()) {
     assert.equal(record.id, `compact-${i}`);
     assert.ok(rowIds.has(record.throughMessageId), record.throughMessageId);
     assert.equal(record.firstKeptMessageId, record.throughMessageId);
     assert.equal(typeof record.tokensBefore, "number");
-    assert.ok(!("source" in record), "legacy shape: no source");
+    // Templates carry no source of their own: a new source-less append
+    // is refused by the host, so the runner must attach the proven
+    // anchorSource for the record's exact anchor before filing.
+    assert.ok(!("source" in record), "template shape: no source until the host proves the anchor");
+    const proven = {
+      throughMessageId: record.throughMessageId,
+      prefixDigest: "sha256-main-v1:probe",
+      baseCheckpointId: null,
+    };
+    const sourced = attachCompactionSource(record, proven);
+    assert.equal(sourced.source, proven);
+    assert.equal(sourced.throughMessageId, record.throughMessageId);
+    assert.ok(!("source" in record), "attaching never mutates the template");
+    assert.throws(() => attachCompactionSource(record, null), /no proven anchorSource/);
+    assert.throws(
+      () => attachCompactionSource(record, { ...proven, throughMessageId: "some-other-row" }),
+      /no proven anchorSource/,
+    );
+    assert.throws(
+      () => attachCompactionSource(record, { ...proven, prefixDigest: "" }),
+      /carries no prefix digest/,
+    );
   }
   assert.equal(buildCompactionRecords(fixture, 0).length, 0);
+});
+
+test("attachCompactionSource: child-row anchor with the host's null anchorSource stays refused (counterexample)", () => {
+  const fixture = smallFixture();
+  // The host reads a child-row anchor back as anchorSource null (it
+  // issues new proofs for parent rows only). That null must stay a
+  // hard refusal here — never a filed record — even though the child
+  // row itself exists in the seeded transcript.
+  const childId = fixture.ids.bulkChildIds[0];
+  assert.ok(fixture.rows.some((r) => r.id === childId), "child anchor row exists in the fixture");
+  const childRecord = {
+    id: "compact-child",
+    summary: "counterexample: child-anchored template",
+    firstKeptMessageId: childId,
+    throughMessageId: childId,
+    tokensBefore: 100_000,
+    createdAt: "2026-01-01T00:04:00.000Z",
+  };
+  assert.throws(() => attachCompactionSource(childRecord, null), /no proven anchorSource/);
+  const records = buildCompactionRecords(fixture, 15);
+  assert.ok(
+    records.every((r) => r.throughMessageId !== childId),
+    "no generated template anchors at the child row",
+  );
 });
 
 test("planDeleteCostCases: scopes, targets and compaction counts", () => {
@@ -242,4 +327,23 @@ test("summarize + compare: medians and descriptive ratios, no thresholds", () =>
   const compared = compareDeleteCostReports(candidate, baseline);
   assert.equal(compared["unchanged-turn"].opMsMedianRatio, 0.15);
   assert.equal(compared["unchanged-turn"].writtenBytesMedianRatio, 0.2);
+  // Reports without the proven-parent fixture basis (the old
+  // source-less samples, whose filings are invalid under the strict
+  // contract) are explicitly not directly comparable.
+  assert.equal(compared.fixtureBasisComparability.comparable, false);
+  assert.equal(compared.fixtureBasisComparability.candidate, null);
+  assert.equal(compared.fixtureBasisComparability.baseline, null);
+  assert.match(compared.fixtureBasisComparability.note, /not directly comparable/);
+  assert.match(COMPACTION_FIXTURE_BASIS.note, /not directly comparable/);
+  assert.equal(COMPACTION_FIXTURE_BASIS.id, "proven-parent-anchors-v2");
+
+  const current = {
+    fixture: { compactionBasis: COMPACTION_FIXTURE_BASIS.id },
+    cases: [{ id: "unchanged-turn", reps: [rep(10, 100)] }],
+  };
+  const sameBasis = compareDeleteCostReports(current, {
+    fixture: { compactionBasis: COMPACTION_FIXTURE_BASIS.id },
+    cases: [{ id: "unchanged-turn", reps: [rep(100, 1000)] }],
+  });
+  assert.equal(sameBasis.fixtureBasisComparability.comparable, true);
 });

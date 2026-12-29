@@ -590,6 +590,13 @@ pub struct SessionDetail {
     /// `runtimeProjection` + `delegationRuns` shape when it was served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_run_history: Option<Vec<DelegationRunHistoryEntry>>,
+    /// Opt-in echo: `Some(true)` only when the caller opted in with
+    /// `compactionProvenance: true` on the runtime-projection read
+    /// AND that read's strict validated-chain filter actually served
+    /// a nonempty chain. Omitted on every legacy answer and whenever
+    /// no validated chain was served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_provenance: Option<bool>,
 }
 
 /// Per-call metadata the runtime cold-start seed needs for one call
@@ -1980,8 +1987,13 @@ pub fn restore_orphaned_session(db: &Database, session_id: &str) -> Result<bool>
         // Choice: restamp against the deduped/remapped records actually
         // written (a verbatim coord names the pre-dedupe enumeration and may
         // be stale); an anchor that no longer resolves (e.g. remapped id)
-        // drops to None and falls back to anchor placement.
-        let compactions = restamp_for_rewrite(&records, &read.compactions);
+        // drops to None and falls back to anchor placement. The chain is
+        // resolved against those same records first: this rewrite is an
+        // explicit mutation, so quarantined source-less records (and
+        // dependents whose base they were) are not carried into the new
+        // file as if valid, and remapped ids void any sourced proof.
+        let resolved = resolve_compactions(&records, None, &read.compactions)?;
+        let compactions = restamp_for_rewrite(&records, &resolved);
         transcripts::write_transcript_with_compactions(
             db.data_dir(),
             session_id,
@@ -2808,6 +2820,7 @@ pub fn get_session_with_options(
         main_display_projection: None,
         delegation_runs: None,
         delegation_run_history: None,
+        compaction_provenance: None,
     }))
 }
 
@@ -3816,6 +3829,7 @@ pub fn get_session_scoped_captured(
         main_display_projection,
         delegation_runs: delegation_runs_echo,
         delegation_run_history: None,
+        compaction_provenance: None,
     }))
 }
 
@@ -4068,6 +4082,12 @@ pub fn fork_session_through_with_window(
         .collect();
     fill_canonical_positions(&mut messages, &fork_coords);
     let page_start = page_start.map(|start| start as i64);
+    // The fork file keeps whatever legacy copies were remapped onto it, but
+    // the response is an effective read: source-less copies never resolve,
+    // and sourced originals were already dropped at clone time, so the
+    // served chain here is empty by construction (see the fork tests).
+    let served_compactions =
+        resolve_compactions(&records, Some(&deduped_raw(&records)), &compactions)?;
     Ok(ForkSessionResult::Created(Box::new(SessionDetail {
         summary,
         navigation_parent: None,
@@ -4076,13 +4096,14 @@ pub fn fork_session_through_with_window(
         has_more_after: bounded.then_some(false),
         has_more_before: bounded.then_some(page_start.is_some_and(|start| start > 0)),
         messages,
-        compaction: compactions.last().cloned(),
-        compactions,
+        compaction: served_compactions.last().cloned(),
+        compactions: served_compactions,
         history_scope: None,
         history_context: Vec::new(),
         history_runs: Vec::new(),
         delegation_runs: None,
         delegation_run_history: None,
+        compaction_provenance: None,
         order: None,
         main_display_projection: None,
     })))
@@ -5160,6 +5181,32 @@ pub fn recover_inflight_messages(
     Ok(recovered)
 }
 
+/// Test-only filing fixture shared by the sibling test modules: attach the
+/// anchored source at the record's own through row (the same snapshot
+/// capture a manual anchored plan files against), so fixtures exercise the
+/// verified append path instead of the legacy source-less one that new
+/// appends now refuse. The capture phrases against the chain validated at
+/// capture time, matching sequential filings. Tests that mean to seed a
+/// legacy raw record file it through `transcripts::append_compaction`
+/// directly instead.
+#[cfg(test)]
+pub(crate) fn sourced_checkpoint_for_test(
+    db: &Database,
+    session_id: &str,
+    mut record: CompactionRecord,
+) -> CompactionRecord {
+    let capture = compaction_source_capture(db, session_id).unwrap().unwrap();
+    let snapshot =
+        compaction_source_finish_at(capture, Some(record.through_message_id.as_str())).unwrap();
+    record.source = Some(
+        snapshot
+            .anchor_source
+            .expect("anchor was requested")
+            .expect("through row is a usable capture boundary"),
+    );
+    record
+}
+
 pub fn append_compaction(
     db: &Database,
     session_id: &str,
@@ -5185,10 +5232,17 @@ pub fn append_compaction(
     // takes the same (non-reentrant) lock, so it runs before the guard:
     // afterwards the reads below see the current schema and migration
     // inside them is a lock-free no-op.
-    // Legacy records (no source) keep the anchor-only rule they were written
-    // under (plus the throughCoord stamp below).
+    // A new checkpoint must carry a source: a source-less candidate is
+    // refused with CONFLICT and zero persisted write, whoever produced
+    // it — including an identical replay of a raw-filed legacy record.
+    // The host never invents a source for it (no time/anchor inference).
+    // Revalidated here, inside the session write lock and before any
+    // acceptance, so the refusal cannot race a concurrent publish.
     transcripts::child_pack::migrate_if_needed(db.data_dir(), session_id, "")?;
     let _guard = transcripts::child_pack::session_write_lock(db.data_dir(), session_id);
+    if compaction.source.is_none() {
+        return Err(anyhow!("CONFLICT: checkpoint carries no source"));
+    }
     // Stamp authority: host computes through row effective coord from layout
     // (first physical occurrence, matching live dedupe slot) at append.
     let stamp = |anchor_id: &str| -> Option<(i64, CanonicalPosition)> {
@@ -5199,37 +5253,42 @@ pub fn append_compaction(
                 .flatten()?;
         Some((layout.effective_coord(pos), layout.canonical_position(pos)))
     };
-    if compaction.source.is_some() {
-        // Read-only verification over the parent projection when the whole
-        // chain and this candidate prove main-only; a legacy candidate or
-        // chain takes the full mixed preimage, exactly as before.
-        let (_, main_records, filed) = checkpoint_proof::read_main(db, session_id)?;
-        if checkpoint_proof::replay_check(&filed, compaction)? {
-            // Idempotent re-append: return the filed record verbatim (coord as
-            // filed, incl. None) so the return equals what a later read serves.
-            // No write on this path; normal appends still stamp.
-            if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
-                return Ok(existing.clone());
-            }
-            return Ok(compaction.clone());
-        }
-        let replay = if checkpoint_proof::needs_full_read(&main_records, &filed, Some(compaction)) {
+    // Read-only verification over the parent projection when the whole
+    // chain and this candidate prove main-only; a legacy candidate or
+    // chain takes the full mixed preimage, exactly as before. There is
+    // no replay shortcut ahead of verification: `verify_candidate`
+    // grants an idempotent replay only when the filed record still
+    // resolves (base and proven prefix intact today), so a replay over
+    // a quarantined base conflicts instead of returning the old record.
+    let (raw_main, main_records, filed_main) = checkpoint_proof::read_main(db, session_id)?;
+    let (replay, filed) =
+        if checkpoint_proof::needs_full_read(&main_records, &filed_main, Some(compaction)) {
             let TranscriptPreimage {
                 records: raw_records,
                 compactions: filed,
             } = TranscriptPreimage::read(db, session_id)?;
+            // The deduped pre-overlay line, mirroring the read-side raw
+            // derivation (`project_compactions`): a proof filed against
+            // a still-running Task launch row only matches this slice.
+            let deduped = deduped_raw(&raw_records);
             let mut records = dedupe_records(raw_records);
             transcripts::snapshots::overlay(db.data_dir(), session_id, &mut records)?;
-            verify_compaction_source(&records, &filed, compaction)?
+            let replay = verify_compaction_source(&records, Some(&deduped), &filed, compaction)?;
+            (replay, filed)
         } else {
-            verify_compaction_source(&main_records, &filed, compaction)?
+            let deduped = deduped_raw(&raw_main);
+            let replay =
+                verify_compaction_source(&main_records, Some(&deduped), &filed_main, compaction)?;
+            (replay, filed_main)
         };
-        if replay {
-            if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
-                return Ok(existing.clone());
-            }
-            return Ok(compaction.clone());
+    if replay {
+        // Idempotent re-append of a still-valid filed record: return it
+        // verbatim (coord as filed, incl. None) so the return equals
+        // what a later read serves. No write on this path.
+        if let Some(existing) = filed.iter().find(|r| r.id == compaction.id) {
+            return Ok(existing.clone());
         }
+        return Ok(compaction.clone());
     }
     let mut stamped = compaction.clone();
     // Never trust a caller-supplied coord; recompute (single i64, ties possible).
@@ -5245,8 +5304,8 @@ pub fn append_compaction(
         .unzip();
     stamped.logical_through_coord = logical_coord;
     stamped.logical_through_position = logical_position;
-    // (sourced records were proof-verified above; source-less records
-    // keep their anchor-only rule, still filed under this same lock).
+    // (every record reaching here was proof-verified above, under this
+    // same lock; source-less candidates were refused before the stamp).
     // Deterministic test pause after proof verification, still under
     // the session write lock: an off-lock delete publish contends on
     // this same lock, so it cannot land in the proof/append window.
@@ -5260,10 +5319,11 @@ pub fn append_compaction(
 /// identically, which makes the append a no-op rather than a change.
 fn verify_compaction_source(
     records: &[MessageRecord],
+    raw_records: Option<&[MessageRecord]>,
     compactions: &[CompactionRecord],
     compaction: &CompactionRecord,
 ) -> Result<bool> {
-    checkpoint_proof::verify_candidate(records, compactions, compaction)
+    checkpoint_proof::verify_candidate(records, raw_records, compactions, compaction)
 }
 
 /// One consistent read of the durable session line.
@@ -5276,6 +5336,15 @@ pub struct CompactionSourceSnapshot {
     /// durable row to anchor a checkpoint to; a caller must refuse rather than
     /// invent one.
     pub source: Option<transcripts::CompactionSource>,
+    /// The source at an explicitly requested anchor boundary, present
+    /// only when the caller supplied one: the outer `Some` marks
+    /// "requested" (the old no-parameter shape serializes without the
+    /// key at all), the inner value is the snapshot's capture at that
+    /// boundary (`null` when the snapshot holds no usable capture
+    /// there). Its `baseCheckpointId` is the tail source's base — the
+    /// same snapshot, never an anchor-local re-resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_source: Option<Option<transcripts::CompactionSource>>,
 }
 
 /// Serve one read of the rows, the checkpoint chain, and the boundary between
@@ -5427,6 +5496,19 @@ const COMPACTION_FINISH_GATE_TIMEOUT: std::time::Duration = std::time::Duration:
 pub(crate) fn compaction_source_finish(
     capture: CompactionSourceCapture,
 ) -> Result<CompactionSourceSnapshot> {
+    compaction_source_finish_at(capture, None)
+}
+
+/// [`compaction_source_finish`] with an optional anchored capture: when
+/// `anchor` is supplied, the snapshot additionally carries that
+/// boundary's source (or `null`) computed from the same frozen capture
+/// — same messages, same validated chain, same tail base — with no
+/// second read and no lock taken. Callers that hold no anchor (the old
+/// no-parameter shape) pass `None` and the reply carries no anchor key.
+pub(crate) fn compaction_source_finish_at(
+    capture: CompactionSourceCapture,
+    anchor: Option<&str>,
+) -> Result<CompactionSourceSnapshot> {
     #[cfg(test)]
     {
         let gate = {
@@ -5504,12 +5586,27 @@ pub(crate) fn compaction_source_finish(
             (compactions, coords, main_records, source)
         }
     };
+    // Anchored capture over the same frozen parent slice the snapshot
+    // serves, phased with the tail base (`source`'s base is the last
+    // validated record's id): an absent or child-row anchor yields
+    // `null`, a requested-but-empty line likewise.
+    let anchor_source = match anchor {
+        None => None,
+        Some(anchor_id) => Some(checkpoint_proof::capture_source_at(
+            &main_records,
+            source
+                .as_ref()
+                .and_then(|tail| tail.base_checkpoint_id.as_deref()),
+            anchor_id,
+        )?),
+    };
     let mut snap_messages: Vec<UiMessage> = main_records.into_iter().map(record_to_ui).collect();
     fill_canonical_positions(&mut snap_messages, &coords);
     Ok(CompactionSourceSnapshot {
         messages: snap_messages,
         compactions,
         source,
+        anchor_source,
     })
 }
 
@@ -5677,31 +5774,21 @@ fn compactions_surviving_rewrite(
 
 /// The checkpoint chain one read may show.
 ///
-/// Legacy records carry no boundary proof, so there is nothing to check
-/// them against; a source-bearing record is shown only while
-/// `resolve_compactions` accepts it (a stale divider is omitted rather
-/// than projected). Either way a filed `Some` throughCoord is
-/// reprojected into effective currency from its anchor on overlap;
-/// missing anchors and `None` serve as filed.
+/// Only records the resolver validates are shown: a source-less record
+/// never resolves (it is quarantined, and its dependents cascade out
+/// with it), and a source-bearing record is shown only while its
+/// captured prefix and base still validate. Resolution over a
+/// source-less-only chain costs no digest pass (no sourced anchor is
+/// ever hashed), so admitting nothing stays cheap. A filed `Some`
+/// throughCoord is reprojected into effective currency from its anchor
+/// on overlap; missing anchors and `None` serve as filed.
 fn project_compactions(
     records: &[MessageRecord],
     raw_physical: &[MessageRecord],
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    let mut projected: Vec<CompactionRecord> =
-        if !compactions.iter().any(|record| record.source.is_some()) {
-            compactions.to_vec()
-        } else {
-            let resolved =
-                resolve_compactions(records, Some(&deduped_raw(raw_physical)), compactions)?;
-            compactions
-                .iter()
-                .filter(|record| {
-                    record.source.is_none() || resolved.iter().any(|valid| valid.id == record.id)
-                })
-                .cloned()
-                .collect()
-        };
+    let mut projected =
+        resolve_compactions(records, Some(&deduped_raw(raw_physical)), compactions)?;
     // A record filed before its stamps overlapped the legacy prefix
     // carries a raw-stamp coord; serve it in effective currency, anchored
     // by throughMessageId. Missing anchor / None stay as filed.
@@ -5721,14 +5808,14 @@ fn projected_window_compactions(
     session_id: &str,
     compactions: &[CompactionRecord],
 ) -> Result<Vec<CompactionRecord>> {
-    if !compactions.iter().any(|record| {
-        record.source.is_some()
-            || record.through_coord.is_some()
-            || record.through_position.is_some()
-            || record.logical_through_coord.is_some()
-            || record.logical_through_position.is_some()
-    }) {
-        return Ok(compactions.to_vec());
+    // A chain holding no sourced record resolves to empty by
+    // construction (source-less records never resolve, and no sourced
+    // dependent can chain past them), so the answer needs no read at
+    // all. Every other chain takes the validating full preimage read:
+    // serving a carried subset verbatim would re-admit quarantined
+    // records and stale sourced ones alike.
+    if compactions.iter().all(|record| record.source.is_none()) {
+        return Ok(Vec::new());
     }
     let preimage = TranscriptPreimage::read_dir(data_dir, session_id)?;
     let records = preimage.live_records_dir(data_dir, session_id)?;
@@ -5763,30 +5850,13 @@ fn bounded_window_compactions(
         && !layout.coords_overlap()
         && !transcripts::chain_carries_source(data_dir, session_id, layout)?
     {
-        // Even on the layout-fast path, throughPosition is served by id
-        // from the layout's canonical positions (filed values never win).
-        let mut served = carried.to_vec();
-        for record in served.iter_mut() {
-            if let Some(pos) = transcripts::find_first_message_position(
-                data_dir,
-                session_id,
-                layout,
-                &record.through_message_id,
-            )? {
-                record.through_position = Some(layout.canonical_position(pos));
-            }
-            // Always derived from the logical id: known row -> its
-            // position+coord; unknown row or absent id -> both None.
-            let logical_pos = match record.logical_through_message_id.as_deref() {
-                Some(logical_id) => transcripts::find_first_message_position(
-                    data_dir, session_id, layout, logical_id,
-                )?,
-                None => None,
-            };
-            record.logical_through_position = logical_pos.map(|pos| layout.canonical_position(pos));
-            record.logical_through_coord = logical_pos.map(|pos| layout.effective_coord(pos));
-        }
-        return Ok(served);
+        // No sourced record anywhere in the chain: every filed record
+        // is source-less and therefore quarantined — the page serves
+        // no dividers. (The page's raw message window above is read
+        // independently of compactions and is never clipped by this
+        // verdict.) Serving the carried lines here would re-admit
+        // exactly the records resolution excludes.
+        return Ok(Vec::new());
     }
     let Some((first_row, last_row)) = page else {
         return Ok(Vec::new());
@@ -5853,10 +5923,7 @@ fn bounded_window_compactions(
             let (Some(first), Some(last)) = (boundary(first_row), boundary(last_row)) else {
                 let mut fallback: Vec<CompactionRecord> = carried
                     .iter()
-                    .filter(|record| {
-                        record.source.is_none()
-                            || resolved.iter().any(|valid| valid.id == record.id)
-                    })
+                    .filter(|record| resolved.iter().any(|valid| valid.id == record.id))
                     .cloned()
                     .collect();
                 reproject_compactions(&preimage.records, &mut fallback);
@@ -5889,9 +5956,11 @@ fn bounded_window_compactions(
     )
 }
 
-/// Select the filing-chain indexes a bounded page serves: every carried
-/// legacy divider, the validated source divider in force before the
-/// page, and every validated source divider inside it.
+/// Select the filing-chain indexes a bounded page serves: the
+/// validated source divider in force before the page and every
+/// validated source divider inside it. Carried source-less records are
+/// never selected — they are quarantined, so a page that happens to
+/// carry one serves no divider for it.
 ///
 /// The one selection rule for both bounded paths, parameterized only by
 /// how a row id maps to a position (`boundary`: the full live line on
@@ -5957,12 +6026,7 @@ pub(crate) fn select_bounded_dividers(
         .map(|(index, _)| index)
         .collect();
     let mut indices: Vec<usize> = Vec::new();
-    for record in carried.iter().filter(|record| record.source.is_none()) {
-        let index = filed.iter().position(|candidate| {
-            candidate.id == record.id && candidate.created_at == record.created_at
-        })?;
-        indices.push(index);
-    }
+    let _ = carried; // selection is chain-driven; carried lines never admit a divider
     if let Some(active) = active {
         indices.push(resolved_chain[active]);
     }
@@ -10337,7 +10401,19 @@ pub fn delete_tail_from(
         )?
         .messages;
         let session_created = session_created_at(db, session_id)?;
-        let compactions = restamp_for_rewrite(&survivors, &compactions);
+        // Resolve against the live survivor line before restamping, as
+        // every other rewrite does: a republished file must not carry
+        // quarantined source-less records (or their dependents) as if
+        // valid. The guards above already refused any record depending
+        // on the discarded tail; this only drops what validation drops.
+        let mut live_survivors = dedupe_records(survivors.clone());
+        transcripts::snapshots::overlay(data_dir, session_id, &mut live_survivors)?;
+        let resolved = resolve_compactions(
+            &live_survivors,
+            Some(&deduped_raw(&survivors)),
+            &compactions,
+        )?;
+        let compactions = restamp_for_rewrite(&survivors, &resolved);
         // Packed-child cut: the full survivor sequence is survivors +
         // tail; the intent rides the funnel publish.
         let mut full_ids: Vec<String> = survivors.iter().map(|record| record.id.clone()).collect();
@@ -12728,6 +12804,9 @@ mod tests {
         )
         .unwrap();
         append_message(&db, &session.id, &assistant_with_finality("a1", None), None).unwrap();
+        let snapshot = compaction_source_snapshot(&db, &session.id)
+            .unwrap()
+            .unwrap();
         append_compaction(
             &db,
             &session.id,
@@ -12747,7 +12826,7 @@ mod tests {
                 details: Some(json!({ "strategy": "task_flow" })),
                 provider_id: None,
                 model_id: None,
-                source: None,
+                source: snapshot.source,
                 created_at: "2025-05-01T00:00:02Z".into(),
             },
         )
@@ -13049,6 +13128,15 @@ mod tests {
         }
     }
 
+    /// Attach the anchored source at the record's own through row (the
+    /// same snapshot capture a manual anchored plan files against), so
+    /// the fixture exercises the verified append path instead of the
+    /// legacy source-less one. The capture phrases against the chain
+    /// validated at capture time, matching sequential filings.
+    fn sourced_at(db: &Database, session_id: &str, record: CompactionRecord) -> CompactionRecord {
+        sourced_checkpoint_for_test(db, session_id, record)
+    }
+
     #[test]
     fn append_message_without_a_live_same_session_turn_keeps_the_message() {
         let db = test_db();
@@ -13194,7 +13282,8 @@ mod tests {
         for message in &messages {
             append_message(&db, &session.id, message, None).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        let surviving = sourced_at(&db, &session.id, checkpoint("u2", "u2"));
+        append_compaction(&db, &session.id, &surviving).unwrap();
 
         let restored = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(restored.messages.len(), 3);
@@ -13203,14 +13292,19 @@ mod tests {
             "u2"
         );
 
-        replace_messages(&db, &session.id, &messages[..2]).unwrap();
+        // Truncate with the rows as served (announce-stamped), exactly as a
+        // renderer caller does: the rewrite preserves those bytes, so the
+        // proof over the kept prefix still matches. The unstamped fixture
+        // rows would re-stamp every kept row and invalidate the digest.
+        let served = restored.messages.clone();
+        replace_messages(&db, &session.id, &served[..2]).unwrap();
         assert!(get_session(&db, &session.id)
             .unwrap()
             .unwrap()
             .compaction
             .is_some());
 
-        replace_messages(&db, &session.id, &messages[..1]).unwrap();
+        replace_messages(&db, &session.id, &served[..1]).unwrap();
         assert!(get_session(&db, &session.id)
             .unwrap()
             .unwrap()
@@ -13264,7 +13358,12 @@ mod tests {
             append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
         }
         // stamped rows: announceOrder fallback stamps 1,2,3 at append.
-        let stamped = append_compaction(&db, &session.id, &checkpoint("c1", "c2")).unwrap();
+        let stamped = append_compaction(
+            &db,
+            &session.id,
+            &sourced_at(&db, &session.id, checkpoint("c1", "c2")),
+        )
+        .unwrap();
         assert_eq!(stamped.through_coord, Some(2));
         let restored = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(restored.compaction.unwrap().through_coord, Some(2));
@@ -13293,7 +13392,12 @@ mod tests {
             };
             transcripts::append_message(db.data_dir(), &session.id, &created, &record).unwrap();
         }
-        let stamped = append_compaction(&db, &session.id, &checkpoint("l1", "l2")).unwrap();
+        let stamped = append_compaction(
+            &db,
+            &session.id,
+            &sourced_at(&db, &session.id, checkpoint("l1", "l2")),
+        )
+        .unwrap();
         assert_eq!(stamped.through_coord, Some(2)); // physical index 1 + 1
                                                     // UiMessage canonicalCoord matches for the stamped row universe
         let restored = get_session(&db, &session.id).unwrap().unwrap();
@@ -13324,8 +13428,13 @@ mod tests {
         assert_eq!(returned.through_coord, None);
         let restored = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(restored.compaction.unwrap().through_coord, None);
-        // Normal path stamping unaffected.
-        let stamped = append_compaction(&db, &session.id, &checkpoint("c1", "c2")).unwrap();
+        // Normal path stamping unaffected (a new sourced filing).
+        let stamped = append_compaction(
+            &db,
+            &session.id,
+            &sourced_at(&db, &session.id, checkpoint("c1", "c2")),
+        )
+        .unwrap();
         assert_eq!(stamped.through_coord, Some(2));
     }
 
@@ -13339,7 +13448,7 @@ mod tests {
         ] {
             append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
         }
-        let mut bogus = checkpoint("c1", "c2");
+        let mut bogus = sourced_at(&db, &session.id, checkpoint("c1", "c2"));
         bogus.through_coord = Some(999);
         let stamped = append_compaction(&db, &session.id, &bogus).unwrap();
         assert_eq!(stamped.through_coord, Some(2));
@@ -13401,15 +13510,18 @@ mod tests {
             .unwrap();
         assert!(restore_orphaned_session(&db, &second.id).unwrap());
         let restored = get_session(&db, &second.id).unwrap().unwrap();
-        let coord = restored.compaction.as_ref().and_then(|c| c.through_coord);
-        assert_ne!(coord, Some(999));
-        assert_eq!(coord, None);
-        // The orphan rewrite remaps message ids, so neither anchor resolves
-        // in the new line: restamp drops both coordinates to None (anchor
-        // fallback), never carrying the stale filed values verbatim.
-        let restored_record = restored.compaction.as_ref().unwrap();
-        assert_eq!(restored_record.logical_through_coord, None);
-        assert_eq!(restored_record.logical_through_position, None);
+        // The stale record is source-less, so it never serves — and this
+        // explicit orphan rewrite does not carry the quarantined line
+        // into the remapped file at all, stale coordinates included.
+        assert!(restored.compaction.is_none());
+        assert!(restored.compactions.is_empty());
+        assert_eq!(
+            transcripts::read_compactions(db.data_dir(), &second.id)
+                .unwrap()
+                .len(),
+            0,
+            "explicit restore rewrite carried a quarantined line verbatim"
+        );
     }
 
     #[test]
@@ -13903,8 +14015,10 @@ mod tests {
         for message in &rows {
             append_message(&db, &session.id, message, Some(&turn)).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("a1", "a1")).unwrap();
-        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        let first = sourced_at(&db, &session.id, checkpoint("a1", "a1"));
+        append_compaction(&db, &session.id, &first).unwrap();
+        let second = sourced_at(&db, &session.id, checkpoint("u2", "u2"));
+        append_compaction(&db, &session.id, &second).unwrap();
 
         let result = delete_messages(&db, &session.id, "u2").unwrap();
         assert_eq!(result.last_seq, 2);
@@ -14070,7 +14184,8 @@ mod tests {
         ] {
             append_message(&db, &session.id, &user_msg(id, id, ts), None).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        let divider = sourced_at(&db, &session.id, checkpoint("u2", "u2"));
+        append_compaction(&db, &session.id, &divider).unwrap();
         let path = transcripts::transcript_path(db.data_dir(), &session.id).unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
 
@@ -14098,7 +14213,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let divider = checkpoint("u1", "u1");
+        let divider = sourced_at(&db, &session.id, checkpoint("u1", "u1"));
         let compaction_id = divider.id.clone();
         append_compaction(&db, &session.id, &divider).unwrap();
 
@@ -14430,8 +14545,10 @@ mod tests {
         for message in &messages {
             append_message(&db, &session.id, message, None).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("u1", "u1")).unwrap();
-        append_compaction(&db, &session.id, &checkpoint("u2", "u3")).unwrap();
+        let first = sourced_at(&db, &session.id, checkpoint("u1", "u1"));
+        append_compaction(&db, &session.id, &first).unwrap();
+        let second = sourced_at(&db, &session.id, checkpoint("u2", "u3"));
+        append_compaction(&db, &session.id, &second).unwrap();
 
         let restored = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(restored.compactions.len(), 2);
@@ -14442,7 +14559,9 @@ mod tests {
         );
 
         // Truncating past the second anchor invalidates that record alone.
-        replace_messages(&db, &session.id, &messages[..2]).unwrap();
+        // As above, truncate with the served (announce-stamped) rows a real
+        // caller would send back, not the unstamped fixture rows.
+        replace_messages(&db, &session.id, &restored.messages[..2]).unwrap();
         let after = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(
             after
@@ -14465,33 +14584,50 @@ mod tests {
         for message in &messages {
             append_message(&db, &session.id, message, None).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("u1", "u1")).unwrap();
-        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        // Legacy source-less records, raw-filed as an old host left them:
+        // the fork remaps each on its own (raw boundary behaviour below),
+        // but no copy serves as an active checkpoint in the child.
+        for record in [checkpoint("u1", "u1"), checkpoint("u2", "u2")] {
+            transcripts::append_compaction(
+                db.data_dir(),
+                &session.id,
+                &session.created_at,
+                &record,
+            )
+            .unwrap();
+        }
 
         let ForkSessionResult::Created(full) =
             fork_session_through(&db, &session.id, None, None).unwrap()
         else {
             panic!("expected fork");
         };
+        let raw_full = transcripts::read_compactions(db.data_dir(), &full.summary.id).unwrap();
         assert_eq!(
-            full.compactions
+            raw_full
                 .iter()
                 .map(|record| record.through_message_id.as_str())
                 .collect::<Vec<_>>(),
-            vec![full.messages[0].id.as_str(), full.messages[1].id.as_str()]
+            vec![full.messages[0].id.as_str(), full.messages[1].id.as_str()],
+            "each checkpoint remaps onto the fork's renumbered rows"
+        );
+        assert!(
+            full.compactions.is_empty() && full.compaction.is_none(),
+            "source-less fork copies must serve inactive"
         );
 
-        // A fork that cuts the later anchor keeps the earlier checkpoint.
+        // A fork that cuts the later anchor keeps the earlier raw copy
+        // (still served inactive).
         let ForkSessionResult::Created(partial) =
             fork_session_through(&db, &session.id, None, Some("u1")).unwrap()
         else {
             panic!("expected fork");
         };
-        assert_eq!(partial.compactions.len(), 1);
-        assert_eq!(
-            partial.compactions[0].through_message_id,
-            partial.messages[0].id
-        );
+        let raw_partial =
+            transcripts::read_compactions(db.data_dir(), &partial.summary.id).unwrap();
+        assert_eq!(raw_partial.len(), 1);
+        assert_eq!(raw_partial[0].through_message_id, partial.messages[0].id);
+        assert!(partial.compactions.is_empty() && partial.compaction.is_none());
     }
 
     #[test]
@@ -14505,7 +14641,12 @@ mod tests {
         for message in &messages {
             append_message(&db, &session.id, message, None).unwrap();
         }
-        append_compaction(&db, &session.id, &checkpoint("u2", "u2")).unwrap();
+        // Raw legacy source-less record: fork boundary inclusion is a
+        // raw-layer remap question; the copy serves inactive either way.
+        let divider = checkpoint("u2", "u2");
+        let source_id = divider.id.clone();
+        transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &divider)
+            .unwrap();
 
         let ForkSessionResult::Created(before) =
             fork_session_through(&db, &session.id, None, Some("u1")).unwrap()
@@ -14513,26 +14654,31 @@ mod tests {
             panic!("expected fork");
         };
         assert!(before.compaction.is_none());
+        assert_eq!(
+            transcripts::read_compactions(db.data_dir(), &before.summary.id)
+                .unwrap()
+                .len(),
+            0,
+            "a fork cutting the boundary copies no checkpoint line"
+        );
 
         let ForkSessionResult::Created(including) =
             fork_session_through(&db, &session.id, None, Some("u2")).unwrap()
         else {
             panic!("expected fork");
         };
-        let copied = including.compaction.unwrap();
+        let raw = transcripts::read_compactions(db.data_dir(), &including.summary.id).unwrap();
+        assert_eq!(raw.len(), 1);
+        let copied = &raw[0];
         assert_eq!(
             copied.first_kept_message_id.as_deref(),
             Some(including.messages[1].id.as_str())
         );
         assert_eq!(copied.through_message_id, including.messages[1].id);
-        assert_ne!(
-            copied.id,
-            get_session(&db, &session.id)
-                .unwrap()
-                .unwrap()
-                .compaction
-                .unwrap()
-                .id
+        assert_ne!(copied.id, source_id, "the fork mints a fresh checkpoint id");
+        assert!(
+            including.compaction.is_none() && including.compactions.is_empty(),
+            "the remapped source-less copy must serve inactive in the fork"
         );
     }
 

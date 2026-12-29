@@ -177,18 +177,17 @@ fn probe_layout_coords(
     })
 }
 
-/// Keep, in filing order, the source-less records and the source-bearing
-/// records `resolve_chain` validated — the same filter
-/// `project_compactions` applies.
+/// Keep, in filing order, only the records `resolve_chain` validated
+/// — the same filter `project_compactions` applies. Source-less
+/// records never resolve, so they (and any dependent chained on them)
+/// are excluded here exactly as on every other effective read.
 fn filter_validated(
     filed: &[CompactionRecord],
     validated: &[CompactionRecord],
 ) -> Vec<CompactionRecord> {
     filed
         .iter()
-        .filter(|record| {
-            record.source.is_none() || validated.iter().any(|valid| valid.id == record.id)
-        })
+        .filter(|record| validated.iter().any(|valid| valid.id == record.id))
         .cloned()
         .collect()
 }
@@ -450,6 +449,7 @@ pub(crate) fn get_session_runtime_projection(
     db: &Database,
     id: &str,
     delegation_runs: bool,
+    compaction_provenance: bool,
 ) -> Result<Option<RuntimeProjectionDetail>> {
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
@@ -459,6 +459,7 @@ pub(crate) fn get_session_runtime_projection(
         id,
         summary,
         delegation_runs,
+        compaction_provenance,
         None,
     )?))
 }
@@ -474,10 +475,17 @@ pub(crate) fn get_session_runtime_projection_captured(
     id: &str,
     summary: super::SessionSummary,
     delegation_runs: bool,
+    compaction_provenance: bool,
     expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<RuntimeProjectionDetail> {
     if delegation_runs {
-        if let Some(detail) = runtime_runs_detail(data_dir, id, summary.clone(), expected)? {
+        if let Some(detail) = runtime_runs_detail(
+            data_dir,
+            id,
+            summary.clone(),
+            compaction_provenance,
+            expected,
+        )? {
             return Ok(RuntimeProjectionDetail {
                 detail: detail.detail,
                 read_result_line_counts: HashMap::new(),
@@ -507,6 +515,11 @@ pub(crate) fn get_session_runtime_projection_captured(
     let read_result_line_counts = apply_runtime_reduction(&mut messages, &carriers);
     fill_canonical_positions(&mut messages, &coords);
     let compaction = compactions.last().cloned();
+    // Opt-in provenance echo: only beside the nonempty chain this
+    // read's validated filter actually served (strict refusal in the
+    // runtime trust gate means an empty/unproven answer must stay
+    // field-less, never affirmative).
+    let compaction_provenance_echo = compaction_provenance && !compactions.is_empty();
     Ok(RuntimeProjectionDetail {
         detail: SessionDetail {
             summary,
@@ -525,6 +538,7 @@ pub(crate) fn get_session_runtime_projection_captured(
             main_display_projection: None,
             delegation_runs: None,
             delegation_run_history: None,
+            compaction_provenance: compaction_provenance_echo.then_some(true),
         },
         read_result_line_counts,
     })
@@ -613,6 +627,7 @@ fn runtime_runs_detail(
     data_dir: &Path,
     id: &str,
     summary: super::SessionSummary,
+    compaction_provenance: bool,
     expected: Option<&transcripts::delegation_runs::SourceVersion>,
 ) -> Result<Option<Box<RuntimeRunsDetail>>> {
     use transcripts::delegation_runs::ensure_preexisting_runs;
@@ -886,27 +901,27 @@ fn runtime_runs_detail(
         }
     }
     fill_canonical_positions(&mut messages, &coords);
-    // Checkpoint chain: parent-slice proof only (children never
-    // anchor it); fall back to the filed chain filtered by that proof.
-    // A proof needing the full mixed line is NOT taken on this path —
-    // reproject from the layout zip instead.
-    let compactions = if read.compactions.is_empty() {
+    // Checkpoint chain: parent-slice proof when the parent slice can
+    // decide it. A chain it cannot decide (legacy-mixed or unknown
+    // proofs, child anchors) is resolved against the full live line
+    // instead — the same full-preimage fallback the non-runs runtime
+    // path takes — never served from the unvalidated filed records
+    // (that would leak quarantined source-less records and their
+    // dependents past every other gate) and never declined either
+    // (the legacy fallthrough serves no run records, so declining
+    // would silently drop the delegation-runs shape this read owes).
+    let mut compactions = if read.compactions.is_empty() {
         Vec::new()
     } else if super::checkpoint_proof::needs_full_read(&parent_records, &read.compactions, None) {
-        let mut projected = read.compactions.clone();
-        for record in projected.iter_mut() {
-            if let Some((position, _)) = coords.get(&record.through_message_id) {
-                record.through_position = Some(*position);
-            }
-            record.logical_through_position = record
-                .logical_through_message_id
-                .as_deref()
-                .and_then(|logical| coords.get(logical).map(|(position, _)| *position));
-            record.logical_through_coord = record
-                .logical_through_message_id
-                .as_deref()
-                .and_then(|logical| coords.get(logical).map(|(_, coord)| *coord));
-        }
+        let preimage = TranscriptPreimage::read_dir(data_dir, id)?;
+        let full_live = preimage.live_records_dir(data_dir, id)?;
+        let validated = super::checkpoint_proof::resolve_chain_with_overlay(
+            &full_live,
+            Some(&dedupe_records(preimage.records.clone())),
+            &read.compactions,
+        )?;
+        let mut projected = filter_validated(&read.compactions, &validated);
+        reproject_compactions(&preimage.records, &mut projected);
         projected
     } else {
         let validated = super::checkpoint_proof::resolve_chain_with_overlay(
@@ -914,8 +929,10 @@ fn runtime_runs_detail(
             raw_proof_records.as_deref(),
             &read.compactions,
         )?;
-        let mut projected = filter_validated(&read.compactions, &validated);
-        for record in projected.iter_mut() {
+        filter_validated(&read.compactions, &validated)
+    };
+    if !compactions.is_empty() {
+        for record in compactions.iter_mut() {
             if let Some((position, _)) = coords.get(&record.through_message_id) {
                 record.through_position = Some(*position);
             }
@@ -933,9 +950,9 @@ fn runtime_runs_detail(
                 .as_deref()
                 .and_then(|logical| coords.get(logical).map(|(_, coord)| *coord));
         }
-        projected
-    };
+    }
     let compaction = compactions.last().cloned();
+    let compaction_provenance_echo = compaction_provenance && !compactions.is_empty();
     Ok(Some(Box::new(RuntimeRunsDetail {
         detail: SessionDetail {
             summary,
@@ -954,6 +971,7 @@ fn runtime_runs_detail(
             main_display_projection: None,
             delegation_runs: Some(true),
             delegation_run_history: Some(history),
+            compaction_provenance: compaction_provenance_echo.then_some(true),
         },
     })))
 }

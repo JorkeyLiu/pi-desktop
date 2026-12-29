@@ -183,63 +183,98 @@ fn served_ids(db: &Database, session_id: &str) -> Vec<String> {
 /// The five-checkpoint chain from the acceptance shape:
 /// prior (through a1, filed before the deletion range) -> rebuild x3
 /// covering the deleted turn, filed at the surviving a4 boundary
-/// (anchored/source-less shape: through/firstKept at a4, tails embedding
-/// the penultimate a3 turn) -> undo at the same boundary.
+/// (sourced shape: through/firstKept/source at a4, chained bases, tails
+/// embedding the penultimate a3 turn) -> undo at the same boundary.
 fn seed_chain(db: &Database, session_id: &str) {
-    let prior = checkpoint(
-        "cp-prior",
+    let prior = sourced(
+        db,
+        session_id,
+        checkpoint(
+            "cp-prior",
+            "a1",
+            None,
+            tail_entry("a1", "assistant", "alphakeep first answer"),
+            "2026-01-01T00:00:08Z",
+        ),
         "a1",
         None,
-        tail_entry("a1", "assistant", "alphakeep first answer"),
-        "2026-01-01T00:00:08Z",
+        |_| {},
     );
     append_compaction(db, session_id, &prior).unwrap();
 
-    let rebuild1 = checkpoint(
-        "cp-rebuild-1",
+    let rebuild1 = sourced(
+        db,
+        session_id,
+        checkpoint(
+            "cp-rebuild-1",
+            "a4",
+            None,
+            json!([
+                { "id": "u3", "role": "user", "content": "deletesecond prompt" },
+                { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
+            ]),
+            "2026-01-01T00:00:09Z",
+        ),
         "a4",
-        None,
-        json!([
-            { "id": "u3", "role": "user", "content": "deletesecond prompt" },
-            { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
-        ]),
-        "2026-01-01T00:00:09Z",
+        Some("cp-prior"),
+        |_| {},
     );
     append_compaction(db, session_id, &rebuild1).unwrap();
 
     // Rebuilds 2 and 3 embed the active tail (baseline carry-forward),
     // so each covers the deleted turn even though their own anchors
     // sit at a3.
-    let rebuild2 = checkpoint(
-        "cp-rebuild-2",
+    let rebuild2 = sourced(
+        db,
+        session_id,
+        checkpoint(
+            "cp-rebuild-2",
+            "a4",
+            None,
+            json!([
+                { "id": "u3", "role": "user", "content": "deletesecond prompt" },
+                { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
+            ]),
+            "2026-01-01T00:00:10Z",
+        ),
         "a4",
-        None,
-        json!([
-            { "id": "u3", "role": "user", "content": "deletesecond prompt" },
-            { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
-        ]),
-        "2026-01-01T00:00:10Z",
+        Some("cp-rebuild-1"),
+        |_| {},
     );
     append_compaction(db, session_id, &rebuild2).unwrap();
 
-    let rebuild3 = checkpoint(
-        "cp-rebuild-3",
+    let rebuild3 = sourced(
+        db,
+        session_id,
+        checkpoint(
+            "cp-rebuild-3",
+            "a4",
+            None,
+            json!([
+                { "id": "u3", "role": "user", "content": "deletesecond prompt" },
+                { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
+            ]),
+            "2026-01-01T00:00:11Z",
+        ),
         "a4",
-        None,
-        json!([
-            { "id": "u3", "role": "user", "content": "deletesecond prompt" },
-            { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
-        ]),
-        "2026-01-01T00:00:11Z",
+        Some("cp-rebuild-2"),
+        |_| {},
     );
     append_compaction(db, session_id, &rebuild3).unwrap();
 
-    let undo = checkpoint(
-        "cp-undo",
+    let undo = sourced(
+        db,
+        session_id,
+        checkpoint(
+            "cp-undo",
+            "a4",
+            None,
+            json!([{ "id": "a3", "role": "assistant", "content": "deletemarker third answer" }]),
+            "2026-01-01T00:00:12Z",
+        ),
         "a4",
-        None,
-        json!([{ "id": "a3", "role": "assistant", "content": "deletemarker third answer" }]),
-        "2026-01-01T00:00:12Z",
+        Some("cp-rebuild-3"),
+        |_| {},
     );
     append_compaction(db, session_id, &undo).unwrap();
 
@@ -458,24 +493,38 @@ fn checkpoint_after_deleted_range_without_provable_start_is_invalidated() {
     let session = create_session(&db, None, None, None, None, None).unwrap();
     four_turns(&db, &session.id);
 
-    let prior = checkpoint(
-        "cp-prior",
+    let prior = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-prior",
+            "a1",
+            None,
+            tail_entry("a1", "assistant", "alphakeep first answer"),
+            "2026-01-01T00:00:08Z",
+        ),
         "a1",
         None,
-        tail_entry("a1", "assistant", "alphakeep first answer"),
-        "2026-01-01T00:00:08Z",
+        |_| {},
     );
     append_compaction(&db, &session.id, &prior).unwrap();
 
     // Filed after the deleted range with firstKept beyond it: no native
     // field proves its payload starts after the deleted turn (a rebuild
     // embeds its baseline chain), so it cannot be proven unaffected.
-    let after = checkpoint(
-        "cp-after",
+    let after = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-after",
+            "a4",
+            Some("u4"),
+            tail_entry("a4", "assistant", "gammakeep fourth answer"),
+            "2026-01-01T00:00:09Z",
+        ),
         "a4",
-        Some("u4"),
-        tail_entry("a4", "assistant", "gammakeep fourth answer"),
-        "2026-01-01T00:00:09Z",
+        Some("cp-prior"),
+        |_| {},
     );
     append_compaction(&db, &session.id, &after).unwrap();
 
@@ -498,12 +547,19 @@ fn delete_before_any_checkpoint_coverage_preserves_the_chain() {
 
     // A checkpoint whose whole coverage ends at a2: deleting the later
     // u3/a3 turn cannot have been embedded in it.
-    let prior = checkpoint(
-        "cp-prior",
+    let prior = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-prior",
+            "a2",
+            None,
+            tail_entry("a2", "assistant", "betakeep second answer"),
+            "2026-01-01T00:00:08Z",
+        ),
         "a2",
         None,
-        tail_entry("a2", "assistant", "betakeep second answer"),
-        "2026-01-01T00:00:08Z",
+        |_| {},
     );
     append_compaction(&db, &session.id, &prior).unwrap();
 
@@ -573,37 +629,61 @@ fn earlier_anchor_undo_poisons_later_records_through_production_delete() {
         )
         .unwrap();
 
-    let prior = checkpoint(
-        "cp-prior",
+    let prior = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-prior",
+            "a1",
+            None,
+            tail_entry("a1", "assistant", "alphakeep first answer"),
+            "2026-01-01T00:00:08Z",
+        ),
         "a1",
         None,
-        tail_entry("a1", "assistant", "alphakeep first answer"),
-        "2026-01-01T00:00:08Z",
+        |_| {},
     );
     append_compaction(&db, &session.id, &prior).unwrap();
 
     // Anchored undo whose firstKept names the deleted a3 row:
     // resolution against the kept rows drops it on its own
-    // (compaction_valid_for_records), but coverage must poison it
-    // BEFORE resolution — every later record embeds its tail.
-    let undo = checkpoint(
-        "cp-undo-early",
-        "a2",
-        Some("a3"),
-        tail_entry("a3", "assistant", "deletemarker third answer"),
-        "2026-01-01T00:00:09Z",
+    // (compaction_valid_for_records: no a3 firstKept), but coverage must
+    // poison it BEFORE resolution — every later record embeds its tail.
+    // A sourced filing anchors the undo at the surviving a4 boundary
+    // (source == through, firstKept a3 <= a4 while a3 lives); the
+    // poisoning under test is unchanged.
+    let undo = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-undo-early",
+            "a4",
+            Some("a3"),
+            tail_entry("a3", "assistant", "deletemarker third answer"),
+            "2026-01-01T00:00:09Z",
+        ),
+        "a4",
+        Some("cp-prior"),
+        |_| {},
     );
     append_compaction(&db, &session.id, &undo).unwrap();
 
     // Filed after the undo; its own coverage ends at a2, before the
     // deleted range, so post-resolution filtering alone would keep
     // it. It embeds the undo's active tail and must fall with it.
-    let after = checkpoint(
-        "cp-after-undo",
+    let after = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-after-undo",
+            "a2",
+            Some("a2"),
+            tail_entry("a2", "assistant", "betakeep second answer"),
+            "2026-01-01T00:00:10Z",
+        ),
         "a2",
-        Some("a2"),
-        tail_entry("a2", "assistant", "betakeep second answer"),
-        "2026-01-01T00:00:10Z",
+        Some("cp-undo-early"),
+        |_| {},
     );
     append_compaction(&db, &session.id, &after).unwrap();
 
@@ -616,6 +696,100 @@ fn earlier_anchor_undo_poisons_later_records_through_production_delete() {
     let result = delete_messages_scoped(&db, &session.id, "u3", Some("turn"), None).unwrap();
     assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
     assert_after_delete(&db, &session.id);
+
+    // Poisoning isolation: Part A alone cannot prove coverage
+    // poisoning, because its successor is chained on the undo
+    // (base = cp-undo-early), so the resolver's base cascade drops it
+    // as soon as the undo falls even if poisoning were removed. This
+    // fixture removes the cascade. (A *sourced, resolving* undo cannot
+    // play the undo's role here: a base-null successor is only active
+    // while the resolved prefix is empty, so after a resolving undo it
+    // could never be served pre-delete. The undo is therefore filed
+    // raw and source-less — it never resolves and never advances the
+    // resolved chain — exactly the anchored-undo copy shape whose
+    // firstKept reaches the deleted row.)
+    let db2 = test_db();
+    let session2 = create_session(&db2, None, None, None, None, None).unwrap();
+    four_turns(&db2, &session2.id);
+    // Same splice-refusing drift as Part A: the fallback rewrite owns
+    // this delete.
+    db2.conn()
+        .execute(
+            "UPDATE messages SET text = ?1 WHERE session_id = ?2 AND id = 'a4'",
+            params!["driftedword fourth answer", session2.id],
+        )
+        .unwrap();
+
+    // Raw source-less anchored-undo copy: through a2, firstKept a3
+    // (inside the range about to be deleted), tail carrying a3.
+    let undo_raw = checkpoint(
+        "cp-undo-raw",
+        "a2",
+        Some("a3"),
+        tail_entry("a3", "assistant", "deletemarker third answer"),
+        "2026-01-01T00:00:09Z",
+    );
+    transcripts::append_compaction(
+        db2.data_dir(),
+        &session2.id,
+        &session2.created_at,
+        &undo_raw,
+    )
+    .unwrap();
+
+    // Independent sourced successor, filed raw after the undo so its
+    // base-null placement is retained by construction (the normal
+    // append path would stamp the capture's actual base instead of
+    // letting the fixture state the independence directly). Its own
+    // prefix ends at a2 — before the deleted range — and its tail
+    // carries only a2.
+    let successor = sourced(
+        &db2,
+        &session2.id,
+        checkpoint(
+            "cp-independent",
+            "a2",
+            Some("a2"),
+            tail_entry("a2", "assistant", "betakeep second answer"),
+            "2026-01-01T00:00:10Z",
+        ),
+        "a2",
+        None,
+        |_| {},
+    );
+    transcripts::append_compaction(
+        db2.data_dir(),
+        &session2.id,
+        &session2.created_at,
+        &successor,
+    )
+    .unwrap();
+
+    assert_eq!(
+        served_checkpoint_ids(&db2, &session2.id),
+        vec!["cp-independent"],
+        "pre-delete: the source-less undo is quarantined and the independent \
+         base-null successor is active on its own valid source"
+    );
+
+    let result2 = delete_messages_scoped(&db2, &session2.id, "u3", Some("turn"), None).unwrap();
+    assert_eq!(result2.deleted_ids, vec!["u3", "a3"]);
+    assert_eq!(
+        served_ids(&db2, &session2.id),
+        vec!["u1", "a1", "u2", "a2", "u4", "a4"],
+        "surviving suffix rows stay live"
+    );
+    // Resolution alone would keep cp-independent: the undo drops
+    // without advancing the resolved prefix, the successor's base is
+    // null against that empty prefix, and its a2 prefix digest still
+    // matches the kept rows. Only coverage poisoning — the undo's
+    // firstKept reaching the dropped range latches every later record
+    // in `compactions_surviving_rewrite` — removes it.
+    assert_eq!(
+        served_checkpoint_ids(&db2, &session2.id),
+        Vec::<String>::new(),
+        "the independent successor falls only through coverage poisoning"
+    );
 }
 
 #[test]
@@ -628,14 +802,22 @@ fn tail_delete_refuses_checkpoint_with_logical_through_in_tail() {
     // anchor reaches into the deleted tail. The tail guard must refuse
     // exactly as it does for a physical anchor in the tail — including
     // on the packed-child fallback branch that republishes the chain.
-    let mut record = checkpoint(
-        "cp-logical",
+    let record = sourced(
+        &db,
+        &session.id,
+        checkpoint(
+            "cp-logical",
+            "a2",
+            None,
+            tail_entry("a2", "assistant", "betakeep second answer"),
+            "2026-01-01T00:00:08Z",
+        ),
         "a2",
         None,
-        tail_entry("a2", "assistant", "betakeep second answer"),
-        "2026-01-01T00:00:08Z",
+        |record| {
+            record.logical_through_message_id = Some("a3".into());
+        },
     );
-    record.logical_through_message_id = Some("a3".into());
     append_compaction(&db, &session.id, &record).unwrap();
 
     let error = delete_tail_from(&db, &session.id, "u3").unwrap_err();
@@ -954,23 +1136,37 @@ fn splice_delete_preserves_packed_child_snapshot_and_prior_checkpoint_identity()
     // plus a covering rebuild at the surviving a4 boundary whose tail
     // embeds the discarded turn — the record the splice must retire
     // from the staged owner without touching anything else.
-    let prior = checkpoint(
-        "cp-prior",
+    let prior = sourced(
+        &db,
+        &session_id,
+        checkpoint(
+            "cp-prior",
+            "a2",
+            None,
+            tail_entry("a2", "assistant", "betakeep second answer"),
+            "2026-01-01T00:00:09Z",
+        ),
         "a2",
         None,
-        tail_entry("a2", "assistant", "betakeep second answer"),
-        "2026-01-01T00:00:09Z",
+        |_| {},
     );
     append_compaction(&db, &session_id, &prior).unwrap();
-    let covering = checkpoint(
-        "cp-rebuild",
+    let covering = sourced(
+        &db,
+        &session_id,
+        checkpoint(
+            "cp-rebuild",
+            "a4",
+            None,
+            json!([
+                { "id": "u3", "role": "user", "content": "deletesecond prompt" },
+                { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
+            ]),
+            "2026-01-01T00:00:10Z",
+        ),
         "a4",
-        None,
-        json!([
-            { "id": "u3", "role": "user", "content": "deletesecond prompt" },
-            { "id": "a3", "role": "assistant", "content": "deletemarker third answer" },
-        ]),
-        "2026-01-01T00:00:10Z",
+        Some("cp-prior"),
+        |_| {},
     );
     append_compaction(&db, &session_id, &covering).unwrap();
     assert_eq!(

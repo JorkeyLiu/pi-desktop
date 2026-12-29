@@ -221,8 +221,13 @@ fn resolve_with_proofs_and_raw(
 ) -> Vec<CompactionRecord> {
     let mut resolved: Vec<CompactionRecord> = Vec::with_capacity(compactions.len());
     for record in compactions {
+        // A source-less record never resolves into the effective chain:
+        // it carries no proof, so it is quarantined here, and every later
+        // record chained on it fails the base check below (its base no
+        // longer names the last resolved record). A later independent
+        // sourced record (base `null`, empty resolved prefix) still can.
         let keep = match record.source.as_ref() {
-            None => compaction_valid_for_records(record, records),
+            None => false,
             Some(source) => {
                 let base_matches = match &source.base_checkpoint_id {
                     None => resolved.is_empty(),
@@ -306,6 +311,35 @@ pub(crate) fn capture_source(
             .expect("tail digest was requested above")
             .to_owned(),
         base_checkpoint_id: resolved.last().map(|base| base.id.clone()),
+    }))
+}
+
+/// Capture a source at an explicit anchor row of the snapshot's parent
+/// slice, for `session.getCompactionSource`'s optional anchored read.
+///
+/// The digest is the snapshot prefix digest at the anchor under the same
+/// main-only scheme the tail capture uses (the snapshot serves parent
+/// rows, so a child-row or absent anchor has no usable capture and
+/// yields `None`). `base_checkpoint_id` is the caller-supplied tail
+/// base — the checkpoint in force at the snapshot tail — passed through
+/// unchanged even when the anchor precedes that base's boundary: the
+/// anchor is a prefix position in the same snapshot, not a second
+/// resolution with its own anchor-local base. Existing append
+/// verification (base still last-validated, digest still matching)
+/// remains the authority on whether a filing at this anchor lands.
+pub(crate) fn capture_source_at(
+    main_records: &[MessageRecord],
+    base_checkpoint_id: Option<&str>,
+    anchor: &str,
+) -> Result<Option<CompactionSource>> {
+    if main_records.is_empty() {
+        return Ok(None);
+    }
+    let digests = prefix_digest::prefix_digests_main(main_records, &[anchor], false)?;
+    Ok(digests.digest_for(anchor).map(|digest| CompactionSource {
+        through_message_id: anchor.to_owned(),
+        prefix_digest: digest.to_owned(),
+        base_checkpoint_id: base_checkpoint_id.map(str::to_owned),
     }))
 }
 
@@ -399,26 +433,60 @@ pub(crate) fn replay_check(
 /// Verify a source-bearing candidate against the live records the caller
 /// selected (full or main, per [`needs_full_read`]). Returns `true` when
 /// the candidate is already filed identically (see [`replay_check`]).
+///
+/// `raw_records` is the deduped line *before* Task snapshot overlay —
+/// the same second derivation reads accept in
+/// [`resolve_chain_with_overlay`]. A proof filed while a covered Task
+/// row still read `running` names the launch bytes, which only the raw
+/// slice still holds after settlement; verifying writes live-only would
+/// reject replays and successors that reads serve. The raw derivation
+/// is therefore threaded through both the resolution (so a replay is
+/// granted only when the filed record still resolves, raw-aware) and
+/// the candidate digest check. Everything else — base chain, through
+/// anchor, first-kept — stays judged on the live slice, exactly as on
+/// reads; tampering with a row matches neither derivation.
 pub(crate) fn verify_candidate(
     records: &[MessageRecord],
+    raw_records: Option<&[MessageRecord]>,
     compactions: &[CompactionRecord],
     candidate: &CompactionRecord,
 ) -> Result<bool> {
+    // A new checkpoint must carry the source it was captured from: a
+    // source-less candidate is refused outright, never filed under an
+    // anchor-only rule and never granted a replay of a raw-filed line.
     let Some(source) = candidate.source.as_ref() else {
-        return Ok(false);
+        return Err(anyhow!("CONFLICT: checkpoint carries no source"));
     };
     if source.through_message_id != candidate.through_message_id {
         return Err(anyhow!(
             "CONFLICT: the checkpoint source names another boundary than the checkpoint"
         ));
     }
-    if replay_check(compactions, candidate)? {
-        return Ok(true);
-    }
+    // Identity first (a changed same-id candidate conflicts here), but
+    // replay grants nothing by itself: an identical re-append only
+    // no-ops when the already-filed record still resolves in the chain
+    // under today's records. A replay whose base is now quarantined,
+    // or whose proven prefix no longer matches, conflicts below instead
+    // of bypassing the dependency check.
+    let is_replay = replay_check(compactions, candidate)?;
     let extra = prefix_digest::proof_scheme(&source.prefix_digest)
         .map(|scheme| (source.through_message_id.as_str(), scheme));
     let proofs = ChainProofs::capture(records, compactions, extra, false)?;
-    let resolved = resolve_with_proofs_and_raw(records, compactions, &proofs, None);
+    let raw_proofs = match raw_records {
+        Some(raw) if !std::ptr::eq(raw, records) => {
+            Some(ChainProofs::capture(raw, compactions, extra, false)?)
+        }
+        _ => None,
+    };
+    let resolved = resolve_with_proofs_and_raw(records, compactions, &proofs, raw_proofs.as_ref());
+    if is_replay {
+        if resolved.iter().any(|record| record.id == candidate.id) {
+            return Ok(true);
+        }
+        return Err(anyhow!(
+            "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
+        ));
+    }
     let base_matches = match &source.base_checkpoint_id {
         None => resolved.is_empty(),
         Some(id) => resolved.last().is_some_and(|base| &base.id == id),
@@ -428,7 +496,7 @@ pub(crate) fn verify_candidate(
             "CONFLICT: the checkpoint in force at this boundary changed since it was captured"
         ));
     }
-    if proofs.matches(source) {
+    if proofs.matches(source) || raw_proofs.as_ref().is_some_and(|raw| raw.matches(source)) {
         Ok(false)
     } else {
         Err(anyhow!(
@@ -612,15 +680,22 @@ mod tests {
         assert!(resolve_chain(&tampered, std::slice::from_ref(&v1))
             .unwrap()
             .is_empty());
-        let error = verify_candidate(&tampered, &[], &record("cp-new", "m2", v1.source.clone()))
-            .unwrap_err();
+        let error = verify_candidate(
+            &tampered,
+            None,
+            &[],
+            &record("cp-new", "m2", v1.source.clone()),
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("transcript prefix this checkpoint covers changed"),
             "{error}"
         );
-        assert!(!verify_candidate(&main_line(), &[], &record("cp-new", "m2", v1.source)).unwrap());
+        assert!(
+            !verify_candidate(&main_line(), None, &[], &record("cp-new", "m2", v1.source)).unwrap()
+        );
     }
 
     #[test]
@@ -651,7 +726,59 @@ mod tests {
             1
         );
         let mismatched = record("cp-bad", "m2", Some(main_source(&records, "m1", None)));
-        let error = verify_candidate(&records, &[], &mismatched).unwrap_err();
+        let error = verify_candidate(&records, None, &[], &mismatched).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+    }
+
+    #[test]
+    fn source_less_records_quarantine_and_dependents_cascade() {
+        let records = mixed_line();
+        // Source-less: never in the resolved chain, whatever its anchors.
+        let plain = record("cp-plain", "m2", None);
+        assert!(resolve_chain(&records, std::slice::from_ref(&plain))
+            .unwrap()
+            .is_empty());
+        let error = verify_candidate(&records, None, &[], &plain).unwrap_err();
+        assert!(
+            error.to_string().starts_with("CONFLICT:"),
+            "source-less candidate must conflict, got: {error}"
+        );
+
+        // A sourced dependent chained on the source-less record falls
+        // with it; a later independent sourced record (base null) and a
+        // legacy mixed-scheme record chained on that one survive.
+        let dependent = record(
+            "cp-dependent",
+            "m2",
+            Some(main_source(&records, "m2", Some("cp-plain"))),
+        );
+        let independent = record(
+            "cp-independent",
+            "m2",
+            Some(main_source(&records, "m2", None)),
+        );
+        let mixed = record(
+            "cp-mixed",
+            "m2",
+            Some(legacy_source(&records, "m2", Some("cp-independent"))),
+        );
+        let resolved =
+            resolve_chain(&records, &[plain.clone(), dependent, independent, mixed]).unwrap();
+        assert_eq!(
+            resolved.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["cp-independent", "cp-mixed"],
+            "dependent of a quarantined record must cascade out"
+        );
+
+        // Replay identity alone grants nothing: an already-filed record
+        // whose base is quarantined has no valid verify outcome.
+        let dependent = record(
+            "cp-dependent",
+            "m2",
+            Some(main_source(&records, "m2", Some("cp-plain"))),
+        );
+        let error =
+            verify_candidate(&records, None, &[plain, dependent.clone()], &dependent).unwrap_err();
         assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
     }
 
@@ -692,7 +819,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let error = verify_candidate(&mixed_line(), &[], &record_unknown).unwrap_err();
+        let error = verify_candidate(&mixed_line(), None, &[], &record_unknown).unwrap_err();
         assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
     }
 
@@ -703,11 +830,63 @@ mod tests {
         overlaid[0] = row("m1", "one (snapshot)", false);
         let source = main_source(&overlaid, "m2", None);
         let candidate = record("cp-overlay", "m2", Some(source));
-        assert!(!verify_candidate(&overlaid, &[], &candidate).unwrap());
-        assert!(verify_candidate(&base, &[], &candidate)
+        assert!(!verify_candidate(&overlaid, None, &[], &candidate).unwrap());
+        assert!(verify_candidate(&base, None, &[], &candidate)
             .unwrap_err()
             .to_string()
             .contains("changed"));
+    }
+
+    /// Write-side parity with the read-side raw derivation: a proof
+    /// filed against the pre-overlay (launch) bytes verifies against
+    /// the overlaid live slice when the raw slice is threaded through —
+    /// for a new candidate and for an identical replay of the filed
+    /// record (which must still resolve) — while a row tampered in
+    /// both derivations still conflicts, and omitting the raw slice
+    /// keeps the strict live-only refusal.
+    #[test]
+    fn raw_derivation_validates_new_and_replay_but_tamper_still_conflicts() {
+        let base = main_line();
+        let mut overlaid = base.clone();
+        overlaid[0] = row("m1", "one (snapshot)", false);
+        let launch_source = main_source(&base, "m2", None);
+        let candidate = record("cp-raw-new", "m2", Some(launch_source.clone()));
+        assert!(
+            !verify_candidate(&overlaid, Some(&base), &[], &candidate).unwrap(),
+            "new candidate proven against launch bytes must verify via raw"
+        );
+        assert!(
+            verify_candidate(&overlaid, None, &[], &candidate)
+                .unwrap_err()
+                .to_string()
+                .contains("changed"),
+            "live-only verification without the raw slice must still refuse"
+        );
+
+        let filed = record("cp-raw", "m2", Some(launch_source.clone()));
+        assert!(
+            verify_candidate(&overlaid, Some(&base), std::slice::from_ref(&filed), &filed).unwrap(),
+            "identical replay must no-op when the filed record resolves via raw"
+        );
+
+        let mut tampered_live = overlaid.clone();
+        tampered_live[1] = row("m2", "CHANGED", false);
+        let mut tampered_raw = base.clone();
+        tampered_raw[1] = row("m2", "CHANGED", false);
+        let error =
+            verify_candidate(&tampered_live, Some(&tampered_raw), &[], &candidate).unwrap_err();
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
+        let error = verify_candidate(
+            &tampered_live,
+            Some(&tampered_raw),
+            std::slice::from_ref(&filed),
+            &filed,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().starts_with("CONFLICT:"),
+            "replay over a tampered prefix must conflict, got: {error}"
+        );
     }
 
     #[test]

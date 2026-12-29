@@ -14,8 +14,9 @@
 // or affected-child physical reclaim?
 //
 // Method per case/replicate: restore a golden-seeded data dir ->
-// cold host start -> optional per-case setup (15 historical
-// compaction records via session.appendCompaction, or a real
+// cold host start -> optional per-case setup (15 compaction records
+// via session.appendCompaction, each carrying the proven
+// anchorSource for its anchor, or a real
 // two-version revision family via session.saveRevision) -> snapshot
 // every session file (size + SHA-256) -> timed menu-options query ->
 // timed delete -> snapshot again -> presented-transcript expectations
@@ -29,7 +30,14 @@
 // reads. The harness's own hashing reads are counted separately as
 // `harnessHashBytesRead`. Timing thresholds are never asserted;
 // correctness gates the exit code, pack behavior is a reported
-// classification compared baseline-vs-final.
+// classification compared baseline-vs-final. The fundamental timing
+// goal stays the menu-options query and the delete RPC themselves
+// (cold host, setup excluded): a comparative cost claim needs both
+// reports under the same compaction fixture basis — the 15-record
+// samples now file only proven parent anchors
+// (`proven-parent-anchors-v2`), so their costs are not directly
+// comparable with the old source-less samples, whose filings are
+// invalid under the strict contract.
 //
 // Isolation: every host launch gets PI_DESKTOP_DATA_DIR=<isolated
 // temp dir> and HOME=<same temp dir>; the inherited user data dir is
@@ -55,6 +63,8 @@ import { Host } from "./e2e/host.mjs";
 import { verifySeededSession } from "./e2e/session-seed.mjs";
 import { measureSessionPersistedBytes } from "./e2e/heavy-session-persisted-bytes.mjs";
 import {
+  attachCompactionSource,
+  COMPACTION_FIXTURE_BASIS,
   buildCompactionRecords,
   buildDeleteCostFixtureRows,
   buildRevisionFamilyMessages,
@@ -187,9 +197,19 @@ async function runCaseRep({ binary, goldenDir, workRoot, def, fixture, sessionId
     if (def.compactions > 0) {
       const records = buildCompactionRecords(fixture, def.compactions);
       for (const record of records) {
-        await call("session.appendCompaction", { sessionId, compaction: record }, 120_000);
+        // Strict new writes: one anchored read per record proves its
+        // exact anchor boundary; the tail source that read also
+        // returns is not a substitute for a non-tail anchor.
+        const anchored = await call(
+          "session.getCompactionSource",
+          { sessionId, throughMessageId: record.throughMessageId },
+          120_000,
+        );
+        const sourced = attachCompactionSource(record, anchored?.anchorSource ?? null);
+        await call("session.appendCompaction", { sessionId, compaction: sourced }, 120_000);
       }
       rep.setup.compactionsAppended = records.length;
+      rep.setup.compactionsAnchors = records.map((r) => r.throughMessageId);
     }
     if (def.kind === "revision") {
       const { v1, v2 } = buildRevisionFamilyMessages();
@@ -355,6 +375,8 @@ async function main() {
       environment: { platform: process.platform, arch: process.arch, node: process.version },
       config: planned.config,
       fixture: {
+        compactionBasis: COMPACTION_FIXTURE_BASIS.id,
+        compactionBasisNote: COMPACTION_FIXTURE_BASIS.note,
         rows: fixture.rows.length,
         bulkChildIds: fixture.ids.bulkChildIds.length,
         plannedUnrelatedBytes: planned.plannedUnrelatedBytes,

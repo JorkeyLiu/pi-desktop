@@ -80,10 +80,16 @@ fn fixture() -> Fixture {
     for message in &rows {
         sessions::append_message(&app_state.db, &session_id, message, None).unwrap();
     }
-    // One legacy (source-less) checkpoint anchored on a child row: the
+    // One legacy Mixed-scheme checkpoint anchored on a child row: the
     // main slice cannot vouch for its anchor, so the runtime read must
     // take the full-validation fallback and still serve it, exactly
-    // like the legacy read.
+    // like the legacy read. (A source-less copy would be quarantined
+    // on every path now, which is not what this fixture exercises.)
+    let stored = crate::transcripts::read_transcript(dir.path(), &session_id).unwrap();
+    let mixed_digest = crate::transcripts::prefix_digest(&stored, "child-thought")
+        .unwrap()
+        .unwrap();
+    assert!(mixed_digest.starts_with("sha256:"), "legacy mixed scheme");
     sessions::append_compaction(
         &app_state.db,
         &session_id,
@@ -100,7 +106,11 @@ fn fixture() -> Fixture {
             tokens_before: 42,
             usage: None,
             retained_tail: None,
-            source: None,
+            source: Some(crate::transcripts::CompactionSource {
+                through_message_id: "child-thought".into(),
+                prefix_digest: mixed_digest,
+                base_checkpoint_id: None,
+            }),
             details: None,
             provider_id: None,
             model_id: None,
@@ -225,8 +235,8 @@ async fn runtime_projection_reduces_child_tools_and_preserves_the_rest() {
     let summary = &bash["childPayloadSummary"];
     assert_eq!(summary["hasContent"], json!(true));
     assert!(summary.get("readResultLineCount").is_none());
-    // The child-anchored legacy checkpoint survives via the fallback,
-    // identically to the legacy answer.
+    // The child-anchored legacy Mixed checkpoint survives via the
+    // fallback, identically to the legacy answer.
     assert_eq!(
         runtime["session"]["compaction"]["id"],
         json!("compact-child")
@@ -1047,4 +1057,162 @@ async fn display_repeat_read_enters_no_fold() {
     armed_gate.disarm();
     assert_eq!(second["session"]["delegationRuns"], json!(true));
     assert_eq!(message_ids(&second), message_ids(&first));
+}
+
+/// Cold-start `compactionProvenance` opt-in echo: only the literal
+/// `true` on the eligible runtime-projection shape asks for it, and
+/// the host echoes `compactionProvenance: true` only when the same
+/// read actually served the validated chain — never by default, never
+/// on a legacy/quarantined chain, and never on non-runtime shapes.
+/// Non-`true` values (absent, `false`, a string) are the absent opt-in
+/// per the established eligibility rule: no field, no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_provenance_echo_only_for_opted_in_validated_runtime_reads() {
+    let fixture = fixture();
+    let id = fixture.session_id.clone();
+
+    // Fixture chain is the valid legacy Mixed checkpoint: opted-in
+    // runtime read echoes the literal true beside the served chain.
+    let opted = get(
+        &fixture,
+        json!({ "id": id.clone(), "runtimeProjection": true, "compactionProvenance": true }),
+    )
+    .await;
+    assert_eq!(opted["session"]["compactionProvenance"], json!(true));
+    let served: Vec<&str> = opted["session"]["compactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(served, vec!["compact-child"]);
+    assert_eq!(
+        opted["session"]["compaction"]["id"], "compact-child",
+        "active checkpoint agrees with the echoed chain tail"
+    );
+    // A provenance-only request must not be widened into a
+    // delegation-runs answer: no runs echo, no run history, and the
+    // full runtime rows (the delegated runs path shortens them).
+    assert!(
+        opted["session"].get("delegationRuns").is_none(),
+        "provenance-only read must not echo delegationRuns he never asked for"
+    );
+    assert!(opted["session"].get("delegationRunHistory").is_none());
+    assert_eq!(
+        message_ids(&opted),
+        vec![
+            "root-user",
+            "task-msg",
+            "child-thought",
+            "child-read",
+            "child-bash",
+            "tail-user"
+        ],
+        "provenance-only read keeps the full runtime rows"
+    );
+
+    // Absent flag: no compulsory field, legacy shape unchanged.
+    let bare = get(
+        &fixture,
+        json!({ "id": id.clone(), "runtimeProjection": true }),
+    )
+    .await;
+    assert!(bare["session"].get("compactionProvenance").is_none());
+    assert_eq!(
+        bare["session"]["compactions"],
+        opted["session"]["compactions"]
+    );
+
+    // Non-true values are the absent opt-in (false / string): no field.
+    for bad in [json!(false), json!("true")] {
+        let answer = get(
+            &fixture,
+            json!({ "id": id.clone(), "runtimeProjection": true, "compactionProvenance": bad }),
+        )
+        .await;
+        assert!(
+            answer["session"].get("compactionProvenance").is_none(),
+            "non-true compactionProvenance must not echo: {bad}"
+        );
+    }
+
+    // Legacy plain read never echoes, even with the literal flag: the
+    // declaration belongs only to the runtime-projection shape that
+    // enforces the strict validated-chain filter.
+    let legacy = get(
+        &fixture,
+        json!({ "id": id.clone(), "compactionProvenance": true }),
+    )
+    .await;
+    assert!(legacy["session"].get("compactionProvenance").is_none());
+
+    // Quarantined chain: a session whose only filed checkpoint is a
+    // raw source-less legacy record serves an empty validated chain.
+    // The opt-in must not affirmatively echo beside compactions the
+    // runtime read proved nothing about — the served shape stays the
+    // legacy one (field absent).
+    let quarantined_id = {
+        let st = fixture.state.lock().await;
+        let session = sessions::create_session(
+            &st.db,
+            Some("Quarantined".into()),
+            Some("agent".into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        sessions::append_message(
+            &st.db,
+            &session.id,
+            &ui(json!({
+                "id": "q-u1", "role": "user", "content": "one",
+                "createdAt": "2026-10-11T00:00:00.000Z"
+            })),
+            None,
+        )
+        .unwrap();
+        crate::transcripts::append_compaction(
+            st.db.data_dir(),
+            &session.id,
+            &session.created_at,
+            &crate::transcripts::CompactionRecord {
+                id: "q-legacy".into(),
+                summary: "legacy".into(),
+                first_kept_message_id: None,
+                through_message_id: "q-u1".into(),
+                through_coord: None,
+                through_position: None,
+                logical_through_message_id: None,
+                logical_through_coord: None,
+                logical_through_position: None,
+                tokens_before: 1,
+                usage: None,
+                retained_tail: None,
+                source: None,
+                details: None,
+                provider_id: None,
+                model_id: None,
+                created_at: "2026-10-11T00:00:01.000Z".into(),
+            },
+        )
+        .unwrap();
+        session.id
+    };
+    let quarantined = get(
+        &fixture,
+        json!({ "id": quarantined_id, "runtimeProjection": true, "compactionProvenance": true }),
+    )
+    .await;
+    assert!(
+        quarantined["session"]["compactions"]
+            .as_array()
+            .map(Vec::is_empty)
+            .unwrap_or(true),
+        "quarantined source-less checkpoint is not served: {quarantined}"
+    );
+    assert!(
+        quarantined["session"].get("compactionProvenance").is_none(),
+        "an unproven/quarantined chain must never get an affirmative echo"
+    );
 }

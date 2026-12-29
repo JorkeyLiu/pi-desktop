@@ -339,6 +339,11 @@ function fakeHost() {
         entries: [],
         messages: [...state.drain.messages],
         throughMessageId: state.drain.ids?.at(-1) ?? "",
+        source: {
+          throughMessageId: state.drain.ids?.at(-1) ?? "",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         windowAfter: (entryId, mode) => {
           if (mode === "message_flow" || state.visibleOnly.length === 0) {
             return sliceAfter(state.drain, entryId);
@@ -781,6 +786,17 @@ describe("prepareRebuild frozen suffix from the capture window", () => {
       ]),
     });
     const view: CheckpointTransactionView = {
+      capture: {
+        entries: [],
+        messages: [],
+        throughMessageId: "a3",
+        source: {
+          throughMessageId: "a3",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
+        windowAfter: windowAfter as never,
+      },
       chain: [],
       baseline: undefined,
       lifecycle: contextLifecycle([]),
@@ -869,12 +885,24 @@ describe("prepareRebuild frozen filing and live overlay", () => {
         .filter(([id]) => mode === "message_flow" || !hidden.has(id))
         .map(([id]) => refs?.[id]),
     });
+    const captureWindowAfter = ((entryId: string | undefined, mode?: string) =>
+      window(options.rows, mode, options.imageRefs)) as unknown as CompactionCapture["windowAfter"];
     return {
+      capture: {
+        entries: [],
+        messages: [],
+        throughMessageId: options.through,
+        source: {
+          throughMessageId: options.through,
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
+        windowAfter: captureWindowAfter,
+      },
       chain: [],
       baseline: undefined,
       lifecycle: contextLifecycle([]),
-      windowAfter: ((entryId: string | undefined, mode?: string) =>
-        window(options.rows, mode, options.imageRefs)) as CheckpointTransactionView["windowAfter"],
+      windowAfter: captureWindowAfter as unknown as CheckpointTransactionView["windowAfter"],
       throughMessageId: options.through,
       ...(options.liveRows
         ? { liveWindow: window(options.liveRows, "message_flow") }

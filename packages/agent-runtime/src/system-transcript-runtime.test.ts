@@ -32,7 +32,7 @@ function fixture(
   let respond = () => answer([{ type: "text", text: "Done." }]);
   const runtime = new DesktopAgentRuntime({
     sessionId: "fixture", provider, thinkingLevel: "off", history, pluginSkills: skills,
-    ...(compaction ? { compaction } : {}),
+    ...(compaction ? { compaction, compactionProvenance: true } : {}),
     commandShell: { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true },
     host: { call: async <T>(method: string, params?: unknown): Promise<T> => {
       if (method === "session.appendMessage") {
@@ -351,6 +351,11 @@ describe("Skill documents stay loaded once per model context", () => {
       id: "cp-1",
       summary: "Earlier work happened.",
       throughMessageId: "u2",
+      source: {
+        throughMessageId: "u2",
+        prefixDigest: `sha256:${"a".repeat(64)}`,
+        baseCheckpointId: null,
+      },
       tokensBefore: 900,
       retainedTail: [{ role: "user", content: "Continue", timestamp: 4 }],
       createdAt: "2026-09-01T00:00:04Z",
@@ -376,6 +381,11 @@ describe("Skill documents stay loaded once per model context", () => {
         id: "cp-window",
         summary: "Earlier work happened.",
         throughMessageId: "u1",
+        source: {
+          throughMessageId: "u1",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         tokensBefore: 900,
         retainedTail: [
           assistant,

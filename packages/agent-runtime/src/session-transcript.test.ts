@@ -23,6 +23,8 @@ import {
 } from "./transcript-row-messages.js";
 import type { RuntimeProviderConfig } from "./runtime.js";
 import { HYBRID_BOUNDARY_NOTICE } from "./task-flow-rebuild.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
+import { durableTranscriptSnapshot } from "./compaction-source-test-fixture.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -82,6 +84,44 @@ function createRuntime(
   host: { call: ReturnType<typeof vi.fn> } = { call: vi.fn().mockResolvedValue(undefined) },
   providerConfig: RuntimeProviderConfig = provider,
 ): DesktopAgentRuntime {
+  // The durable line the runtime captures from: the seeded history plus every
+  // row main would have persisted (appendMessage calls and settled
+  // message_end rows) in order. Serving it through the host mock keeps the
+  // mock's call log, which appendedCheckpoints reads.
+  const durableMessages: UiMessage[] = [...history];
+  const durableCompactions: ContextCompactionRecord[] = [];
+  const upsertDurable = (row: UiMessage) => {
+    const at = durableMessages.findIndex((m) => m.id === row.id);
+    if (at >= 0) durableMessages[at] = row;
+    else durableMessages.push(row);
+  };
+  const previous = host.call.getMockImplementation() as
+    | ((method: string, params: Record<string, unknown>) => Promise<unknown>)
+    | undefined;
+  host.call.mockImplementation(
+    async (method: string, params: Record<string, unknown>) => {
+      if (method === COMPACTION_SOURCE_METHOD) {
+        return durableTranscriptSnapshot(
+          { messages: durableMessages, compactions: durableCompactions },
+          typeof params?.throughMessageId === "string"
+            ? params.throughMessageId
+            : undefined,
+        );
+      }
+      if (method === "session.appendMessage") {
+        const message = params?.message as UiMessage | undefined;
+        if (message?.id) upsertDurable(message);
+        return { ok: true };
+      }
+      if (method === "session.appendCompaction") {
+        durableCompactions.push(
+          (params as { compaction: ContextCompactionRecord }).compaction,
+        );
+        return { ok: true, compaction: (params as { compaction: ContextCompactionRecord }).compaction };
+      }
+      return previous ? previous(method, params) : undefined;
+    },
+  );
   return new DesktopAgentRuntime({
     host: host as never,
     sessionId: "session-1",
@@ -92,7 +132,14 @@ function createRuntime(
     projectPath: undefined,
     workspaceRoot: undefined,
     scratchDir: undefined,
-    onEvent: vi.fn(),
+    onEvent: (envelope: unknown) => {
+      const event = (envelope as { event?: Record<string, unknown> }).event;
+      if (!event) return;
+      if (event.type === "message_end") {
+        const message = event.message as UiMessage | undefined;
+        if (message?.id && message.role !== "system") upsertDurable(message);
+      }
+    },
   });
 }
 
@@ -190,6 +237,19 @@ describe("live and restored history are one transcript", () => {
     let liveTail: AgentMessage[];
     try {
       installReply(live, streamedReply("half an answer", "aborted"));
+      // Main durable-appends the prompt row before dispatching the turn;
+      // the runtime never re-emits it, so the capture's durable line must
+      // already hold it under the same id.
+      await liveHost.call("session.appendMessage", {
+        sessionId: "session-1",
+        message: {
+          id: "live-u1",
+          role: "user",
+          content: "explain",
+          createdAt: new Date().toISOString(),
+          status: "complete",
+        },
+      });
       await live.prompt({ text: "explain" }, "live-u1", "turn-1");
       expect(await live.requestTaskFlowRebuild()).toBe(true);
       liveTail = appendedCheckpoints(liveHost)[0]!.retainedTail as AgentMessage[];

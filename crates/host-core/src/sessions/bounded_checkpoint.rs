@@ -236,6 +236,17 @@ pub(crate) fn main_projection_can_answer(
     {
         return false;
     }
+    // A source-less filed record quarantines in resolution, but its
+    // presence also poisons position/coordinate shortcuts this module
+    // cannot prove equivalent for a partially-quarantined chain (a
+    // later sourced record's placement reaches the same selection the
+    // oracle proves over the full line): decline to the oracle, which
+    // stays the semantic authority for every such shape. The memo
+    // never stores a fast-path answer for them either, because the
+    // gate runs before any store.
+    if filed.iter().any(|record| record.source.is_none()) {
+        return false;
+    }
     // Scheme and anchor completeness, decided by the same proof
     // judgment every other main-projection caller uses: legacy-mixed,
     // unknown tags, missing through/first-kept parent anchors, and

@@ -1465,11 +1465,14 @@ fn main_scope_tail_window_returns_the_checkpoint_filed_after_the_last_message() 
         &[],
     )
     .unwrap();
-    transcripts::append_compaction(
-        db.data_dir(),
+    append_compaction(
+        &db,
         &session.id,
-        &session.created_at,
-        &checkpoint("compact-tail", FOLLOW_USER, None),
+        &sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            checkpoint("compact-tail", FOLLOW_USER, None),
+        ),
     )
     .unwrap();
 
@@ -1525,11 +1528,16 @@ fn main_scope_tail_window_keeps_the_newest_checkpoint_chain_in_append_order() {
     )
     .unwrap();
     for (id, strategy) in [("rebuild", "task_flow"), ("restore", "context_restore")] {
-        transcripts::append_compaction(
-            db.data_dir(),
+        // Sourced filings chained in order; the tail read assertions are
+        // about placement/order, not the legacy source-less shape.
+        append_compaction(
+            &db,
             &session.id,
-            &session.created_at,
-            &checkpoint(id, FOLLOW_USER, Some(strategy)),
+            &sourced_checkpoint_for_test(
+                &db,
+                &session.id,
+                checkpoint(id, FOLLOW_USER, Some(strategy)),
+            ),
         )
         .unwrap();
     }
@@ -1594,11 +1602,14 @@ fn an_older_main_page_does_not_carry_the_checkpoint_filed_after_the_tail() {
         &[],
     )
     .unwrap();
-    transcripts::append_compaction(
-        db.data_dir(),
+    append_compaction(
+        &db,
         &session.id,
-        &session.created_at,
-        &checkpoint("compact-tail", FINAL_USER, None),
+        &sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            checkpoint("compact-tail", FINAL_USER, None),
+        ),
     )
     .unwrap();
 

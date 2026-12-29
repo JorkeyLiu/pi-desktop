@@ -3121,6 +3121,17 @@ async fn handle_request(
             let delegation_runs_requested =
                 matches!(params.get("delegationRuns"), Some(Value::Bool(true)))
                     && (project_child_facts || runtime_projection);
+            // Opt-in compaction provenance, literal `true` only (the
+            // established eligibility rule: any other value, absent
+            // included, is simply not opted in — never an error) and
+            // only on the runtime-projection shape, whose reads
+            // enforce the strict validated-chain filter. Every other
+            // shape ignores the flag and answers exactly as legacy;
+            // the sessions layer echoes `compactionProvenance` only
+            // when that filter actually served a nonempty chain.
+            let compaction_provenance_requested =
+                matches!(params.get("compactionProvenance"), Some(Value::Bool(true)))
+                    && runtime_projection;
             let read_options = sessions::SessionReadOptions {
                 message_around,
                 message_before,
@@ -3141,6 +3152,7 @@ async fn handle_request(
                     read_options,
                     history_scope,
                     runtime_projection,
+                    compaction_provenance_requested,
                     project_child_payloads,
                 )
                 .await;
@@ -3153,6 +3165,7 @@ async fn handle_request(
                     &st.db,
                     id,
                     delegation_runs_requested,
+                    compaction_provenance_requested,
                 )
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
                 {
@@ -3300,6 +3313,23 @@ async fn handle_request(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?
                 .to_string();
+            // Optional anchored read: only manual anchored-plan callers
+            // supply `throughMessageId`. Absent keeps the original
+            // three-field reply exactly; present (a string) adds
+            // `anchorSource` from the same captured snapshot; any other
+            // type follows the existing invalid-params rule. Nothing
+            // downgrades an anchored request to the tail shape.
+            let anchor_through = match params.get("throughMessageId") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .ok_or_else(|| {
+                            rpc_err(1002, "throughMessageId must be a string", "INVALID_PARAMS")
+                        })?
+                        .to_string(),
+                ),
+            };
             // Bounded admission before capture: the permit is held
             // outside the state lock, waiters carry no transcript copy, and
             // a timed-out/dropped request cancels here without queueing a
@@ -3330,7 +3360,8 @@ async fn handle_request(
             // held across the await.
             let value = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let snapshot = sessions::compaction_source_finish(capture)?;
+                let snapshot =
+                    sessions::compaction_source_finish_at(capture, anchor_through.as_deref())?;
                 serde_json::to_value(snapshot).map_err(anyhow::Error::from)
             })
             .await
@@ -11137,6 +11168,13 @@ mod tests {
         for message in &rows {
             sessions::append_message(&app_state.db, &session.id, message, None).unwrap();
         }
+        // The seeded checkpoint is a legacy Mixed-scheme proof anchored
+        // on a child row (the shape both pages must carry identically);
+        // a source-less copy would be quarantined everywhere now.
+        let stored = crate::transcripts::read_transcript(data_dir.path(), &session.id).unwrap();
+        let mixed_digest = crate::transcripts::prefix_digest(&stored, "child-3")
+            .unwrap()
+            .unwrap();
         sessions::append_compaction(
             &app_state.db,
             &session.id,
@@ -11153,7 +11191,11 @@ mod tests {
                 tokens_before: 123,
                 usage: None,
                 retained_tail: None,
-                source: None,
+                source: Some(crate::transcripts::CompactionSource {
+                    through_message_id: "child-3".into(),
+                    prefix_digest: mixed_digest,
+                    base_checkpoint_id: None,
+                }),
                 details: None,
                 provider_id: None,
                 model_id: None,

@@ -154,6 +154,7 @@ pub(super) async fn delegated_session_get(
     read_options: sessions::SessionReadOptions,
     scope: Option<transcripts::scope::HistoryScope>,
     runtime_projection: bool,
+    compaction_provenance: bool,
     project_child_payloads: bool,
 ) -> Result<Value, JsonRpcError> {
     let started = std::time::Instant::now();
@@ -209,6 +210,7 @@ pub(super) async fn delegated_session_get(
         // spawning so an expired direct call starts no finish at all.
         check_budget(&started)?;
         let finish_id = id.clone();
+        let finish_provenance = compaction_provenance;
         let finish_epoch = epoch.clone();
         let finish_scope = scope.clone();
         let finish_options = read_options.clone();
@@ -226,6 +228,7 @@ pub(super) async fn delegated_session_get(
                     &finish_id,
                     summary,
                     true,
+                    finish_provenance,
                     Some(&finish_epoch),
                 )
                 .map(|projected| DelegatedRead {
@@ -402,6 +405,7 @@ mod tests {
             options,
             None,
             true,
+            false,
             false,
         ))
     }

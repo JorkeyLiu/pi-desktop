@@ -220,8 +220,23 @@ export class SessionTranscript {
 
   constructor(private readonly readers: TranscriptRowReaders) {}
 
+  /**
+   * Restored-order boundary evidence from the last `restore`, keyed by
+   * durable row id: how many replayable records sat at or before that row
+   * in restored order (system rows reordered, synthetic carriers
+   * included), or `null` when the row precedes every replayable record.
+   * Rows that restored a record are answered by `replayableCountThrough`
+   * directly; this map covers rows that restored nothing (a
+   * whitespace-only failed attempt), whose position still divides the
+   * restored line. It is the one ordering authority — captures consume
+   * it instead of recounting the raw snapshot in snapshot order, which
+   * disagrees wherever restore reorders or synthesizes.
+   */
+  private restoredBoundaryCounts = new Map<string, number | null>();
+
   /** Parse the persisted transcript this runtime launched with. */
   restore(history: readonly UiMessage[]): void {
+    this.restoredBoundaryCounts.clear();
     const frame = this.readers.assistantFrame();
     /** The assistant a following tool row attaches its call to, if any. */
     let carrier: AssistantMessage | undefined;
@@ -292,6 +307,33 @@ export class SessionTranscript {
       }
     }
     this.dropEmptyAssistants();
+    // Record the restored-order evidence for every ordered row, whether
+    // it restored a record or not. Walking the records in restored order
+    // alongside the ordered durable rows counts synthetic carriers
+    // (recorded under `<rowId>:carrier`, before their tool row) and
+    // reordered system rows exactly where they land; a row that restored
+    // nothing keeps the count of the replayable records before it, and
+    // `null` when none precede it — no positive splice ordinal exists.
+    let replayableSoFar = 0;
+    let recordIndex = 0;
+    for (const row of orderSystemRows(history)) {
+      if (!row.id) continue;
+      if (this.records[recordIndex]?.id === `${row.id}:carrier`) {
+        if (this.records[recordIndex]!.replayable) replayableSoFar += 1;
+        recordIndex += 1;
+      }
+      while (
+        recordIndex < this.records.length &&
+        this.records[recordIndex]!.id === row.id
+      ) {
+        if (this.records[recordIndex]!.replayable) replayableSoFar += 1;
+        recordIndex += 1;
+      }
+      this.restoredBoundaryCounts.set(
+        row.id,
+        replayableSoFar > 0 ? replayableSoFar : null,
+      );
+    }
   }
 
   /**
@@ -450,12 +492,42 @@ export class SessionTranscript {
    */
   replayableCountThrough(id: string): number | undefined {
     const position = this.positions.get(id);
-    if (position === undefined) return undefined;
+    if (position === undefined) {
+      // A row that restored nothing (a whitespace-only failed attempt)
+      // has no record, but restore recorded where it divides the
+      // restored line. `null` (before every replayable record) reads as
+      // `undefined` here: no positive ordinal exists for such a
+      // boundary, and callers that must distinguish "absent" from
+      // "present but uncountable" use `restoredBoundaryOrdinal`.
+      const restored = this.restoredBoundaryCounts.get(id);
+      return restored === null || restored === undefined ? undefined : restored;
+    }
     let count = 0;
     for (let index = 0; index <= position; index += 1) {
       if (this.records[index]?.replayable) count += 1;
     }
     return count;
+  }
+
+  /**
+   * The restored-order replayable count through a durable row, for
+   * capture boundaries: the record count when the row restored a record
+   * or divides the restored line after at least one replayable record,
+   * `null` when the row is in the restored line but precedes every
+   * replayable record (no checkpoint can splice after it), and
+   * `undefined` when the row is absent from the restore entirely.
+   * Counts are in restored order — system rows reordered by the journal
+   * and synthetic carrier records included — never raw snapshot order.
+   */
+  restoredBoundaryOrdinal(
+    id: string,
+  ): { ordinal: number } | { ordinal: null } | undefined {
+    const counted = this.replayableCountThrough(id);
+    if (counted !== undefined) return { ordinal: counted };
+    if (this.positions.has(id)) return undefined;
+    const restored = this.restoredBoundaryCounts.get(id);
+    if (restored === undefined) return undefined;
+    return { ordinal: restored };
   }
 
   /**

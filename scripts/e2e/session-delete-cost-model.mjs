@@ -47,6 +47,20 @@ export const DELETE_COST_CASE_IDS = Object.freeze([
   "affected-turn",
 ]);
 
+/**
+ * Identity of the compaction fixture basis the 15-record samples are
+ * built on. Reports carry this id so a reader can tell which samples
+ * can be compared: samples filed under the old source-less basis are
+ * invalid under the strict new-write contract and are not directly
+ * comparable with samples filed under this proven-parent basis —
+ * their setup cost, chain state, and delete timings describe
+ * different sessions.
+ */
+export const COMPACTION_FIXTURE_BASIS = Object.freeze({
+  id: "proven-parent-anchors-v2",
+  note: "costs from samples filed under different compaction fixture bases are not directly comparable",
+});
+
 export const DELETE_COST_DEFAULTS = Object.freeze({
   preset: "small",
   childRows: DELETE_COST_PRESETS.small.childRows,
@@ -228,24 +242,43 @@ export function buildRevisionFamilyMessages() {
 }
 
 /**
- * `count` historical compaction records anchored through the earliest
- * rows (all before every case cut), in the legacy shape the host
- * resolves by `throughMessageId` alone (no source): the exact record
- * shape proven by scripts/e2e-smoke.mjs `checkpoint(...)`. The runner
- * appends them through `session.appendCompaction` after seeding.
- * Through-ids cycle the early rows then the first bulk child rows, so
- * the records stay valid even if the fixture is tiny.
+ * `count` historical compaction record templates anchored through
+ * parent rows only (all before every case cut). These are shapes
+ * only: under the strict new-write contract a source-less append is
+ * refused, so the runner takes the proven `anchorSource` for each
+ * record's anchor from an anchored `session.getCompactionSource`
+ * read and attaches it via `attachCompactionSource` before appending
+ * through `session.appendCompaction`. Templates therefore never
+ * carry a `source` of their own.
+ *
+ * Anchor pool = the fixture's deduplicated parent rows in seeded
+ * order, up to and including `a-bulk` (the bulk turn's closing row;
+ * every case cut is at or after it, so no anchor names a row a case
+ * deletes). The host issues new proofs for parent rows only — a
+ * child row reads back `anchorSource: null` and can never anchor a
+ * valid record — so bulk child ids are excluded by construction,
+ * never cycled. Anchors spread evenly over the pool in
+ * non-decreasing parent order with adjacent repeats
+ * (`floor(i * pool.length / count)`), the chain a real parent-only
+ * history files: each record's proven base is the record before it.
+ * For the default 15 over the 8-row pool the distribution is
+ * u0 u0 a0 a0 u-bulk u-bulk carrier-0 carrier-0 task-0 task-0
+ * tail-carrier tail-carrier tail-wait tail-wait a-bulk.
  */
 export function buildCompactionRecords(fixture, count) {
-  const { ids } = fixture;
-  const anchors = [
-    ids.earlyUser, "a0", ids.bulkUser, ids.bulkCarrier,
-    ...ids.bulkChildIds,
-    "tail-carrier", "tail-wait", "a-bulk",
-  ];
+  const childIds = new Set(fixture.ids.bulkChildIds);
+  const parentIds = [];
+  for (const row of fixture.rows) {
+    if (!childIds.has(row.id) && !parentIds.includes(row.id)) parentIds.push(row.id);
+  }
+  const bulkEndIndex = parentIds.indexOf("a-bulk");
+  const anchors = bulkEndIndex >= 0 ? parentIds.slice(0, bulkEndIndex + 1) : parentIds;
+  if (count > 0 && anchors.length === 0) {
+    throw new Error("compaction fixture has no parent row to anchor a proven record to");
+  }
   const records = [];
   for (let i = 0; i < count; i += 1) {
-    const through = anchors[i % anchors.length];
+    const through = anchors[Math.floor((i * anchors.length) / count)];
     records.push({
       id: `compact-${i}`,
       summary: `synthetic historical summary ${i}`,
@@ -256,6 +289,29 @@ export function buildCompactionRecords(fixture, count) {
     });
   }
   return records;
+}
+
+/**
+ * Attach the proven `anchorSource` the host returned for `record`'s
+ * anchor to a fresh copy of the template. Strict new writes: the
+ * anchorSource must name the record's own `throughMessageId` and carry
+ * a prefix digest — anything else is refused here, before any append,
+ * rather than filed and discovered refused by the host. The template
+ * itself is never mutated.
+ */
+export function attachCompactionSource(record, source) {
+  if (!record || typeof record.throughMessageId !== "string" || record.throughMessageId.length === 0) {
+    throw new Error(`compaction template ${JSON.stringify(record?.id ?? null)} has no throughMessageId anchor`);
+  }
+  if (!source || source.throughMessageId !== record.throughMessageId) {
+    throw new Error(
+      `compaction ${record.id} anchor ${record.throughMessageId} has no proven anchorSource (got ${JSON.stringify(source?.throughMessageId ?? null)})`,
+    );
+  }
+  if (typeof source.prefixDigest !== "string" || source.prefixDigest.length === 0) {
+    throw new Error(`compaction ${record.id} anchorSource carries no prefix digest`);
+  }
+  return { ...record, source };
 }
 
 /** Ordered case definitions with correctness expectations. */
@@ -478,6 +534,18 @@ export function compareDeleteCostReports(candidate, baseline) {
   const summarize = (report) => summarizeDeleteCostReport(report);
   const cand = summarize(candidate);
   const base = summarize(baseline);
+  const candidateBasis = candidate?.fixture?.compactionBasis ?? null;
+  const baselineBasis = baseline?.fixture?.compactionBasis ?? null;
+  // Ratios are only meaningful between reports filed under the same
+  // compaction fixture basis. The old source-less samples (no basis
+  // recorded, filings invalid under the strict contract) must never
+  // be silently ratioed against proven-parent samples.
+  const fixtureBasisComparability = {
+    comparable: candidateBasis !== null && candidateBasis === baselineBasis,
+    candidate: candidateBasis,
+    baseline: baselineBasis,
+    note: COMPACTION_FIXTURE_BASIS.note,
+  };
   const out = {};
   for (const id of Object.keys(cand)) {
     const b = base[id];
@@ -492,5 +560,5 @@ export function compareDeleteCostReports(candidate, baseline) {
       menuOptionsMsMedianRatio: ratio(cand[id].menuOptionsMs.median, b.menuOptionsMs.median),
     };
   }
-  return out;
+  return { ...out, fixtureBasisComparability };
 }

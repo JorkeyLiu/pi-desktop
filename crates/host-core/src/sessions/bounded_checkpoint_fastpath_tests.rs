@@ -529,8 +529,9 @@ fn child_anchored_checkpoint_falls_back_to_oracle() {
     .unwrap();
     // A main-scheme record whose through anchor is the child row: it can
     // never validate (a main digest never names a child), but the bounded
-    // page must decline to the oracle rather than misplace or drop the
-    // legacy/source-less records around it.
+    // page must decline to the oracle rather than misplace it — and the
+    // oracle quarantines the source-less tail record filed after it
+    // instead of serving it.
     let mut bogus = checkpoint("cp-child-anchor", "c1", 20);
     bogus.source = Some(crate::transcripts::CompactionSource {
         through_message_id: "c1".into(),
@@ -540,7 +541,8 @@ fn child_anchored_checkpoint_falls_back_to_oracle() {
     transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &bogus)
         .unwrap();
     let legacy = checkpoint("cp-legacy-tail", "u2", 21);
-    append_compaction(&db, &session.id, &legacy).unwrap();
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &legacy)
+        .unwrap();
 
     let bounded = assert_bounded_tail_matches_full(&db, &session.id);
     assert!(
@@ -550,8 +552,8 @@ fn child_anchored_checkpoint_falls_back_to_oracle() {
     );
     assert_eq!(
         bounded.compaction.as_ref().map(|r| r.id.as_str()),
-        Some("cp-legacy-tail"),
-        "the source-less tail record stays served by the oracle"
+        None,
+        "the source-less tail record is quarantined by the oracle, not served"
     );
 }
 
@@ -873,27 +875,31 @@ fn selection_is_pure_and_matches_slow_rule() {
         "active cp1 + inside cp3, stale cp2 excluded"
     );
 
-    // A carried legacy divider joins by filing line even when its
-    // boundary is outside the page span.
+    // A carried source-less divider never joins, even by filing line:
+    // quarantined records serve no divider on any page, and the
+    // validated selection around them is unchanged.
     let legacy = checkpoint("cp-legacy", "u5", 200);
     let mut filed2 = filed.clone();
     filed2.push(legacy.clone());
     let selected2 = select_bounded_dividers(&filed2, &resolved, &boundary, 25, 35, &[legacy])
-        .expect("selection with legacy must succeed");
-    assert_eq!(selected2, vec![1, 3, 5]);
+        .expect("selection with carried legacy must succeed");
+    assert_eq!(selected2, vec![1, 3]);
 
-    // Unmappable carried legacy record: the shared rule declines
-    // (the slow path turns this into its layout-boundary error; the
-    // fast path declines to it).
-    assert!(select_bounded_dividers(
-        &filed,
-        &resolved,
-        &boundary,
-        25,
-        35,
-        &[checkpoint("cp-absent", "u5", 201)],
-    )
-    .is_none());
+    // An unmappable carried source-less record is ignored the same
+    // way: selection is chain-driven, so a carried line that was never
+    // validated cannot force the layout-boundary decline either.
+    assert_eq!(
+        select_bounded_dividers(
+            &filed,
+            &resolved,
+            &boundary,
+            25,
+            35,
+            &[checkpoint("cp-absent", "u5", 201)],
+        )
+        .expect("absent carried legacy must not decline selection"),
+        vec![1, 3]
+    );
 
     // First-match semantics for repeated filing keys are the slow
     // branch's, preserved verbatim: a duplicated (id, created_at)

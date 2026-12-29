@@ -909,12 +909,15 @@ async function main() {
     }
 
     // E2E-COMPACTION-proven-checkpoint-write — the Host owns the compaction
-    // source. A checkpoint carrying the `source` returned by
-    // `session.getCompactionSource` is written only while the durable prefix
-    // through its boundary and the checkpoint in force there still hold. A
-    // proven record whose covered prefix was rewritten afterwards is not served
-    // as restored context, while a record written without a source keeps the
-    // anchor-only rule it was written under.
+    // source. New writes are strict: a checkpoint filed without a `source`
+    // is refused (CONFLICT, nothing written), and a checkpoint carrying the
+    // `source` returned by `session.getCompactionSource` is written only
+    // while the durable prefix through its boundary and the checkpoint in
+    // force there still hold. An anchored read (optional `throughMessageId`)
+    // additionally returns `anchorSource`, the proven source at that anchor
+    // boundary in the same snapshot, while the tail `source` is unchanged.
+    // A proven record whose covered prefix was rewritten afterwards is not
+    // served as restored context.
     //
     // Own data dir: this scenario restarts the Host, and the smoke host's data
     // dir is shared by every other block.
@@ -1072,6 +1075,45 @@ async function main() {
             snapshot.source.prefixDigest.length > 0,
         );
 
+        // 1b. An anchored read at a non-tail row proves that row's own
+        //     boundary in the same snapshot, while the tail `source` in
+        //     that snapshot stays exactly the unanchored one.
+        const anchored = await host.call("session.getCompactionSource", {
+          sessionId,
+          throughMessageId: provisional,
+        });
+        check(
+          "anchored snapshot adds exactly anchorSource",
+          sameKeys(anchored, ["messages", "compactions", "source", "anchorSource"]),
+        );
+        check(
+          "anchorSource is opaque",
+          sameKeys(anchored.anchorSource, [
+            "throughMessageId",
+            "prefixDigest",
+            "baseCheckpointId",
+          ]),
+        );
+        check(
+          "anchorSource ends on the anchor row",
+          anchored.anchorSource?.throughMessageId === provisional,
+        );
+        check(
+          "anchorSource carries the prefix digest",
+          typeof anchored.anchorSource?.prefixDigest === "string" &&
+            anchored.anchorSource.prefixDigest.length > 0 &&
+            anchored.anchorSource.prefixDigest !== snapshot.source?.prefixDigest,
+        );
+        check(
+          "anchorSource names no checkpoint in force at the anchor",
+          anchored.anchorSource?.baseCheckpointId === null,
+        );
+        check(
+          "anchored read keeps the tail source unchanged",
+          sameSource(anchored.source, snapshot.source) &&
+            messageIds(anchored.messages) === messageIds(snapshot.messages),
+        );
+
         // 2. A message appended after the boundary is a tail append: the
         //    capture still describes the prefix the checkpoint covers.
         await append({
@@ -1205,9 +1247,12 @@ async function main() {
         );
         check("refused base change wrote nothing", baseChanged.wroteFile === false);
 
-        // 6. A record filed while valid and made stale by a later covered
-        //    mutation is not restored. A record with no source — the
-        //    pre-contract writer — stays readable under the anchor rule.
+        // 6. New writes are strict: a record filed without a source is
+        //    refused (CONFLICT, nothing written) — there is no anchor-only
+        //    filing path any more. A record filed with a proven source and
+        //    made stale by a later covered mutation is not restored and is
+        //    not in force: the last still-valid record ("e2e-c4", filed at
+        //    the captured boundary in step 5) remains in force.
         const laterProvisional = randomUUID();
         const third = randomUUID();
         await append({
@@ -1225,6 +1270,17 @@ async function main() {
           status: "complete",
         });
         const beforeLaterMutation = await readSource();
+        const noSource = checkpoint("e2e-nosource", third);
+        const noSourceFiling = await refusedAppend(noSource);
+        check(
+          "source-less record refused",
+          noSourceFiling.outcome.code === 1008 &&
+            noSourceFiling.outcome.errorCode === "CONFLICT",
+        );
+        check(
+          "refused source-less record wrote nothing",
+          noSourceFiling.wroteFile === false,
+        );
         const provenStale = checkpoint(
           "e2e-stale",
           beforeLaterMutation.source.throughMessageId,
@@ -1242,27 +1298,18 @@ async function main() {
           createdAt: stamp(8),
           status: "complete",
         });
-        const legacy = checkpoint("e2e-legacy", third);
-        const legacyFiling = await host.call("session.appendCompaction", {
-          sessionId,
-          compaction: legacy,
-        });
-        check("legacy record without a source accepted", legacyFiling.ok === true);
         const beforeRestart = await readSource();
         check(
           "stale proven record omitted",
           !beforeRestart.compactions.some((record) => record.id === provenStale.id),
         );
         check(
-          "stale proven record is not in force",
-          beforeRestart.source?.baseCheckpointId === legacy.id,
-        );
-        const legacyRecord = beforeRestart.compactions.find(
-          (record) => record.id === legacy.id,
+          "source-less record is not served",
+          !beforeRestart.compactions.some((record) => record.id === noSource.id),
         );
         check(
-          "legacy record stays readable unverified",
-          legacyRecord !== undefined && legacyRecord.source === undefined,
+          "stale proven record is not in force",
+          beforeRestart.source?.baseCheckpointId === "e2e-c4",
         );
 
         // 7. Restart: the reads must still agree with the line on disk.
@@ -1301,11 +1348,15 @@ async function main() {
         );
         check(
           "stale proven record is not the restored context",
-          full.session.compaction?.id === legacy.id,
+          full.session.compaction?.id === "e2e-c4",
         );
         check(
           "stale proven record is not drawn",
           !full.session.compactions.some((record) => record.id === provenStale.id),
+        );
+        check(
+          "source-less record is not drawn",
+          !full.session.compactions.some((record) => record.id === noSource.id),
         );
         check(
           "a window carries the whole still-valid chain",
@@ -1323,7 +1374,7 @@ async function main() {
         );
         check(
           "the source read names the checkpoint in force",
-          afterRestart.source?.baseCheckpointId === legacy.id,
+          afterRestart.source?.baseCheckpointId === "e2e-c4",
         );
 
         // 8. A session holding no durable row has no boundary to offer, and a

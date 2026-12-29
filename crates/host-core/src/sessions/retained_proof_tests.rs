@@ -920,7 +920,14 @@ fn durable_proof_survives_three_checkpoint_appends_then_cold_memory_reset() {
         ("cp-carry-2", "2026-10-11T01:00:01.000Z"),
         ("cp-carry-3", "2026-10-11T01:00:02.000Z"),
     ] {
-        append_compaction(&db, &session_id, &checkpoint_record(id, created_at)).unwrap();
+        // Sourced filings (anchored at u1, chained) exercise the same
+        // owner-only appendCompaction writes the proof must survive.
+        append_compaction(
+            &db,
+            &session_id,
+            &sourced_checkpoint_for_test(&db, &session_id, checkpoint_record(id, created_at)),
+        )
+        .unwrap();
     }
     assert_eq!(
         std::fs::read_to_string(&sidecar).unwrap(),

@@ -52,6 +52,11 @@ function legacySummaryCheckpoint(): ContextCompactionRecord {
     id: "legacy-summary-1",
     summary: "LEGACY SUMMARY: earlier work was listed and reported",
     throughMessageId: "t1",
+    source: {
+      throughMessageId: "t1",
+      prefixDigest: `sha256:${"a".repeat(64)}`,
+      baseCheckpointId: null,
+    },
     tokensBefore: 4_096,
     retainedTail: [],
     details: { strategy: "summary", generation: 1 },
@@ -103,6 +108,11 @@ describe("first main handoff over a legacy baseline", () => {
       id: "malformed-handoff-1",
       summary: "task flow marker",
       throughMessageId: "t1",
+      source: {
+        throughMessageId: "t1",
+        prefixDigest: `sha256:${"a".repeat(64)}`,
+        baseCheckpointId: null,
+      },
       tokensBefore: 100,
       retainedTail: [],
       details: {
@@ -171,6 +181,11 @@ describe("first main handoff over a legacy baseline", () => {
       ...legacySummaryCheckpoint(),
       id: "orphan-baseline-1",
       throughMessageId: "row-that-is-not-there",
+      source: {
+        throughMessageId: "row-that-is-not-there",
+        prefixDigest: `sha256:${"a".repeat(64)}`,
+        baseCheckpointId: null,
+      },
     };
     const h = createHarness({
       messages: [...historyRows(), ...postBaselineRows()],

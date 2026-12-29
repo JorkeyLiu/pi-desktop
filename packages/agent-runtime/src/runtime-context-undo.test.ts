@@ -22,7 +22,11 @@ import {
   TASK_FLOW_BOUNDARY_NOTICE,
 } from "./task-flow-rebuild.js";
 import { estimateContextTokens } from "./pi-runtime-estimates.js";
-import { compactionSourceResponder } from "./compaction-source-test-fixture.js";
+import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
+import {
+  compactionSourceResponder,
+  durableTranscriptSnapshot,
+} from "./compaction-source-test-fixture.js";
 
 const provider: RuntimeProviderConfig = {
   id: "local",
@@ -126,11 +130,17 @@ function summaryCheckpoint(
   id: string,
   throughMessageId: string,
   summary: string,
+  baseCheckpointId: string | null = null,
 ): ContextCompactionRecord {
   return {
     id,
     summary,
     throughMessageId,
+    source: {
+      throughMessageId,
+      prefixDigest: `sha256:${"a".repeat(64)}`,
+      baseCheckpointId,
+    },
     tokensBefore: 100,
     retainedTail: [],
     details: { strategy: "summary", generation: 1 },
@@ -144,11 +154,17 @@ function taskFlowCheckpoint(
   id: string,
   throughMessageId: string,
   retainedTail: AgentMessage[],
+  baseCheckpointId: string | null = null,
 ): ContextCompactionRecord {
   return {
     id,
     summary: TASK_FLOW_SUMMARY_MARKER,
     throughMessageId,
+    source: {
+      throughMessageId,
+      prefixDigest: `sha256:${"b".repeat(64)}`,
+      baseCheckpointId,
+    },
     tokensBefore: 100,
     retainedTail,
     details: {
@@ -269,17 +285,41 @@ function createRuntime(
     onEvent?: (envelope: unknown) => void;
   } = {},
 ) {
-  return new DesktopAgentRuntime({
-    host: (overrides.host ?? {
-      call: vi.fn(
-        compactionSourceResponder({
-          messages: overrides.history ?? history,
-          compactions:
-            overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
-        }),
-      ),
-      onNotification: vi.fn(() => () => {}),
-    }) as never,
+  // The durable line is the test's own copy: a message the scenario sends
+  // after a rebuild is persisted (pushed here) exactly when the runtime
+  // transcript takes it, modeling Main's own write.
+  const durableMessages = [...(overrides.history ?? history)];
+  const durable = compactionSourceResponder({
+    messages: durableMessages,
+    compactions:
+      overrides.compactions ?? (overrides.compaction ? [overrides.compaction] : []),
+  });
+  const provided = overrides.host;
+  const call = provided
+    ? vi.fn(async (method: string, payload: Record<string, unknown>, ...rest: unknown[]) => {
+        if (method === COMPACTION_SOURCE_METHOD) {
+          return durable(method, payload);
+        }
+        const result = await (provided.call as unknown as (
+          method: string,
+          payload: Record<string, unknown>,
+          ...rest: unknown[]
+        ) => Promise<unknown>)(method, payload, ...rest);
+        if (method === "session.appendCompaction") {
+          // The durable line owns accepted appends: a checkpoint the fake
+          // accepted joins the chain the next capture reads, exactly as
+          // the host persists it. A fake-rejected append never lands.
+          await durable(method, payload);
+        }
+        return result;
+      })
+    : vi.fn(durable);
+  const runtime = new DesktopAgentRuntime({
+    host: {
+      ...provided,
+      call,
+      onNotification: provided?.onNotification ?? vi.fn(() => () => {}),
+    } as never,
     sessionId: "session-1",
     provider,
     commandShell,
@@ -287,9 +327,12 @@ function createRuntime(
     history: overrides.history ?? history,
     compaction: overrides.compaction,
     compactions: overrides.compactions,
+    compactionProvenance: true,
     pluginTools: [],
     onEvent: overrides.onEvent ?? vi.fn(),
   });
+  (runtime as any).durableMessagesForTest = durableMessages;
+  return runtime;
 }
 
 function eventsOf(onEvent: ReturnType<typeof vi.fn>) {
@@ -327,6 +370,13 @@ describe("DesktopAgentRuntime context undo", () => {
       "after-rebuild",
       userMessage("after-rebuild", "message sent after the rebuild"),
     );
+    (runtime as any).durableMessagesForTest.push({
+      id: "after-rebuild",
+      role: "user",
+      content: "message sent after the rebuild",
+      createdAt: "2026-07-28T00:00:02Z",
+      status: "complete",
+    });
 
     expect(canUndoContextRebuild((runtime as any).compactionChain)).toBe(true);
     expect(await runtime.undoContextRebuild()).toBe(true);
@@ -413,9 +463,12 @@ describe("DesktopAgentRuntime context undo", () => {
   it("loads a legacy rebuild without a metric and measures only the new undo", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
-    const legacy = taskFlowCheckpoint("r1", "post-a", [
-      userMessage("post-a", "raw after compaction"),
-    ]);
+    const legacy = taskFlowCheckpoint(
+      "r1",
+      "post-a",
+      [userMessage("post-a", "raw after compaction")],
+      "s1",
+    );
     expect(contextCompactionMark(legacy)).not.toHaveProperty("contextUsage");
     const runtime = createRuntime({
       host,
@@ -460,6 +513,13 @@ describe("DesktopAgentRuntime context undo", () => {
       "since-rebuild",
       userMessage("since-rebuild", "raw since the rebuild"),
     );
+    (runtime as any).durableMessagesForTest.push({
+      id: "since-rebuild",
+      role: "user",
+      content: "raw since the rebuild",
+      createdAt: "2026-07-28T00:00:03Z",
+      status: "complete",
+    });
     expect(await runtime.undoContextRebuild()).toBe(true);
 
     const restore = appendedCheckpoints(host)[1]!;
@@ -519,6 +579,16 @@ describe("DesktopAgentRuntime context undo", () => {
 
     expect(await runtime.rebuildContext()).toBe(true);
     const compacted = summaryCheckpoint("s1", "recent-user", "the model summarized");
+    // Filed directly, so its proof is the durable snapshot's own at this
+    // boundary, based on the rebuild it replaces.
+    compacted.source = {
+      throughMessageId: "recent-user",
+      prefixDigest: durableTranscriptSnapshot({
+        messages: history,
+        compactions: [appendedCheckpoints(host)[0]!],
+      }).source!.prefixDigest,
+      baseCheckpointId: appendedCheckpoints(host)[0]!.id,
+    };
     expect(
       await (runtime as any).persistCheckpoint(compacted, "manual", false, false),
     ).toBe("persisted");
@@ -608,9 +678,12 @@ describe("DesktopAgentRuntime context undo", () => {
   it("restores undo from a hydrated checkpoint chain", async () => {
     const host = { call: vi.fn().mockResolvedValue(undefined) };
     const baseline = summaryCheckpoint("s1", "pre-b", "earlier work summarized");
-    const rebuild = taskFlowCheckpoint("r1", "post-a", [
-      userMessage("post-a", "raw after compaction"),
-    ]);
+    const rebuild = taskFlowCheckpoint(
+      "r1",
+      "post-a",
+      [userMessage("post-a", "raw after compaction")],
+      "s1",
+    );
     const runtime = createRuntime({
       host,
       history: compactedHistory,
@@ -831,6 +904,13 @@ describe("DesktopAgentRuntime context undo", () => {
     const steer = userMessage("steer-1", "steer admitted after the rebuild");
     (runtime as any).absorbUnpersistedUserInput([steer]);
     (runtime as any).absorbUnpersistedUserInput([steer]);
+    (runtime as any).durableMessagesForTest.push({
+      id: "steer-1",
+      role: "user",
+      content: "steer admitted after the rebuild",
+      createdAt: "2026-07-28T00:00:02Z",
+      status: "complete",
+    });
     expect(await runtime.undoContextRebuild()).toBe(true);
 
     const tail = appendedCheckpoints(host)[1]!.retainedTail as unknown[];
@@ -871,6 +951,14 @@ describe("DesktopAgentRuntime context undo", () => {
       // Later than the boundary notice, which is stamped when the rebuild runs.
       timestamp: Date.now() + 60_000,
     } as unknown as AgentMessage);
+    (runtime as any).durableMessagesForTest.push({
+      id: "after-provider",
+      role: "assistant",
+      content: "fresh provider answer",
+      usage: reportedUsage(5_000),
+      createdAt: "2026-07-28T00:00:04Z",
+      status: "complete",
+    });
 
     expect(await runtime.undoContextRebuild()).toBe(true);
     const restore = contextUsageOf(appendedCheckpoints(host)[1]!);
@@ -922,6 +1010,16 @@ describe("DesktopAgentRuntime context undo", () => {
     expect(await runtime.rebuildContext()).toBe(true);
     expect(noticeIndexes((runtime as any).liveSessionContext().messages)).toHaveLength(1);
     const compacted = summaryCheckpoint("s1", "recent-user", "the model summarized");
+    // Filed directly, so its proof is the durable snapshot's own at this
+    // boundary, based on the rebuild it replaces.
+    compacted.source = {
+      throughMessageId: "recent-user",
+      prefixDigest: durableTranscriptSnapshot({
+        messages: history,
+        compactions: [appendedCheckpoints(host)[0]!],
+      }).source!.prefixDigest,
+      baseCheckpointId: appendedCheckpoints(host)[0]!.id,
+    };
     expect(
       await (runtime as any).persistCheckpoint(compacted, "manual", false, false),
     ).toBe("persisted");

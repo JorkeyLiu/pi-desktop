@@ -31,6 +31,10 @@ import {
   hydrateAttachmentHistory,
   type AttachmentHistoryContext,
 } from "./attachment-history.js";
+import {
+  assertTrustedCompactionChain,
+  isEstablishedPrefixDigest,
+} from "./compaction-trust.js";
 import type { CompactionEntry, Entry } from "./pi-runtime-types.js";
 import { buildSessionContext } from "./session-context.js";
 import {
@@ -62,6 +66,14 @@ export type CompactionCapture = {
   throughMessageId: string;
   /** Boundary recorded on the checkpoint; absent for a legacy capture. */
   source?: CompactionSource;
+  /**
+   * The requested anchor boundary's source from the same snapshot,
+   * present only on a capture taken for that boundary. Its
+   * `baseCheckpointId` is the tail source's base by construction of the
+   * read contract; a capture whose anchor source names another base is
+   * refused at capture time, never repaired.
+   */
+  anchorSource?: CompactionSource;
   /** Checkpoint in force at the captured boundary. */
   base?: ContextCompactionRecord;
   /**
@@ -73,6 +85,14 @@ export type CompactionCapture = {
    * again; undefined when the boundary row is not in the capture at all.
    */
   boundaryOrdinal?: number;
+  /**
+   * Replayable entries through the requested anchor boundary, counted by
+   * the same helper over the captured rows. Present only on an anchored
+   * capture. An install whose checkpoint files at the anchor must splice
+   * by this count, never the tail's — the tail count would hide every
+   * row between the anchor and the tail behind the checkpoint.
+   */
+  anchorBoundaryOrdinal?: number;
   /**
    * The captured rows after one boundary, read by the same rules as the live
    * transcript. A rebuild or undo projects this window, so it sees the durable
@@ -98,6 +118,18 @@ export type CompactionCaptureResult =
  * against. A host that answers with anything else is not allowed to become one
  * by accident: an unchecked checkpoint is worse than a failed compaction.
  */
+function isCompactionSourceShape(value: unknown): value is CompactionSource {
+  return (
+    isRecord(value) &&
+    typeof value.throughMessageId === "string" &&
+    value.throughMessageId.length > 0 &&
+    isEstablishedPrefixDigest(value.prefixDigest) &&
+    typeof value.baseCheckpointId !== "undefined" &&
+    (value.baseCheckpointId === null ||
+      (typeof value.baseCheckpointId === "string" && value.baseCheckpointId.length > 0))
+  );
+}
+
 export function isCompactionSourceSnapshot(
   value: unknown,
 ): value is CompactionSourceSnapshot {
@@ -109,15 +141,22 @@ export function isCompactionSourceSnapshot(
     return false;
   }
   const source = value.source;
-  if (source === null) return true;
-  return (
-    isRecord(source) &&
-    typeof source.throughMessageId === "string" &&
-    source.throughMessageId.length > 0 &&
-    typeof source.prefixDigest === "string" &&
-    typeof source.baseCheckpointId !== "undefined" &&
-    (source.baseCheckpointId === null || typeof source.baseCheckpointId === "string")
-  );
+  const sourceOk =
+    source === null ||
+    (isRecord(source) &&
+      typeof source.throughMessageId === "string" &&
+      source.throughMessageId.length > 0 &&
+      typeof source.prefixDigest === "string" &&
+      typeof source.baseCheckpointId !== "undefined" &&
+      (source.baseCheckpointId === null || typeof source.baseCheckpointId === "string"));
+  if (!sourceOk) return false;
+  // `anchorSource` is present only on a read that requested a boundary.
+  // Absent and null are readable states (an older host, or no usable
+  // capture there); a present non-null value must be an established
+  // source shape, or the whole reply is not a readable snapshot.
+  if (!("anchorSource" in value)) return true;
+  const anchorSource = value.anchorSource;
+  return anchorSource === null || isCompactionSourceShape(anchorSource);
 }
 
 /**
@@ -131,8 +170,15 @@ export function isCompactionSourceSnapshot(
 export async function readCompactionSourceSnapshot(
   host: { call: (method: string, params: Record<string, unknown>) => Promise<unknown> },
   sessionId: string,
+  throughMessageId?: string,
 ): Promise<unknown> {
-  return host.call(COMPACTION_SOURCE_METHOD, { sessionId });
+  // The boundary parameter is sent only for an anchored read: omitted,
+  // the reply is exactly the tail snapshot; present, the same single
+  // snapshot additionally carries `anchorSource` for that boundary.
+  return host.call(COMPACTION_SOURCE_METHOD, {
+    sessionId,
+    ...(throughMessageId !== undefined ? { throughMessageId } : {}),
+  });
 }
 
 /**
@@ -150,6 +196,14 @@ export type CompactionCaptureConsumer = "summary" | "rebuild";
 export type CompactionCaptureOptions = {
   consumer?: CompactionCaptureConsumer;
   attachmentContext?: AttachmentHistoryContext;
+  /**
+   * The anchored boundary this capture is taken for. When present, the
+   * snapshot must carry a usable `anchorSource` at exactly this
+   * boundary, based on the same checkpoint as the tail source; a
+   * missing, null, mismatched, or differently-based anchor source
+   * refuses the capture instead of borrowing the tail proof.
+   */
+  throughMessageId?: string;
 };
 
 /**
@@ -173,6 +227,42 @@ export async function captureFromSnapshot(
       recoverable: false,
     };
   }
+  // The chain in this snapshot must be structurally the validated chain
+  // (ADR 0365): every record sourced, the first based on null, each
+  // later base naming its predecessor. A source-less record or a broken
+  // dependent refuses the capture as a whole — never drop the offending
+  // suffix and splice an earlier baseline, which would resurface a
+  // summary the line has superseded over a truncated prefix. Digest
+  // re-verification against the rows remains the Host's job.
+  try {
+    assertTrustedCompactionChain(snapshot.compactions);
+  } catch {
+    return {
+      ok: false,
+      message: "Compaction source chain is not a validated checkpoint chain",
+      recoverable: false,
+    };
+  }
+  // An anchored capture validates its anchor proof against the tail
+  // proof from the same snapshot: same boundary requested, same base.
+  // An anchor before the tail base names an earlier in-force checkpoint
+  // and is refused here rather than repaired into an invented baseline.
+  const anchorSource = options?.throughMessageId
+    ? snapshot.anchorSource
+    : undefined;
+  if (options?.throughMessageId) {
+    if (
+      !anchorSource ||
+      anchorSource.throughMessageId !== options.throughMessageId ||
+      anchorSource.baseCheckpointId !== source.baseCheckpointId
+    ) {
+      return {
+        ok: false,
+        message: "Compaction source has no usable anchor boundary in this snapshot",
+        recoverable: false,
+      };
+    }
+  }
   const transcript = new SessionTranscript(readers);
   // The summary consumer reads the canonical model view, so its rows are
   // materialized through the same hydrate core resume uses; every other
@@ -183,6 +273,19 @@ export async function captureFromSnapshot(
       ? await hydrateAttachmentHistory(snapshot.messages, options.attachmentContext ?? {})
       : snapshot.messages;
   transcript.restore(rows);
+  // Boundary ordinals are counted by the transcript in restored order
+  // (system rows reordered, synthetic carriers included). A durable row
+  // that restored nothing still divides that restored line after the
+  // replayable rows before it; a row before every replayable record
+  // yields `null` and refuses the capture below — never a zero ordinal
+  // that the splice would reject after the checkpoint was filed.
+  const restoredOrdinal = (
+    throughMessageId: string,
+  ): number | undefined => {
+    const result = transcript.restoredBoundaryOrdinal(throughMessageId);
+    if (result === undefined || result.ordinal === null) return undefined;
+    return result.ordinal > 0 ? result.ordinal : undefined;
+  };
   const base = source.baseCheckpointId
     ? snapshot.compactions.find((record) => record.id === source.baseCheckpointId)
     : undefined;
@@ -206,7 +309,7 @@ export async function captureFromSnapshot(
       // make a summary of them impossible.
       throughMessageId: base?.throughMessageId ?? source.throughMessageId,
       ordinal: base
-        ? transcript.replayableCountThrough(base.throughMessageId)
+        ? restoredOrdinal(base.throughMessageId)
         : undefined,
     },
     entryFor,
@@ -218,13 +321,30 @@ export async function captureFromSnapshot(
       recoverable: false,
     };
   }
-  const ordinal = transcript.replayableCountThrough(source.throughMessageId);
+  const ordinal = restoredOrdinal(source.throughMessageId);
   if (ordinal === undefined) {
     return {
       ok: false,
       message: "Compaction source has no row at its durable transcript boundary",
       recoverable: false,
     };
+  }
+  // The anchor boundary gets its own exact count from the same helper:
+  // an anchored install pairs its checkpoint's anchor id with this
+  // ordinal, and a missing anchor row refuses the capture rather than
+  // letting the tail ordinal stand in for a boundary it never counted.
+  let anchorBoundaryOrdinal: number | undefined;
+  if (anchorSource) {
+    anchorBoundaryOrdinal = restoredOrdinal(
+      anchorSource.throughMessageId,
+    );
+    if (anchorBoundaryOrdinal === undefined) {
+      return {
+        ok: false,
+        message: "Compaction source has no row at its durable transcript anchor boundary",
+        recoverable: false,
+      };
+    }
   }
   return {
     ok: true,
@@ -234,8 +354,12 @@ export async function captureFromSnapshot(
       messages: buildSessionContext(entries).messages,
       throughMessageId: source.throughMessageId,
       source,
+      ...(anchorSource ? { anchorSource } : {}),
       ...(base ? { base } : {}),
       boundaryOrdinal: ordinal,
+      ...(anchorBoundaryOrdinal !== undefined
+        ? { anchorBoundaryOrdinal }
+        : {}),
       // The same window read the live transcript serves, over the rows this
       // capture holds: a rebuild or undo running from this capture projects
       // durable rows, not whatever this runtime appended since.

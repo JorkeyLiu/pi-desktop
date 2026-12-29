@@ -124,16 +124,20 @@
 //      is rebuilt through the rendered anchored-rebuild action on the
 //      LATER turn's reply ("Rebuild context here", the same
 //      `rebuildContext(sessionId, undefined, anchorMessageId)` the store
-//      registers as a pending rebuild), filing a source-less checkpoint
-//      through the later assistant row whose anchors name surviving rows
-//      only — yet whose payload still covers the middle (target) turn.
-//      Source-less is the seam: a sourced checkpoint is proof-invalidated
-//      by the delete rewrite itself, but here the proof anchor precedes
-//      the drop and the through anchor survives it, so anchor resolution
-//      alone cannot see the covered payload. The installed checkpoint is
-//      proven non-vacuously, BEFORE the delete, to be exactly that:
-//      active and filed at the anchor, filed without a source, and its
-//      filed retained tail carrying both target markers and both
+//      registers as a pending rebuild), filing a checkpoint through the
+//      later assistant row whose anchors name surviving rows only — yet
+//      whose payload still covers the middle (target) turn. Under the
+//      strict new-write contract the anchored plan files WITH the proven
+//      `anchorSource` at the anchor (a source-less append is refused
+//      CONFLICT); that proof anchors at the surviving later row and its
+//      prefix digest covers the target turn, so the delete rewrite
+//      expires the proof even though every anchor row survives it —
+//      anchor resolution alone cannot see the covered payload, the
+//      proof/prefix must. The installed checkpoint is proven
+//      non-vacuously, BEFORE the delete, to be exactly that: active and
+//      filed at the anchor, carrying a proven source at the anchor
+//      boundary, and its filed retained tail carrying both target
+//      markers and both
 //      retained turns' user markers. The rendered scoped delete then
 //      removes the covered turn. The covering checkpoint must be
 //      retired (no longer the session's active compaction, in the same
@@ -412,10 +416,14 @@ const sessionFRows = [
 // same stamp the rebuild fixture uses), so an anchored hybrid rebuild at
 // the LAST assistant row (`CHECKPOINT_ANCHOR_ID`, a surviving later row)
 // projects the head through it inclusive and its retained tail provably
-// covers the middle (target) turn — while filing source-less, so the
-// record's anchors name surviving rows only. Candidate lines that name
-// the deleted rows in their anchors cannot be the seat of this defect;
-// this session is the one whose anchors survive the delete untouched.
+// covers the middle (target) turn — filed with the proven
+// `anchorSource` at that anchor (strict new writes refuse a
+// source-less append), so the record's anchors name surviving rows
+// only while its proven prefix still covers the deleted turn.
+// Candidate lines that name the deleted rows in their anchors cannot
+// be the seat of this defect; this session is the one whose anchors
+// survive the delete untouched, so retirement must come from the
+// covered prefix expiring, not from an anchor disappearing.
 // Deleting the covered turn through the rendered menu must still retire
 // the covering checkpoint instead of letting its payload resurrect the
 // deleted turn into the next model context.
@@ -2220,14 +2228,17 @@ async function clickRenderedAnchorRebuild(driver, anchorMessageId, label) {
  * the store — the manual user path, registering the renderer's
  * pending-rebuild state so the run flag is released on the end event),
  * then the applied `compaction_end` event (`awaitCheckpoint`, manual
- * hybrid projection). An anchored plan files source-less by
- * construction (its boundary is not the capture's own tail), which is
- * exactly the shape whose anchors survive a middle-turn delete.
+ * hybrid projection). An anchored plan files with the proven
+ * `anchorSource` at its boundary (its boundary is not the capture's
+ * own tail, so that same snapshot's tail `source` cannot prove it),
+ * which is exactly the shape whose anchors survive a middle-turn
+ * delete while its proven prefix still covers the target.
  * Nonvacuous coverage proof, all BEFORE any delete: the durable active
  * checkpoint must be the installed mark, filed through the anchor at
- * the anchor row, filed WITHOUT a source (absent or null — a sourced
- * record would be proof-invalidated by the rewrite and could not
- * expose the seam), and its filed retained tail must carry BOTH
+ * the anchor row, filed WITH a proven source at the anchor boundary
+ * (a source-less record cannot be filed at all under the strict
+ * new-write contract, and the tail source would name the wrong
+ * boundary), and its filed retained tail must carry BOTH
  * target rows' marker text and both retained turns' user markers — a
  * checkpoint that never covered the target would pass a delete
  * trivially and proves nothing.
@@ -2287,10 +2298,18 @@ async function runCheckpointRebuild(driver, sessionId) {
     `session I: the filed checkpoint files through the anchor row ${CHECKPOINT_ANCHOR_ID} (filed through ${JSON.stringify(filedRecord.throughMessageId)})`,
   );
   const filedSource = filedRecord.source ?? null;
-  assert.equal(
+  assert.ok(
     filedSource,
-    null,
-    `session I: the filed checkpoint is source-less (source ${JSON.stringify(filedSource)}) — an anchored plan files without a source proof, so its anchors survive the coming delete`,
+    "session I: the filed checkpoint carries a proven source — an anchored plan files with the anchorSource at its boundary, never source-less",
+  );
+  assert.equal(
+    filedSource.throughMessageId,
+    CHECKPOINT_ANCHOR_ID,
+    `session I: the filed source is proven at the anchor row ${CHECKPOINT_ANCHOR_ID} (source through ${JSON.stringify(filedSource.throughMessageId)})`,
+  );
+  assert.ok(
+    typeof filedSource.prefixDigest === "string" && filedSource.prefixDigest.length > 0,
+    "session I: the filed source carries the prefix digest its proof is judged by",
   );
   const filedTail = filedRecord.retainedTail ?? filedRecord.retained_tail ?? null;
   const retainedIds = (Array.isArray(filedTail) ? filedTail : retained)
@@ -2315,7 +2334,11 @@ async function runCheckpointRebuild(driver, sessionId) {
     anchorMessageId: CHECKPOINT_ANCHOR_ID,
     anchorButton,
     throughMessageId: throughId,
-    sourceLess: filedSource === null,
+    source: {
+      throughMessageId: filedSource.throughMessageId,
+      baseCheckpointId: filedSource.baseCheckpointId ?? null,
+      hasPrefixDigest: typeof filedSource.prefixDigest === "string" && filedSource.prefixDigest.length > 0,
+    },
     servedRetainedTailEntries: retained.length,
     filedRetainedTailEntries: Array.isArray(filedTail) ? filedTail.length : null,
     retainedIds,

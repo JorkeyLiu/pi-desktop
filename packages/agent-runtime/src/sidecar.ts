@@ -17,6 +17,11 @@ import {
   parseContextRebuildMode,
 } from "./sidecar-rebuild-admission.js";
 import { resolveAgentPromptForwarding } from "./sidecar-prompt.js";
+import {
+  assertTrustedStartupCompaction,
+  compactionProvenanceForRead,
+  hasCompactionProvenance,
+} from "./compaction-trust.js";
 import { resolveSubagentInputAttachments } from "./sidecar-subagent-input.js";
 import { resolveAdmittedSessionPermissionScope } from "./sidecar-permission.js";
 import {
@@ -323,6 +328,7 @@ async function runtimeFor(
   let history: UiMessage[] = [];
   let compaction: ContextCompactionRecord | undefined;
   let compactions: ContextCompactionRecord[] | undefined;
+  let compactionProvenanceVerified = false;
   let independentDelegationRunsBoot = false;
   let independentDelegationRunHistory: ReturnType<
     typeof delegationRunHistoryForDetail
@@ -332,8 +338,14 @@ async function runtimeFor(
     // the runtime projection (child tool bodies excluded, shells marked)
     // and for the independent delegation-run path (`delegationRuns`),
     // which additionally omits every non-structural child row instead of
-    // shelling it. A host that predates either flag ignores it and answers
-    // with the full legacy transcript, which the runtime handles unchanged.
+    // shelling it. It also opts in to `compactionProvenance`: a matching
+    // host declares that the checkpoint chain it served is the validated
+    // chain, and the startup compaction trust gate below refuses the boot
+    // when a non-empty chain arrives without that declaration (an older
+    // host serving a possibly unsafe cached chain) or with a chain shape
+    // the declaration cannot authenticate. A host that predates any flag
+    // ignores it and answers with the full legacy transcript, which the
+    // runtime handles unchanged when no chain is served.
     // The independent path counts only when this boot both opted in and
     // the answer echoes the literal `delegationRuns: true`; an echo on a
     // read that never opted in (or any malformed echo) stays legacy, so
@@ -350,6 +362,8 @@ async function runtimeFor(
         delegationRuns: true,
         runtimeProjection: true,
       }) === true;
+    const bootCompactionProvenance =
+      compactionProvenanceForRead({ compactionProvenance: true }) === true;
     const detail = await hostProxy.call<{
       session?: {
         messages?: UiMessage[];
@@ -358,11 +372,13 @@ async function runtimeFor(
         compactions?: ContextCompactionRecord[];
         delegationRuns?: unknown;
         delegationRunHistory?: unknown;
+        compactionProvenance?: unknown;
       } | null;
     }>("session.get", {
       id: sessionId,
       ...(bootRuntimeProjection ? { runtimeProjection: true } : {}),
       ...(bootDelegationRuns ? { delegationRuns: true } : {}),
+      ...(bootCompactionProvenance ? { compactionProvenance: true } : {}),
     });
     const bootSession = detail?.session ?? null;
     independentDelegationRunsBoot =
@@ -384,6 +400,25 @@ async function runtimeFor(
         );
       }
     }
+    // Startup compaction trust gate (ADR 0365): a non-empty checkpoint
+    // chain may be installed on the first request only when this boot
+    // opted in, the host echoed the literal `compactionProvenance: true`,
+    // and the chain shape validates (mandatory source per record, base
+    // naming the previous record in the chain, active checkpoint
+    // agreeing with the chain tail). The echo alone never authenticates
+    // the shape, and an invalid chain fails the boot closed — it is
+    // never silently truncated to a valid prefix, because history may
+    // already be prefix-truncated behind that prefix. An empty chain
+    // needs no echo: the complete raw history serves instead.
+    compactionProvenanceVerified =
+      bootCompactionProvenance &&
+      bootSession !== null &&
+      hasCompactionProvenance(bootSession);
+    assertTrustedStartupCompaction({
+      compaction: detail?.session?.compaction,
+      compactions: detail?.session?.compactions,
+      compactionProvenance: compactionProvenanceVerified ? true : undefined,
+    });
     let restoredMessages = detail?.session?.messages ?? [];
     // The current prompt is sent separately below. Exclude its persisted row
     // before attachment hydration so it cannot consume the history byte budget.
@@ -430,6 +465,9 @@ async function runtimeFor(
       : {}),
     compaction,
     compactions,
+    ...(compactionProvenanceVerified
+      ? { compactionProvenance: true as const }
+      : {}),
     attachmentsDir: params.attachmentsDir,
     compactionSettings: params.compactionSettings,
     subagentWakeup: params.subagentWakeup,

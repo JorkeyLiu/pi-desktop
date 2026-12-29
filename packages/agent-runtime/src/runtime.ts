@@ -127,6 +127,7 @@ import {
   askToolOptionLabel,
   attachmentReferenceText,
   formatPromptPathText,
+  inlinePlacementMarker,
   findPromptPathMarkers,
   formatAskToolOutput,
   formatSessionMessage,
@@ -195,6 +196,7 @@ import {
   type CompactionCaptureConsumer,
   type CompactionCaptureResult,
   } from "./compaction-source.js";
+import { assertTrustedStartupCompaction } from "./compaction-trust.js";
 import {
   ESTIMATED_TEXT_CHARS_PER_TOKEN,
   estimateContextTokens,
@@ -598,6 +600,30 @@ function promptImages(input: RuntimePrompt): RuntimePromptAttachment[] {
  * reference back where it removes the block; it never derives a path from the
  * image data.
  */
+/**
+ * The `@path` reference an image attachment recorded, or "" when it
+ * recorded none usable. A missing or whitespace-only path/placement has
+ * no reference: naming it would invent a lone `@` from a blank path.
+ * The computed reference is validated as a real `@…` token (a placement
+ * marker, or the serialization of a non-blank path) before it may be
+ * put back where the image block stood; anything else reads as no
+ * reference and the block stays behind the omission marker.
+ */
+function recordedImageReference(attachment: {
+  path?: string;
+  inlinePath?: string;
+}): string {
+  const placement = inlinePlacementMarker(attachment.inlinePath);
+  if (placement) return placement;
+  const path = attachment.path;
+  if (!path || !path.trim()) return "";
+  const reference = attachmentReferenceText({
+    path,
+    inlinePath: attachment.inlinePath,
+  });
+  return inlinePlacementMarker(reference) ? reference : "";
+}
+
 function imageBlockReferences(input: RuntimePrompt): string[] {
   const images = promptImages(input);
   if (!images.length) return [];
@@ -608,7 +634,10 @@ function imageBlockReferences(input: RuntimePrompt): string[] {
     ),
     ...trailing,
   ];
-  return emitted.map((attachment) => attachmentReferenceText(attachment));
+  // An attachment that recorded neither a usable placement nor a usable
+  // path has no reference to put back; its image block is omitted behind
+  // the marker instead (see `recordedImageReference`).
+  return emitted.map((attachment) => recordedImageReference(attachment));
 }
 
 /**
@@ -1134,6 +1163,15 @@ export type AgentRuntimeOptions = {
   delegationRunHistory?: DelegationRunHistorySummary[];
   /** Latest host-owned checkpoint used only to rebuild model context. */
   compaction?: ContextCompactionRecord;
+  /**
+   * Whether the host serving `compaction`/`compactions` declared, on the
+   * same read, that the chain is the validated chain (the startup
+   * `compactionProvenance` echo through the sidecar gate). A non-empty
+   * sourced chain without this declaration is refused at construction;
+   * an empty/absent chain needs none because the complete raw history
+   * serves instead (ADR 0365).
+   */
+  compactionProvenance?: boolean;
   /**
    * Every host-owned checkpoint, oldest first. The lifecycle selector needs the
    * whole chain to know the latest real compaction, whether a rebuild is in
@@ -2315,9 +2353,8 @@ export class DesktopAgentRuntime {
     rawMessagesAfter: (entryId, mode) => this.transcript.windowAfter(entryId, mode),
     checkpointContextMessages: (record) =>
       sessionEntryToContextMessages(this.compactionEntryFor(record)),
-    // The live boundary, filed only by the idle entry: a durable-required
-    // transaction files against its capture's boundary instead, and with no
-    // live boundary the lifecycle refuses the operation with its own wording.
+    // The live boundary is read synchronously by the lifecycle only as a
+    // freeze/budget input now; every filing boundary is its capture's.
     throughEntryId: () => this.transcript.throughEntryId(),
     beforeTokens: () =>
       this.contextBudget(this.liveSessionContext().messages).tokens,
@@ -2328,10 +2365,11 @@ export class DesktopAgentRuntime {
           .messages,
       ),
     normalizeToolCalls: (messages) => this.dropDuplicateToolCalls(messages),
-    capture: () => this.captureCompactionInput("rebuild"),
+    capture: (throughMessageId) =>
+      this.captureCompactionInput("rebuild", throughMessageId),
     // The prepared plan decides the source proof and the generation base:
-    // the source is stamped only at the capture's own boundary, while the
-    // base continues the generation even for a source-less anchored record.
+    // preparation guarantees the mandatory captured source at the filing
+    // boundary, and creation refuses a record without one.
     createCheckpoint: ({
       preparation,
       throughMessageId,
@@ -2346,7 +2384,7 @@ export class DesktopAgentRuntime {
         {
           throughMessageId,
           ...(logicalThroughMessageId ? { logicalThroughMessageId } : {}),
-          ...(source ? { source } : {}),
+          source,
           ...(base ? { base } : {}),
         },
         summary,
@@ -2469,6 +2507,16 @@ export class DesktopAgentRuntime {
         this.contextInputTracker.seedConsumed(messageContextInputId(entry.id));
       }
     }
+    // Startup compaction trust gate (defense in depth behind the sidecar
+    // gate): never install a chain the durable line has not vouched for.
+    // The assertion fails closed as a whole — it never drops an invalid
+    // record and boots on its prefix, because history may already be
+    // prefix-truncated behind that prefix.
+    assertTrustedStartupCompaction({
+      compaction: opts.compaction,
+      compactions: opts.compactions,
+      compactionProvenance: opts.compactionProvenance,
+    });
     this.activeCompaction = opts.compaction;
     // The chain is the shared lifecycle's only input: `compactions` carries
     // every durable checkpoint (remote/sidecar parity), and a single
@@ -3623,7 +3671,7 @@ export class DesktopAgentRuntime {
     const imageReferences =
       imageAttachments.length > 0 &&
       imageAttachments.some((a) => !a.data)
-        ? imageAttachments.map((a) => attachmentReferenceText(a))
+        ? imageAttachments.map((a) => recordedImageReference(a))
         : imageBlockReferences(prompt);
     // A non-image file the prompt did not place inline was named only in the
     // model copy Main built at send time; the durable row holds just the
@@ -8400,10 +8448,15 @@ export class DesktopAgentRuntime {
 
   private async captureCompactionInput(
     consumer: CompactionCaptureConsumer = "rebuild",
+    throughMessageId?: string,
   ): Promise<CompactionCaptureResult> {
     let reply: unknown;
     try {
-      reply = await readCompactionSourceSnapshot(this.host, this.sessionId);
+      reply = await readCompactionSourceSnapshot(
+        this.host,
+        this.sessionId,
+        throughMessageId,
+      );
     } catch (error) {
       return {
         ok: false,
@@ -8439,6 +8492,7 @@ export class DesktopAgentRuntime {
           projectPath: this.remoteWorkspace ? undefined : this.projectPath,
           attachmentsDir: this.attachmentsDir,
         },
+        ...(throughMessageId !== undefined ? { throughMessageId } : {}),
       },
     );
   }
@@ -8519,13 +8573,19 @@ export class DesktopAgentRuntime {
     boundary: {
       throughMessageId: string;
       logicalThroughMessageId?: string;
-      source?: CompactionSource;
+      source: CompactionSource;
       base?: ContextCompactionRecord;
     },
     summary: string,
     usage?: Usage,
     details?: unknown,
   ): ContextCompactionRecord {
+    if (!boundary.source) {
+      // A checkpoint is only ever created from a captured source proof
+      // (ADR 0365): no caller may stamp a live boundary, an id alone, or
+      // nothing at all as the proof for history it did not capture.
+      throw new Error("Checkpoint requires a captured source proof");
+    }
     return {
       id: randomUUID(),
       summary,
@@ -8534,7 +8594,7 @@ export class DesktopAgentRuntime {
       ...(boundary.logicalThroughMessageId
         ? { logicalThroughMessageId: boundary.logicalThroughMessageId }
         : {}),
-      ...(boundary.source ? { source: boundary.source } : {}),
+      source: boundary.source,
       tokensBefore: preparation.tokensBefore,
       ...(usage ? { usage } : {}),
       retainedTail: preparation.retainedTail,
@@ -8680,6 +8740,35 @@ export class DesktopAgentRuntime {
     strategy?: ContextCompactionStrategy,
     capture?: CompactionCapture,
   ): Promise<CheckpointPersistResult> {
+    // Source-proof gate (ADR 0365): a checkpoint files only against the
+    // captured source it was generated from — the capture's tail source
+    // at its boundary, or its anchor source at an anchored boundary.
+    // A missing proof, or a proof that is not the capture's own, refuses
+    // before the budget derivation and before the host append: nothing
+    // is filed, nothing is installed, and the active checkpoint stays.
+    const filedSource = checkpoint.source;
+    const expectedSource = capture
+      ? checkpoint.throughMessageId === capture.throughMessageId
+        ? capture.source
+        : capture.anchorSource
+      : undefined;
+    const sourceMatchesCapture =
+      !!filedSource &&
+      filedSource.throughMessageId === checkpoint.throughMessageId &&
+      (!capture ||
+        (!!expectedSource &&
+          filedSource.prefixDigest === expectedSource.prefixDigest &&
+          (filedSource.baseCheckpointId ?? null) ===
+            (expectedSource.baseCheckpointId ?? null)));
+    if (!sourceMatchesCapture) {
+      this.emitCompactionFailure(
+        reason,
+        checkpoint.tokensBefore,
+        "Compaction has no captured source proof for its boundary",
+        strategy,
+      );
+      return "failed";
+    }
     checkpoint = this.checkpointWithSystemJournal(checkpoint);
     // The candidate context is derived here for the budget, exactly as the
     // pre-settlement code did — it prices what the append would install,
@@ -8755,6 +8844,31 @@ export class DesktopAgentRuntime {
       // adopted record through the installed boundary.
       const returned = (appended as { compaction?: ContextCompactionRecord } | undefined)?.compaction;
       if (returned && typeof returned === "object" && returned.id === checkpoint.id) {
+        // Adoption is proof-checked, not id-checked: the host-returned
+        // record may differ only in host-stamped coordinates. A record
+        // whose source is missing or names a different boundary, digest,
+        // or base than the captured proof is never adopted or installed;
+        // the local checkpoint stays uninstalled and the refusal is the
+        // operation's one settlement. (The durable append already
+        // happened host-side — refusing here keeps this runtime from
+        // serving a record its capture never vouched for.)
+        const returnedSource = returned.source;
+        const adoptionMatches =
+          !!returnedSource &&
+          returned.throughMessageId === checkpoint.throughMessageId &&
+          returnedSource.throughMessageId === checkpoint.source!.throughMessageId &&
+          returnedSource.prefixDigest === checkpoint.source!.prefixDigest &&
+          (returnedSource.baseCheckpointId ?? null) ===
+            (checkpoint.source!.baseCheckpointId ?? null);
+        if (!adoptionMatches) {
+          this.emitCompactionFailure(
+            reason,
+            checkpoint.tokensBefore,
+            "Host returned a checkpoint that does not match the captured source proof",
+            strategy,
+          );
+          return "failed";
+        }
         checkpoint = returned;
         stampedAdopted = true;
       }
@@ -8782,10 +8896,23 @@ export class DesktopAgentRuntime {
     // Ancillary bookkeeping is isolated the same way so its faults cannot
     // suppress that end, and the end itself is attempted exactly once
     // with no retry: a throwing sink is reported, never re-emitted.
-    if (checkpoint.source && capture?.boundaryOrdinal !== undefined) {
+    // The fallback ordinal must count through this checkpoint's own
+    // boundary: the tail ordinal paired with an anchored checkpoint
+    // would splice it after the tail row, hiding every row between the
+    // anchor and the tail until a restart re-derives the splice.
+    const captureOrdinal =
+      capture && checkpoint.source
+        ? checkpoint.throughMessageId === capture.source?.throughMessageId
+          ? capture.boundaryOrdinal
+          : capture.anchorSource &&
+              checkpoint.throughMessageId === capture.anchorSource.throughMessageId
+            ? capture.anchorBoundaryOrdinal
+            : undefined
+        : undefined;
+    if (checkpoint.source && captureOrdinal !== undefined) {
       this.durableBoundary = {
         throughMessageId: checkpoint.throughMessageId,
-        ordinal: capture.boundaryOrdinal,
+        ordinal: captureOrdinal,
       };
     }
     this.activeCompaction = checkpoint;

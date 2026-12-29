@@ -361,6 +361,17 @@ export type CompactionSourceSnapshot = {
   messages: UiMessage[];
   compactions: ContextCompactionRecord[];
   source: CompactionSource | null;
+  /**
+   * The source at an explicitly requested `throughMessageId` boundary,
+   * served only when the read carried that optional parameter. It names
+   * the requested boundary, hashes the same snapshot's logical prefix
+   * through it, and carries the same `baseCheckpointId` as the tail
+   * `source` above. `null` when the snapshot holds no usable capture at
+   * that boundary. Absent on reads that did not request a boundary and
+   * on hosts that predate the parameter: an anchored filing against
+   * such a read must fail rather than borrow the tail proof.
+   */
+  anchorSource?: CompactionSource | null;
 };
 export type ContextCompactionRecord = {
   id: string;

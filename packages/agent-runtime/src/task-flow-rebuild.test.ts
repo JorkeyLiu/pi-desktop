@@ -84,6 +84,7 @@ function fakeHost() {
     onCapture: undefined as (() => void) | undefined,
     /** A fully formed capture the fake serves verbatim instead of its default drain capture. */
     captureOverride: undefined as CompactionCapture | undefined,
+    captureRequests: [] as Array<string | undefined>,
     createdInputs: [] as Array<{ source?: unknown; base?: unknown; throughMessageId: string }>,
     persistCaptures: [] as Array<CompactionCapture | undefined>,
   };
@@ -129,7 +130,8 @@ function fakeHost() {
     beforeTokens: () => 4242,
     candidateBudget: () => ({ tokens: 1, hardLimit: 10 }),
     normalizeToolCalls: (messages) => messages,
-    capture: async () => {
+    capture: async (throughMessageId?: string) => {
+      state.captureRequests.push(throughMessageId);
       state.onCapture?.();
       if (state.captureError !== undefined) throw state.captureError;
       if (state.captureOverride) return { ok: true, capture: state.captureOverride };
@@ -137,6 +139,11 @@ function fakeHost() {
         entries: [],
         messages: [...state.drain.messages],
         throughMessageId: state.drain.ids?.at(-1) ?? "",
+        source: {
+          throughMessageId: state.drain.ids?.at(-1) ?? "",
+          prefixDigest: `sha256:${"c".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         windowAfter: (entryId) => sliceAfter(state.drain, entryId),
       };
       return { ok: true, capture };
@@ -472,7 +479,7 @@ describe("settlement guards around unexpected failures", () => {
   });
 });
 
-describe("idle live-fallback rebuild carries the capture proof only when aligned", () => {
+describe("idle rebuilds are phrased against the durable capture, never a live fallback", () => {
   const durableRow = (id: string, text: string) =>
     ({
       id,
@@ -505,6 +512,7 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
     input: {
       throughMessageId: string;
       source?: CompactionCapture["source"];
+      anchorSource?: CompactionCapture["anchorSource"];
       base?: ContextCompactionRecord;
       compactions?: ContextCompactionRecord[];
     },
@@ -532,6 +540,7 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
       messages: baseWindow.messages,
       throughMessageId: input.throughMessageId,
       ...(input.source ? { source: input.source } : {}),
+      ...(input.anchorSource !== undefined ? { anchorSource: input.anchorSource } : {}),
       ...(input.base ? { base: input.base } : {}),
       boundaryOrdinal: rows.findIndex(([id]) => id === input.throughMessageId) + 1,
       windowAfter: (entryId) => slice(entryId),
@@ -544,10 +553,16 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
     baseCheckpointId: null,
   };
 
-  it("stamps the capture source (and passes the capture) when chain, boundary and window all align", async () => {
+  it("phrases an idle rebuild against the capture rows, not the live ones", async () => {
     const { state, host } = fakeHost();
     state.busy = false;
-    const capture = captureOver(ROWS, {
+    // Same ids, different durable text: the installed tail must carry the
+    // captured rows the source proof vouches for, never the live copies.
+    const durableRows: Array<[string, AgentMessage]> = [
+      ["u1", user("DURABLE first question")],
+      ["a1", assistantText("DURABLE first answer")],
+    ];
+    const capture = captureOver(durableRows, {
       throughMessageId: "a1",
       source: alignedSource,
       compactions: [],
@@ -557,43 +572,39 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
 
     expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
 
-    expect(state.createdInputs).toHaveLength(1);
     expect(state.createdInputs[0]).toMatchObject({
       throughMessageId: "a1",
       source: alignedSource,
     });
-    expect(state.createdInputs[0]!.base).toBeUndefined();
+    expect(JSON.stringify(state.created[0]?.retainedTail)).toContain("DURABLE first question");
+    expect(JSON.stringify(state.created[0]?.retainedTail)).not.toContain('"first question"');
     expect(state.persistCaptures).toEqual([capture]);
+    expect(state.captureRequests).toEqual([undefined]);
   });
 
   it("stamps when the in-force base is a prior rebuild, not the live compaction baseline", async () => {
     const { state, host } = fakeHost();
     state.busy = false;
-    const baseline = record("s1", "u0", { strategy: "summary", generation: 1 });
+    const baseline = record("s1", "u0", { strategy: "summary", generation: 1, source: { throughMessageId: "u0", prefixDigest: "sha256:s1", baseCheckpointId: null } });
     const priorRebuild = record("r1", "u1", {
       strategy: "task_flow",
       generation: 2,
       rebuildMode: "hybrid",
+      source: { throughMessageId: "u1", prefixDigest: "sha256:r1", baseCheckpointId: "s1" },
     });
     state.chain = [baseline, priorRebuild];
-    state.live = windowOf([
+    const rows: Array<[string, AgentMessage]> = [
       ["u0", user("before compaction")],
       ["u1", user("first question")],
       ["a1", assistantText("first answer")],
-    ]);
-    const capture = captureOver(
-      [
-        ["u0", user("before compaction")],
-        ["u1", user("first question")],
-        ["a1", assistantText("first answer")],
-      ],
-      {
-        throughMessageId: "a1",
-        source: { ...alignedSource, baseCheckpointId: "r1" },
-        base: priorRebuild,
-        compactions: [baseline, priorRebuild],
-      },
-    );
+    ];
+    state.live = windowOf(rows);
+    const capture = captureOver(rows, {
+      throughMessageId: "a1",
+      source: { ...alignedSource, baseCheckpointId: "r1" },
+      base: priorRebuild,
+      compactions: [baseline, priorRebuild],
+    });
     state.captureOverride = capture;
     const lifecycle = new ContextCheckpointLifecycle(host);
 
@@ -607,7 +618,7 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
     expect(state.persistCaptures).toEqual([capture]);
   });
 
-  it("aligns against the synchronous live read, not rows appended during the capture", async () => {
+  it("files at the capture boundary when a row lands on the live line during the capture", async () => {
     const { state, host } = fakeHost();
     state.busy = false;
     const capture = captureOver(ROWS, {
@@ -616,11 +627,6 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
       compactions: [],
     });
     state.captureOverride = capture;
-    // A row lands on the live line while the capture is in flight. The
-    // transaction phrases against its synchronous snapshot, so the proof
-    // still aligns with that snapshot and files at its boundary; the new
-    // row stays outside this checkpoint, exactly as it would against the
-    // capture in a durable-required transaction.
     state.onCapture = () => {
       state.live = windowOf([...ROWS, ["z9", user("arrived during capture")]]);
     };
@@ -635,85 +641,136 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
     expect(state.persistCaptures).toEqual([capture]);
   });
 
-  it("files source-less at the live boundary when the capture through differs", async () => {
+  it("refuses an idle rebuild when the capture fails instead of downgrading to the live line", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    state.captureError = new Error("durable read down");
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(false);
+
+    expect(state.created).toEqual([]);
+    expect(state.persisted).toEqual([]);
+    expect(state.failures).toHaveLength(1);
+    expect(state.failures[0]?.message).toContain("no durable transcript boundary");
+  });
+
+  it.each([
+    ["the capture source names another boundary than the capture", { ...alignedSource, throughMessageId: "u1" }],
+    ["the capture carries no source proof", undefined],
+  ])("refuses an idle rebuild when %s rather than stamping live rows", async (_label, source) => {
     const { state, host } = fakeHost();
     state.busy = false;
     state.captureOverride = captureOver(ROWS, {
-      throughMessageId: "u1",
-      source: { ...alignedSource, throughMessageId: "u1" },
+      throughMessageId: "a1",
+      source,
       compactions: [],
     });
     const lifecycle = new ContextCheckpointLifecycle(host);
 
-    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+    expect(await lifecycle.request("rebuild", "task_flow")).toBe(false);
 
-    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "a1" });
-    expect(state.createdInputs[0]!.source).toBeUndefined();
-    expect(state.persistCaptures).toEqual([undefined]);
+    expect(state.created).toEqual([]);
+    expect(state.persisted).toEqual([]);
   });
 
-  it("files source-less when the capture chain differs from the live chain", async () => {
+  it("files an anchored idle rebuild with the anchorSource from the same snapshot", async () => {
     const { state, host } = fakeHost();
     state.busy = false;
-    const foreign = record("sX", "u1", { strategy: "summary", generation: 1 });
-    state.captureOverride = captureOver(ROWS, {
+    const anchorSource = {
+      throughMessageId: "u1",
+      prefixDigest: "sha256:anchor-u1",
+      baseCheckpointId: null,
+    };
+    const capture = captureOver(ROWS, {
       throughMessageId: "a1",
-      source: { ...alignedSource, baseCheckpointId: "sX" },
-      base: foreign,
-      compactions: [foreign],
+      source: alignedSource,
+      anchorSource,
+      compactions: [],
     });
+    state.captureOverride = capture;
     const lifecycle = new ContextCheckpointLifecycle(host);
 
-    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
+    expect(await lifecycle.request("rebuild", "task_flow", "u1")).toBe(true);
 
-    expect(state.createdInputs[0]!.source).toBeUndefined();
-    expect(state.createdInputs[0]!.base).toBeUndefined();
-    expect(state.persistCaptures).toEqual([undefined]);
+    // The anchor boundary was requested from the one snapshot read.
+    expect(state.captureRequests).toEqual(["u1"]);
+    expect(state.createdInputs[0]).toMatchObject({
+      throughMessageId: "u1",
+      source: anchorSource,
+    });
+    expect(state.persistCaptures).toEqual([capture]);
+    // Anchor-after rows are never in the installed tail: the anchorSource
+    // proof covers only the prefix through u1, and the retained tail is
+    // the projection of that prefix alone.
+    const tailJson = JSON.stringify(state.created[0]?.retainedTail);
+    expect(tailJson).toContain("first question");
+    expect(tailJson).not.toContain("first answer");
   });
 
-  it("files source-less when the capture window ids differ from the live window", async () => {
-    const { state, host } = fakeHost();
-    state.busy = false;
-    state.captureOverride = captureOver(
-      [
-        ["u1", user("first question")],
-        ["aX", assistantText("different answer")],
-      ],
-      { throughMessageId: "a1", source: alignedSource, compactions: [] },
-    );
-    const lifecycle = new ContextCheckpointLifecycle(host);
-
-    expect(await lifecycle.request("rebuild", "task_flow")).toBe(true);
-
-    expect(state.createdInputs[0]!.source).toBeUndefined();
-    expect(state.persistCaptures).toEqual([undefined]);
-  });
-
-  it("keeps an anchored idle rebuild exactly as before (no capture attached)", async () => {
+  it.each([
+    ["no anchorSource (older host)", undefined],
+    ["a null anchorSource", null],
+  ])("refuses an anchored idle rebuild with %s instead of borrowing the tail proof", async (_label, anchorSource) => {
     const { state, host } = fakeHost();
     state.busy = false;
     state.captureOverride = captureOver(ROWS, {
       throughMessageId: "a1",
       source: alignedSource,
+      anchorSource: anchorSource as never,
       compactions: [],
     });
     const lifecycle = new ContextCheckpointLifecycle(host);
 
-    expect(await lifecycle.request("rebuild", "task_flow", "u1")).toBe(true);
+    expect(await lifecycle.request("rebuild", "task_flow", "u1")).toBe(false);
 
-    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "u1" });
-    expect(state.createdInputs[0]!.source).toBeUndefined();
-    expect(state.persistCaptures).toEqual([undefined]);
+    expect(state.created).toEqual([]);
+    expect(state.persisted).toEqual([]);
   });
 
-  it("keeps an idle undo exactly as before (no capture attached)", async () => {
+  it("files an idle undo with the capture tail source", async () => {
     const { state, host } = fakeHost();
     state.busy = false;
-    const baseline = record("s1", "u0", { strategy: "summary", generation: 1 });
+    const baseline = record("s1", "u0", { strategy: "summary", generation: 1, source: { throughMessageId: "u0", prefixDigest: "sha256:s1", baseCheckpointId: null } });
     const priorRebuild = record("r1", "u1", {
       strategy: "task_flow",
       generation: 2,
       rebuildMode: "hybrid",
+      source: { throughMessageId: "u1", prefixDigest: "sha256:r1", baseCheckpointId: "s1" },
+    });
+    state.chain = [baseline, priorRebuild];
+    const rows: Array<[string, AgentMessage]> = [
+      ["u0", user("before compaction")],
+      ["u1", user("first question")],
+      ["a1", assistantText("first answer")],
+    ];
+    state.live = windowOf(rows);
+    const source = { ...alignedSource, baseCheckpointId: "r1" };
+    const capture = captureOver(rows, {
+      throughMessageId: "a1",
+      source,
+      base: priorRebuild,
+      compactions: [baseline, priorRebuild],
+    });
+    state.captureOverride = capture;
+    const lifecycle = new ContextCheckpointLifecycle(host);
+
+    expect(await lifecycle.request("undo")).toBe(true);
+
+    expect(state.captureRequests).toEqual([undefined]);
+    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "a1", source });
+    expect(state.persistCaptures).toEqual([capture]);
+  });
+
+  it("refuses an idle undo whose capture carries no source instead of filing source-less", async () => {
+    const { state, host } = fakeHost();
+    state.busy = false;
+    const baseline = record("s1", "u0", { strategy: "summary", generation: 1, source: { throughMessageId: "u0", prefixDigest: "sha256:s1", baseCheckpointId: null } });
+    const priorRebuild = record("r1", "u1", {
+      strategy: "task_flow",
+      generation: 2,
+      rebuildMode: "hybrid",
+      source: { throughMessageId: "u1", prefixDigest: "sha256:r1", baseCheckpointId: "s1" },
     });
     state.chain = [baseline, priorRebuild];
     const rows: Array<[string, AgentMessage]> = [
@@ -724,16 +781,14 @@ describe("idle live-fallback rebuild carries the capture proof only when aligned
     state.live = windowOf(rows);
     state.captureOverride = captureOver(rows, {
       throughMessageId: "a1",
-      source: { ...alignedSource, baseCheckpointId: "r1" },
       base: priorRebuild,
       compactions: [baseline, priorRebuild],
     });
     const lifecycle = new ContextCheckpointLifecycle(host);
 
-    expect(await lifecycle.request("undo")).toBe(true);
+    expect(await lifecycle.request("undo")).toBe(false);
 
-    expect(state.createdInputs[0]).toMatchObject({ throughMessageId: "a1" });
-    expect(state.createdInputs[0]!.source).toBeUndefined();
-    expect(state.persistCaptures).toEqual([undefined]);
+    expect(state.created).toEqual([]);
+    expect(state.persisted).toEqual([]);
   });
 });

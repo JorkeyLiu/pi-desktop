@@ -951,8 +951,22 @@ fn tail_delete_with_historical_rebuild_chain_retains_packs() {
         chain.push(filed);
     }
     for i in 0..3 {
+        // Legacy source-less copies are seeded raw, exactly as an old host
+        // filed them; the verified append path refuses that shape now.
+        // They stay on disk through the splice below but never serve.
         let record = compaction_record(&format!("legacy-{i}"), "task1", 40 + i);
-        chain.push(append_compaction(&db, &session_id, &record).unwrap());
+        // Stamp it exactly as the old append path did (the host always
+        // restamped the through coord/position at filing): the splice's
+        // verbatim-retention proof compares filed lines against the
+        // rewrite funnel's restamp, so an unstamped raw copy would force
+        // the repack fallback this test guards against.
+        let record = restamp_for_rewrite(&live, &[record])
+            .into_iter()
+            .next()
+            .unwrap();
+        transcripts::append_compaction(db.data_dir(), &session_id, &session.created_at, &record)
+            .unwrap();
+        chain.push(record);
     }
     // The discarded tail lands after the historical chain.
     append_message(&db, &session_id, &user_message("u2", "second ask", 3), None).unwrap();

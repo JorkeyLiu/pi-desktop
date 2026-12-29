@@ -173,9 +173,12 @@ function taskFlowStats() {
  * Seed one session entirely through the real host RPC: provider, settings and
  * workspace, the mixed transcript via `session.import`, then the rebuild
  * checkpoint through the last legacy row via `session.appendCompaction`.
- * The checkpoint deliberately carries a bogus caller `throughCoord` and no
- * `source`: the host must recompute the stamp (authority stays with the host)
- * and a source-less record must survive every later read projection.
+ * The checkpoint deliberately carries a bogus caller `throughCoord`: the
+ * host must recompute the stamp (authority stays with the host). Under the
+ * checkpoint-source contract a new source-less append is refused, so the
+ * fixture carries the proven `anchorSource` the host returns for the last
+ * legacy row — the legacy projection mode (`rebuildMode`) is unchanged, only
+ * the filing now proves its boundary like every new checkpoint must.
  */
 async function seedMixedSession({ hostBinary, modelBaseUrl, mode }) {
   const { ids, rows } = fixtureRows(mode);
@@ -222,6 +225,14 @@ async function seedMixedSession({ hostBinary, modelBaseUrl, mode }) {
       messages: rows,
     });
     assert.equal(imported.imported, true, `${mode}: mixed fixture imported`);
+    const anchored = await host.call("session.getCompactionSource", {
+      sessionId,
+      throughMessageId: ids.legacy.at(-1),
+    });
+    const anchorSource = anchored.anchorSource ?? null;
+    assert.ok(anchorSource, `${mode}: host returns a proven anchorSource at the last legacy row`);
+    assert.equal(anchorSource.throughMessageId, ids.legacy.at(-1), `${mode}: anchorSource proves the last legacy row`);
+    assert.ok(typeof anchorSource.prefixDigest === "string" && anchorSource.prefixDigest.length > 0, `${mode}: anchorSource carries a prefix digest`);
     const appended = await host.call("session.appendCompaction", {
       sessionId,
       compaction: {
@@ -230,6 +241,7 @@ async function seedMixedSession({ hostBinary, modelBaseUrl, mode }) {
         throughMessageId: ids.legacy.at(-1),
         throughCoord: 999,
         tokensBefore: 200,
+        source: anchorSource,
         retainedTail: retainedTailFor(mode, ids),
         details: {
           strategy: STRATEGY,
@@ -248,6 +260,11 @@ async function seedMixedSession({ hostBinary, modelBaseUrl, mode }) {
       LEGACY_COUNT,
       `${mode}: the host stamps the checkpoint at the last legacy row, not the caller's value`,
     );
+    const servedChain = await host.call("session.getCompactionSource", { sessionId });
+    const servedRecord = servedChain.compactions?.find((record) => record.id === ids.checkpoint);
+    assert.equal(servedRecord?.source?.throughMessageId, ids.legacy.at(-1), `${mode}: the filed record carries the proven anchorSource`);
+    assert.equal(servedRecord?.source?.prefixDigest, anchorSource.prefixDigest, `${mode}: the filed source digest is the proven one`);
+    assert.equal(servedRecord?.source?.baseCheckpointId, anchorSource.baseCheckpointId, `${mode}: the filed source base is the proven one`);
     const detail = await host.call("session.get", { id: sessionId });
     const byId = new Map(detail.session.messages.map((m) => [m.id, m]));
     for (const [index, id] of ids.legacy.entries()) {
@@ -291,7 +308,7 @@ let driver = null;
  * rebuild mark, and sentinels for the live prompt/reply rows whose ids the
  * runtime mints. Scoped to the main transcript scroller only.
  */
-async function transcriptOrder(ids) {
+async function transcriptOrder(sessionId, ids) {
   const known = new Map([
     ...ids.legacy.map((id) => [id, id]),
     [ids.prompt, ids.prompt],
@@ -300,7 +317,14 @@ async function transcriptOrder(ids) {
   ]);
   return driver.evaluate(`(() => {
     const known = new Map(${JSON.stringify([...known])});
-    const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+    // Scope to the presented pane of THIS session: retained panes of other
+    // sessions stay mounted (inert, data-visible="false") in the same DOM, and
+    // after a relaunch the restored session's pane is presented first while
+    // the requested session's selectSession is still in flight. Reading the
+    // first transcript scroller in the document would return the other
+    // session's rows (message ids filtered out as unknown, prompt/reply
+    // text sentinels shared) and satisfy the order wait on the wrong session.
+    const scroller = document.querySelector('[data-session-pane=${JSON.stringify(sessionId)}][data-visible="true"] [data-scroll-owner="transcript"]');
     if (!scroller) return null;
     const tokens = [];
     for (const node of scroller.querySelectorAll('[data-message-id], .transcript-rebuild-row')) {
@@ -322,11 +346,11 @@ function expectedOpenOrder(ids) {
   return [...ids.legacy, `mark:${ids.checkpoint}`, ids.prompt, ids.system, ids.reply];
 }
 
-async function waitForOrder(ids, predicate, label) {
+async function waitForOrder(sessionId, ids, predicate, label) {
   let last = null;
   await waitFor(
     async () => {
-      last = await transcriptOrder(ids);
+      last = await transcriptOrder(sessionId, ids);
       return last !== null && predicate(last);
     },
     60_000,
@@ -351,13 +375,42 @@ function assertMarkPosition(order, ids, label) {
   );
 }
 
-async function openSession(sessionId, label) {
+/**
+ * The business condition that proves the requested session is the loaded,
+ * presented one: its own pane is the visible one and carries its first
+ * seeded row. A merely-present transcript ([data-message-id] anywhere)
+ * matches a retained pane of another session or the session the startup
+ * restore presented after a relaunch, so it cannot prove this open landed.
+ */
+function presentedSessionWithMessage(sessionId, firstMessageId) {
+  return driver.evaluate(
+    `Boolean(document.querySelector('[data-session-pane=${JSON.stringify(sessionId)}][data-visible="true"] [data-message-id=${JSON.stringify(firstMessageId)}]'))`,
+  );
+}
+
+async function openSession(sessionId, label, firstMessageId) {
   await driver.selectSession(sessionId);
+  let selectionDriven = true;
   await waitFor(
-    () =>
-      driver.evaluate(
-        `Boolean(document.querySelector('[data-scroll-owner="transcript"] [data-message-id]'))`,
-      ),
+    async () => {
+      if (await presentedSessionWithMessage(sessionId, firstMessageId)) return true;
+      // The startup restore (or a superseded earlier selection) can present a
+      // different session after this selectSession began: its navigation
+      // intent still owns the store, so the requested session never commits.
+      // Re-drive the selection only while another session is presented —
+      // edge-triggered on the presented identity, never a blind per-poll
+      // retry of the whole open.
+      const presentedId = await driver.evaluate(
+        `document.querySelector('[data-session-pane][data-visible="true"]')?.getAttribute("data-session-pane") ?? null`,
+      );
+      if (presentedId !== null && presentedId !== sessionId && !selectionDriven) {
+        selectionDriven = true;
+        await driver.selectSession(sessionId);
+        return presentedSessionWithMessage(sessionId, firstMessageId);
+      }
+      if (presentedId === sessionId) selectionDriven = false;
+      return false;
+    },
     60_000,
     `${label}: session selected in the renderer`,
   );
@@ -381,9 +434,9 @@ async function clickSessionRow(sessionId) {
 
 
 /** Rebuild marker rows inside the main transcript scroller only. */
-async function visibleMarkers() {
+async function visibleMarkers(sessionId) {
   return driver.evaluate(`(() => {
-    const scroller = document.querySelector('[data-scroll-owner="transcript"]');
+    const scroller = document.querySelector('[data-session-pane=${JSON.stringify(sessionId)}][data-visible="true"] [data-scroll-owner="transcript"]');
     if (!scroller) return [];
     return Array.from(scroller.querySelectorAll(".transcript-rebuild-row")).map((node) => ({
       checkpointId: node.getAttribute("data-checkpoint-id"),
@@ -401,9 +454,9 @@ async function visibleMarkers() {
 async function runModeSession({ sessionId, ids, mode }) {
   const evidence = {};
   runResult.phases[mode] = evidence;
-  await openSession(sessionId, `${mode} session at open`);
+  await openSession(sessionId, `${mode} session at open`, ids.legacy[0]);
   const openOrder = await waitForOrder(
-    ids,
+    sessionId, ids,
     (order) => order.includes(ids.reply) && order.includes(`mark:${ids.checkpoint}`),
     `${mode}: transcript at open`,
   );
@@ -420,7 +473,7 @@ async function runModeSession({ sessionId, ids, mode }) {
   let heldOrder = null;
   try {
     heldOrder = await waitForOrder(
-      ids,
+      sessionId, ids,
       (order) => order.includes("newPrompt"),
       `${mode}: new prompt row rendered before the reply settles`,
     );
@@ -439,7 +492,7 @@ async function runModeSession({ sessionId, ids, mode }) {
   await driver.waitForIdle(sessionId, `${mode}: the new turn settled`);
 
   const settledOrder = await waitForOrder(
-    ids,
+    sessionId, ids,
     (order) => order.includes("reply") && order.at(-1) === "reply",
     `${mode}: settled transcript`,
   );
@@ -476,11 +529,11 @@ async function runModeSession({ sessionId, ids, mode }) {
     windowedThroughCoord: windowed.compaction?.throughCoord ?? null,
   };
   await waitFor(
-    async () => (await visibleMarkers()).length > 0,
+    async () => (await visibleMarkers(sessionId)).length > 0,
     30_000,
     `${mode}: the transcript drew the rebuild marker`,
   );
-  const markers = await visibleMarkers();
+  const markers = await visibleMarkers(sessionId);
   evidence.markers = markers;
   assert.deepEqual(
     markers.map((m) => [m.checkpointId, m.mode]),
@@ -522,7 +575,7 @@ async function main() {
       await clickSessionRow(seeded[other].sessionId);
       await clickSessionRow(seeded[mode].sessionId);
       const order = await waitForOrder(
-        seeded[mode].ids,
+        seeded[mode].sessionId, seeded[mode].ids,
         (o) => o.includes("reply") && o.at(-1) === "reply",
         `${mode}: transcript after switching back`,
       );
@@ -543,9 +596,9 @@ async function main() {
   await driver.launch();
   try {
     for (const mode of MODES) {
-      await openSession(seeded[mode].sessionId, `${mode} session after relaunch`);
+      await openSession(seeded[mode].sessionId, `${mode} session after relaunch`, seeded[mode].ids.legacy[0]);
       const order = await waitForOrder(
-        seeded[mode].ids,
+        seeded[mode].sessionId, seeded[mode].ids,
         (o) => o.includes("reply") && o.at(-1) === "reply",
         `${mode}: transcript after relaunch`,
       );

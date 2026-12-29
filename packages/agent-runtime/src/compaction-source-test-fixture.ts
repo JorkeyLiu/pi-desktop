@@ -18,7 +18,9 @@ import { COMPACTION_SOURCE_METHOD } from "./compaction-source.js";
  * `session.appendCompaction` joins the chain the next read reports, so a
  * captured boundary and a later append can still be compared against one
  * source of truth. Every other method answers `undefined`, exactly what the
- * existing fakes did.
+ * existing fakes did. A read carrying `throughMessageId` additionally
+ * serves that boundary's `anchorSource` from the same line (same base as
+ * the tail source), exactly as the settled host contract does.
  */
 export type DurableTranscriptLine = {
   /** Persisted rows in row order. */
@@ -69,8 +71,10 @@ function checkpointInForce(
  * source must name the checkpoint's own boundary, its prefix digest must hash
  * the durable rows through that boundary as they now stand, and the base it
  * names must still be the checkpoint in force there. Returns the conflict
- * reason, or `undefined` when the append may proceed (a source-less legacy
- * record is always accepted, exactly as the host accepts it). A fake that
+ * reason, or `undefined` when the append may proceed. A source-less
+ * checkpoint is refused outright (ADR 0365): the real host never accepts
+ * one, so a fake that accepted it would hide a producer that files
+ * without proof. A fake that
  * skipped this would happily file checkpoints the real host refuses — the
  * anchored-rebuild regression this exists to catch.
  */
@@ -80,7 +84,7 @@ export function verifyCheckpointAgainstLine(
   compaction: ContextCompactionRecord,
 ): string | undefined {
   const source = compaction.source;
-  if (!source) return undefined;
+  if (!source) return "the checkpoint carries no source proof";
   if (source.throughMessageId !== compaction.throughMessageId) {
     return "the checkpoint source names another boundary than the checkpoint";
   }
@@ -100,11 +104,20 @@ export function verifyCheckpointAgainstLine(
   return undefined;
 }
 
-/** One consistent read of `line`, shaped like the host's reply. */
-export function durableTranscriptSnapshot(line: {
-  messages: readonly UiMessage[];
-  compactions: readonly ContextCompactionRecord[];
-}): CompactionSourceSnapshot {
+/**
+ * One consistent read of `line`, shaped like the host's reply. When
+ * `throughMessageId` is given, the reply additionally carries the
+ * `anchorSource` at that boundary from this same read — `null` when the
+ * boundary is absent — with the same base checkpoint as the tail source
+ * whenever the anchor sits at or after that base's boundary.
+ */
+export function durableTranscriptSnapshot(
+  line: {
+    messages: readonly UiMessage[];
+    compactions: readonly ContextCompactionRecord[];
+  },
+  throughMessageId?: string,
+): CompactionSourceSnapshot {
   const messages = [...line.messages];
   const anchorIndex = messages.length - 1;
   const source: CompactionSource | null =
@@ -116,7 +129,27 @@ export function durableTranscriptSnapshot(line: {
           baseCheckpointId:
             checkpointInForce(messages, line.compactions, anchorIndex)?.id ?? null,
         };
-  return { messages, compactions: [...line.compactions], source };
+  const snapshot: CompactionSourceSnapshot = {
+    messages,
+    compactions: [...line.compactions],
+    source,
+  };
+  if (throughMessageId !== undefined) {
+    const at = messages.findIndex((message) => message.id === throughMessageId);
+    snapshot.anchorSource =
+      at < 0
+        ? null
+        : {
+            throughMessageId,
+            prefixDigest: prefixDigest(messages, at),
+            // Same base as the tail source (the settled contract): the
+            // checkpoint in force at the tail. An anchor before that
+            // base's boundary therefore reads back based on a checkpoint
+            // that does not cover it, and a runtime capture refuses it.
+            baseCheckpointId: source?.baseCheckpointId ?? null,
+          };
+  }
+  return snapshot;
 }
 
 /** A mutable durable line plus the `call` a fake host answers it with. */
@@ -135,7 +168,9 @@ export function compactionSourceResponder(line: DurableTranscriptLine) {
     params: Record<string, unknown>,
   ): Promise<unknown> => {
     if (method === COMPACTION_SOURCE_METHOD) {
-      return durableTranscriptSnapshot({ messages, compactions });
+      const throughMessageId =
+        typeof params.throughMessageId === "string" ? params.throughMessageId : undefined;
+      return durableTranscriptSnapshot({ messages, compactions }, throughMessageId);
     }
     if (method === "session.appendCompaction") {
       const compaction = params.compaction as ContextCompactionRecord | undefined;
@@ -146,16 +181,22 @@ export function compactionSourceResponder(line: DurableTranscriptLine) {
       }
     }
     if (line.persistSystemRows && method === "session.appendMessage") {
-      const message = params.message as { role?: string } | undefined;
+      const message = params.message as UiMessage | undefined;
       if (message?.role === "system") {
-        messages.push({
-          id: `persisted-system-${messages.length}`,
-          role: "system",
-          content: "",
-          modelSystem: { version: 1, messageJson: JSON.stringify(message) },
-          createdAt: new Date().toISOString(),
-          status: "complete",
-        });
+        // The journal's append carries the complete system row (its own
+        // `modelSystem` journal included); the host stores it as sent.
+        messages.push(
+          message.modelSystem
+            ? message
+            : {
+                id: `persisted-system-${messages.length}`,
+                role: "system",
+                content: "",
+                modelSystem: { version: 1, messageJson: JSON.stringify(message) },
+                createdAt: new Date().toISOString(),
+                status: "complete",
+              },
+        );
       }
     }
     return undefined;

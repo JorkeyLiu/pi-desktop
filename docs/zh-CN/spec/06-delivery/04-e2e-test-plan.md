@@ -6235,6 +6235,7 @@ eleven-tool-round desktop paths are verified by
 | C / E / Security / Quality — Live Voice 四阶段交互 | E2E-LIVE-VOICE-four-stage-ui |
 | C / F — Hourly task updates | E2E-SCHEDULED-manual-to-hourly |
 | C / F / 品质 — 已验证的压缩检查点写入与恢复 | E2E-COMPACTION-proven-checkpoint-write |
+| C / F / 品质 — 源强制检查点：拒绝、隔离、`anchorSource`、可信持久快照写入 | E2E-COMPACTION-checkpoint-source |
 | C / F / Quality — Saved project isolation | E2E-SCHEDULED-manual-workspace-binding |
 | C / F / Quality — 桌面定时任务 | E2E-SCHEDULED-desktop-automation-lifecycle |
 | F / Security / Quality — Portable configuration sync | E2E-CONFIG-SYNC-s3-portable-configuration |

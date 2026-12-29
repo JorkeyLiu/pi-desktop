@@ -222,6 +222,7 @@ function createRuntime(
     thinkingLevel: SessionThinkingLevel;
     history: UiMessage[];
     compaction: ContextCompactionRecord;
+    compactionProvenance?: boolean;
     compactionSettings: ContextCompactionSettings;
     projectPath: string;
     remoteWorkspace: { hostKey: string; path: string };
@@ -297,6 +298,7 @@ function createRuntime(
     thinkingLevel: overrides.thinkingLevel ?? "medium",
     history: overrides.history,
     compaction: overrides.compaction,
+    compactionProvenance: overrides.compactionProvenance,
     compactionSettings: overrides.compactionSettings,
     projectPath: overrides.projectPath,
     remoteWorkspace: overrides.remoteWorkspace,
@@ -5813,10 +5815,16 @@ describe("DesktopAgentRuntime compaction restore", () => {
         summary: "Older work was summarized.",
         firstKeptMessageId: "user-2",
         throughMessageId: "user-2",
+        source: {
+          throughMessageId: "user-2",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         tokensBefore: 200_000,
         retainedTail: [retained],
         createdAt: "2026-07-28T00:00:02Z",
       },
+      compactionProvenance: true,
     });
 
     const agentMessages = (runtime as any).agent.state.messages.filter((message: any) => message.role !== "system");
@@ -5868,7 +5876,14 @@ describe("DesktopAgentRuntime compaction restore", () => {
     );
     const checkpoint = (runtime as any).createCheckpoint(
       { tokensBefore: budget.tokens, retainedTail: [] },
-      { throughMessageId: "current-assistant" },
+      {
+        throughMessageId: "current-assistant",
+        source: {
+          throughMessageId: "current-assistant",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
+      },
       "Fixes A and B are complete. Await the next requested fix.",
       undefined,
       { retainedTailMode: "completed_turn" },
@@ -5921,6 +5936,11 @@ describe("DesktopAgentRuntime compaction restore", () => {
         summary: "Older work was summarized.",
         firstKeptMessageId: "assistant-1",
         throughMessageId: "assistant-1",
+        source: {
+          throughMessageId: "assistant-1",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         tokensBefore: 250_000,
         retainedTail: [
           {
@@ -5949,6 +5969,7 @@ describe("DesktopAgentRuntime compaction restore", () => {
         ],
         createdAt: "2026-07-28T00:00:02Z",
       },
+      compactionProvenance: true,
     });
 
     const budget = (runtime as any).contextBudget(
@@ -13160,6 +13181,11 @@ describe("durable compaction source", () => {
       summary: "older summary",
       firstKeptMessageId: "row-a",
       throughMessageId: "row-a",
+      source: {
+        throughMessageId: "row-a",
+        prefixDigest: `sha256:${"a".repeat(64)}`,
+        baseCheckpointId: null,
+      },
       tokensBefore: 5,
       createdAt: "2026-01-01T00:00:02Z",
     } as ContextCompactionRecord;
@@ -13172,7 +13198,7 @@ describe("durable compaction source", () => {
         return undefined;
       }),
     };
-    const runtime = createRuntime({ history: rows, compaction: base, host, onEvent });
+    const runtime = createRuntime({ history: rows, compaction: base, compactionProvenance: true, host, onEvent });
     try {
       const captured = await (runtime as any).captureCompactionInput();
       expect(captured.ok).toBe(true);
@@ -13246,6 +13272,150 @@ describe("durable compaction source", () => {
       expect(result).toBe("persisted");
       const ends = (onEvent.mock.calls as unknown as Array<[{ event?: any }]>).map(([e]) => e.event).filter((e) => e?.type === "compaction_end");
       expect(ends[0].mark).not.toHaveProperty("throughCoord");
+    } finally { await runtime.dispose(); }
+  });
+
+  it("refuses a sourced startup chain without the provenance echo and allows it with", async () => {
+    const sourced = {
+      id: "boot-1",
+      summary: "boot summary",
+      throughMessageId: "row-a",
+      source: {
+        throughMessageId: "row-a",
+        prefixDigest: `sha256:${"a".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+      tokensBefore: 10,
+      retainedTail: [],
+      details: { strategy: "summary", generation: 1 },
+      providerId: "local",
+      modelId: "local-model",
+      createdAt: "2026-01-01T00:00:02Z",
+    } as ContextCompactionRecord;
+    expect(() =>
+      createRuntime({ history: sourceRows(), compaction: sourced, host: { call: vi.fn(async () => undefined) } }),
+    ).toThrow(/provenance/);
+    const runtime = createRuntime({
+      history: sourceRows(),
+      compaction: sourced,
+      compactionProvenance: true,
+      host: { call: vi.fn(async () => undefined) },
+    });
+    try {
+      expect((runtime as any).activeCompaction?.id).toBe("boot-1");
+    } finally { await runtime.dispose(); }
+  });
+
+  it("refuses a source-less startup chain even with the provenance echo", () => {
+    const sourceLess = {
+      id: "boot-legacy",
+      summary: "legacy summary",
+      throughMessageId: "row-a",
+      tokensBefore: 10,
+      retainedTail: [],
+      details: { strategy: "summary", generation: 1 },
+      providerId: "local",
+      modelId: "local-model",
+      createdAt: "2026-01-01T00:00:02Z",
+    } as ContextCompactionRecord;
+    expect(() =>
+      createRuntime({
+        history: sourceRows(),
+        compaction: sourceLess,
+        compactionProvenance: true,
+        host: { call: vi.fn(async () => undefined) },
+      }),
+    ).toThrow(/source/);
+  });
+
+  it("refuses an anchored checkpoint whose boundary precedes every replayable row and never appends", async () => {
+    const rows: UiMessage[] = [
+      {
+        id: "ws-fail",
+        role: "assistant",
+        content: " ",
+        createdAt: "2026-01-01T00:00:00Z",
+        status: "error",
+        isError: true,
+      },
+      {
+        id: "row-b",
+        role: "user",
+        content: "continue the task",
+        createdAt: "2026-01-01T00:00:01Z",
+        status: "complete",
+      },
+    ] as UiMessage[];
+    const onEvent = vi.fn();
+    const host = { call: vi.fn(async (method: string) => method === "session.appendCompaction" ? { ok: true } : undefined) };
+    const runtime = createRuntime({ history: rows, host, onEvent });
+    try {
+      // The tail capture is fine (row-b, ordinal 1); the anchored capture
+      // at the whitespace row has no positive splice ordinal, so it
+      // refuses before any checkpoint can be filed unspliced.
+      const captured = await (runtime as any).captureCompactionInput("rebuild", "ws-fail");
+      expect(captured.ok).toBe(false);
+      expect(host.call.mock.calls.filter(([method]: [string]) => method === "session.appendCompaction")).toHaveLength(0);
+    } finally { await runtime.dispose(); }
+  });
+
+  it("refuses to create a checkpoint without a captured source proof", async () => {
+    const runtime = createRuntime({ history: sourceRows(), host: { call: vi.fn(async () => undefined) } });
+    try {
+      expect(() =>
+        (runtime as any).createCheckpoint(preparation(10), { throughMessageId: "row-a" }, "summary"),
+      ).toThrow(/source proof/);
+    } finally { await runtime.dispose(); }
+  });
+
+  it("refuses to persist a checkpoint without a source proof and never calls the host append", async () => {
+    const onEvent = vi.fn();
+    const host = { call: vi.fn(async (method: string) => method === "session.appendCompaction" ? { ok: true } : undefined) };
+    const runtime = createRuntime({ history: sourceRows(), host, onEvent });
+    try {
+      const checkpoint = {
+        id: "source-less-1",
+        summary: "summary",
+        throughMessageId: "row-b",
+        tokensBefore: 10,
+        retainedTail: [],
+        details: { strategy: "summary", generation: 1 },
+        providerId: "local",
+        modelId: "local-model",
+        createdAt: "2026-01-01T00:00:02Z",
+      } as ContextCompactionRecord;
+      const result = await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false);
+      expect(result).toBe("failed");
+      expect(host.call.mock.calls.filter(([method]: [string]) => method === "session.appendCompaction")).toHaveLength(0);
+      expect((runtime as any).activeCompaction).toBeUndefined();
+    } finally { await runtime.dispose(); }
+  });
+
+  it.each([
+    ["a different source boundary", (c: any) => ({ ...c, source: { ...c.source, throughMessageId: "row-a" } })],
+    ["a different prefix digest", (c: any) => ({ ...c, source: { ...c.source, prefixDigest: `sha256:${"f".repeat(64)}` } })],
+    ["a different base checkpoint", (c: any) => ({ ...c, source: { ...c.source, baseCheckpointId: "someone-else" } })],
+    ["no source at all", (c: any) => { const { source: _ignored, ...rest } = c; return rest; }],
+  ])("does not adopt or install a host-returned record carrying %s", async (_label, mutate) => {
+    const onEvent = vi.fn();
+    const host = {
+      call: vi.fn(async (method: string, params?: any) => {
+        if (method === "session.appendCompaction") {
+          return { ok: true, compaction: mutate({ ...params.compaction, throughCoord: 77 }) };
+        }
+        return undefined;
+      }),
+    };
+    const runtime = createRuntime({ history: sourceRows(), host, onEvent });
+    try {
+      const captured = await (runtime as any).captureCompactionInput();
+      const checkpoint = (runtime as any).createCheckpoint(preparation(10), { throughMessageId: captured.capture.throughMessageId, ...(captured.capture.source ? { source: captured.capture.source } : {}), ...(captured.capture.base ? { base: captured.capture.base } : {}) }, "summary");
+      const result = await (runtime as any).persistCheckpoint(checkpoint, "manual", false, false, undefined, undefined, captured.capture);
+      expect(result).toBe("failed");
+      expect((runtime as any).activeCompaction).toBeUndefined();
+      const ends = (onEvent.mock.calls as unknown as Array<[{ event?: any }]>).map(([e]) => e.event).filter((e) => e?.type === "compaction_end");
+      expect(ends).toHaveLength(1);
+      expect(ends[0].ok).toBe(false);
     } finally { await runtime.dispose(); }
   });
 

@@ -510,6 +510,27 @@ async fn append_user(
     .unwrap();
 }
 
+/// Capture the anchored source at `through` the way a real anchored
+/// caller does (`session.getCompactionSource` with `throughMessageId`),
+/// so fixture filings through the RPC append path are source-bearing:
+/// a source-less `session.appendCompaction` is CONFLICT now.
+async fn anchored_source(
+    state: &Arc<Mutex<AppState>>,
+    tx: &mpsc::UnboundedSender<String>,
+    id: &str,
+    through: &str,
+) -> Value {
+    let snapshot = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id, "throughMessageId": through}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    snapshot["anchorSource"].clone()
+}
+
 async fn append_checkpoint(
     state: &Arc<Mutex<AppState>>,
     tx: &mpsc::UnboundedSender<String>,
@@ -518,6 +539,7 @@ async fn append_checkpoint(
     through: &str,
     details: Value,
 ) {
+    let source = anchored_source(state, tx, id, through).await;
     handle_request(
         state.clone(),
         "session.appendCompaction",
@@ -530,6 +552,7 @@ async fn append_checkpoint(
                 "tokensBefore": 10,
                 "retainedTail": [{"role": "user", "content": "tail"}],
                 "details": details,
+                "source": source,
                 "createdAt": "2026-09-18T00:00:01Z"
             }
         }),
@@ -1752,6 +1775,15 @@ async fn append_checkpoint_full(
     id: &str,
     compaction: Value,
 ) {
+    // Source-less filings capture the anchored source at their through
+    // row first (see `anchored_source`); an explicit caller-supplied
+    // source (valid or deliberately stale) is filed exactly as given.
+    let mut compaction = compaction;
+    if compaction.get("source").is_none() {
+        let through = compaction["throughMessageId"].as_str().unwrap().to_owned();
+        let source = anchored_source(state, tx, id, &through).await;
+        compaction["source"] = source;
+    }
     handle_request(
         state.clone(),
         "session.appendCompaction",
@@ -1760,6 +1792,233 @@ async fn append_checkpoint_full(
     )
     .await
     .unwrap();
+}
+
+/// Anchored `session.getCompactionSource` contract (Rust domain closure):
+/// no `throughMessageId` keeps the original three-field shape; a supplied
+/// anchor adds exactly `anchorSource` from the same snapshot — same tail
+/// `baseCheckpointId` even for an early anchor — `null` for an absent
+/// boundary, and an invalid-typed anchor is `INVALID_PARAMS`. A
+/// source-less `session.appendCompaction` is `CONFLICT` (1008).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_source_anchor_shape_same_tail_base_and_guards() {
+    let (_dir, state, tx, _rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    append_user(&state, &tx, &id, "u1", "first").await;
+    append_user(&state, &tx, &id, "u2", "second").await;
+    append_user(&state, &tx, &id, "u3", "third").await;
+
+    // File one valid sourced checkpoint at the tail through the real path.
+    let bare0 = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone()}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let tail_source = bare0["source"].clone();
+    assert_eq!(tail_source["throughMessageId"], "u3");
+    assert_eq!(tail_source["baseCheckpointId"], Value::Null);
+    handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({"sessionId": id.clone(), "compaction": {
+            "id": "c-tail", "summary": "s", "throughMessageId": "u3",
+            "tokensBefore": 1, "details": {"strategy": "task_flow"},
+            "source": tail_source, "createdAt": "2026-09-18T00:00:01Z"
+        }}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+
+    let bare = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone()}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let mut bare_keys: Vec<&str> = bare
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    bare_keys.sort_unstable();
+    assert_eq!(bare_keys, vec!["compactions", "messages", "source"]);
+    assert!(!bare.as_object().unwrap().contains_key("anchorSource"));
+    assert_eq!(bare["source"]["throughMessageId"], "u3");
+    assert_eq!(bare["source"]["baseCheckpointId"], "c-tail");
+    assert_eq!(
+        bare["compactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c-tail"]
+    );
+
+    // Early anchor: same snapshot prefix digest at u1, SAME base as tail.
+    let anchored = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": "u1"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let mut keys: Vec<&str> = anchored
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["anchorSource", "compactions", "messages", "source"]
+    );
+    assert_eq!(anchored["anchorSource"]["throughMessageId"], "u1");
+    assert_eq!(
+        anchored["anchorSource"]["baseCheckpointId"], "c-tail",
+        "anchorSource keeps the tail base even before the base boundary"
+    );
+    assert!(anchored["anchorSource"]["prefixDigest"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256-main-v1:"));
+    assert_ne!(
+        anchored["anchorSource"]["prefixDigest"], anchored["source"]["prefixDigest"],
+        "early anchor digests only its own prefix"
+    );
+    // Same snapshot: messages/compactions/source identical to bare read.
+    assert_eq!(anchored["messages"], bare["messages"]);
+    assert_eq!(anchored["compactions"], bare["compactions"]);
+    assert_eq!(anchored["source"], bare["source"]);
+
+    // Tail anchor reproduces the tail source exactly.
+    let at_tail = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": "u3"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(at_tail["anchorSource"], at_tail["source"]);
+
+    // Absent boundary: anchorSource present and null, rest unchanged.
+    let missing = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": "no-such-row"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(missing.as_object().unwrap().contains_key("anchorSource"));
+    assert_eq!(missing["anchorSource"], Value::Null);
+    assert_eq!(missing["source"], bare["source"]);
+
+    // Empty and child-row anchors have no usable parent-slice capture:
+    // anchorSource is present and null, never a guessed digest.
+    let empty_anchor = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": ""}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(empty_anchor
+        .as_object()
+        .unwrap()
+        .contains_key("anchorSource"));
+    assert_eq!(empty_anchor["anchorSource"], Value::Null);
+
+    handle_request(
+        state.clone(),
+        "session.appendMessage",
+        json!({
+            "sessionId": id.clone(),
+            "message": {"id": "child-anchor", "role": "tool", "content": "delegate working", "parentToolCallId": "call-anchor", "createdAt": "2026-09-18T00:00:03Z"}
+        }),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    let child_anchor = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": "child-anchor"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(child_anchor
+        .as_object()
+        .unwrap()
+        .contains_key("anchorSource"));
+    assert_eq!(
+        child_anchor["anchorSource"],
+        Value::Null,
+        "a child-row anchor is not on the parent snapshot slice"
+    );
+
+    // Invalid-typed anchor params follow the existing invalid-params rule.
+    for bad in [json!(123), Value::Null, json!({"id": "u1"}), json!(["u1"])] {
+        let err = handle_request(
+            state.clone(),
+            "session.getCompactionSource",
+            json!({"sessionId": id.clone(), "throughMessageId": bad}),
+            tx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code, 1002,
+            "throughMessageId={bad} must be INVALID_PARAMS"
+        );
+    }
+
+    // Source-less append: CONFLICT (1008), and nothing becomes served.
+    let err = handle_request(
+        state.clone(),
+        "session.appendCompaction",
+        json!({"sessionId": id.clone(), "compaction": {
+            "id": "c-sourceless", "summary": "s", "throughMessageId": "u3",
+            "tokensBefore": 1, "details": {"strategy": "task_flow"},
+            "createdAt": "2026-09-18T00:00:02Z"
+        }}),
+        tx.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.code, 1008,
+        "source-less append must be CONFLICT: {err:?}"
+    );
+    let after = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone()}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after["compactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c-tail"]
+    );
 }
 
 /// `session.getCompactionSource` must capture coherently under the state
@@ -1810,6 +2069,26 @@ async fn compaction_source_finish_does_not_hold_state_lock() {
 
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    // Anchored baseline at u2: the parked finish below must serve this
+    // exact anchored snapshot (anchorSource included) after u3 lands.
+    let anchored_before = handle_request(
+        state.clone(),
+        "session.getCompactionSource",
+        json!({"sessionId": id.clone(), "throughMessageId": "u2"}),
+        tx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(anchored_before["anchorSource"]["throughMessageId"], "u2");
+    assert_eq!(
+        anchored_before["anchorSource"]["prefixDigest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256-main-v1:")
+            .then_some(true),
+        Some(true)
+    );
+
     crate::sessions::arm_compaction_finish_gate(crate::sessions::CompactionFinishGate {
         session_id: id.clone(),
         entered_tx: Arc::new(entered_tx),
@@ -1823,7 +2102,7 @@ async fn compaction_source_finish_does_not_hold_state_lock() {
         handle_request(
             slow_state,
             "session.getCompactionSource",
-            json!({"sessionId": slow_id}),
+            json!({"sessionId": slow_id, "throughMessageId": "u2"}),
             slow_tx,
         )
         .await
@@ -1853,6 +2132,10 @@ async fn compaction_source_finish_does_not_hold_state_lock() {
     release_tx.send(()).unwrap();
 
     let after = slow.await.unwrap().unwrap();
+    assert_eq!(
+        after, anchored_before,
+        "parked anchored response must equal the pre-append anchored capture"
+    );
     append_result
         .expect("same-session append timed out while finish parked: state lock leaked into finish");
     let summary = summary_result
@@ -1861,10 +2144,7 @@ async fn compaction_source_finish_does_not_hold_state_lock() {
         )
         .unwrap();
     assert_eq!(summary["session"]["id"], other_id);
-    assert_eq!(
-        after, before,
-        "in-flight response must equal the pre-append capture, not a re-read"
-    );
+    // (the in-flight anchored response equals its pre-append anchored capture, asserted above)
 
     // A fresh read after the gate sees the row appended during the finish.
     let later = handle_request(

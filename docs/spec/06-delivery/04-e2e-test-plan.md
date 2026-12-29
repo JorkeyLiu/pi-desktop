@@ -8130,6 +8130,19 @@ window; opening a normal panel afterward must still work.
   temporary data/profile/project trees, no `verify:ui:*`, no user
   instance, profile, or real history.
 
+- **Session I under ADR 0365**: the covering checkpoint is seeded through
+  the rendered anchored rebuild on the later turn, which files WITH the
+  proven `anchorSource` at that anchor (a source-less filing cannot be
+  seeded through any rendered path under ADR 0365). The pre-delete proof
+  asserts the filed checkpoint carries that proven source (boundary and
+  non-empty prefix digest) alongside the retained-tail coverage markers,
+  and retirement after the scoped delete comes from the proven prefix
+  expiring under the delete rewrite while every anchor row survives — the
+  same covering scenario, proven rather than anchored. Source-less-seed
+  behaviour is covered by the `legacy-polluted`/`legacy-rebuild` arms of
+  E2E-COMPACTION-checkpoint-source. The historical run recorded above was
+  against the pre-0365 source-less seed and stands as evidence for that
+  baseline only.
 - **Heavy-child delete fine timing (session G, opt-in)**:
   `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES > 0` seeds session G, whose
   unrelated heavy child payload precedes the target turn; the rendered
@@ -10420,39 +10433,120 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      stale `source`.
   5. Append a valid checkpoint filed at the same boundary, then try to append a
      second checkpoint built from the snapshot taken before that append.
-  6. Restart the Host, reopen the session with a bounded `session.get` window,
+  6. Try to append a checkpoint with no `source` (the pre-contract legacy
+     shape), from any producer.
+  7. Restart the Host, reopen the session with a bounded `session.get` window,
      and inspect the chain and the restored model context. Repeat the read for
-     a session whose only checkpoint was written before this contract.
+     a session whose only checkpoint was written before this contract, and
+     confirm its filed lines are still on disk, unmodified.
 - **Expected**: The tail-append checkpoint is accepted and its divider is drawn
   exactly once. The covered-prefix and base-change appends are refused with
   `CONFLICT`, write no checkpoint line, and leave the transcript and chain
-  unchanged. After restart the stale proven record is not the active
-  checkpoint and is neither drawn nor restored, while the pre-contract record
-  still restores under the anchor rule without a `source` check. A bounded
-  `session.get` window still returns the whole still-valid chain.
+  unchanged. The source-less append in step 6 is likewise refused with
+  `CONFLICT` and writes no checkpoint line (ADR 0365). After restart the stale
+  proven record is not the active checkpoint and is neither drawn nor
+  restored. The pre-contract source-less record is isolated: it is not the
+  active checkpoint, is not drawn, is not restored as model context, and its
+  dependents fall with it — but its filed line is not erased or migrated by
+  opening or upgrading, and the full raw messages remain served and usable.
+  A bounded `session.get` window still returns the whole still-valid chain
+  (validated records only).
 - **Specs linked**: `03-runtime/06-host-rpc-protocol.md` §Sessions,
   `03-runtime/04-data-storage.md` §2.1, `03-runtime/02-agent-runtime.md` §5.1,
-  ADR 0347
+  ADR 0347, ADR 0365 (compatibility clauses superseded)
 - **Acceptance**: C (chat/stream), F (persistence), Quality
 - **Milestone**: M5
-- **Status**: Partially automated. The named block
-  `E2E-COMPACTION-proven-checkpoint-write` in `scripts/e2e-smoke.mjs` is wired
-  against a real Rust Host and asserts the source contract end to end: the
-  tail-append checkpoint is accepted and filed once, a covered same-id settle,
-  a vanished boundary and a base change are each refused with code 1008 /
-  `CONFLICT` while writing no checkpoint line, a checkpoint at the captured
-  boundary is accepted, a checkpoint built from the pre-append snapshot is
-  refused, a record without `source` stays readable and restores under the
-  anchor rule, and after a Host restart a bounded `session.get` returns the
-  whole still-valid chain with the stale proven record neither drawn nor
-  restored. Run in isolation on the final Host build the block passes 39
-  assertions, and the full smoke run now reaches and passes it (25/25).
-  User paths around checkpoint install and undo are already covered
-  by `scripts/e2e-taskflow-rebuild.mjs` and `scripts/e2e-taskflow-undo.mjs` on
-  the real Desktop build, but neither asserts the compaction-source contract.
-  Still open: the transcript-window read in `pnpm test:e2e:transcript-cache`
-  and the rendered divider in `pnpm test:e2e:transcript`, both after
-  `pnpm build:js`.
+- **Status**: Automated in the smoke runner (run outcomes are recorded in
+  the delivery report, not restated here). The named block
+  `E2E-COMPACTION-proven-checkpoint-write` in `scripts/e2e-smoke.mjs` has
+  been revised in place to the ADR 0365 contract: it now asserts the anchored
+  read adds exactly `anchorSource` (opaque, ending on the anchor row, digest
+  distinct from the tail's, same tail `source`/messages), a source-less
+  append is refused 1008/`CONFLICT` and writes nothing, the last valid
+  record stays in force, and the refused record is neither served nor drawn
+  after restart. The dedicated source-contract journey is
+  `node scripts/e2e-checkpoint-source.mjs` (see
+  E2E-COMPACTION-checkpoint-source). User paths around checkpoint install
+  and undo are already covered by `scripts/e2e-taskflow-rebuild.mjs` and
+  `scripts/e2e-taskflow-undo.mjs` on the real Desktop build, but neither
+  asserts the compaction-source contract. Still open: the transcript-window
+  read in `pnpm test:e2e:transcript-cache` and the rendered divider in
+  `pnpm test:e2e:transcript`, both after `pnpm build:js`.
+
+
+#### E2E-COMPACTION-checkpoint-source
+
+- **Preconditions**: The real built Desktop (`apps/desktop/out`), this tree's
+  Rust host-core binary (`target/debug` or `PI_DESKTOP_HOST_BIN`, never
+  rebuilt by the runner), the agent sidecar, and one loopback
+  OpenAI-compatible SSE fixture as the only model boundary; no real
+  provider, paid account, user instance/profile, or network endpoint. All
+  state lives in one temp workspace from `scripts/e2e/taskflow-harness.mjs`
+  (`PI_CHECKPOINT_SOURCE_KEEP=1` keeps it). Six arms share identical
+  keep/target/later turns and differ only in ordering/source; runtime shape
+  is launch + quit with no sends, then relaunch on the same data/profile and
+  take every arm's first send to the fixture there.
+- **Arms**:
+  - `late-unsourced` — delete the middle turn, then append a source-less
+    checkpoint at the surviving later row.
+  - `pre-sourced` — append a checkpoint carrying proven `anchorSource` at
+    the later row, then delete the middle turn it covers.
+  - `stale-proof` — capture `anchorSource`, delete the covered middle turn,
+    then append with the stale source.
+  - `legacy-polluted` — target rows already gone; a source-less checkpoint
+    line is written directly to the owner file while the Host is stopped.
+  - `legacy-rebuild` — full history plus the same raw source-less owner
+    line; then a real rendered anchored manual rebuild.
+  - `legacy-control` — positive control: the same raw owner-line format
+    carrying a proven `source`; it must be served active and its witness
+    must cross the wire, proving the legacy arms' silence is filtering,
+    not an unparsed line.
+- **Expected**: `late-unsourced`: the source-less append is refused
+  `CONFLICT`, writes no owner line, and is neither active nor served, with
+  survivors intact. `pre-sourced`: the sourced append is accepted over the
+  holding prefix, and the later covering delete retires it (neither active
+  nor served). `stale-proof`: the append with the pre-delete source is
+  refused `CONFLICT` and writes nothing. `legacy-polluted`: the first send
+  after relaunch carries the surviving original messages verbatim and
+  neither the checkpoint-only witness text nor any deleted-turn text; the
+  raw line stays byte-identical on disk. `legacy-rebuild`: the rendered
+  anchored rebuild files a NEW checkpoint carrying a proven source (never
+  source-less), after which the next send reaches the fixture with the
+  survivors and without the legacy witness. `legacy-control`: the proven
+  line is served active and its witness crosses the wire. Throughout,
+  `session.getCompactionSource` asserted shape-exact: unanchored reads
+  return exactly `{ messages, compactions, source }`; a read with
+  `throughMessageId` adds exactly `anchorSource`: same snapshot base,
+  parent-slice prefix digest at the anchor, `baseCheckpointId` equal to
+  the tail `source`'s base verbatim, tail `source` unchanged.
+- **Not covered by this runner**:
+  unknown-boundary reads (`anchorSource: null`); the mixed Host/Runtime
+  pair (an older Host serving no `anchorSource` and no
+  `compactionProvenance` echo — the startup trust gate refuses a
+  non-empty chain there, and anchored filing fails rather than falling
+  back); the cold-start `compactionProvenance` trust gate at the wire
+  level (runtime unit coverage lives in
+  `packages/agent-runtime/src/compaction-trust.test.ts`); undo filing
+  against an anchored boundary; and an over-budget rebuild refusal — no
+  arm seeds a history whose rebuild would exceed its budget, so the
+  ADR 0365 "may be refused, installing nothing" clause has no E2E case
+  here and must not be read as evidenced by this scenario.
+- **Specs linked**: `03-runtime/06-host-rpc-protocol.md` §Sessions,
+  `03-runtime/04-data-storage.md` §2.1, `03-runtime/02-agent-runtime.md` §5.1,
+  §5.1a, §5.1b, ADR 0347, ADR 0365
+- **Acceptance**: C (chat/stream), F (persistence), Quality
+- **Milestone**: M5
+- **Status**: Automated by `node scripts/e2e-checkpoint-source.mjs` (the
+  real Desktop build, this tree's Host binary, loopback fixture only; its
+  `RESULT` line carries provenance). Companion acceptance paths: the
+  `E2E-COMPACTION-proven-checkpoint-write` block in
+  `scripts/e2e-smoke.mjs` (above), and transcript-delete session I, whose
+  anchored rebuild files WITH the proven `anchorSource` at the later turn
+  (the pre-delete proof asserts the filed checkpoint carries that source,
+  and retirement comes from the proven prefix expiring under the delete —
+  see the session-I revision note under the transcript-delete scenario).
+  Run outcomes for these runners are recorded in the delivery report, not
+  restated here.
 
 #### E2E-PROVIDER-custom-endpoint-session-identity: A self-hosted endpoint receives the session id
 
@@ -14374,6 +14468,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 | C / E / Security / Quality — Live Voice four-stage interaction | E2E-LIVE-VOICE-four-stage-ui |
 | C / F — Hourly task updates | E2E-SCHEDULED-manual-to-hourly |
 | C / F / Quality — Proven compaction checkpoint write and restore | E2E-COMPACTION-proven-checkpoint-write |
+| C / F / Quality — Source-required checkpoints: refusal, isolation, `anchorSource`, trusted-snapshot filing | E2E-COMPACTION-checkpoint-source |
 | C / F / Quality — Saved project isolation | E2E-SCHEDULED-manual-workspace-binding |
 | C / F / Quality — Desktop automations | E2E-SCHEDULED-desktop-automation-lifecycle |
 | F / Security / Quality — Portable configuration sync | E2E-CONFIG-SYNC-s3-portable-configuration |

@@ -352,6 +352,8 @@ export function createHarness(opts: {
     // the active one a restarted runtime installs its context from.
     compaction: compactions.at(-1),
     compactions: [...compactions],
+    // The fake host serves its validated chain, provenance echo included.
+    compactionProvenance: true,
     mainSelfHandoff: opts.mainSelfHandoff,
     onEvent: (envelope: unknown) => {
       events.push(envelope);

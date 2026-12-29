@@ -216,14 +216,14 @@ fn display_read(
 /// plus one `delegationRunHistory` entry per record-served call on the
 /// returned `SessionDetail`. Retarget here only if that lands elsewhere.
 fn runtime_runs_read(db: &crate::db::test_support::TestDb, id: &str) -> SessionDetail {
-    runtime_projection::get_session_runtime_projection(db, id, true)
+    runtime_projection::get_session_runtime_projection(db, id, true, false)
         .unwrap()
         .unwrap()
         .detail
 }
 
 fn runtime_legacy_read(db: &crate::db::test_support::TestDb, id: &str) -> SessionDetail {
-    runtime_projection::get_session_runtime_projection(db, id, false)
+    runtime_projection::get_session_runtime_projection(db, id, false, false)
         .unwrap()
         .unwrap()
         .detail
@@ -1161,7 +1161,7 @@ fn delegation_runs_standalone_flags_keep_legacy_full_integrity() {
         "full read keeps full integrity"
     );
     assert!(
-        runtime_projection::get_session_runtime_projection(&db, &id, false).is_err(),
+        runtime_projection::get_session_runtime_projection(&db, &id, false, false).is_err(),
         "runtimeProjection alone keeps full integrity"
     );
 }

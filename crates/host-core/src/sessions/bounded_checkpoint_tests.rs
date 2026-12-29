@@ -198,16 +198,43 @@ fn bounded_tail_matches_unbounded_for_source_checkpoint_before_tail() {
 
 #[test]
 fn bounded_tail_matches_unbounded_for_legacy_checkpoint_after_last_row() {
+    // A raw-filed legacy source-less checkpoint saturates nothing: the
+    // unbounded oracle quarantines it and the bounded tail agrees
+    // (both serve no active checkpoint), with the raw page intact.
     let db = test_db();
     let rows = vec![msg("u1", 0, json!({})), msg("u2", 1, json!({}))];
     let session = session_with_rows(&db, &rows);
-    append_compaction(
-        &db,
+    transcripts::append_compaction(
+        db.data_dir(),
         &session.id,
+        &session.created_at,
         &checkpoint("cp-legacy", "u2", "task_flow", None, 8),
     )
     .unwrap();
-    assert_bounded_matches_unbounded(&db, &session.id, "cp-legacy");
+    let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
+        .unwrap()
+        .unwrap();
+    assert!(full.compactions.is_empty() && full.compaction.is_none());
+    assert_eq!(full.messages.len(), 2);
+    let bounded = get_session_with_options(
+        &db,
+        &session.id,
+        SessionReadOptions {
+            message_limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(bounded.compactions.is_empty() && bounded.compaction.is_none());
+    assert_eq!(bounded.messages.len(), 1);
+    assert_eq!(
+        transcripts::read_compactions(db.data_dir(), &session.id)
+            .unwrap()
+            .len(),
+        1,
+        "raw legacy line remains on disk until an explicit mutation"
+    );
 }
 
 #[test]

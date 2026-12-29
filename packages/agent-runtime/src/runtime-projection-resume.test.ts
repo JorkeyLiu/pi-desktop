@@ -265,6 +265,9 @@ function createRuntime(
       : {}),
     ...(options.compaction ? { compaction: options.compaction } : {}),
     ...(options.compactions?.length ? { compactions: options.compactions } : {}),
+    ...(options.compaction || options.compactions?.length
+      ? { compactionProvenance: true as const }
+      : {}),
     onEvent: vi.fn(),
   });
   (runtime as any).mintMainRunControl();
@@ -839,6 +842,11 @@ describe("independent boot with delegationRunHistory summaries", () => {
         id: "comp-1",
         summary: "earlier work summarized",
         throughMessageId: "task-row-1",
+        source: {
+          throughMessageId: "task-row-1",
+          prefixDigest: `sha256:${"a".repeat(64)}`,
+          baseCheckpointId: null,
+        },
         tokensBefore: 4096,
         retainedTail: [],
         details: { strategy: "summary", generation: 1 },

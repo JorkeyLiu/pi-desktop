@@ -246,7 +246,10 @@ function createHarness(options: {
   const host = {
     call: vi.fn(async (method: string, params?: any) => {
       if (method === COMPACTION_SOURCE_METHOD) {
-        return durableTranscriptSnapshot({ messages: durableRowsOf(runtime), compactions });
+        return durableTranscriptSnapshot(
+          { messages: durableRowsOf(runtime), compactions },
+          typeof params?.throughMessageId === "string" ? params.throughMessageId : undefined,
+        );
       }
       if (method === "session.appendCompaction") {
         if (options.failAppendCompaction) throw new Error("append failed (fixture)");
@@ -276,6 +279,8 @@ function createHarness(options: {
     subagentWakeup: { kind: "off" } as never,
     history: options.history ?? [],
     ...(options.compactions ? { compactions: options.compactions, compaction: options.compactions.at(-1) } : {}),
+    // A restart serves the validated chain with the provenance echo.
+    compactionProvenance: true,
     pluginTools: options.pluginTools as never,
     onEvent: ((envelope: any) => { if (envelope?.event) events.push(envelope.event); }) as never,
   });

@@ -180,7 +180,9 @@ fn merged_handles_duplicate_ids_missing_anchor_and_empty_like_old() {
     assert!(resolved.is_empty());
     assert_eq!(source, None);
     assert_merged_matches_old(&[], std::slice::from_ref(&missing));
-    // Source-less filed records keep the anchor-only rule in both.
+    // Source-less filed records never resolve in either derivation:
+    // the chain is empty and the captured tail phrases against no base.
+    // (The duplicate/missing/empty assertions above are unchanged.)
     let sourceless = record("cp-plain", "m2", None);
     assert_merged_matches_old(&main_line(), std::slice::from_ref(&sourceless));
     let (resolved, source) = checkpoint_proof::merged_resolve_and_capture(
@@ -188,11 +190,11 @@ fn merged_handles_duplicate_ids_missing_anchor_and_empty_like_old() {
         std::slice::from_ref(&sourceless),
     )
     .unwrap();
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(
-        source.expect("source").base_checkpoint_id.as_deref(),
-        Some("cp-plain")
+    assert!(
+        resolved.is_empty(),
+        "source-less record resolved into the chain"
     );
+    assert_eq!(source.expect("source").base_checkpoint_id, None);
 }
 
 #[test]
@@ -440,4 +442,118 @@ fn finish_full_keeps_checkpoint_filed_over_running_launch() {
         vec!["cp-legacy-raw"],
         "full finish dropped a checkpoint filed over the running launch row"
     );
+}
+
+#[test]
+fn finish_at_early_anchor_keeps_tail_base_and_snapshot_prefix() {
+    // The anchor precedes the tail base's boundary (cp-main sits at m2,
+    // the anchor is m1): anchorSource still carries the tail base and
+    // the snapshot prefix digest at m1 — never an anchor-local base.
+    let main_records = main_line();
+    let filed = vec![record(
+        "cp-main",
+        "m2",
+        Some(main_source(&main_records, "m2", None)),
+    )];
+    let snapshot = compaction_source_finish_at(
+        CompactionSourceCapture::Main {
+            session_id: "merged-finish-anchor-early".into(),
+            raw_main: main_records.clone(),
+            main_records: main_records.clone(),
+            filed,
+        },
+        Some("m1"),
+    )
+    .unwrap();
+    let tail = snapshot.source.expect("tail source");
+    assert_eq!(tail.base_checkpoint_id.as_deref(), Some("cp-main"));
+    let anchor = snapshot
+        .anchor_source
+        .expect("anchor was requested")
+        .expect("m1 is a usable capture boundary");
+    assert_eq!(anchor.through_message_id, "m1");
+    assert_eq!(
+        anchor.base_checkpoint_id, tail.base_checkpoint_id,
+        "early anchor must keep the tail base verbatim"
+    );
+    assert_eq!(
+        anchor.prefix_digest,
+        main_source(&main_records, "m1", None).prefix_digest,
+        "anchor digest is the snapshot prefix at m1"
+    );
+
+    // Absent boundary: requested, but null. Unrequested: key absent
+    // (outer None), exactly the old shape.
+    let missing = compaction_source_finish_at(
+        CompactionSourceCapture::Main {
+            session_id: "merged-finish-anchor-absent".into(),
+            raw_main: main_records.clone(),
+            main_records: main_records.clone(),
+            filed: vec![],
+        },
+        Some("ghost"),
+    )
+    .unwrap();
+    assert_eq!(missing.anchor_source, Some(None));
+    let bare = compaction_source_finish(CompactionSourceCapture::Main {
+        session_id: "merged-finish-anchor-bare".into(),
+        raw_main: main_records,
+        main_records: Vec::new(),
+        filed: vec![],
+    })
+    .unwrap();
+    assert_eq!(bare.anchor_source, None);
+}
+
+#[test]
+fn finish_at_anchor_digests_the_live_snapshot_over_a_settled_task_row() {
+    // Task-overlay boundary: the raw slice still reads `running`, the
+    // snapshot (live) slice carries the settled Task row. anchorSource
+    // names the SNAPSHOT prefix, so its digest at the Task row is over
+    // the settled bytes the snapshot serves — the same bytes a later
+    // append verification hashes on the live slice. Resolution keeps
+    // its raw-derivation allowance unchanged (cp-raw survives); only
+    // the capture is pinned to the snapshot.
+    let raw = vec![
+        row("m1", "one", false),
+        task_row("task1", "running"),
+        row("m2", "two", false),
+    ];
+    let mut live = raw.clone();
+    live[1] = task_row("task1", "completed");
+    let filed = vec![record("cp-raw", "m2", Some(main_source(&raw, "m2", None)))];
+    let expected_live_digest = prefix_digest::prefix_digests_main(&live, &["task1"], false)
+        .unwrap()
+        .digest_for("task1")
+        .unwrap()
+        .to_owned();
+    let raw_digest = prefix_digest::prefix_digests_main(&raw, &["task1"], false)
+        .unwrap()
+        .digest_for("task1")
+        .unwrap()
+        .to_owned();
+    assert_ne!(expected_live_digest, raw_digest);
+    let snapshot = compaction_source_finish_at(
+        CompactionSourceCapture::Main {
+            session_id: "merged-finish-anchor-task".into(),
+            raw_main: raw,
+            main_records: live,
+            filed,
+        },
+        Some("task1"),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot
+            .compactions
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-raw"],
+        "overlay resolution semantics unchanged"
+    );
+    let anchor = snapshot.anchor_source.expect("requested").expect("usable");
+    assert_eq!(anchor.through_message_id, "task1");
+    assert_eq!(anchor.prefix_digest, expected_live_digest);
+    assert_eq!(anchor.base_checkpoint_id.as_deref(), Some("cp-raw"));
 }

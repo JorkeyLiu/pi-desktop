@@ -20,11 +20,10 @@
  * mode is a recorded property of that line, never a second line.
  *
  * Every main-context mutation commits through the one transaction below: it
- * resolves one immutable view (a durable capture, or — for the idle entry
- * only — a synchronous live snapshot), prepares one checkpoint against that
- * view, and commits it through the single commit step. A rebuild, an undo, and
- * a main handoff install differ only in their typed plan and in how a failure
- * is reported.
+ * resolves one immutable view (exactly one durable capture, idle entries
+ * included), prepares one checkpoint against that view, and commits it
+ * through the single commit step. A rebuild, an undo, and a main handoff
+ * install differ only in their typed plan and in how a failure is reported.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -79,14 +78,6 @@ export type ContextCheckpointPersistResult = "persisted" | "oversized" | "failed
  * `undo` reinstalls the compaction baseline plus the raw messages after it.
  */
 export type ContextCheckpointOperation = "rebuild" | "undo";
-
-/**
- * Where one transaction reads its source window. The drain entry refuses when
- * the durable capture cannot be taken (a queued operation must never guess a
- * boundary); the idle immediate entry may fall back to the live transcript,
- * which is the pre-existing idle behavior callers already rely on.
- */
-export type ContextCheckpointSourceMode = "durable-required" | "live-fallback";
 
 /** Why a transaction produced nothing. */
 export type ContextCheckpointFailureReason =
@@ -214,12 +205,13 @@ export type ContextCheckpointHost = {
   /**
    * Capture the durable line one transaction is phrased against. The
    * lifecycle calls this exactly once per transaction and phrases the window,
-   * boundary, chain, and append against the returned capture when it succeeds
-   * — so they agree by construction instead of by a runtime-held view flag.
-   * A live-fallback transaction whose capture fails reads its one synchronous
-   * live snapshot instead; a durable-required transaction refuses.
+   * boundary, chain, and append against the returned capture — so they agree
+   * by construction instead of by a runtime-held view flag. `throughMessageId`
+   * is present only for an anchored rebuild: the same snapshot then also
+   * carries that boundary's source proof. A capture that cannot be taken
+   * refuses the transaction; no entry downgrades to the live transcript.
    */
-  capture: () => Promise<CompactionCaptureResult>;
+  capture: (throughMessageId?: string) => Promise<CompactionCaptureResult>;
   createCheckpoint: (input: {
     preparation: CompactionPreparation & { firstKeptEntryId?: string };
     throughMessageId: string;
@@ -232,14 +224,14 @@ export type ContextCheckpointHost = {
     summary: string;
     details: unknown;
     /**
-     * The source proof preparation decided this record may carry: the
-     * capture's source only when the record files at the capture's own
-     * boundary, absent (a legacy anchor-only record) otherwise.
+     * The mandatory source proof preparation decided this record files
+     * against: the capture's tail source at a tail boundary, or the same
+     * snapshot's anchor source at an anchored boundary.
      */
-    source?: CompactionSource;
+    source: CompactionSource;
     /**
      * The checkpoint in force at the captured boundary, which the record's
-     * generation continues from even when no source is stamped.
+     * generation continues from.
      */
     base?: ContextCompactionRecord;
   }) => ContextCompactionRecord;
@@ -359,12 +351,12 @@ export class ContextCheckpointLifecycle {
    * the last accepted request named. A newest request without an anchor
    * clears a queued one, so the pair wanted by the last caller always wins.
    *
-   * An idle request runs its transaction immediately on the live-fallback
-   * source: an idle session may phrase against its live transcript when the
-   * durable read is unavailable, exactly as it always has. A queued request
-   * runs later through the drain, which requires the durable capture. A
-   * duplicate of an applying operation coalesces into it — only one
-   * transaction ever runs at a time on this line.
+   * An idle request runs its transaction immediately, on the same durable
+   * capture a queued drain takes: idle phrasing is capture-phrased like
+   * every other entry, and a capture failure refuses rather than falling
+   * back to the live transcript. A queued request runs later through the
+   * drain. A duplicate of an applying operation coalesces into it — only
+   * one transaction ever runs at a time on this line.
    */
   async request(
     operation: ContextCheckpointOperation,
@@ -419,7 +411,7 @@ export class ContextCheckpointLifecycle {
     }
     this.pending = requested;
     if (busy) return true;
-    const outcome = await this.applyPendingInternal("live-fallback");
+    const outcome = await this.applyPendingInternal();
     return outcome.kind === "installed";
   }
 
@@ -430,7 +422,7 @@ export class ContextCheckpointLifecycle {
    * know whether something installed.
    */
   async drainIfPending(): Promise<ContextCheckpointTransactionOutcome> {
-    return this.applyPendingInternal("durable-required");
+    return this.applyPendingInternal();
   }
 
   /** Run the queued operation; true only when a checkpoint installed. */
@@ -455,10 +447,7 @@ export class ContextCheckpointLifecycle {
     plan: MainHandoffInstallPlan,
     capture?: CompactionCapture,
   ): Promise<ContextCheckpointTransactionOutcome> {
-    return this.runTransaction(
-      { operation: "main-handoff", plan, capture },
-      "durable-required",
-    );
+    return this.runTransaction({ operation: "main-handoff", plan, capture });
   }
 
   /**
@@ -496,9 +485,7 @@ export class ContextCheckpointLifecycle {
     });
   }
 
-  private async applyPendingInternal(
-    sourceMode: ContextCheckpointSourceMode,
-  ): Promise<ContextCheckpointTransactionOutcome> {
+  private async applyPendingInternal(): Promise<ContextCheckpointTransactionOutcome> {
     const request = this.pending;
     if (!request) return { kind: "no-op" };
     this.pending = undefined;
@@ -513,7 +500,6 @@ export class ContextCheckpointLifecycle {
               anchorMessageId: request.anchorMessageId,
               frozenBoundary: request.frozenBoundary,
             },
-        sourceMode,
       );
     } finally {
       this.inFlight = undefined;
@@ -545,54 +531,25 @@ export class ContextCheckpointLifecycle {
   /**
    * Resolve the one immutable view a transaction is phrased against.
    *
-   * The live reads are taken synchronously first — one chain copy, the window
-   * after its baseline for this plan's mode, the live boundary, and (for an
-   * undo) the before-pricing — so nothing in the live view can drift across
-   * the capture await. The capture is then taken exactly once. A captured
-   * view phrases everything against the capture: its chain (falling back to
-   * the live snapshot only when a legacy capture carries none), its window
-   * reader, and its boundary. The idle undo is the one exception: it keeps
-   * its live snapshot even when a capture succeeds, exactly as the idle entry
-   * has always read the live transcript for an inverse restore. An unanchored
-   * idle rebuild likewise keeps its live snapshot, but carries the capture's
-   * source proof when the capture provably describes that same snapshot
-   * (chain sequence, boundary, and window ids — see the live-fallback return).
+   * Every entry — idle immediate, queued drain, undo, anchored, frozen,
+   * and handoff install — phrases entirely against its one durable
+   * capture (ADR 0365): the capture's chain, window reader, boundary, and
+   * source proof are the transaction's, taken in a single snapshot read.
+   * There is no live-entry-view filing and no capture-failure downgrade:
+   * a capture that cannot be taken, or that cannot supply the filing
+   * source at the plan's boundary, refuses the transaction before
+   * anything is created. The only live reads are the synchronous
+   * snapshots that cannot be part of the capture itself: the chain copy
+   * a snapshot-less capture falls back to, the undo before-pricing, and
+   * a frozen rebuild's live suffix overlay (content the capture
+   * reconstruction loses, read by stable identity after the capture).
+   * An anchored rebuild requests its boundary in the same snapshot read
+   * (`throughMessageId`), so its `anchorSource` and its rows come from
+   * one consistent base; a missing anchor source refuses at capture.
    */
   private async resolveView(
     plan: ContextTransactionPlan,
-    sourceMode: ContextCheckpointSourceMode,
   ): Promise<CheckpointTransactionView> {
-    const liveChain = [...this.host.checkpoints()];
-    const liveBaseline = baselineFromChain(liveChain);
-    const liveMode =
-      plan.operation === "rebuild"
-        ? rebuildWindowMode(plan.mode)
-        : plan.operation === "main-handoff"
-          ? "message_flow"
-          : undefined;
-    const liveWindow = this.host.rawMessagesAfter(liveBaseline?.throughMessageId, liveMode);
-    // The replayable row ids of the same synchronous live read, for the idle
-    // view below: a hybrid cut must tell provider-refused rows (visible in
-    // the message-flow acquisition, absent here) from replayable ones even
-    // though their restored frames no longer carry a condemning stop reason.
-    const liveTaskIds =
-      plan.operation === "rebuild"
-        ? new Set(
-            this.host.rawMessagesAfter(liveBaseline?.throughMessageId, "task_flow")
-              .ids ?? [],
-          )
-        : undefined;
-    // The same synchronous read in message-flow ids, for the alignment
-    // proof below: the capture is compared against this frozen list, never
-    // against a live read taken after the capture await.
-    const liveMessageFlowIds =
-      plan.operation === "rebuild"
-        ? this.host.rawMessagesAfter(liveBaseline?.throughMessageId, "message_flow").ids
-        : undefined;
-    const liveThrough = this.host.throughEntryId();
-    const liveBeforeTokens =
-      plan.operation === "undo" ? this.host.beforeTokens() : undefined;
-
     const readers = this.preparationReaders();
     // A main-handoff plan may carry the capture its summary was phrased
     // against, frozen before the summary send. That capture IS the
@@ -602,7 +559,7 @@ export class ContextCheckpointLifecycle {
     // the runtime re-derives after install.
     if (plan.operation === "main-handoff" && plan.capture) {
       const capture = plan.capture;
-      const chain = capture.snapshot?.compactions ?? liveChain;
+      const chain = capture.snapshot?.compactions ?? [...this.host.checkpoints()];
       return {
         capture,
         chain,
@@ -613,138 +570,45 @@ export class ContextCheckpointLifecycle {
         readers,
       };
     }
-    const captured = await this.host.capture();
-    // A durable-required transaction (every drain and handoff install)
-    // phrases entirely against its capture. The idle live-fallback entry
-    // keeps its pre-existing phrasing: the synchronous live snapshot, with —
-    // for a rebuild only — the capture's durable user rows overlaid by id
-    // (the compact `@path` form a busy queued rebuild reads, where the live
-    // record holds the model copy). The overlay lives in this transaction's
-    // view, never on the runtime, so concurrent idle requests cannot
-    // overwrite each other's reads across the capture await.
-    const useCapture = captured.ok && sourceMode === "durable-required";
-    if (useCapture) {
-      const capture = (captured as Extract<typeof captured, { ok: true }>).capture;
-      const chain = capture.snapshot?.compactions ?? liveChain;
-      const baseline = baselineFromChain(chain);
-      // A frozen rebuild's raw suffix is folded into the checkpoint tail,
-      // so preparation overlays it with live copies (inline images,
-      // thinking) the capture reconstruction loses. Read the live window
-      // again now — after the capture await, synchronously, before
-      // preparation — so rows settled while the capture was in flight are
-      // covered too; rows appended after this read are past the capture
-      // boundary and replay as ordinary entries, untouched.
-      const liveWindow =
-        plan.operation === "rebuild"
-          ? this.host.rawMessagesAfter(baseline?.throughMessageId, "message_flow")
-          : undefined;
-      return {
-        capture,
-        chain,
-        baseline,
-        lifecycle: contextLifecycle(chain),
-        windowAfter: (entryId, mode) => capture.windowAfter(entryId, mode),
-        throughMessageId: capture.throughMessageId,
-        ...(liveWindow ? { liveWindow } : {}),
-        readers,
-      };
+    // Synchronous snapshots taken before the capture await: the chain a
+    // snapshot-less capture falls back to, and an undo's before-pricing.
+    // Nothing read here phrases the transaction; the capture does.
+    const liveChain = [...this.host.checkpoints()];
+    const liveBeforeTokens =
+      plan.operation === "undo" ? this.host.beforeTokens() : undefined;
+    const anchorThroughMessageId =
+      plan.operation === "rebuild" ? plan.anchorMessageId : undefined;
+    const captured = await this.host.capture(anchorThroughMessageId);
+    if (!captured.ok) {
+      // No downgrade: a capture failure refuses the transaction with the
+      // capture-failed settlement, exactly as a durable-required drain
+      // always has. The thrown message is never surfaced (runTransaction
+      // substitutes its safe stage wording).
+      throw new Error(captured.message);
     }
-    const liveIds = liveWindow.ids ?? [];
-    const liveImageReferences = liveWindow.imageReferences ?? [];
-    // The idle snapshot honors the requested window: a `task_flow` read of
-    // it keeps only replayable rows, so preparation's refused-row evidence
-    // agrees with the durable capture's view of the same rows.
-    const asWindow = (
-      window: typeof liveWindow,
-      mode: ContextRebuildMode | undefined,
-    ): typeof liveWindow => {
-      if (mode !== "task_flow" || !liveTaskIds || !window.ids) return window;
-      const messages: AgentMessage[] = [];
-      const ids: string[] = [];
-      const imageReferences: (readonly string[] | undefined)[] = [];
-      window.messages.forEach((message, index) => {
-        const id = window.ids?.[index];
-        if (!id || !liveTaskIds.has(id)) return;
-        messages.push(message);
-        ids.push(id);
-        imageReferences.push(window.imageReferences?.[index]);
-      });
-      return { ...window, messages, ids, imageReferences };
-    };
-    let windowAfter: CheckpointTransactionView["windowAfter"] = (_entryId, mode) =>
-      asWindow(liveWindow, mode);
-    if (captured.ok && plan.operation === "rebuild") {
-      const overlayMode = rebuildWindowMode(plan.mode);
-      const durableUsers = new Map<
-        string,
-        { message: AgentMessage; imageReferences?: readonly string[] }
-      >();
-      const durableWindow = captured.capture.windowAfter(undefined, overlayMode);
-      durableWindow.messages.forEach((message, index) => {
-        if (message.role !== "user") return;
-        const id = durableWindow.ids[index];
-        if (!id) return;
-        durableUsers.set(id, {
-          message,
-          imageReferences: durableWindow.imageReferences[index],
-        });
-      });
-      windowAfter = (_entryId, mode) => {
-        const messages = liveWindow.messages.map((message, index) => {
-          if (message.role !== "user") return message;
-          return durableUsers.get(liveIds[index] ?? "")?.message ?? message;
-        });
-        const imageReferences = liveImageReferences.map((refs, index) => {
-          if (liveWindow.messages[index]?.role !== "user") return refs;
-          const hit = durableUsers.get(liveIds[index] ?? "");
-          return hit ? hit.imageReferences : refs;
-        });
-        return asWindow({ ...liveWindow, messages, imageReferences }, mode);
-      };
-    }
-    // An unanchored idle rebuild may still carry the proof this transaction
-    // already took — but only when the capture provably describes the same
-    // line the live snapshot phrases against. Through-id equality alone is
-    // not that proof: the live prefix could differ under the same ids'
-    // boundary, and stamping a mismatched source would file a checkpoint
-    // the host must refuse (or worse, one phrased against rows the
-    // projection never read). Every check below compares the capture with
-    // the synchronous live read taken before the capture await; any
-    // mismatch — or an anchored/frozen/undo plan, whose boundary is not
-    // the capture's own tail — keeps the pre-existing source-less filing.
-    // The capture's base is the checkpoint in force at its boundary (any
-    // kind, e.g. a prior rebuild), never liveBaseline, which is only the
-    // latest real compaction; chain-id sequence equality is what makes
-    // that base the live chain's own record.
-    const alignedCapture: CompactionCapture | undefined = (() => {
-      if (!captured.ok || plan.operation !== "rebuild") return undefined;
-      if (plan.anchorMessageId || plan.frozenBoundary) return undefined;
-      const capture = captured.capture;
-      const source = capture.source;
-      if (!source || !liveThrough) return undefined;
-      if (source.throughMessageId !== liveThrough || capture.throughMessageId !== liveThrough) {
-        return undefined;
-      }
-      if ((capture.base?.id ?? null) !== (source.baseCheckpointId ?? null)) return undefined;
-      const captureChain = capture.snapshot?.compactions;
-      if (!captureChain || captureChain.length !== liveChain.length) return undefined;
-      if (captureChain.some((record, index) => record.id !== liveChain[index]?.id)) {
-        return undefined;
-      }
-      const captureIds = capture.windowAfter(liveBaseline?.throughMessageId, "message_flow").ids;
-      if (!captureIds || !liveMessageFlowIds || captureIds.length !== liveMessageFlowIds.length) {
-        return undefined;
-      }
-      if (captureIds.some((id, index) => id !== liveMessageFlowIds[index])) return undefined;
-      return capture;
-    })();
+    const capture = captured.capture;
+    const chain = capture.snapshot?.compactions ?? liveChain;
+    const baseline = baselineFromChain(chain);
+    // A frozen rebuild's raw suffix is folded into the checkpoint tail,
+    // so preparation overlays it with live copies (inline images,
+    // thinking) the capture reconstruction loses. Read the live window
+    // now — after the capture await, synchronously, before preparation —
+    // so rows settled while the capture was in flight are covered too;
+    // rows appended after this read are past the capture boundary and
+    // replay as ordinary entries, untouched. This overlays content only;
+    // the filing boundary and proof stay the capture's.
+    const liveWindow =
+      plan.operation === "rebuild" && plan.frozenBoundary
+        ? this.host.rawMessagesAfter(baseline?.throughMessageId, "message_flow")
+        : undefined;
     return {
-      ...(alignedCapture ? { capture: alignedCapture } : {}),
-      chain: liveChain,
-      baseline: liveBaseline,
-      lifecycle: contextLifecycle(liveChain),
-      windowAfter,
-      throughMessageId: liveThrough,
+      capture,
+      chain,
+      baseline,
+      lifecycle: contextLifecycle(chain),
+      windowAfter: (entryId, mode) => capture.windowAfter(entryId, mode),
+      throughMessageId: capture.throughMessageId,
+      ...(liveWindow ? { liveWindow } : {}),
       beforeTokens: liveBeforeTokens,
       readers,
     };
@@ -783,7 +647,6 @@ export class ContextCheckpointLifecycle {
    */
   private async runTransaction(
     plan: ContextTransactionPlan,
-    sourceMode: ContextCheckpointSourceMode,
   ): Promise<ContextCheckpointTransactionOutcome> {
     const manual = plan.operation !== "main-handoff";
     const strategy: ContextCompactionStrategy =
@@ -825,9 +688,11 @@ export class ContextCheckpointLifecycle {
     const captureFailMessage =
       plan.operation === "undo"
         ? "Context undo has no durable transcript boundary for the latest compaction"
-        : plan.operation === "rebuild"
-          ? "Context rebuild has no durable transcript boundary for the latest compaction"
-          : "Context operation has no durable transcript boundary for the latest compaction";
+        : plan.operation === "rebuild" && plan.anchorMessageId
+          ? "Context rebuild anchor is not in the durable transcript"
+          : plan.operation === "rebuild"
+            ? "Context rebuild has no durable transcript boundary for the latest compaction"
+            : "Context operation has no durable transcript boundary for the latest compaction";
     // The thrown value is deliberately not read: its text can carry
     // freeform (possibly sensitive) content, and the failure a surface sees
     // is the stage's safe fallback wording only.
@@ -841,14 +706,14 @@ export class ContextCheckpointLifecycle {
 
     let view: CheckpointTransactionView;
     try {
-      view = await this.resolveView(plan, sourceMode);
+      view = await this.resolveView(plan);
     } catch {
       return settleThrown("capture-failed", captureFailMessage);
     }
     if (isCancelled()) {
       return cancelled();
     }
-    if (sourceMode === "durable-required" && !view.capture) {
+    if (!view.capture) {
       return fail("capture-failed", captureFailMessage);
     }
 
@@ -926,6 +791,15 @@ export class ContextCheckpointLifecycle {
     | { kind: "preview-oversized"; tokensBefore: number }
     | { kind: "not-persisted"; persisted: "oversized" | "failed"; tokensBefore: number }
   > {
+    if (!prepared.source) {
+      // Preparation guarantees a source; a source-less prepared checkpoint
+      // must never reach creation, let alone the durable append.
+      return {
+        kind: "not-persisted",
+        persisted: "failed",
+        tokensBefore: prepared.preparation.tokensBefore,
+      };
+    }
     const checkpoint = this.host.createCheckpoint({
       preparation: prepared.preparation,
       throughMessageId: prepared.throughMessageId,

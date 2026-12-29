@@ -689,11 +689,23 @@ fn legacy_prefix_precedes_overlapping_stamped_suffix_everywhere() {
         model_id: None,
         created_at: "2026-10-11T00:00:00.000Z".into(),
     };
-    let stamped = super::append_compaction(&db, &session.id, &at_legacy).unwrap();
+    // New filings carry an anchored source (the legacy source-less shape is
+    // refused at append now); the stamp assertions below are unchanged.
+    let stamped = super::append_compaction(
+        &db,
+        &session.id,
+        &super::sourced_checkpoint_for_test(&db, &session.id, at_legacy.clone()),
+    )
+    .unwrap();
     assert_eq!(stamped.through_coord, Some(6));
     at_legacy.id = "cp-suffix".into();
     at_legacy.through_message_id = "assistant-3".into();
-    let stamped = super::append_compaction(&db, &session.id, &at_legacy).unwrap();
+    let stamped = super::append_compaction(
+        &db,
+        &session.id,
+        &super::sourced_checkpoint_for_test(&db, &session.id, at_legacy.clone()),
+    )
+    .unwrap();
     assert_eq!(stamped.through_coord, Some(1027));
 
     // New unstamped appends land after every normalized coord (no double
@@ -849,11 +861,34 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
     rows.push(message("reply", "assistant", Some(2), json!({})));
     rows.push(message("stamp-3", "assistant", Some(3), json!({})));
     write(&db, &session, &rows);
+    // The reprojection cases are filed source-bearing now (main-scheme
+    // digest at each record's own through row, chained in filing order)
+    // so they resolve and serve; the ghost-anchor record cannot carry a
+    // source at a row that does not exist, so it stays a raw source-less
+    // legacy copy and serves inactive (quarantined), and cp-none chains
+    // onto the last record that still resolves before it (cp-prompt).
+    let stored = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+    let main_digest = |through: &str| {
+        transcripts::prefix_digest::prefix_digests_main(&stored, &[through], false)
+            .unwrap()
+            .digest_for(through)
+            .unwrap()
+            .to_owned()
+    };
+    let sourced_plain = |id: &str, through: &str, coord: Option<i64>, base: Option<&str>| {
+        let mut record = filed(id, through, coord);
+        record.source = Some(transcripts::CompactionSource {
+            through_message_id: through.into(),
+            prefix_digest: main_digest(through),
+            base_checkpoint_id: base.map(str::to_owned),
+        });
+        record
+    };
     for record in [
-        filed("cp-stamp3", "stamp-3", Some(3)),
-        filed("cp-prompt", "prompt", Some(1)),
+        sourced_plain("cp-stamp3", "stamp-3", Some(3), None),
+        sourced_plain("cp-prompt", "prompt", Some(1), Some("cp-stamp3")),
         filed("cp-ghost", "ghost", Some(3)),
-        filed("cp-none", "prompt", None),
+        sourced_plain("cp-none", "prompt", None, Some("cp-prompt")),
     ] {
         transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &record)
             .unwrap();
@@ -861,13 +896,7 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
     // A source-bearing record filed at stamp-3 (valid digest over the
     // read-back rows): the scoped/bounded chain resolution serves it by
     // boundary, with its coord reprojected the same way.
-    let stored = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
-    let mut sourced = filed("cp-sourced", "stamp-3", Some(3));
-    sourced.source = Some(transcripts::CompactionSource {
-        through_message_id: "stamp-3".into(),
-        prefix_digest: transcripts::prefix_digest_of(&stored).unwrap(),
-        base_checkpoint_id: Some("cp-none".into()),
-    });
+    let sourced = sourced_plain("cp-sourced", "stamp-3", Some(3), Some("cp-none"));
     transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &sourced)
         .unwrap();
 
@@ -878,8 +907,8 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
     assert_eq!(served(&full, "cp-prompt"), Some(7));
     assert_eq!(
         served(&full, "cp-ghost"),
-        Some(3),
-        "missing anchor keeps filed coord"
+        None,
+        "a source-less copy whose anchor is missing serves inactive, never its filed coord"
     );
     assert_eq!(served(&full, "cp-none"), None, "None coord stays None");
 
@@ -937,7 +966,9 @@ fn filed_stamped_through_coord_reprojects_on_read_when_overlapping() {
     let full = get_session_with_options(&db, &pure.id, SessionReadOptions::default())
         .unwrap()
         .unwrap();
-    assert_eq!(served(&full, "cp-pure"), Some(2));
+    // cp-pure is a raw source-less legacy copy: it never serves, reprojected
+    // or otherwise, though its bytes stay on disk.
+    assert_eq!(served(&full, "cp-pure"), None);
 }
 
 fn anchored(id: &str, role: &str, order: i64, anchor: i64) -> UiMessage {
@@ -1171,7 +1202,12 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
         model_id: None,
         created_at: "2026-10-11T00:00:00.000Z".into(),
     };
-    let stamped = super::append_compaction(&db, &session.id, &record).unwrap();
+    let stamped = super::append_compaction(
+        &db,
+        &session.id,
+        &super::sourced_checkpoint_for_test(&db, &session.id, record.clone()),
+    )
+    .unwrap();
     assert_eq!(stamped.through_coord, Some(9));
     assert_eq!(
         stamped.through_position,
@@ -1181,8 +1217,11 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
         })
     );
     // Filed bogus through_position is overwritten on read by id projection.
+    // The copy is source-bearing (chained on cp1 by the capture) but raw-filed
+    // so its bogus filed coord/position survive to the read.
     let mut bogus = record.clone();
     bogus.id = "cp-bogus".into();
+    let bogus = super::sourced_checkpoint_for_test(&db, &session.id, bogus);
     transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &bogus)
         .unwrap();
     let detail = get_session_with_options(&db, &session.id, SessionReadOptions::default())
@@ -1200,7 +1239,9 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
             local: 9
         })
     );
-    // Unknown anchor: no fabricated position.
+    // Unknown anchor: a source-less copy at a row that does not exist can
+    // never carry a source, so it serves inactive rather than fabricating
+    // (or keeping) any position.
     let mut ghost = record.clone();
     ghost.id = "cp-ghost".into();
     ghost.through_message_id = "ghost".into();
@@ -1210,12 +1251,10 @@ fn compaction_through_position_projects_by_id_and_coord_stays_effective() {
     let detail = get_session_with_options(&db, &session.id, SessionReadOptions::default())
         .unwrap()
         .unwrap();
-    let served = detail
-        .compactions
-        .iter()
-        .find(|c| c.id == "cp-ghost")
-        .unwrap();
-    assert!(served.through_position.is_none());
+    assert!(
+        detail.compactions.iter().all(|c| c.id != "cp-ghost"),
+        "source-less ghost copy serves inactive"
+    );
 }
 
 #[test]
@@ -1278,10 +1317,16 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
         local: 77,
     });
     // Caller-supplied logical (and physical) coordinates are never trusted.
+    // The filing is source-bearing now (anchored at the physical through
+    // row); the stamp assertions are unchanged.
     let stamped = super::append_compaction(
         &db,
         &session.id,
-        &record("cp-stamped", "tail", Some("gen"), Some(999), pos77),
+        &super::sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            record("cp-stamped", "tail", Some("gen"), Some(999), pos77),
+        ),
     )
     .unwrap();
     assert_eq!(stamped.through_coord, Some(10));
@@ -1302,11 +1347,18 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
         "causal tuple of the logical row, not the physical anchor/local"
     );
     // A raw-filed bogus logical coordinate is overwritten on read by id.
+    // Each copy below carries the capture source at its physical through
+    // row (chained in filing order) so it resolves; raw filing preserves
+    // its bogus/missing filed logical fields for the read to reproject.
     transcripts::append_compaction(
         db.data_dir(),
         &session.id,
         &session.created_at,
-        &record("cp-bogus", "tail", Some("gen"), Some(999), pos77),
+        &super::sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            record("cp-bogus", "tail", Some("gen"), Some(999), pos77),
+        ),
     )
     .unwrap();
     // Known logical anchor with a missing filed scalar: the read derives
@@ -1315,7 +1367,11 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
         db.data_dir(),
         &session.id,
         &session.created_at,
-        &record("cp-none-filed", "tail", Some("gen"), None, None),
+        &super::sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            record("cp-none-filed", "tail", Some("gen"), None, None),
+        ),
     )
     .unwrap();
     // Absent logical id with stale filed fields: both serve cleared.
@@ -1323,20 +1379,30 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
         db.data_dir(),
         &session.id,
         &session.created_at,
-        &record("cp-absent-logical", "tail", None, Some(999), pos77),
+        &super::sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            record("cp-absent-logical", "tail", None, Some(999), pos77),
+        ),
     )
     .unwrap();
-    // Unknown logical anchor: no fabricated position is served.
+    // Unknown logical anchor: no fabricated position is served. The record
+    // itself is source-bearing at its physical through row, so it resolves
+    // and only its logical projection is empty.
     transcripts::append_compaction(
         db.data_dir(),
         &session.id,
         &session.created_at,
-        &record(
-            "cp-ghost-logical",
-            "tail",
-            Some("ghost-row"),
-            Some(999),
-            pos77,
+        &super::sourced_checkpoint_for_test(
+            &db,
+            &session.id,
+            record(
+                "cp-ghost-logical",
+                "tail",
+                Some("ghost-row"),
+                Some(999),
+                pos77,
+            ),
         ),
     )
     .unwrap();
@@ -1430,13 +1496,26 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
     rows.push(message("reply", "assistant", Some(2), json!({})));
     rows.push(message("stamp-3", "assistant", Some(3), json!({})));
     write(&db, &session, &rows);
-    transcripts::append_compaction(
-        db.data_dir(),
-        &session.id,
-        &session.created_at,
-        &record("cp-overlap", "stamp-3", Some("prompt"), Some(1), pos77),
-    )
-    .unwrap();
+    // Source-bearing at its physical boundary (main digest over the stored
+    // rows, its own through row) so it resolves; the stale filed logical
+    // fields are what the read reprojection assertions exercise.
+    let stored_rows = transcripts::read_transcript(db.data_dir(), &session.id).unwrap();
+    let mut overlap = record("cp-overlap", "stamp-3", Some("prompt"), Some(1), pos77);
+    overlap.source = Some(transcripts::CompactionSource {
+        through_message_id: "stamp-3".into(),
+        prefix_digest: transcripts::prefix_digest::prefix_digests_main(
+            &stored_rows,
+            &["stamp-3"],
+            false,
+        )
+        .unwrap()
+        .digest_for("stamp-3")
+        .unwrap()
+        .to_owned(),
+        base_checkpoint_id: None,
+    });
+    transcripts::append_compaction(db.data_dir(), &session.id, &session.created_at, &overlap)
+        .unwrap();
     let full = get_session_with_options(&db, &session.id, SessionReadOptions::default())
         .unwrap()
         .unwrap();
@@ -1478,7 +1557,15 @@ fn logical_through_coordinates_stamp_from_host_and_reproject_on_read() {
     );
     scoped_record.source = Some(transcripts::CompactionSource {
         through_message_id: "stamp-3".into(),
-        prefix_digest: transcripts::prefix_digest_of(&stored).unwrap(),
+        prefix_digest: transcripts::prefix_digest::prefix_digests_main(
+            &stored,
+            &["stamp-3"],
+            false,
+        )
+        .unwrap()
+        .digest_for("stamp-3")
+        .unwrap()
+        .to_owned(),
         base_checkpoint_id: Some("cp-overlap".into()),
     });
     transcripts::append_compaction(

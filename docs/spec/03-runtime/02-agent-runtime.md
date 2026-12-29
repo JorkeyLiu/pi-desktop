@@ -764,28 +764,36 @@ All three main boundaries — manual rebuild, undo, and handoff-summary
 install — commit through one checkpoint transaction with exactly one
 durable-before-install commit: a single capture yields one immutable
 view, pure preparation decides the retained tail, boundary, and source
-proof (stamped only when the source ends at the capture's own boundary;
-anchored plans file source-less) plus row provenance, all validated
-before anything persists. The runtime boundary, not the lifecycle,
+proof (the capture's tail `source` for a tail boundary;
+`anchorSource` from the same snapshot for an anchored boundary —
+anchored plans file proven or not at all) plus row provenance, all
+validated before anything persists. One rule covers every boundary
+below, idle and undo included (ADR 0365): the runtime files only from
+a trusted persistent `session.getCompactionSource` snapshot, never
+from the live entry view, with no source-less fallback; and every
+'baseline' or 'most recent actual compaction checkpoint' in §5.1a /
+§5.1b means the most recent *validated* source-bearing checkpoint —
+an isolated source-less record (or a record based on one) is never a
+baseline, a restore target, or undo availability. The runtime boundary, not the lifecycle,
 arbitrates manual-before-auto ordering (a queued manual operation
 drains before a handoff install advances; the lifecycle never decides
 that order itself). A cancellation-generation guard refuses a
 transaction before its durable append — after preparation and after
 view resolution alike, and on dispose — while an append already made
 is never rolled back: the outcome reports the installed checkpoint as
-persisted. An idle immediate rebuild may use live-fallback (the live
-snapshot plus a rebuild-only durable-user overlay inside the
-transaction view, never a hidden global overlay); when the capture that
-transaction took provably describes that same live snapshot — identical
-checkpoint-chain sequence, identical boundary, and identical
-after-baseline row ids as the synchronous live read — the rebuild files
-with the capture's own source proof and its in-force base, so the host
-verifies the prefix it already verified for the capture. Any mismatch,
-an anchored plan, and an undo keep the prior source-less filing at the
-live boundary; anchored and legacy boundaries remain source-less (the
-known in-flight gap is unchanged). A queued drain and
-a handoff install are durable-required, phrased entirely against the
-capture. Install contracts differ by owner under the shared protocol:
+persisted. An idle immediate rebuild is likewise phrased entirely
+against its durable capture: it files with the capture's own source
+proof and its in-force base (tail `source`, or `anchorSource` for an
+anchored plan), so the host verifies the prefix it already verified
+for the capture. There is no live-fallback equivalence substitute and
+no source-less filing at the live boundary on any path — an anchored
+plan and an undo included. When the capture cannot supply the needed
+source (a null tail source, a boundary absent from the snapshot, or a
+Host that cannot serve `anchorSource`), the operation fails or is
+refused, installs nothing, and leaves the previously validated
+checkpoint untouched; an undo refused this way keeps the active
+rebuild and its undo availability exactly as they were. A queued drain
+and a handoff install are durable-required on the same terms. Install contracts differ by owner under the shared protocol:
 manual operations emit compaction events (a cancelled manual rebuild
 ends `ok:false` with `TURN_ABORTED`), while a handoff install emits no
 manual queue event and returns a typed soft outcome, leaving the run on
@@ -814,8 +822,9 @@ action bar — each a direct action asking no confirmation and no projection
 choice, because a rebuild is undoable and the raw transcript is untouched,
 unlike delete; undo has its own entry points in §5.1b. Main-session summary
 compaction is retired (ADR 0355, §5.1): neither operation adds a threshold,
-setting, schedule, or model tool, and a rebuild or undo is refused only when
-its installed view would reach the true hard limit.
+setting, schedule, or model tool, and a rebuild or undo is refused when
+its installed view would reach the true hard limit or when its trusted
+persistent snapshot cannot supply the filing source ADR 0365 requires.
 
 An anchored rebuild carries `anchorMessageId` — the last durable message id
 of the chosen turn — as an inclusive end: the transcript head through the
@@ -1081,7 +1090,9 @@ places the divider after that row — live, after reload, and after a
 restart alike. The durable `throughMessageId`, its coordinates, and the
 `source` proof stay the physical filing boundary, unchanged; absent
 logical fields (idle, anchored, undo, legacy records, old hosts) place
-by the physical boundary exactly as before, and no raw row is rewritten
+by the physical boundary exactly as before — a filed source-less
+record is isolated under ADR 0365 and places no divider at all — and
+no raw row is rewritten
 to move the row.
 
 **Events.** A rebuild or undo reports through the compaction pair and adds no
@@ -1264,7 +1275,11 @@ projection to the restored one, priced from the restored rows' own content
 (§5.1a, D676). The inverse is not an actual compaction, is
 excluded from the ordinary compaction count, and draws no rebuild row. The whole
 projection is re-estimated before persistence and install; if it would
-immediately recompact or exceed the safe budget, the undo is refused. An
+immediately recompact or exceed the safe budget, the undo is refused; it
+is likewise refused — installing nothing — when the trusted persistent
+snapshot cannot supply the source its restore boundary files against
+(tail `source`, or `anchorSource` for an anchored boundary), never
+falling back to a source-less filing. An
 oversized projection or a persistence failure leaves the active context,
 checkpoint chain, transcript, and undo availability exactly as they were, with
 no summary fallback.
@@ -1536,10 +1551,24 @@ that cannot be carried fails visibly.
 - Restored checkpoints clear provider usage from retained assistant messages
   for budgeting. That usage measured the pre-compacted request and must not
   make the summary + tail appear as large as the discarded context.
-- Runtime recreation and model changes restore the newest valid checkpoint.
+- Runtime recreation and model changes restore the newest valid checkpoint,
+  and only through the startup trust gate: the sidecar cold-start read opts
+  in with `compactionProvenance: true`; a non-empty served chain installs
+  only when the Host echoed the literal `compactionProvenance: true` on
+  that same read AND the chain shape re-validates (mandatory `source` per
+  record naming its own boundary, established digest tag, `baseCheckpointId`
+  naming the previous record — null for the first — and the active
+  checkpoint equal to the tail). A missing/malformed echo or any shape
+  violation refuses the boot fail-closed — the chain is never truncated to
+  a valid prefix — while an empty chain needs no echo and the complete raw
+  history serves. The Host echoes the declaration only on the
+  runtime-projection shape when that read served a non-empty validated
+  chain (see `06-host-rpc-protocol.md` §Sessions, `session.get`).
   Truncation keeps it only when its boundary remains in the live transcript;
   a fork remaps and copies only an anchor-only record, and only when the child
-  includes that boundary. A proven record is dropped on fork: its digest names
+  includes that boundary — a copied source-less record is isolated in the
+  child and never serves there (ADR 0365). A proven record is dropped on
+  fork: its digest names
   the source session's prefix, and the child's remapped ids cannot be re-proven
   without minting a proof for history the summary never saw.
 - A forked session receives a new session id and no shared runtime. Its first

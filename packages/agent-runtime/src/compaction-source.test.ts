@@ -2,9 +2,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ContextCompactionRecord, UiMessage } from "@pi-desktop/shared";
+import type {
+  CompactionSource,
+  ContextCompactionRecord,
+  UiMessage,
+} from "@pi-desktop/shared";
 import { describe, expect, it } from "vitest";
-import { captureFromSnapshot } from "./compaction-source.js";
+import {
+  captureFromSnapshot,
+  isCompactionSourceSnapshot,
+  readCompactionSourceSnapshot,
+} from "./compaction-source.js";
 import { durableTranscriptSnapshot } from "./compaction-source-test-fixture.js";
 import { prepareCompaction } from "./pi-runtime-compaction-plan.js";
 import type { CompactionEntry } from "./pi-runtime-types.js";
@@ -110,6 +118,11 @@ function checkpoint(throughMessageId: string): ContextCompactionRecord {
     id: "base-checkpoint",
     summary: "BASE-SUMMARY",
     throughMessageId,
+    source: {
+      throughMessageId,
+      prefixDigest: `sha256:${"b".repeat(64)}`,
+      baseCheckpointId: null,
+    },
     tokensBefore: 10,
     retainedTail: [],
     details: { strategy: "summary", generation: 1 },
@@ -263,6 +276,324 @@ describe("captureFromSnapshot", () => {
       "Compaction source has no entry at its durable transcript boundary",
     );
     expect(captured.recoverable).toBe(false);
+  });
+
+  const sourcedRecord = (
+    id: string,
+    throughMessageId: string,
+    baseCheckpointId: string | null,
+    mutate?: (record: ContextCompactionRecord) => void,
+  ): ContextCompactionRecord => {
+    const record: ContextCompactionRecord = {
+      id,
+      summary: `summary-${id}`,
+      throughMessageId,
+      source: {
+        throughMessageId,
+        prefixDigest: `sha256:${"c".repeat(64)}`,
+        baseCheckpointId,
+      },
+      tokensBefore: 10,
+      retainedTail: [],
+      details: { strategy: "summary", generation: 1 },
+      providerId: "test-provider",
+      modelId: "test-model",
+      createdAt: "2026-01-01T00:00:02Z",
+    };
+    mutate?.(record);
+    return record;
+  };
+
+  it.each([
+    ["a source-less record", () => sourcedRecord("c1", "row-2", null, (r) => { delete r.source; })],
+    ["a dependent on a source-less predecessor", () => [
+      sourcedRecord("c1", "row-2", null, (r) => { delete r.source; }),
+      sourcedRecord("c2", "row-4", "c1"),
+    ]],
+    ["a source naming another boundary than its record", () =>
+      sourcedRecord("c1", "row-2", null, (r) => { r.source = { ...r.source!, throughMessageId: "row-3" }; })],
+    ["an unestablished digest tag", () =>
+      sourcedRecord("c1", "row-2", null, (r) => { r.source = { ...r.source!, prefixDigest: "md5:abc" }; })],
+    ["a first record based on a missing checkpoint", () => sourcedRecord("c1", "row-2", "c0")],
+    ["a later record skipping its predecessor", () => [
+      sourcedRecord("c1", "row-2", null),
+      sourcedRecord("c2", "row-4", null),
+    ]],
+  ])("refuses a snapshot whose chain carries %s, without splicing a baseline", async (_label, make) => {
+    const made = make();
+    const compactions = Array.isArray(made) ? made : [made];
+    const snapshot = durableTranscriptSnapshot({
+      messages: [row(1), row(2), row(3), row(4)],
+      compactions,
+    });
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
+    expect(captured.ok).toBe(false);
+    if (!captured.ok) expect(captured.recoverable).toBe(false);
+  });
+
+  const anchorSnapshot = (anchorSource: CompactionSource | null | undefined) => ({
+    messages: [row(1), row(2), row(3), row(4)],
+    compactions: [] as ContextCompactionRecord[],
+    source: {
+      throughMessageId: "row-4",
+      prefixDigest: `sha256:${"d".repeat(64)}`,
+      baseCheckpointId: null,
+    },
+    anchorSource,
+  });
+
+  it("carries the anchor source from the same snapshot when the boundary is requested", async () => {
+    const anchorSource = {
+      throughMessageId: "row-2",
+      prefixDigest: `sha256:${"e".repeat(64)}`,
+      baseCheckpointId: null,
+    };
+    const captured = await captureFromSnapshot(anchorSnapshot(anchorSource), readers, entryFor, {
+      throughMessageId: "row-2",
+    });
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) return;
+    expect(captured.capture.anchorSource).toEqual(anchorSource);
+    // The anchor's own replayable ordinal rides the capture beside the
+    // tail's: an anchored install falls back to it when the live
+    // transcript names the boundary row differently, and the tail count
+    // would splice the checkpoint past every row after the anchor.
+    expect(captured.capture.anchorBoundaryOrdinal).toBe(2);
+    expect(captured.capture.boundaryOrdinal).toBe(4);
+    // The full tail capture is unchanged: same messages, same tail source.
+    expect(captured.capture.throughMessageId).toBe("row-4");
+    expect(captured.capture.source?.throughMessageId).toBe("row-4");
+    expect(JSON.stringify(captured.capture.messages)).toContain("USER-TURN-4");
+  });
+
+  it.each([
+    ["a null anchorSource", null],
+    ["an absent anchorSource", undefined],
+    ["an anchorSource naming another boundary", {
+      throughMessageId: "row-3",
+      prefixDigest: `sha256:${"e".repeat(64)}`,
+      baseCheckpointId: null,
+    }],
+    ["an anchorSource based on a different checkpoint than the tail", {
+      throughMessageId: "row-2",
+      prefixDigest: `sha256:${"e".repeat(64)}`,
+      baseCheckpointId: "someone-else",
+    }],
+  ])("refuses an anchored capture with %s instead of borrowing the tail proof", async (_label, anchorSource) => {
+    const snapshot = anchorSnapshot(anchorSource);
+    if (anchorSource === undefined) delete (snapshot as { anchorSource?: unknown }).anchorSource;
+    const captured = await captureFromSnapshot(snapshot as never, readers, entryFor, {
+      throughMessageId: "row-2",
+    });
+    expect(captured.ok).toBe(false);
+  });
+
+  it("refuses an anchored capture whose anchor row is absent from the captured line", async () => {
+    const snapshot = anchorSnapshot({
+      throughMessageId: "row-9",
+      prefixDigest: `sha256:${"e".repeat(64)}`,
+      baseCheckpointId: null,
+    });
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor, {
+      throughMessageId: "row-9",
+    });
+    expect(captured.ok).toBe(false);
+    if (!captured.ok) expect(captured.recoverable).toBe(false);
+  });
+
+  it("refuses an anchor that sits before the tail base rather than inventing an earlier baseline", async () => {
+    const base = sourcedRecord("c1", "row-2", null);
+    const snapshot = {
+      messages: [row(1), row(2), row(3), row(4)],
+      compactions: [base],
+      source: {
+        throughMessageId: "row-4",
+        prefixDigest: `sha256:${"d".repeat(64)}`,
+        baseCheckpointId: "c1",
+      },
+      // In force at row-1 is nothing; the tail base is c1. The settled
+      // contract requires one base for the snapshot, so this is refused.
+      anchorSource: {
+        throughMessageId: "row-1",
+        prefixDigest: `sha256:${"e".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+    };
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor, {
+      throughMessageId: "row-1",
+    });
+    expect(captured.ok).toBe(false);
+  });
+
+  it("counts a no-restore anchor boundary in restored order after a reordered system row", async () => {
+    const systemRow: UiMessage = {
+      id: "sys-1",
+      role: "system",
+      content: "",
+      createdAt: "2026-01-01T00:00:00Z",
+      status: "complete",
+      modelSystem: {
+        version: 1,
+        messageJson: JSON.stringify({
+          role: "system",
+          content: "",
+          sections: { runtime: "R" },
+          timestamp: 1,
+        }),
+        beforeMessageId: "row-2",
+      },
+    };
+    const failed: UiMessage = {
+      id: "fail-1",
+      role: "assistant",
+      content: "  ",
+      createdAt: "2026-01-01T00:00:03Z",
+      status: "aborted",
+    };
+    // Snapshot order puts the system row after the failed boundary row;
+    // restore reorders it before row-2. Counting replayable rows in
+    // snapshot order through fail-1 would miss it (2); the restored
+    // transcript holds it before the boundary (3).
+    const messages = [row(1), row(2), failed, systemRow, row(3)];
+    const snapshot = {
+      messages,
+      compactions: [] as ContextCompactionRecord[],
+      source: {
+        throughMessageId: "fail-1",
+        prefixDigest: `sha256:${"d".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+      anchorSource: {
+        throughMessageId: "fail-1",
+        prefixDigest: `sha256:${"e".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+    };
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor, {
+      throughMessageId: "fail-1",
+    });
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) return;
+    expect(captured.capture.entries.map((entry) => entry.id)).toEqual([
+      "row-1",
+      "sys-1",
+      "row-2",
+      "row-3",
+    ]);
+    expect(captured.capture.anchorBoundaryOrdinal).toBe(3);
+    expect(captured.capture.boundaryOrdinal).toBe(3);
+  });
+
+  it("counts a synthetic carrier before a no-restore boundary row", async () => {
+    const toolReaders: TranscriptRowReaders = {
+      ...readers,
+      toolRow: (row, timestamp) =>
+        ({
+          role: "toolResult",
+          toolCallId: row.toolCallId ?? "",
+          toolName: row.toolName ?? "",
+          content: [{ type: "text", text: row.content }],
+          isError: false,
+          timestamp,
+        }) satisfies AgentMessage as Extract<AgentMessage, { role: "toolResult" }>,
+    };
+    const toolRow: UiMessage = {
+      id: "tool-1",
+      role: "tool",
+      content: "result",
+      createdAt: "2026-01-01T00:00:01Z",
+      status: "complete",
+      toolCallId: "call-1",
+      toolName: "Bash",
+    };
+    const failed: UiMessage = {
+      id: "fail-1",
+      role: "assistant",
+      content: "  ",
+      createdAt: "2026-01-01T00:00:02Z",
+      status: "aborted",
+    };
+    const messages = [toolRow, failed, row(2)];
+    const snapshot = {
+      messages,
+      compactions: [] as ContextCompactionRecord[],
+      source: {
+        throughMessageId: "fail-1",
+        prefixDigest: `sha256:${"d".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+      anchorSource: {
+        throughMessageId: "fail-1",
+        prefixDigest: `sha256:${"e".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+    };
+    const captured = await captureFromSnapshot(snapshot, toolReaders, entryFor, {
+      throughMessageId: "fail-1",
+    });
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) return;
+    // The lost assistant becomes a synthetic carrier entry before tool-1.
+    expect(captured.capture.entries.map((entry) => entry.id)).toEqual([
+      "tool-1:carrier",
+      "tool-1",
+      "row-2",
+    ]);
+    expect(captured.capture.anchorBoundaryOrdinal).toBe(2);
+    expect(captured.capture.boundaryOrdinal).toBe(2);
+  });
+
+  it("refuses a no-restore boundary before any replayable row instead of counting zero", async () => {
+    const failed: UiMessage = {
+      id: "fail-1",
+      role: "assistant",
+      content: " ",
+      createdAt: "2026-01-01T00:00:00Z",
+      status: "error",
+      isError: true,
+    };
+    const snapshot = {
+      messages: [failed, row(1)],
+      compactions: [] as ContextCompactionRecord[],
+      source: {
+        throughMessageId: "fail-1",
+        prefixDigest: `sha256:${"d".repeat(64)}`,
+        baseCheckpointId: null,
+      },
+    };
+    const captured = await captureFromSnapshot(snapshot, readers, entryFor);
+    expect(captured.ok).toBe(false);
+    if (!captured.ok) expect(captured.recoverable).toBe(false);
+  });
+
+  it("forwards throughMessageId only when an anchor boundary is requested", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const host = {
+      call: async (_method: string, params: Record<string, unknown>) => {
+        calls.push(params);
+        return anchorSnapshot(null);
+      },
+    };
+    await readCompactionSourceSnapshot(host, "s1");
+    await readCompactionSourceSnapshot(host, "s1", "row-2");
+    expect(calls).toEqual([
+      { sessionId: "s1" },
+      { sessionId: "s1", throughMessageId: "row-2" },
+    ]);
+  });
+
+  it("reads an anchorSource only in its established shape", () => {
+    const tail = {
+      throughMessageId: "row-4",
+      prefixDigest: `sha256:${"d".repeat(64)}`,
+      baseCheckpointId: null,
+    };
+    expect(isCompactionSourceSnapshot({ messages: [row(1)], compactions: [], source: tail, anchorSource: null })).toBe(true);
+    expect(isCompactionSourceSnapshot({ messages: [row(1)], compactions: [], source: tail })).toBe(true);
+    expect(isCompactionSourceSnapshot({
+      messages: [row(1)], compactions: [], source: tail,
+      anchorSource: { throughMessageId: "row-1", prefixDigest: "", baseCheckpointId: null },
+    })).toBe(false);
   });
 });
 
