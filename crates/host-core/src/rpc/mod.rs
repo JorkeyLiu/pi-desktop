@@ -3367,6 +3367,29 @@ async fn handle_request(
             .await
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            // Serve-time revalidation: the capture above was gated,
+            // but a publication may have become pending while the
+            // pure finish ran off-lock. If one is pending now,
+            // forward-recover it under the state lock and discard
+            // this pre-recovery snapshot (INTERNAL) rather than
+            // serving it; with nothing pending the anchored capture
+            // serves exactly as before (ordinary appends included).
+            {
+                let st = state.lock().await;
+                let pending = st.db.session_has_pending_intent(&session_id)
+                    || st.db.session_is_fenced(&session_id)
+                    || transcripts::scoped_intent::intent_path(st.db.data_dir(), &session_id)
+                        .is_some_and(|path| path.exists());
+                if pending {
+                    sessions::ensure_scoped_delete_recovered(&st.db, &session_id)
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                    return Err(rpc_err(
+                        1000,
+                        "compaction source moved during finish; retry",
+                        "INTERNAL",
+                    ));
+                }
+            }
             Ok(value)
         }
         "todos.get" => {

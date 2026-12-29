@@ -47,9 +47,9 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    dedupe_records, fill_canonical_positions, first_position_map, reproject_compactions,
-    session_summary, structured_delegation_id, ChildPayloadSummary, DelegationRunHistoryEntry,
-    SessionDetail, SessionReadOptions, TranscriptPreimage, UiMessage,
+    dedupe_records, ensure_scoped_delete_recovered, fill_canonical_positions, first_position_map,
+    reproject_compactions, session_summary, structured_delegation_id, ChildPayloadSummary,
+    DelegationRunHistoryEntry, SessionDetail, SessionReadOptions, TranscriptPreimage, UiMessage,
 };
 use crate::db::Database;
 use crate::transcripts::{self, CanonicalPosition, CompactionRecord, MessageRecord};
@@ -451,6 +451,7 @@ pub(crate) fn get_session_runtime_projection(
     delegation_runs: bool,
     compaction_provenance: bool,
 ) -> Result<Option<RuntimeProjectionDetail>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };

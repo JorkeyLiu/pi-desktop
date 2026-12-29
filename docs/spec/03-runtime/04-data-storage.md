@@ -779,6 +779,201 @@ downgrade, or the stale index it guards survives until a recovering
 build runs again. A delete that completed normally left no intent,
 so this limitation applies only to the interrupted window.
 
+**Revision-publication intent (`session.activateRevision` / `session.truncateFrom`, ADR 0366).**
+The same intent primitive also journals the two revision publications that
+previously published with no intent: a revision switch republishes
+`prefix + branch` over the live file, and a truncate republishes the kept
+prefix after archiving the discarded tail. For both, the bounded,
+self-checked intent is durable inside the session write lock before the
+transcript publish — temp file `sync_all`, rename, and a checked directory
+sync where the platform supports one (Unix; on Windows a synced temp file,
+a successful same-volume rename, and a best-effort namespace sync, so
+coverage is process/app crash while the OS keeps running and carries **no**
+power-loss namespace guarantee — the same truthful platform scope as the
+scoped-delete intent above) — and it is unlinked only after the index
+transaction commits durably under a scoped `synchronous=FULL` commit on
+that transaction itself, with the prior synchronous mode restored exactly
+on every exit path; no global WAL checkpoint runs. For a revision
+switch that scoped `FULL` commit covers **both** activation reseat
+branches — the verified suffix-only reseat and the full reseat
+alike; the intent is unlinked only after whichever branch the
+switch's transaction took has committed under it. The extension
+records its own operation evidence beside the deletion fields of the
+existing schema-2 journal rather than stretching the deletion
+algebra (`post` as a discarded subset of `pre`): a switch or
+truncate-to-prefix can reintroduce archived ids and can share the
+pre sequence's ids, count, and metadata while naming a different
+live branch, so the intent binds the exact target (the family root
+and target variant for a switch, the cut identity for a truncate),
+the pre/post source stamps, and content chains over the **full**
+`MessageRecord` serialization (blocks, meta, announce order, context
+anchor, revision stamps — not the projected index columns) plus
+**separate** pre/post compaction chains, alongside the
+ordered-identity digests and counts. The pre chain is over the
+effective live records (deduped, snapshot-overlaid) as reads present
+them. Minted family row ids are minted once at plan time and reused
+verbatim on replay; with identical pre/post id sequences the
+touched family's post row tuples are part of the DB-side proof.
+Known target `turn_id` links are retained exactly on the forward,
+already-applied, and replay paths (a live row's own link is never
+overridden by archived evidence); unknown or partial archived
+ownership stays unknown exactly as in the baseline — a legitimately
+incomplete mapping is not by itself ambiguity and is not rejected
+automatically. Known links are never silently reseated to null on
+replay merely because the mapping cannot be re-derived from the
+post-publish payload alone, and a conflicting known link fences
+instead of being overwritten. Each operation keeps only its own
+baseline guards, unchanged and before any effect:
+`session.truncateFrom` refuses unknown session/target (`NOT_FOUND`)
+and a protected collaboration row (`PERMISSION_DENIED`) only when
+the **first discarded** message carries a `session_message` — later
+discarded rows are not guarded today — and it settles a leftover
+running turn by abort, never a running-turn refusal;
+`session.activateRevision` has no scoped-discard guard today (no
+protected-row or running-turn refusal is claimed for it) and keeps
+only its baseline unknown-revision/missing-payload refusals.
+Checkpoint provenance is unchanged (a checkpoint survives only while
+its boundary remains and its source still validates; recovery
+invents no source, ADR 0365). Pre-publication effects are explicit:
+for a switch, the baseline refreshes or mints the live family and
+every other dropped family before the publish (a mint is a new
+variant — active for the live family, flipping its siblings
+inactive); for a truncate, the baseline settles the leftover running
+turn `aborted`, refreshes or mints the discarded tail's regenerate
+root inactive, and stores other dropped families — none of it may
+leak past an unpublished outcome: the never-published replay (exact
+pre on both sides) clears only, and the old state shows no
+half-switched revision list, active selection, pager stamp, or
+settled turn state. The settled ordering achieves this by
+construction: archive branches are planned in full (`Refresh` or
+`Mint`, with their turns, target family's branch first) and bound
+into the intent, but written only after the rename has landed — a
+pre-publish refresh append could overwrite the last-record-wins
+revision line the old served state reads — then checked-synced, all
+before the commit; the append is append-once (a retry whose latest
+matching revision line already carries the verified record writes
+nothing, so repeated replay — including after a DB abort — never
+grows the revisions file). Oversize archive payloads and turn maps
+do not ride inside the bounded journal: they are staged before the
+intent into one immutable content-addressed blob
+(`<session>.pubstage-<whole-file-sha256>.bin`, synced temp + rename
++ checked directory sync where supported), and the journal carries
+only per-segment `StageRef`s (digest/offset/length, never a path).
+A staging failure refuses pre-publication with the old state fully
+usable and no pending mark taken; the exact journal bounds are
+rechecked before the pending mark and a refusal there removes the
+just-staged blob. The existing journal owns the blob's lifecycle —
+it is not a parallel log. Clearing the intent propagates its
+checked directory sync (a `NotFound` retry re-syncs), and
+finish/replay remove the referenced blob only after that barrier;
+session deletion clears first and, on failure, retains the journal
+and blobs for recovery with pending/fence evidence kept. Orphan
+blobs from a pre-intent staging crash/sync failure or an
+interrupted post-clear removal are reclaimed at open, recovery
+ensure, and finish gates by exact owned filename only, under a
+non-blocking session try-lock (the publisher holds the same lock
+across staging), keeping the union of disk-journal and
+pending-evidence references; unreadable/unknown/fenced sessions
+and lock contention preserve every blob for a later retry, so
+reclaim is eventual, never a synchronous cleanup guarantee.
+Staging and loading stream in bounded chunks (whole-file and
+per-segment hashes as bytes flow, payload sizes counted without
+materializing them, claimed ranges checked against the actual
+file length before any segment read), with no new size cap and
+no whole-blob copies; the exact segment bytes and parsed records
+retained for verified replay are the data being applied, not
+extra copies.
+Replay verifies all stage evidence (whole-file and segment
+digests, parsed records bound to branch headers, well-formed turn
+map) before any logical write, then reseats only from the exact
+verified snapshot, rechecked byte-for-byte in-transaction. Archive
+DB changes, the deferred abort, the reseat, and the active flip
+then ride the one scoped
+`synchronous=FULL` transaction, with the synced archive files in
+place before that commit and the intent unlinked only after it.
+Both operations drive the common publish-and-commit funnel; a
+pre-publication failure leaves no archive or abort effect at all.
+Replay classification is forward-if-published, old-if-not: exact post
+in the file with exact pre in the DB applies forward; exact post on both
+sides is already-applied; exact pre on both sides never published and
+clears only; anything else — including equal ids/counts/metadata that
+leave the target branch ambiguous, a missing or corrupt target branch,
+a stamp mismatch no newer-append suffix excuses, or drifted state —
+fences the session fail-closed, never guesses a branch, never
+applies a stale plan, and takes **no fallback blind reseat** against
+the live file on missing evidence (the strict-repair fallback
+ordinary deletes use would bake a guessed branch into the index).
+The loader likewise fences an unsupported sibling publication intent
+fail-closed rather than ignoring it; only a genuinely absent intent
+is none. Newer-append suffixes on both sides survive replay
+unchanged, and child packs, the snapshot sidecar, and retained
+frames keep their existing ownership and validity rules (a packed or
+overlaid `Task` row is never proven safe by layout agreement alone).
+While such an intent is pending or its session is fenced — including a
+same-process failure after the publish whose finish step fails, where
+the pending evidence is retained in memory — the established entrypoint
+set (history and indexed reads and search including legacy search and
+search-context, appends, further deletes, revision/history writes —
+explicitly including `list_message_revisions` and
+`session_context_state`, gated with the same same-process recovery
+check — and inflight recovery) completes recovery for its session
+first or fails closed
+for that session, never serving or mutating on the stale index.
+The gate sits at the broad sibling surfaces: `append_compaction`
+gates first, before validation reads, pack migration, and the
+session write lock; scoped and runtime readers gate both at
+off-lock capture and again at serve time, discarding a
+pre-recovery snapshot rather than serving it; auto-title, handoff,
+compaction-source capture, fork, replace/rewrite mutations,
+inflight save, and delete options recover their session first —
+all through the one recovery primitive;
+catalog-wide readers localize to the affected session. Replay runs last
+inside `Database::open` (after boot and collaboration maintenance, before
+inflight recovery) and is idempotent across repeated reopens. There is
+no DB schema change, no `PRAGMA user_version` change, and no public RPC
+change (protocol stays v11; shapes unchanged). The settled
+representation keeps schema 2 and `deny_unknown_fields` and adds one
+additive sibling, `operation: Option<PublicationPlan>` (serde
+default, skipped when `None`): old schema-2 delete intents without
+it load as `None` and replay identically, the self-check domain
+separates delete from publication kinds, and an older binary cannot
+load a publication intent at all — its loader rejects the unknown
+being ignored, deleted, or served stale. The plan binds pre/post
+content chains over the full `MessageRecord` serialization and
+separate pre/post compaction chains, pre/post id digests, the
+effective pre basis (deduped, snapshot-overlaid), the explicit
+known-only turn map (DB rows win, unknown absent), the archived
+branches in full (`Refresh`/`Mint` with turns, target first),
+post- and pre-publication family row plans with stable minted row
+ids and post tuple proof, the abort turn id, retire roots, and the
+touched root. The journal form stays within its 16 MiB bound
+(checked before the pending mark); oversize archive/turn payloads
+ride in the stage blob instead, so no history gains a new size
+refusal. Missing pending evidence for a plan
+fences; there is no blind delete-style reseat for publications.
+The durable turn map is scoped to post-publication record ids
+only; replay merges the current DB snapshot in-transaction, so
+suffix ownership survives without journaling the whole session.
+The operation owns the pending-evidence slot before anything
+publishes: a foreign slot refuses pre-publication, and the
+post-publication archive/abort steps act only on that owned
+evidence, refusing with the journal retained if it changed. For
+activation, the live branch's own variant is the valid stamped
+row, else — for unstamped legacy roots — the unique DB-active
+row; a stamp naming no row is a not-yet-indexed variant the plan
+mints, not an existing variant to serve live.
+Ordinary `turn`/`after` deletes keep their existing replay, splice,
+proof, and certificate behavior unchanged. Both entrypoints drive
+the common publish-and-commit funnel and replay dispatches on the
+presence of a plan. The focused host-core publication durability
+suite (36 tests) passes with the retained regression suites recorded
+in the delivery report; full validation and real smoke run
+independently and are not claimed here. Explicit evidence gaps (no
+dedicated crash tests yet): child-pack activation crash,
+corrupt/missing target recovery beyond the missing-target refusal,
+truncate newer-append suffix shapes, compaction-chain tamper, and
+other-family drop replay (ADR 0366,
+E2E-HISTORY-revision-publication-recovery).
 The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
 always errors. Delegation runs resolve from layout facts alone: one
@@ -2210,6 +2405,32 @@ CREATE INDEX idx_message_revisions_root
   `activeRevision` stamp is the one refreshed; a stamped variant with no index
   row yet (its turn failed before archive) is stored as its own new variant,
   never over a previous one.
+- Both publications are interruption-recoverable (ADR 0366, §2.1): the
+  switch's live-family and dropped-family archives and the truncate's
+  discarded-tail archive are planned into the intent (full payload,
+  `Refresh`/`Mint`; oversize payloads staged in the content-addressed
+  stage blob bound by digest, §2.1) and appended only after the
+  checked publish (append-once on replay: a retry finding the record
+  already latest writes nothing); the leftover-turn abort
+  and the active flip are deferred into the same scoped
+  `synchronous=FULL` transaction as the reseat, with synced archive
+  files in place before that commit and the intent unlinked only
+  after it (both activation reseat branches included), so an
+  interruption between the transcript publish and the index commit
+  reopens to exactly one coherent side — the published branch or
+  kept prefix with its known
+  exact `turn_id` links retained (unknown ownership staying unknown)
+  and active selection, or the intact old state with no leaked
+  archive, abort, or selection effect — and ambiguity (equal
+  ids/counts/metadata, a missing or corrupt target branch, missing
+  intent evidence) fences the session instead of guessing or taking
+  a blind-reseat fallback. Per-operation guards are unchanged
+  (§2.1): truncate guards only its first discarded row and aborts
+  rather than refuses a running turn; activate has no scoped-discard
+  guard. Revision-variant deletion (`scope: "revision"`) is a
+  separate scope and is not journaled by this. Checkpoint provenance
+  is unchanged: a checkpoint survives only while its boundary remains
+  in the published sequence and its source still validates.
 
 
 ### 4.10 artifacts — files a session produced
@@ -2448,7 +2669,7 @@ is the source of truth, the index is derived and self-healing.
 | turn terminal via `session.endTurn` | `completed`/`error`: remove the in-flight checkpoint only when its id is already indexed; otherwise leave it for the outbox or boot (D327). `recoverInflight`: append the leftover as `complete` when the turn is `completed`, otherwise as `aborted`, when its final row never landed | update `turns`; for completed/error insert one notification and prune to 200 in the same tx; aborted inserts none; a promoted checkpoint gets an index row under the turn |
 | plan/goal submission *(historical — removed)* | host writes the exact Markdown bytes to a new unique `<workspaceRoot>/.pi/<kind>/*.md` file | insert one `plan_approvals(pending)` row with the kind, structured title/question, artifact path/hash/size, and expiry before emitting the approval request |
 | plan/goal approval *(historical — removed)* | verify the immutable artifact path/hash/size | atomically resolve `plan_approvals`, update `sessions.mode` and explicit `permission_mode`, and set `execution_state = 'queued'`; reject/expiry stay in the contract mode |
-| transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn, archive discarded regenerate tail, atomic prefix rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; drop inflight checkpoint |
+| transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn (settled by abort, not refused — no running-turn guard; protected-collaboration guard on the first discarded message only), archive discarded regenerate tail (refresh stamped variant or mint inactive), journaled atomic prefix rewrite (publication intent durable before the rename, `synchronous=FULL` index commit before the intent is unlinked — ADR 0366); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's known exact owning `turn_id` (unknown stays unknown), reset `last_seq`; drop inflight checkpoint |
 | unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
 | message delete by id (`session.deleteMessages` ids-only legacy, D673; `session.deleteMessagesScoped` scoped, ADR 0349) | host-owned delete: resolve the target from the canonical transcript (the RPC entry may prepare off-lock, below; direct host-core calls keep the locked path). The desktop routes omitted scope to the ids-only `session.deleteMessages` (a user target removes its turn through the row before the next independent top-level user, with hidden child/nested user rows and same-turn steering user rows staying inside the turn; any other role itself only) and explicit scope to `session.deleteMessagesScoped`, which requires a valid `scope` — `"turn"` selects the target's owning turn and drops its stored regenerate variants too, `"after"` keeps the anchor turn and selects every following row including a different-turn orphan tail, `"revision"` requires a matching `expectedRevision` and selects only that variant's branch and its suffix; scoped anchors must be independent top-level user messages; refuse the whole operation with `PERMISSION_DENIED` when any selected or dropped variant row carries a protected collaboration `session_message`, and with `CONFLICT` when a scoped discard drops a running-turn-owned row, then atomic transcript rewrite (temp + rename) that, for an explicit `"turn"` / `"after"` cut, retires every regenerate family the cut drops in the same index transaction as the kept-row update (its `message_revisions` rows are deleted there, so no dropped variant can be paged back); the legacy ids-only delete keeps its archive protocol and stores dropped families; preserve only a checkpoint whose boundary remains | Explicit `"turn"` / `"after"` cuts first try a validated in-place index update in one transaction: when stored rows are exactly the survivors plus the discarded ids in transcript order with contiguous `seq` `0..n`, unique non-overlapping ids, the discarded ids as one contiguous range, and every survivor's `role`, `tool_name`, `is_error`, `text`, `created_at`, and `streaming` matching the projection of the surviving records and each survivor's `seq` shift monotonic non-decreasing, only the obsolete range is deleted (its AFTER DELETE trigger removes its FTS rows) and suffix survivors are resequenced with seq-only updates in ascending order, never `UPDATE OF text`, so kept rows are not deleted, reinserted, or re-tokenized into FTS and their `mid` and `turn_id` stay in place; the same transaction deletes retired families' `message_revisions` rows and resets `last_seq`. Any failed check (missing, extra, duplicate, reordered, gapped, non-contiguous, or drifted rows) mutates nothing and falls back to the existing full reseat against the already-rewritten file: delete all index rows, bulk reinsert carrying each surviving message's owning `turn_id`, delete retired families, reset `last_seq`. Legacy ids-only deletes keep the full reseat. `"revision"` deletes keep the full live/branch materialization on the locked path (no revision splice), but their index commit may reseat only the suffix: inside the same transaction as the family update, when the unchanged prefix is identical in the live and combined messages (full-record equality), ids are duplicate-free on both sides, and the stored rows for that prefix match the projected columns (`role`, `tool_name`, `is_error`, `text`, `created_at`, `streaming`) at contiguous seqs, only rows at `seq >= prefix` are deleted (FTS triggers clear their rows) and the combined suffix is inserted; any mismatch — drift, snapshot/live materialization divergence, duplicates — falls back to the full reseat in that transaction; no transcript snapshot crosses JSON-RPC; no schema change; an old host rejects the unknown scoped method without touching data. Eligible `"turn"`/`\"after\"` cuts (and survivor-empty `"revision"` cuts) additionally splice the owner file: when the discarded ids are one child-free contiguous range, pack coverage over every referenced generation is exact, every retained frame passes hash plus strict shape/column decode (hash-valid malformed frames are rejected exactly as full deserialization rejects them) — or, on the ordinary explicit `"turn"`/`"after"` paths only, an aggregate retained proof covers the retained set: a proof is established either by the rewrite funnel publishing the transcript (each frame serialized from the record being published, its index columns projected from that same record) or by a strict explicit `"turn"`/`"after"` preparation — no ordinary read path seeds a proof. When no proof hits on such a cut, the preparation verifies every retained frame (hash plus strict shape/column decode) under the exact source key captured before that verification (owner identity/length/mtime plus every pack generation stamp); once the end-of-preparation source-stamp recheck passes, the verified digests are established in memory only under that original key `store_digest_with_captured_key` (off-lock preparation never publishes durably, so a commit that never lands leaves no sidecar behind); durable publication happens only on the locked splice commit after its rename succeeds, re-registering the same digests under the post-rename source key, or in the locked rewrite funnel. Each registration happens only when a re-capture still equals the key captured before the work it vouches for; the full owner-inclusive key remains the planting fence, while a hit — memory or durable — requires the exact current pack generation stamps for the same session/data directory and the ordered packed-ref digest over `(id, gen, off, len, pay)` plus call/tool/lineage/hint metadata in physical order to still match, with the stored-row columns digest revalidated by the caller before commit (inline survivors are compared row by row in the same pass); the owner stamp is deliberately not part of the reusable evidence, so owner-only appends (inline/checkpoint rows, e.g. repeated `appendCompaction` writes) carry a proof over a restart instead of defeating it — the splice's own full owner+packs+snapshot operation stamp, rechecked at preparation end and at commit together with pack coverage, checkpoint restamp identity, and ownership, still fences the operation itself. The proof stores digests only — no frame bodies, no child-history copies, bounded in entry count and in aggregate evidence — and a planted proof is also persisted as a versioned, self-checked schema-2 sidecar (`<session_id>.retained-proof.json`, atomically replaced) holding only the session id, the pack generation stamps, the packed/columns digests, and an unkeyed checksum over them — no owner stamp, no paths: disposable derived state, never a message fact, dropped with its session (sidecar and publication temps), and admitted only through the same pack-stamp plus packed-digest fence (valid self-check, stored packs exactly the current packs, current ordered refs hashing to the stored packed digest) as a memory hit, subject to the caller's stored-columns revalidation; any missing, stale, oversized, corrupt, wrong-schema (including schema 1), self-check-failing, or mismatched proof (memory or durable) takes the original strict per-frame verification unchanged. Schema-1 sidecars are never migrated or seeded into schema 2 (no conversion on load, startup, or ordinary read); the strict path runs until the next durable publication — the locked splice commit after its rename succeeds, or the locked rewrite funnel — rewrites the sidecar as schema 2 (off-lock preparation alone never publishes), and re-publishing identical schema-2 evidence does not rewrite the sidecar; a missing, proven-less legacy, or schema-1 durable state still pays the strict first validation. The self-check is an unkeyed checksum, not a MAC or signature: it catches corruption and single-field edits that do not recompute it, but a local writer who recomputes it is inside the same trusted local boundary as the transcript files; even a self-check-valid sidecar grants nothing beyond the fences above, and retained frame bodies are hash/shape-verified only at plant time, on the strict fallback, and on true reads. The accepted visibility boundary of a proof hit is narrow and explicit: a body-only in-place corruption of an unrelated retained frame that preserves its length, reference, and file stamp is not detected by the splice, which neither serves nor alters that body; the row still fails closed when it is truly read, resumed, or materialized, so for that unrelated sub-history corruption visibility moves from splice time to that later true access. This is not tamper protection and not a zero-read guarantee for any other path: reference tampering (identity or call/tool/lineage/hint metadata), pack-stamp movement, and repacking move the packs or digest and miss to strict verification, while owner-only appends deliberately do not defeat the reusable proof (the operation stamp above still fences any splice in flight); a packed `Task` row is never proven overlay-irrelevant from layout/ref agreement alone; and stored survivor columns matching that projection (frame-derived on the strict path — per-row, or, for an eligible explicit scoped preparation that folded both digests during its sole strict pass, digest-checked against those same-pass frame-derived digests with no packed columns map retained, the stored rows streamed one at a time and a stored packed `is_error` outside 0/1 refused as drift on every digest path — proof-digest-checked on a hit) is still required, a snapshot overlay over a retained `Task` row is proven safe for preservation only when it is producer-shaped (only the changed tool-call block's `result`/`text` differ, including keys the snapshot producer may gain), the rewrite plan's replacement equals the live overlay, and the retained row is inline — on this pure-discard path the splice leaves the retained inline raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay unchanged, with no fold into the owner file and no opportunistic sidecar prune, so the settled report is neither duplicated nor rewritten and effective readers keep applying the preserved overlay; discarded launches keep their sidecar entries, and a changed packed retained `Task` row, a non-producer overlay, or plan/overlay divergence makes the splice ineligible — no retained compaction anchors into the discard, and compaction restamp identity is byte-for-byte, only the discarded physical lines are removed and retained `child_ref` lines/packs are neither deserialized nor repacked; any failed predicate mutates nothing and falls back to the atomic rewrite above. RPC preparation for `"turn"`/`"after"` runs off-lock under per-session-then-shared admission with the request deadline: owned guard facts and an exact source stamp (owner identity/length/mtime, every pack generation, snapshot sidecar) are captured first, commit reruns the DB guards and rechecks the stamp under the session write lock, and a moved source retries or falls back locked — never a stale publish, never AppState reacquired under the session write lock. A nonempty Task snapshot sidecar is decided by the splice proof itself, never by blanket exclusion for `"turn"`/`"after"` (survivor-empty `"revision"` keeps its exclusion): a producer-shaped overlay over a retained inline `Task` launch is preserved in place on this pure-discard path — the raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay entry both stay unchanged, with no fold into the owner and no opportunistic prune, and effective readers apply the preserved overlay — a discarded launch's entry is retained for revision resurrection, and any other overlay shape declines the proof and instead materializes/repacks off-lock with the overlay applied through the full rewrite funnel, which still folds effective kept snapshots and prunes decided entries (as do legacy and fallback rewrites; a required single-message edit forgets its entry, and session deletion expunges the sidecar). The retained proof widens nothing else: `session.deleteTailFrom` splices and legacy ids-only deletes always take strict per-frame verification, and a survivor-empty `"revision"` splice keeps its blanket sidecar exclusion above and, with no sidecar, still verifies every retained frame strictly (no proof hit), exactly like the tail; in the declined case the overlay-applied materialization publishes through the stamp-guarded rewrite funnel and reseats in a detached watcher, falling back locked when a regenerate family is dropped. Authorization is effective, not raw: the locked light guard reads un-overlaid rows, so a discard-guard refusal resting on raw metadata (such as `sessionMessage` presence) defers to the full overlaid guard whenever a sidecar exists — the full guard re-runs identically over effective rows — while the off-lock prepared path reaches commit only for overlays proven safe to preserve in place and otherwise falls through to that same overlaid authorization. The captured source stamp covers the sidecar (owner identity/length/mtime, every pack generation, snapshot sidecar) and is rechecked at the end of preparation and again under the session write lock at commit, so a sidecar moving during preparation yields a retry or fallback, never a stale publish. The off-lock full path reads and repacks by design and makes no zero-parse/read claim; only the splice asserts zero retained deserializations — and a proof-hit splice additionally reads no retained frame body at all — (test-only `pack_bytes_read`/`pack_frames_read`/`pack_record_deserializes` counters); this is not a zero-read claim for the strict fallback, the off-lock full path, or any true read, which verify the frames they touch |
 | unanswered smart Stop physical tail cut (`session.deleteTailFrom`) | host-owned byte cut: resolve the first withdrawn row's physical offset from the transcript layout, journal the scoped-delete intent, truncate the file in place (`set_len` + `sync_all`), and invalidate the layout cache; refuse `NOT_FOUND` for an unknown anchor and `CONFLICT` when the tail carries a compaction, a source-bearing checkpoint depends on a deleted row, a snapshot overlay changes a tail row, or an inflight checkpoint exists | single tx: delete the tail's index rows by physical id (the `messages_fts` AFTER DELETE trigger clears trigram rows), recount surviving rows into `last_seq`, touch `sessions.updated_at`; cost is independent of the surviving prefix, and smart Stop falls back to the `session.replaceMessages` rewrite on refusal. When the tail is child-free it may splice instead of truncating only under the same retained-frame predicates as the scoped strict splice (whole-file layout, exact pack coverage, hash+shape verification — the tail never reuses the aggregate retained proof reserved for explicit scoped `"turn"`/`"after"`, byte-identical compaction restamp, stamp rechecked under the session write lock at commit); otherwise the byte cut above stands. RPC tail preparation also runs off-lock under the same admission/stamp/retry contract |
@@ -2456,7 +2677,7 @@ is the source of truth, the index is derived and self-healing.
 | session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; drop a proven (source-bearing) checkpoint together with every proven record based on it — the child's remapped prefix cannot be re-proven without minting a proof for history the summary never saw; a source-less checkpoint likewise never serves in the child (isolated, ADR 0365), whatever lines the fork physically copies | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
 | regenerate branch save | append revision line (with `revisionIndex`: a refresh line for that existing variant) | index row with `message_count` (+ `is_active` flip); a refresh only updates `message_count` |
 | turn-completion branch archive (`session.saveActiveRevision`) | append a `revision_live` reference line — the branch is still live, so its payload is the transcript — then rewrite only the root user's transcript line for the pager stamp | index row with `message_count` (+ `is_active` flip); index rows for other messages untouched |
-| revision switch | append a full `revision` line for the live branch's own variant (it is about to leave the transcript, so its reference is materialized), read the target branch, atomic transcript rewrite keeping checkpoints whose anchors survive | flip `is_active` and reseat index rows carrying each surviving message's owning `turn_id`, reset `last_seq`; when the unchanged prefix verifies inside the same transaction exactly as for a `"revision"` delete (live/combined record equality, duplicate-free ids, stored columns matching the projection at contiguous seqs), only the suffix rows are deleted and reinserted — any mismatch keeps the full reseat |
+| revision switch | append a full `revision` line for the live branch's own variant (it is about to leave the transcript, so its reference is materialized), read the target branch, journaled atomic transcript rewrite (publication intent durable before the rename, `synchronous=FULL` index commit on either reseat branch before the intent is unlinked — ADR 0366; no scoped-discard guard is claimed for the switch) keeping checkpoints whose anchors survive | flip `is_active` and reseat index rows carrying each surviving message's known exact owning `turn_id` (known target links retained exactly, never silently nulled or re-derived from the payload alone; unknown/partial archived ownership stays unknown and is not auto-rejected), reset `last_seq`; when the unchanged prefix verifies inside the same transaction exactly as for a `"revision"` delete (live/combined record equality, duplicate-free ids, stored columns matching the projection at contiguous seqs), only the suffix rows are deleted and reinserted — any mismatch keeps the full reseat; both branches commit under the scoped `FULL` barrier |
 | import | write transcript file | one tx per session: session row + index rows; on failure the file is removed |
 | session delete | remove both session files after row delete | `DELETE FROM sessions` (cascades); Electron main drops that session's outbox entries (D318) |
 | project delete (`projects.remove`) | remove each owned session's files after its row delete | one tx per session (`DELETE FROM sessions`, cascades) plus the project row and its `projectMemory` kv entry; the project folder on disk is never touched |
@@ -2485,9 +2706,34 @@ on a stale index while an intent is pending or its session is
 fenced. Revision-only nonempty variant deletions are not fully
 journaled; the locked tail publishes are journaled on every
 branch, including the plain `set_len` truncation (intent written
-before the file is touched); no other write is made transactional
-by this mechanism, and there is no protocol or `PRAGMA user_version`
-change.
+before the file is touched); revision switches
+(`session.activateRevision`) and regenerate truncates
+(`session.truncateFrom`) are journaled the same way (ADR 0366): the
+intent binds the exact target branch/cut beside full-record and
+separate compaction content chains, pre/post id digests, and stamps,
+known target `turn_id` links are retained exactly while
+unknown/partial ownership stays unknown, replay is
+forward-if-published / old-if-not / fenced-on-ambiguity (equal ids,
+counts, or metadata never guess a branch, and missing evidence takes
+no blind-reseat fallback; an unsupported sibling intent fences rather
+than being ignored), planned archives are appended only after the
+checked publish (append-once: repeated replay appends nothing;
+oversize payloads verified from the stage blob before any write)
+and the abort,
+archive DB changes, reseat, and active flip ride the one FULL
+transaction with synced archive files in place first, so no
+mint/refresh or abort effect leaks past an unpublished outcome, per-
+operation guards stay as in §2.1 (truncate: first-discarded-row
+protected guard only, running turn aborted not refused; activate: no
+scoped-discard guard; `"revision"` variant deletion a separate,
+unjournaled scope), and checked namespace sync plus the scoped
+`synchronous=FULL` commit — on both activation reseat branches — and
+the same pending/fenced entrypoint gates, explicitly including
+`list_message_revisions` and `session_context_state`, apply as for
+ordinary deletes (Windows: process/app-crash coverage only, no
+power-loss namespace guarantee); no other write is made
+transactional by this mechanism, and there is no protocol, schema,
+or `PRAGMA user_version` change.
 
 Rules: user message durable (fsync'd file line) before the turn starts;
 assistant/tool lines durable at their end events; the streaming assistant

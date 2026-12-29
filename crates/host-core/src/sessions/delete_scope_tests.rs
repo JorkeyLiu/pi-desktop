@@ -609,12 +609,26 @@ fn turn_scope_retirement_rolls_back_with_the_rewrite_transaction() {
         .execute_batch("DROP TRIGGER fail_rewrite_commit;")
         .unwrap();
     // Rolled back together: the deleted turn's family is still indexed and
-    // the retained family is untouched.
+    // the retained family is untouched. Raw counts, deliberately ungated:
+    // the gated read would forward-complete the retained intent first.
+    let raw_count = |root: &str| -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM message_revisions
+                 WHERE session_id = ?1 AND root_user_id = ?2",
+                params![session.id, root],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(raw_count("u1"), 2);
+    assert_eq!(raw_count("u0"), 2);
+    // The next gated read reconciles forward: the retirement lands now.
     assert_eq!(
         list_message_revisions(&db, &session.id, "u1")
             .unwrap()
             .len(),
-        2
+        0
     );
     assert_eq!(
         list_message_revisions(&db, &session.id, "u0")

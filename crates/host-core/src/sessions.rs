@@ -2434,6 +2434,7 @@ fn layout_proves_no_compactions(db: &Database, id: &str) -> bool {
 /// projection, avoiding only the UI conversion and RPC serialization.
 /// `Ok(None)` for an unknown session, matching `session_summary`/`session.get`.
 pub fn session_context_state(db: &Database, id: &str) -> Result<Option<SessionContextState>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
@@ -2603,6 +2604,7 @@ pub fn session_handoff_summary(
     generation: i64,
     through_message_id: &str,
 ) -> Result<Option<HandoffSummary>> {
+    ensure_scoped_delete_recovered(db, id)?;
     if session_summary(db, id)?.is_none() {
         return Ok(None);
     }
@@ -3676,6 +3678,7 @@ fn scoped_read_parts(
 /// agent process to seed its allocator after a restart. The host's append
 /// fallback is the authority for writers that never stamp a coordinate.
 pub fn announce_seed(db: &Database, session_id: &str) -> Result<i64> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Err(anyhow!("session not found"));
     }
@@ -3692,6 +3695,7 @@ pub fn get_session_scoped(
     options: SessionReadOptions,
     scope: transcripts::scope::HistoryScope,
 ) -> Result<Option<SessionDetail>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let Some(summary) = session_summary(db, id)? else {
         return Ok(None);
     };
@@ -3864,6 +3868,7 @@ pub struct ForkResponseWindow {
 /// directory, so moving or deleting that project is refused while it runs.
 /// A fork may copy a completed prefix without touching that live ownership.
 pub fn session_has_running_turn(db: &Database, id: &str) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, id)?;
     let running: bool = db.conn().query_row(
         "SELECT EXISTS(
             SELECT 1 FROM turns WHERE session_id = ?1 AND status = 'running'
@@ -3912,6 +3917,7 @@ pub fn fork_session_through_with_window(
     through_message_id: Option<&str>,
     window: ForkResponseWindow,
 ) -> Result<ForkSessionResult> {
+    ensure_scoped_delete_recovered(db, source_id)?;
     // The fork copies the source's configuration from its index row. Reading
     // the whole detail here parsed the transcript a second time only to throw
     // the records away.
@@ -4161,6 +4167,7 @@ pub fn configure_session_with_selection(
     permission_mode: Option<&str>,
     model_selection_source: Option<Option<&str>>,
 ) -> Result<Option<SessionSummary>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let agent_id = normalize_mode(Some(agent_id));
     if let Some(level) = thinking_level {
         validate_thinking_level(level)?;
@@ -4218,12 +4225,31 @@ pub fn delete_session(db: &Database, id: &str) -> Result<bool> {
     if n > 0 {
         // Here rather than in the RPC handler so every deletion path (UI,
         // failed scheduled-run cleanup) also drops the transcript files.
-        transcripts::remove_session_files(db.data_dir(), id);
+        // Removal clears the intent first under the session lock with
+        // a checked unlink sync, and drops stage blobs only after
+        // that barrier lands; retained evidence (sync failure) keeps
+        // its journal + stage for recovery instead of being silently
+        // forgotten here.
+        let evidence_retained = transcripts::remove_session_files(db.data_dir(), id);
         bounded_compaction_memo::invalidate_session(db.data_dir(), id);
         transcripts::delegation_runs::invalidate(db.data_dir(), id);
-        let _ = transcripts::scoped_intent::clear_intent(db.data_dir(), id);
-        db.clear_pending_intent(id);
-        db.clear_session_fence(id);
+        // Existence alone is not the barrier: an unlink whose dir
+        // sync failed may already be gone from the live namespace yet
+        // resurrect after power loss, so the returned retention flag
+        // (checked-sync failure) fences exactly like a surviving file.
+        let intent_remains = evidence_retained
+            || transcripts::scoped_intent::intent_path(db.data_dir(), id)
+                .is_some_and(|path| path.exists());
+        if intent_remains {
+            db.fence_session(id);
+            tracing::warn!(
+                %id,
+                "session deleted with intent evidence retained; recovery will finish the clear"
+            );
+        } else {
+            db.clear_pending_intent(id);
+            db.clear_session_fence(id);
+        }
     }
     Ok(n > 0)
 }
@@ -4242,6 +4268,7 @@ pub fn normalize_session_title(title: &str) -> Result<String> {
 }
 
 pub fn rename_session(db: &Database, id: &str, title: &str) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, id)?;
     let title = normalize_session_title(title)?;
     let n = db
         .conn()
@@ -4260,6 +4287,7 @@ pub fn rename_session(db: &Database, id: &str, title: &str) -> Result<bool> {
 /// applies while host-core still sees a recognized placeholder, so a manual
 /// rename, a plugin-generated title, or an earlier derivation all win.
 pub fn derive_session_title(db: &Database, id: &str, title: &str) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, id)?;
     let title = normalize_session_title(title)?;
     let current: Option<(String, String)> = db
         .conn()
@@ -4289,6 +4317,7 @@ pub fn derive_session_title(db: &Database, id: &str, title: &str) -> Result<bool
 /// Return only the first-turn text needed to name an untouched session.
 /// The dedicated plugin API must not become a transcript-reading shortcut.
 pub fn auto_title_context(db: &Database, id: &str) -> Result<Option<AutoTitleContext>> {
+    ensure_scoped_delete_recovered(db, id)?;
     let row: Option<(String, String, Option<String>, Option<String>)> = db
         .conn()
         .query_row(
@@ -4359,6 +4388,7 @@ pub fn set_automatic_session_title(
     expected_title: &str,
     title: &str,
 ) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, id)?;
     let title = normalize_session_title(title)?;
     let n = db
         .conn()
@@ -4395,6 +4425,7 @@ pub fn move_session_project(
     id: &str,
     project_path: &str,
 ) -> Result<MoveSessionProjectResult> {
+    ensure_scoped_delete_recovered(db, id)?;
     // Existence and the answer's payload are both one indexed row; a full
     // session read here would parse the transcript twice for a metadata move.
     if session_summary(db, id)?.is_none() {
@@ -5036,6 +5067,7 @@ pub fn save_inflight_message(
     turn_id: Option<&str>,
     message: &UiMessage,
 ) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     session_created_at(db, session_id)?;
     if message.role != "assistant" {
         return Err(anyhow!("in-flight checkpoint must be an assistant message"));
@@ -5212,6 +5244,12 @@ pub fn append_compaction(
     session_id: &str,
     compaction: &CompactionRecord,
 ) -> Result<CompactionRecord> {
+    // Recovery-gate FIRST, before validation reads, pack migration,
+    // and the non-reentrant session lock: a pending publication must
+    // forward-recover (or fence) before any checkpoint write, and
+    // recovery itself takes that lock, so gating after it would
+    // deadlock instead of recovering.
+    ensure_scoped_delete_recovered(db, session_id)?;
     if compaction.id.trim().is_empty()
         || compaction.summary.trim().is_empty()
         || compaction.through_message_id.trim().is_empty()
@@ -5420,6 +5458,7 @@ pub(crate) fn compaction_source_capture(
     db: &Database,
     session_id: &str,
 ) -> Result<Option<CompactionSourceCapture>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     if session_summary(db, session_id)?.is_none() {
         return Ok(None);
     }
@@ -6056,6 +6095,607 @@ fn compaction_valid_for_records(compaction: &CompactionRecord, records: &[Messag
     })
 }
 
+fn chain_rows_of(records: &[MessageRecord]) -> Vec<transcripts::scoped_intent::ChainRow> {
+    records
+        .iter()
+        .map(transcripts::scoped_intent::ChainRow::of)
+        .collect()
+}
+
+fn turns_btree(turns: &HashMap<String, String>) -> std::collections::BTreeMap<String, String> {
+    turns
+        .iter()
+        .map(|(id, turn)| (id.clone(), turn.clone()))
+        .collect()
+}
+
+/// Current `message_revisions` rows of one family with their real DB ids,
+/// as plan rows (the ungated internal read; replay and planning never go
+/// through the gated `list_message_revisions`).
+fn family_plan_rows(
+    db: &Database,
+    session_id: &str,
+    root_user_id: &str,
+) -> Result<Vec<transcripts::scoped_intent::FamilyRowPlan>> {
+    let conn = db.conn();
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, revision_index, is_active, message_count, created_at
+         FROM message_revisions
+         WHERE session_id = ?1 AND root_user_id = ?2
+         ORDER BY revision_index ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id, root_user_id], |row| {
+        Ok(transcripts::scoped_intent::FamilyRowPlan {
+            id: row.get(0)?,
+            root_user_id: root_user_id.to_string(),
+            revision_index: row.get(1)?,
+            is_active: row.get::<_, i64>(2)? != 0,
+            message_count: row.get(3)?,
+            created_at_ms: row.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Apply one planned archived branch to a family's planned rows: a
+/// refresh only updates the count; a mint appends the next row. Minted
+/// row ids are generated **once, here at plan time**, and carried in
+/// the journal, so replay reuses the identical id on every retry
+/// (never a fresh random per attempt). `mint_active` mirrors the
+/// baseline writers: an activation's live-branch mint became the
+/// active row (`save_message_revision(..., true)`), a truncate's
+/// discarded-branch mint stayed inactive (`save_message_revision(..., false)`).
+fn apply_archived_to_family(
+    rows: &mut Vec<transcripts::scoped_intent::FamilyRowPlan>,
+    branch: &transcripts::scoped_intent::ArchivedBranch,
+    mint_active: bool,
+) {
+    use transcripts::scoped_intent::{ArchiveMode, FamilyRowPlan};
+    match branch.mode {
+        ArchiveMode::Refresh => {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.revision_index == branch.revision_index)
+            {
+                row.message_count = branch.messages.len() as i64;
+            }
+        }
+        ArchiveMode::Mint => {
+            if !rows
+                .iter()
+                .any(|row| row.revision_index == branch.revision_index)
+            {
+                if mint_active {
+                    for row in rows.iter_mut() {
+                        row.is_active = false;
+                    }
+                }
+                rows.push(FamilyRowPlan {
+                    id: Uuid::new_v4().to_string(),
+                    root_user_id: branch.root_user_id.clone(),
+                    revision_index: branch.revision_index,
+                    is_active: mint_active,
+                    message_count: branch.messages.len() as i64,
+                    created_at_ms: crate::db::ts_to_ms(&branch.created_at),
+                });
+            }
+        }
+    }
+}
+
+/// One family's planned before/after rows for a publication commit.
+struct PlannedFamily {
+    root: String,
+    pre: Vec<transcripts::scoped_intent::FamilyRowPlan>,
+    post: Vec<transcripts::scoped_intent::FamilyRowPlan>,
+}
+
+fn family_tuples(rows: &[transcripts::scoped_intent::FamilyRowPlan]) -> Vec<(i64, bool, i64, i64)> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.revision_index,
+                row.is_active,
+                row.message_count,
+                row.created_at_ms,
+            )
+        })
+        .collect()
+}
+
+/// Owning-turn snapshot of the stored index rows (id -> turn), the
+/// baseline reseat merge source.
+fn db_turn_snapshot(
+    conn: &crate::db::Connection,
+    session_id: &str,
+) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, turn_id FROM messages
+         WHERE session_id = ?1 AND turn_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out: HashMap<String, String> = HashMap::new();
+    for row in rows {
+        let (id, turn_id) = row?;
+        out.insert(id, turn_id);
+    }
+    Ok(out)
+}
+
+/// Merge stored-index turn ownership with archived-payload turns the
+/// way the baseline reseats did (a live row's own turn is never
+/// overridden; payload turns only fill gaps) and freeze the result as
+/// the plan's sorted turn map. Ids with no known owner stay absent —
+/// unknown ownership remains unknown, exactly as baseline.
+fn publication_turn_map(
+    db_turns: &HashMap<String, String>,
+    payload_turns: &HashMap<String, String>,
+    needed: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut merged: HashMap<String, String> = payload_turns.clone();
+    for (id, turn) in db_turns {
+        merged.insert(id.clone(), turn.clone());
+    }
+    // Scope the journaled map to the post-publication record ids:
+    // a whole-session map would inflate the bounded journal (and can
+    // reject a tiny truncate) with ownership the replay never needs.
+    // Replay still merges the current DB snapshot in-transaction for
+    // suffix preservation; only the durable plan is scoped.
+    merged.retain(|id, _| needed.contains(id));
+    let mut entries: Vec<(String, String)> = merged.into_iter().collect();
+    entries.sort();
+    entries
+}
+
+/// One archived-branch plan entry from a live branch: refresh the
+/// stamped (else active) existing variant, or mint the next index
+/// when the family has none. Mirrors `archive_live_branch`'s target
+/// choice without writing anything.
+fn plan_archive_live_branch(
+    db: &Database,
+    session_id: &str,
+    root_user_id: &str,
+    live: &[UiMessage],
+    start: usize,
+) -> Result<Option<transcripts::scoped_intent::ArchivedBranch>> {
+    let branch = &live[start..];
+    if branch.is_empty() {
+        return Ok(None);
+    }
+    let existing = family_plan_rows(db, session_id, root_user_id)?;
+    let stamped = live[start].active_revision.unwrap_or(0);
+    let target = if stamped > 0 {
+        existing
+            .iter()
+            .find(|revision| revision.revision_index == stamped)
+    } else {
+        existing.iter().find(|revision| revision.is_active)
+    };
+    let (records, _) = records_and_texts(branch);
+    let turns = owning_turns_for(db, session_id, branch)?;
+    Ok(Some(match target {
+        Some(row) => transcripts::scoped_intent::ArchivedBranch {
+            root_user_id: root_user_id.to_string(),
+            revision_index: row.revision_index,
+            created_at: ms_to_ts(row.created_at_ms),
+            mode: transcripts::scoped_intent::ArchiveMode::Refresh,
+            messages: records,
+            turns: turns_btree(&turns),
+            stage: None,
+        },
+        None => {
+            let next_index = existing
+                .iter()
+                .map(|revision| revision.revision_index)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            transcripts::scoped_intent::ArchivedBranch {
+                root_user_id: root_user_id.to_string(),
+                revision_index: next_index,
+                created_at: ms_to_ts(now_ms()),
+                mode: transcripts::scoped_intent::ArchiveMode::Mint,
+                messages: records,
+                turns: turns_btree(&turns),
+                stage: None,
+            }
+        }
+    }))
+}
+
+/// Plan (never write) the archive of every family `kept` drops,
+/// exactly as `archive_dropped_live_branches` would store them.
+fn plan_archive_dropped_live_branches(
+    db: &Database,
+    session_id: &str,
+    before: &[UiMessage],
+    kept: &[UiMessage],
+    already_stored: &[String],
+) -> Result<Vec<transcripts::scoped_intent::ArchivedBranch>> {
+    let mut plans = Vec::new();
+    for root in dropped_revision_roots(db, session_id, kept, already_stored)? {
+        if let Some(start) = live_branch_start(before, &root) {
+            if let Some(plan) = plan_archive_live_branch(db, session_id, &root, before, start)? {
+                plans.push(plan);
+            }
+        }
+    }
+    Ok(plans)
+}
+
+/// Append one verified staged/planned archived branch to the
+/// revisions file (the post-publication effect), exactly once: a
+/// retry whose latest matching line already carries this record
+/// writes nothing, so the file never grows on replay. Staged
+/// branches append their verified segment bytes verbatim; inline
+/// branches append the record rebuilt from the plan.
+fn append_staged_branch(
+    db: &Database,
+    session_id: &str,
+    branch: &transcripts::scoped_intent::StagedBranch,
+) -> Result<()> {
+    transcripts::append_revision_record_once(
+        db.data_dir(),
+        session_id,
+        &branch.record,
+        branch.staged.then_some(branch.line.as_slice()),
+    )
+}
+
+/// Checked-synced durability for post-publication archive appends:
+/// the plain append helper only flushes file data (`sync_data`), so
+/// the revisions directory is synced checked (where supported)
+/// before the FULL database commit may land and the journal unlink.
+/// A failure surfaces with the journal retained; replay re-appends
+/// idempotently.
+fn sync_revision_appends(db: &Database, session_id: &str) -> Result<()> {
+    let path = transcripts::revisions_path(db.data_dir(), session_id)?;
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if transcripts::child_pack::dir_sync_checked_supported() {
+        transcripts::child_pack::fsync_dir_checked(parent).map_err(|error| {
+            anyhow!(
+                "archive append sync failed for session {session_id}; \
+                 publication intent retained: {error}"
+            )
+        })?;
+    } else {
+        transcripts::child_pack::fsync_dir(parent);
+    }
+    Ok(())
+}
+
+/// Post-publication family rows for an activation: every existing row
+/// preserved (id, count, created stamp), `is_active` flipped to the
+/// target — plus a minted row when the live branch was itself a
+/// not-yet-indexed variant the plan archives (active, exactly as
+/// `save_message_revision(..., true)` left it, then the flip below
+/// re-points activity at the activated target).
+fn planned_family_rows_activation(
+    db: &Database,
+    session_id: &str,
+    root_user_id: &str,
+    revision_index: i64,
+    archived: &[transcripts::scoped_intent::ArchivedBranch],
+) -> Result<Vec<transcripts::scoped_intent::FamilyRowPlan>> {
+    let mut rows = family_plan_rows(db, session_id, root_user_id)?;
+    for branch in archived {
+        if branch.root_user_id != root_user_id {
+            continue;
+        }
+        apply_archived_to_family(&mut rows, branch, true);
+    }
+    for row in rows.iter_mut() {
+        row.is_active = row.revision_index == revision_index;
+    }
+    rows.sort_by_key(|row| row.revision_index);
+    Ok(rows)
+}
+
+/// Post-publication family rows for a truncate archive: the existing
+/// rows with a refreshed count updated or a minted (inactive) row
+/// appended, exactly as the baseline archive left them.
+fn planned_family_rows_truncate(
+    pre_rows: &[transcripts::scoped_intent::FamilyRowPlan],
+    branch: &transcripts::scoped_intent::ArchivedBranch,
+) -> Vec<transcripts::scoped_intent::FamilyRowPlan> {
+    let mut rows = pre_rows.to_vec();
+    apply_archived_to_family(&mut rows, branch, false);
+    rows.sort_by_key(|row| row.revision_index);
+    rows
+}
+
+/// Build the durable publication payload: content chains (full
+/// record serializations) and compaction chains for both sides,
+/// plus the id digests the delete algebra also carries. `pre_records`
+/// are the effective pre records (deduped, snapshot-overlaid); the
+/// post records are the exact records the guarded publish writes.
+#[allow(clippy::too_many_arguments)]
+fn publication_payload(
+    pre_stamp: Option<&transcripts::TranscriptSourceStamp>,
+    pre_records: &[MessageRecord],
+    pre_compactions: &[CompactionRecord],
+    post_records: &[MessageRecord],
+    post_compactions: &[CompactionRecord],
+    mut plan: transcripts::scoped_intent::PublicationPlan,
+) -> transcripts::scoped_intent::Payload {
+    let pre_rows = chain_rows_of(pre_records);
+    let post_rows = chain_rows_of(post_records);
+    plan.pre_chain = transcripts::scoped_intent::chain_digest_hex(&pre_rows);
+    plan.post_chain = transcripts::scoped_intent::chain_digest_hex(&post_rows);
+    plan.pre_compactions_chain =
+        transcripts::scoped_intent::compaction_chain_digest_hex(pre_compactions);
+    plan.post_compactions_chain =
+        transcripts::scoped_intent::compaction_chain_digest_hex(post_compactions);
+    plan.pre_ids_digest = hex::encode(transcripts::scoped_intent::seq_digest(
+        &pre_rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+    ));
+    plan.post_ids_digest = hex::encode(transcripts::scoped_intent::seq_digest(
+        &post_rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+    ));
+    transcripts::scoped_intent::Payload::publication(
+        pre_stamp.map(|stamp| stamp.encode()).unwrap_or_default(),
+        &pre_rows,
+        &post_rows,
+        plan,
+    )
+}
+
+/// The unified publication publish+commit for revision activation
+/// and truncation: durable intent (inside the guarded funnel's
+/// write lock) -> rename -> post-publication archive appends +
+/// checked directory sync -> one FULL database transaction
+/// (family replacement with the plan's stable row ids, deferred
+/// abort, suffix-or-full reseat from the plan turn map) -> the
+/// post-commit crash seam. The caller clears the intent only after
+/// this returns Ok (`finish_scoped_intent_logging`); any failure
+/// before the commit leaves the journal for forward replay, and a
+/// pre-publication failure (e.g. the swap) leaves no archive or
+/// abort effect at all.
+#[allow(clippy::too_many_arguments)]
+fn publish_and_commit_publication(
+    db: &Database,
+    session_id: &str,
+    preimage: &TranscriptPreimage,
+    live: &[UiMessage],
+    combined: &[UiMessage],
+    turn_map: &HashMap<String, String>,
+    families: &[PlannedFamily],
+    mut plan: transcripts::scoped_intent::PublicationPlan,
+) -> Result<RewritePlantInfo> {
+    let session_created = session_created_at(db, session_id)?;
+    crate::session_collaboration::validate_replacement(combined, &preimage.records)?;
+    let (records, texts) = records_and_texts(combined);
+    let compactions = restamp_for_rewrite(
+        &records,
+        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
+    );
+    // Chain basis: the effective sequences reads present. Pre is the
+    // deduped + snapshot-overlaid live projection; post is the exact
+    // record set about to be written (the funnel folds any accepted
+    // snapshot into a still-launch row of this same set, and replay
+    // recomputes from the published file's own effective read, so
+    // both sides meet on the published records).
+    let pre_records = preimage.live_records(db, session_id)?;
+    let pre_stamp = transcripts::transcript_source_stamp(db.data_dir(), session_id);
+    // Hold the session write lock across staging -> journal write:
+    // the stage blob is durable before the journal naming it
+    // exists, and the lock makes that window exclusive against
+    // stage-blob reclaim (which takes the same lock, try-only) —
+    // a staged blob can never be reclaimed as an orphan before
+    // its journal lands. The funnel runs pre-held under the same
+    // guard and the guard drops right after publication.
+    let stage_guard = transcripts::child_pack::session_write_lock(db.data_dir(), session_id);
+    // Oversize branch payloads ride in the durable content-addressed
+    // stage blob, staged and synced BEFORE any pending ownership or
+    // journal write: a staging failure (including a checked-sync
+    // failure) refuses here with the session fully usable in its old
+    // state, and the journal keeps its byte bound without any new
+    // size refusal for histories that worked before journaling.
+    transcripts::scoped_intent::stage_publication_plan(
+        db.data_dir(),
+        session_id,
+        &mut plan,
+        false,
+    )?;
+    let staged_file = plan.stage_file.clone();
+    let payload = publication_payload(
+        pre_stamp.as_ref(),
+        &pre_records,
+        &preimage.compactions,
+        &records,
+        &compactions,
+        plan,
+    );
+    // The exact journal bounds are validated BEFORE pending
+    // ownership is taken: a refusal here (or at staging above) must
+    // leave no mark behind for a journal that was never written, or
+    // the session would stay gated on evidence no file backs.
+    if let Err(error) = transcripts::scoped_intent::check_intent_bounds(session_id, &payload) {
+        if let Some(stage_file) = &staged_file {
+            transcripts::scoped_intent::remove_stage_file(db.data_dir(), session_id, stage_file);
+        }
+        return Err(error);
+    }
+    // Verify this operation owns the pending-evidence slot BEFORE
+    // anything publishes: a foreign/poisoned slot (`NotOwned`) refuses
+    // here, pre-publish, so no foreign evidence is ever archived or
+    // aborted against, and no post-publish `expect` can panic.
+    let ownership = db.mark_pending_intent_evidence(session_id, &payload);
+    let evidence = match &ownership {
+        crate::db::PendingMarkOwnership::NewEntry(loaded)
+        | crate::db::PendingMarkOwnership::EmptySlot(loaded) => loaded.clone(),
+        crate::db::PendingMarkOwnership::NotOwned => {
+            return Err(anyhow!(
+                "pending intent evidence for session {session_id} is already owned by another operation; publication refused before publish"
+            ));
+        }
+    };
+    let post_stamp = match transcripts::write_transcript_with_compactions_intent_preheld(
+        db.data_dir(),
+        session_id,
+        &session_created,
+        &records,
+        &compactions,
+        payload,
+        &stage_guard,
+    ) {
+        Ok(stamp) => stamp,
+        Err(error) => {
+            // Roll the owned mark (and our stage blob) back only
+            // when provably nothing published: no durable intent
+            // file landed. Any other outcome keeps mark, journal,
+            // and stage for forward replay; foreign marks are
+            // never touched (`undo_pending_intent_mark` no-ops
+            // unless the slot still holds exactly our install).
+            let intent_present = transcripts::scoped_intent::load_intent(db.data_dir(), session_id)
+                .map(|loaded| loaded.is_some())
+                .unwrap_or(true);
+            if !intent_present {
+                db.undo_pending_intent_mark(session_id, &ownership);
+                if let Some(stage_file) = &staged_file {
+                    transcripts::scoped_intent::remove_stage_file(
+                        db.data_dir(),
+                        session_id,
+                        stage_file,
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
+    drop(stage_guard);
+    // Post-publication archive appends + checked sync, before the
+    // database commit: a failure here surfaces with the journal
+    // retained, and replay re-appends byte-identically. The rename
+    // has landed, so a last-record-wins refresh can no longer leak
+    // into the old served state; the standing gate keeps every read
+    // off the session until the commit (or replay) catches up.
+    // The owned evidence verified before publish drives the archive
+    // appends and the deferred abort below — never a re-read slot that
+    // another operation could have replaced. If the slot no longer
+    // holds exactly our evidence, refuse with the journal retained
+    // for replay instead of acting on foreign evidence.
+    if db.pending_intent_evidence(session_id).as_ref() != Some(&evidence) {
+        return Err(anyhow!(
+            "pending intent evidence for session {session_id} changed during publication; publication intent retained for replay"
+        ));
+    }
+    if let Some(plan) = &evidence.plan {
+        let staged = transcripts::scoped_intent::load_staged_plan(db.data_dir(), session_id, plan)?;
+        for branch in &staged.branches {
+            append_staged_branch(db, session_id, branch)?;
+        }
+    }
+    sync_revision_appends(db, session_id)?;
+    let conn = db.conn();
+    let tx = ImmediateGuard::begin_full_sync(conn)?;
+    for family in families {
+        if family_tuples(&family.pre) == family_tuples(&family.post)
+            && family
+                .post
+                .iter()
+                .zip(family.pre.iter())
+                .all(|(post, pre)| post.id == pre.id)
+        {
+            continue;
+        }
+        tx.prepare_cached(
+            "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+        )?
+        .execute(params![session_id, family.root])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO message_revisions (
+                id, session_id, root_user_id, revision_index, is_active, message_count, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for row in &family.post {
+            insert.execute(params![
+                row.id,
+                session_id,
+                family.root,
+                row.revision_index,
+                if row.is_active { 1 } else { 0 },
+                row.message_count,
+                row.created_at_ms
+            ])?;
+        }
+    }
+    // The deferred truncate abort lands with the publication commit,
+    // never before it (replicating `end_turn_settling`'s aborted half
+    // for a still-running turn).
+    if let Some(turn_id) = &plan_abort_turn(&evidence) {
+        tx.prepare_cached(
+            "UPDATE turns SET status = 'aborted', error_code = 'TURN_ABORTED',
+                ended_at = ?2
+             WHERE id = ?1 AND status = 'running'",
+        )?
+        .execute(params![turn_id, now_ms()])?;
+    }
+    let suffix_start =
+        revision_suffix_reseat_start(&tx, session_id, live, combined, &records, &texts);
+    match suffix_start {
+        Some(start) => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
+                .execute(params![session_id, start as i64])?;
+            for (seq, record) in records.iter().enumerate().skip(start) {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    turn_map.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+        None => {
+            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+                .execute(params![session_id])?;
+            for (seq, record) in records.iter().enumerate() {
+                insert_index_row(
+                    &tx,
+                    session_id,
+                    seq as i64,
+                    turn_map.get(&record.id).map(String::as_str),
+                    record,
+                    texts[seq].as_deref(),
+                )?;
+            }
+        }
+    }
+    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+        .execute(params![records.len() as i64, now_ms(), session_id])?;
+    let in_tx = Database::cert_counters_on(&tx);
+    let settled = tx.commit()?;
+    let token = settle_cert_token(in_tx, settled);
+    // The commit landed: a death here is post-commit, and replay
+    // certifies the committed side (archive appends already made are
+    // re-appended byte-identically, which is harmless).
+    post_commit_crash_test_hook(session_id);
+    Ok((post_stamp, token))
+}
+
+fn plan_abort_turn(evidence: &transcripts::scoped_intent::Loaded) -> Option<String> {
+    evidence
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.abort_turn_id.clone())
+}
+
 /// Store in full every regenerate family this rewrite is about to drop.
 ///
 /// A branch that is still live is referenced rather than copied, so its
@@ -6175,6 +6815,7 @@ impl TranscriptPreimage {
 /// Rewrite a session's whole transcript from `messages`, leaving every
 /// regenerate family the rewrite would drop stored in full.
 pub fn replace_messages(db: &Database, session_id: &str, messages: &[UiMessage]) -> Result<()> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     rewrite_transcript(db, session_id, messages, &[])
 }
 
@@ -6247,9 +6888,33 @@ fn sync_session_namespace(db: &Database, session_id: &str) -> Result<()> {
 /// for every session) runs here. A lost unlink is covered by
 /// idempotent replay, so clearing stays best-effort-fast.
 fn finish_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
+    // Capture the stage blob this intent references BEFORE clearing
+    // anything: the blob is removed only after the journal unlink,
+    // so a lost unlink keeps idempotent replay possible (the blob
+    // simply stays for the retry), while a successful clear can
+    // never strand a blob its journal no longer names. Removal is
+    // best-effort cleanup of exactly that content-addressed blob.
+    let stage_file = db
+        .pending_intent_evidence(session_id)
+        .and_then(|evidence| evidence.plan)
+        .and_then(|plan| plan.stage_file)
+        .or_else(|| {
+            transcripts::scoped_intent::load_intent(db.data_dir(), session_id)
+                .ok()
+                .flatten()
+                .and_then(|evidence| evidence.plan)
+                .and_then(|plan| plan.stage_file)
+        });
     transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)?;
     db.clear_pending_intent(session_id);
     db.clear_session_fence(session_id);
+    if let Some(stage_file) = &stage_file {
+        transcripts::scoped_intent::remove_stage_file(db.data_dir(), session_id, stage_file);
+    }
+    // The checked unlink landed above, so any remaining blob for
+    // this session (a failed removal just now included) is a
+    // post-clear orphan: reclaim it under the session lock.
+    reclaim_orphan_stage_files(db, session_id);
     Ok(())
 }
 
@@ -6513,6 +7178,78 @@ fn shadow_delete_fts_entry_for_test(db: &Database, message_id: &str) {
 #[cfg(not(test))]
 fn cert_race_hook(_db: &Database, _session_id: &str, _stage: CertRaceStage) {}
 
+/// Test-only one-shot crash after a history-publication database
+/// commit has landed but before the operation finishes (intent
+/// clear / response). Keyed by exact session id; firing panics,
+/// which the calling test catches as the simulated process death.
+/// Production builds compile the hook to a no-op at the same seams.
+#[cfg(test)]
+static POST_COMMIT_CRASH_SESSIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_post_commit_crash_for_test(session_id: &str) {
+    POST_COMMIT_CRASH_SESSIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string());
+}
+
+#[cfg(test)]
+pub(crate) fn post_commit_crash_test_hook(session_id: &str) {
+    let Some(registered) = POST_COMMIT_CRASH_SESSIONS.get() else {
+        return;
+    };
+    if registered.lock().unwrap().remove(session_id) {
+        panic!("injected post-commit crash for session {session_id}");
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn post_commit_crash_test_hook(_session_id: &str) {}
+
+/// Test-only one-shot mutation between publication-replay verification
+/// and apply: rewrites the served transcript file (first occurrence of
+/// `from` -> `to`) at that exact seam, simulating a file that changed
+/// after certification. Regression: apply must reseat from the
+/// verified snapshot, never from a re-read of the mutated file.
+#[cfg(test)]
+static REPLAY_APPLY_MUTATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, String)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_replay_apply_mutation_for_test(session_id: &str, from: &str, to: &str) {
+    REPLAY_APPLY_MUTATIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), (from.to_string(), to.to_string()));
+}
+
+#[cfg(test)]
+fn replay_apply_mutation_test_hook(data_dir: &std::path::Path, session_id: &str) {
+    let Some(registered) = REPLAY_APPLY_MUTATIONS.get() else {
+        return;
+    };
+    let armed = registered.lock().unwrap().remove(session_id);
+    if let Some((from, to)) = armed {
+        if let Ok(path) = transcripts::transcript_path(data_dir, session_id) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes).replace(&from, &to);
+                let _ = std::fs::write(&path, text.as_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn replay_apply_mutation_test_hook(_data_dir: &std::path::Path, _session_id: &str) {}
+
 /// Whether every live-file row's stored index columns match the
 /// projection of the current file records. Stored rows for ids the
 /// file no longer carries (the intent's discarded ids, pre-replay)
@@ -6583,6 +7320,535 @@ fn stored_survivors_match_live_file(
     true
 }
 
+/// Replay one revision-activation/truncation publication plan.
+///
+/// Classification binds the *full* publication identity: chained
+/// digests over every record's complete serialization (not ids,
+/// counts, or projected columns, which collapse distinct payloads),
+/// over the effective record sequences reads present, plus the
+/// compaction-chain digests. The live file is `post` only when its
+/// full effective chain equals the post chain — or, with a
+/// newer-append suffix, when its exact post prefix does and the DB
+/// side carries the identical suffix ids; `pre` symmetrically, and
+/// a still-valid pre suffix (crash-then-append before any read)
+/// clears without touching the suffix. Forward completion appends
+/// the archived payloads (byte-identical on every retry), checked-
+/// syncs the appends, then runs one FULL transaction that
+/// revalidates file chain, DB ids, projected columns, and every
+/// planned family's rows inside the write lock before reseating
+/// from the plan turn map (DB snapshot inside the transaction wins,
+/// plan fills gaps, unknown stays unknown), replacing family rows
+/// with the plan's stable ids, and applying the deferred abort.
+/// The intent unlinks only after that commit. Anything else —
+/// tampered, missing, or drifted evidence — fences fail-closed;
+/// there is no blind delete-style reseat fallback for a plan.
+fn replay_publication_plan(
+    db: &Database,
+    session_id: &str,
+    intent: &transcripts::scoped_intent::Loaded,
+) -> Result<()> {
+    let plan = intent.plan.as_ref().expect("plan checked by caller");
+    let fail = |db: &Database, error: anyhow::Error| -> anyhow::Error {
+        db.fence_session(session_id);
+        error
+    };
+    if session_summary(db, session_id)?.is_none() {
+        let transcript_gone = transcripts::transcript_path(db.data_dir(), session_id)
+            .map(|path| !path.exists())
+            .unwrap_or(true);
+        if transcript_gone {
+            // Checked unlink barrier: on sync failure the journal
+            // evidence and its stage blob stay retained and fenced.
+            transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)
+                .map_err(|error| fail(db, error))?;
+            db.clear_session_fence(session_id);
+            db.clear_pending_intent(session_id);
+            if let Some(stage_file) = &plan.stage_file {
+                transcripts::scoped_intent::remove_stage_file(
+                    db.data_dir(),
+                    session_id,
+                    stage_file,
+                );
+            }
+            return Ok(());
+        }
+        return Err(fail(
+            db,
+            anyhow!("publication intent for a missing session; fenced"),
+        ));
+    }
+    if !intent.well_formed() {
+        return Err(fail(db, anyhow!("publication intent is malformed; fenced")));
+    }
+    // Verify ALL archive evidence before any logical write: the
+    // stage blob's whole-file and per-segment digests, parsed branch
+    // records bound to their headers, and the turn map. Corrupt or
+    // missing stage evidence fences here, with no archive append —
+    // retries can never grow the revisions file from unverified or
+    // reloaded-different payloads, and apply uses these exact
+    // verified records.
+    let staged = transcripts::scoped_intent::load_staged_plan(db.data_dir(), session_id, plan)
+        .map_err(|error| fail(db, error).context("publication stage verification failed"))?;
+    // Effective sequences exactly as reads present them.
+    let read_effective = |db: &Database| -> Result<(Vec<MessageRecord>, Vec<CompactionRecord>)> {
+        let preimage = TranscriptPreimage::read(db, session_id)?;
+        let records = preimage.live_records(db, session_id)?;
+        Ok((records, preimage.compactions))
+    };
+    let read_db_ids = |conn: &crate::db::Connection| -> Result<Vec<String>> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM messages WHERE session_id = ?1 ORDER BY seq ASC, mid ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    };
+    let read_family_tuples =
+        |conn: &crate::db::Connection, root: &str| -> Result<Vec<(i64, bool, i64, i64)>> {
+            let mut stmt = conn.prepare_cached(
+                "SELECT revision_index, is_active, message_count, created_at
+             FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2
+             ORDER BY revision_index ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id, root], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        };
+    let chain_of = |records: &[MessageRecord]| {
+        transcripts::scoped_intent::chain_digest_hex(&chain_rows_of(records))
+    };
+    let ids_digest = |records: &[MessageRecord]| {
+        hex::encode(transcripts::scoped_intent::seq_digest(
+            &records
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let ids_digest_of = |ids: &[String]| hex::encode(transcripts::scoped_intent::seq_digest(ids));
+    let (file_records, file_compactions) = read_effective(db).map_err(|error| fail(db, error))?;
+    let file_chain = chain_of(&file_records);
+    let file_compactions_chain =
+        transcripts::scoped_intent::compaction_chain_digest_hex(&file_compactions);
+    let file_ids: Vec<String> = file_records
+        .iter()
+        .map(|record| record.id.clone())
+        .collect();
+    let db_ids = read_db_ids(db.conn())?;
+    let pre_count = intent.pre_count as usize;
+    let post_count = intent.post_count as usize;
+    let file_is_pre = file_chain == plan.pre_chain
+        && file_compactions_chain == plan.pre_compactions_chain
+        && ids_digest(&file_records) == plan.pre_ids_digest;
+    let file_is_post = file_chain == plan.post_chain
+        && file_compactions_chain == plan.post_compactions_chain
+        && ids_digest(&file_records) == plan.post_ids_digest;
+    // Suffix shapes: exact post prefix on both sides with equal
+    // trailing ids (stamp guard waived only then).
+    let post_suffix = !file_is_post
+        && file_records.len() > post_count
+        && db_ids.len() > post_count
+        && chain_of(&file_records[..post_count]) == plan.post_chain
+        && ids_digest(&file_records[..post_count]) == plan.post_ids_digest
+        && db_ids[post_count..] == file_ids[post_count..];
+    // Pre with a crash-then-append suffix: exact pre prefix, equal
+    // suffix ids — clears, preserving the suffix untouched.
+    let pre_suffix = !file_is_pre
+        && file_records.len() > pre_count
+        && db_ids.len() > pre_count
+        && chain_of(&file_records[..pre_count]) == plan.pre_chain
+        && ids_digest(&file_records[..pre_count]) == plan.pre_ids_digest
+        && db_ids[pre_count..] == file_ids[pre_count..];
+    let db_is_pre = db_ids.len() == pre_count && ids_digest_of(&db_ids) == plan.pre_ids_digest;
+    if file_is_pre && (db_is_pre || pre_suffix) {
+        return finish_scoped_intent(db, session_id)
+            .map_err(|error| fail(db, error).context("intent clear after pre replay failed"));
+    }
+    if pre_suffix && db_ids.len() == intent.pre_count as usize + (file_records.len() - pre_count) {
+        return finish_scoped_intent(db, session_id)
+            .map_err(|error| fail(db, error).context("intent clear after pre replay failed"));
+    }
+    if !file_is_post && !post_suffix {
+        return Err(fail(
+            db,
+            anyhow!("publication intent matches neither pre nor post content chain; fenced"),
+        ));
+    }
+    let live_stamp =
+        transcripts::transcript_source_stamp(db.data_dir(), session_id).map(|s| s.encode());
+    if !post_suffix
+        && !intent.post_stamp.is_empty()
+        && live_stamp.as_deref() != Some(intent.post_stamp.as_str())
+    {
+        return Err(fail(
+            db,
+            anyhow!("publication post stamp moved and no suffix excuses it; fenced"),
+        ));
+    }
+    // Namespace durability before any DB commit or journal unlink.
+    sync_session_namespace(db, session_id).map_err(|error| fail(db, error))?;
+    // No archive append happens yet: appends land inside the FULL
+    // transaction below, only after the verified snapshot is
+    // rechecked byte-for-byte, so a drifted/aborted replay writes
+    // nothing to the revisions file and retries never grow it.
+    let tx = ImmediateGuard::begin_full_sync(db.conn())
+        .map_err(|error| fail(db, error).context("replay transaction begin failed"))?;
+    let verified = (|| -> Result<Option<Vec<MessageRecord>>> {
+        let (now_records, now_compactions) = read_effective(db)?;
+        let now_chain = chain_of(&now_records);
+        let now_compactions_chain =
+            transcripts::scoped_intent::compaction_chain_digest_hex(&now_compactions);
+        if now_compactions_chain != plan.post_compactions_chain
+            || ids_digest(&now_records[..post_count.min(now_records.len())]) != plan.post_ids_digest
+        {
+            return Ok(None);
+        }
+        if post_suffix {
+            if now_records.len() <= post_count
+                || chain_of(&now_records[..post_count]) != plan.post_chain
+            {
+                return Ok(None);
+            }
+        } else if now_chain != plan.post_chain || now_records.len() != post_count {
+            return Ok(None);
+        }
+        if transcripts::transcript_source_stamp(db.data_dir(), session_id)
+            .map(|stamp| stamp.encode())
+            != live_stamp
+        {
+            return Ok(None);
+        }
+        let now_ids: Vec<String> = now_records.iter().map(|record| record.id.clone()).collect();
+        let db_now = read_db_ids(&tx)?;
+        let db_is_pre_now =
+            db_now.len() == pre_count && ids_digest_of(&db_now) == plan.pre_ids_digest;
+        // Every planned family must stand exactly pre or post. The
+        // touched family's tuples are part of the DB-side claim: with
+        // identical pre/post id sequences (same ids, different
+        // payload), ids alone would misread the pre DB side as post.
+        let touched_now = read_family_tuples(&tx, &plan.touched_root)?;
+        if touched_now != family_tuples(&plan.pre_touched_family_rows)
+            && touched_now != family_tuples(&plan.family_rows)
+        {
+            return Ok(None);
+        }
+        let db_is_post_now = db_now.len() == now_ids.len()
+            && ids_digest_of(&db_now[..post_count.min(db_now.len())]) == plan.post_ids_digest
+            && now_ids.len() >= post_count
+            && db_now[post_count..] == now_ids[post_count..]
+            && touched_now == family_tuples(&plan.family_rows);
+        if !db_is_pre_now && !db_is_post_now {
+            return Ok(None);
+        }
+        let mut other_roots: Vec<String> = Vec::new();
+        for row in &plan.other_family_pre {
+            if !other_roots.contains(&row.root_user_id) {
+                other_roots.push(row.root_user_id.clone());
+            }
+        }
+        for root in &other_roots {
+            let now = read_family_tuples(&tx, root)?;
+            let pre: Vec<(i64, bool, i64, i64)> = plan
+                .other_family_pre
+                .iter()
+                .filter(|row| &row.root_user_id == root)
+                .map(|row| {
+                    (
+                        row.revision_index,
+                        row.is_active,
+                        row.message_count,
+                        row.created_at_ms,
+                    )
+                })
+                .collect();
+            let post: Vec<(i64, bool, i64, i64)> = plan
+                .other_family_post
+                .iter()
+                .filter(|row| &row.root_user_id == root)
+                .map(|row| {
+                    (
+                        row.revision_index,
+                        row.is_active,
+                        row.message_count,
+                        row.created_at_ms,
+                    )
+                })
+                .collect();
+            if now != pre && now != post {
+                return Ok(None);
+            }
+        }
+        // Stored projected columns must match the file for every row
+        // the DB side already claims as post; a pre DB side is
+        // reseated wholesale below, so its columns cannot ride.
+        if db_is_post_now {
+            let present: std::collections::HashSet<&str> =
+                now_ids.iter().map(String::as_str).collect();
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, role, tool_name, is_error, text, created_at, streaming
+                 FROM messages WHERE session_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                ))
+            })?;
+            let mut stored: HashMap<
+                String,
+                (
+                    String,
+                    Option<String>,
+                    i64,
+                    Option<String>,
+                    i64,
+                    Option<i64>,
+                ),
+            > = HashMap::new();
+            for row in rows {
+                let (id, role, tool_name, is_error, text, created_at, streaming) = row?;
+                stored.insert(id, (role, tool_name, is_error, text, created_at, streaming));
+            }
+            for record in &now_records {
+                if !present.contains(record.id.as_str()) {
+                    return Ok(None);
+                }
+                let columns = index_columns_of(record);
+                let Some((role, tool_name, is_error, text, created_at, streaming)) =
+                    stored.get(&record.id)
+                else {
+                    return Ok(None);
+                };
+                if *role != columns.role
+                    || *tool_name != columns.tool_name
+                    || *is_error != i64::from(columns.is_error)
+                    || *created_at != columns.created_at_ms
+                    || *streaming != Some(columns.streaming)
+                {
+                    return Ok(None);
+                }
+                // `text` is the index projection of the record's
+                // blocks; recompute it the way reseat inserts do.
+                let (_, stored_text_expected) = ui_to_record(&record_to_ui(record.clone()));
+                if *text != stored_text_expected {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(now_records))
+    })()
+    .map_err(|error| fail(db, error))?;
+    let Some(snapshot_records) = verified else {
+        let _ = tx.rollback();
+        return Err(fail(
+            db,
+            anyhow!("publication replay revalidation drifted; fenced"),
+        ));
+    };
+    // Test-only seam: mutate the served file between certification
+    // and apply. The exact recheck below must catch it; apply below
+    // uses ONLY the verified snapshot, never a re-read.
+    replay_apply_mutation_test_hook(db.data_dir(), session_id);
+    let recheck = (|| -> Result<bool> {
+        let (fresh_records, fresh_compactions) = read_effective(db)?;
+        if transcripts::scoped_intent::compaction_chain_digest_hex(&fresh_compactions)
+            != plan.post_compactions_chain
+        {
+            return Ok(false);
+        }
+        // The file must still be exactly the certified snapshot —
+        // full content chain equality, suffix included — and still
+        // certify against the plan's post side.
+        if chain_of(&fresh_records) != chain_of(&snapshot_records) {
+            return Ok(false);
+        }
+        if post_suffix {
+            if fresh_records.len() <= post_count
+                || chain_of(&fresh_records[..post_count]) != plan.post_chain
+            {
+                return Ok(false);
+            }
+        } else if chain_of(&fresh_records) != plan.post_chain || fresh_records.len() != post_count {
+            return Ok(false);
+        }
+        if !post_suffix
+            && transcripts::transcript_source_stamp(db.data_dir(), session_id)
+                .map(|stamp| stamp.encode())
+                != live_stamp
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    })();
+    match recheck {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback();
+            return Err(fail(
+                db,
+                anyhow!("publication replay drifted after verification; fenced"),
+            ));
+        }
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(fail(db, error).context("publication replay recheck failed"));
+        }
+    }
+    // Archive appends land only now — after certification and the
+    // exact recheck, inside the transaction window, exactly once
+    // per record — followed by the checked directory sync, all
+    // before the FULL commit below. Any failure rolls the
+    // transaction back, retains the journal, and the retry finds
+    // each record already present and writes nothing.
+    let appends = (|| -> Result<()> {
+        for branch in &staged.branches {
+            append_staged_branch(db, session_id, branch)?;
+        }
+        sync_revision_appends(db, session_id)
+    })();
+    if let Err(error) = appends {
+        let _ = tx.rollback();
+        return Err(fail(db, error));
+    }
+    // Apply inside the same transaction: reseat from the live
+    // (post) effective records with DB-snapshot turns winning over
+    // the plan map, replace every planned family with its stable
+    // ids, apply the deferred abort, and commit FULL — the durable
+    // barrier for the intent unlink that follows.
+    let work = (|| -> Result<()> {
+        // Apply reseats from the verified snapshot only — never a
+        // re-read of the file between certification and apply.
+        let records = snapshot_records;
+        let (_, texts) = records_and_texts(
+            &records
+                .iter()
+                .cloned()
+                .map(record_to_ui)
+                .collect::<Vec<_>>(),
+        );
+        let db_turns = db_turn_snapshot(&tx, session_id)?;
+        let turn_of = |id: &str| -> Option<String> {
+            db_turns.get(id).cloned().or_else(|| {
+                staged
+                    .turn_map
+                    .iter()
+                    .find(|(mid, _)| mid == id)
+                    .map(|(_, t)| t.clone())
+            })
+        };
+        tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
+            .execute(params![session_id])?;
+        for (seq, record) in records.iter().enumerate() {
+            insert_index_row(
+                &tx,
+                session_id,
+                seq as i64,
+                turn_of(&record.id).as_deref(),
+                record,
+                texts[seq].as_deref(),
+            )?;
+        }
+        // Touched family: replace with the plan's stable ids.
+        if !plan.touched_root.is_empty() {
+            tx.prepare_cached(
+                "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+            )?
+            .execute(params![session_id, plan.touched_root])?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO message_revisions (
+                    id, session_id, root_user_id, revision_index, is_active, message_count, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for row in &plan.family_rows {
+                insert.execute(params![
+                    row.id,
+                    session_id,
+                    plan.touched_root,
+                    row.revision_index,
+                    if row.is_active { 1 } else { 0 },
+                    row.message_count,
+                    row.created_at_ms
+                ])?;
+            }
+        }
+        // Other archived families: replace by root with stable ids.
+        let mut other_roots: Vec<String> = Vec::new();
+        for row in &plan.other_family_post {
+            if !other_roots.contains(&row.root_user_id) {
+                other_roots.push(row.root_user_id.clone());
+            }
+        }
+        for root in &other_roots {
+            tx.prepare_cached(
+                "DELETE FROM message_revisions WHERE session_id = ?1 AND root_user_id = ?2",
+            )?
+            .execute(params![session_id, root])?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO message_revisions (
+                    id, session_id, root_user_id, revision_index, is_active, message_count, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for row in plan
+                .other_family_post
+                .iter()
+                .filter(|row| &row.root_user_id == root)
+            {
+                insert.execute(params![
+                    row.id,
+                    session_id,
+                    root,
+                    row.revision_index,
+                    if row.is_active { 1 } else { 0 },
+                    row.message_count,
+                    row.created_at_ms
+                ])?;
+            }
+        }
+        if let Some(turn_id) = &plan.abort_turn_id {
+            tx.prepare_cached(
+                "UPDATE turns SET status = 'aborted', error_code = 'TURN_ABORTED',
+                    ended_at = ?2
+                 WHERE id = ?1 AND status = 'running'",
+            )?
+            .execute(params![turn_id, now_ms()])?;
+        }
+        tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
+            .execute(params![records.len() as i64, now_ms(), session_id])?;
+        Ok(())
+    })();
+    match work {
+        Ok(()) => {
+            tx.commit()
+                .map_err(|error| fail(db, error).context("replay commit failed"))?;
+        }
+        Err(error) => {
+            let _ = tx.rollback();
+            return Err(fail(db, error).context("replay apply failed"));
+        }
+    }
+    finish_scoped_intent(db, session_id)
+        .map_err(|error| fail(db, error).context("intent clear after replay failed"))?;
+    Ok(())
+}
+
 /// Replay one scoped-delete intent by exact pre/post digest
 /// classification. Every by-id branch (Apply / AlreadyApplied)
 /// re-verifies, inside its own `BEGIN IMMEDIATE` transaction and
@@ -6599,6 +7865,9 @@ fn replay_loaded_intent(
     session_id: &str,
     intent: &transcripts::scoped_intent::Loaded,
 ) -> Result<()> {
+    if intent.plan.is_some() {
+        return replay_publication_plan(db, session_id, intent);
+    }
     let fail = |db: &Database, error: anyhow::Error| -> anyhow::Error {
         db.fence_session(session_id);
         error
@@ -6611,7 +7880,8 @@ fn replay_loaded_intent(
             .map(|path| !path.exists())
             .unwrap_or(true);
         if transcript_gone {
-            transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)?;
+            transcripts::scoped_intent::clear_intent(db.data_dir(), session_id)
+                .map_err(|error| fail(db, error))?;
             db.clear_session_fence(session_id);
             db.clear_pending_intent(session_id);
             return Ok(());
@@ -6878,6 +8148,14 @@ fn replay_loaded_intent(
 /// missing) by exact pre/post digest classification. Corrupt/missing
 /// payloads fence fail-closed; nothing stale is ever served.
 fn recover_one_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
+    let result = recover_one_scoped_intent_inner(db, session_id);
+    if result.is_ok() {
+        reclaim_orphan_stage_files(db, session_id);
+    }
+    result
+}
+
+fn recover_one_scoped_intent_inner(db: &Database, session_id: &str) -> Result<()> {
     let loaded = match transcripts::scoped_intent::load_intent(db.data_dir(), session_id) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -6966,6 +8244,85 @@ fn tracked_recovery_candidates(db: &Database) -> Vec<String> {
     out
 }
 
+/// Reclaim orphan publication stage blobs for one session.
+///
+/// Exclusive by construction: runs only under the session write
+/// lock, acquired non-blocking — while a writer holds the session
+/// (staging through journal write runs under it) reclaim stands
+/// down and a later gate retries. Inside the lock, a blob survives
+/// iff a live journal or this connection's pending evidence names
+/// it. Preservation is total under ambiguity: an unreadable
+/// journal, a payload-less pending slot, or a standing fence with
+/// no readable evidence all keep every blob, because the
+/// reference cannot be proven absent. Only exact-pattern names
+/// for this session are ever touched (see
+/// `scoped_intent::stage_blob_digest`), so other sessions and
+/// foreign files are never at risk. Best-effort throughout: a
+/// lost unlink simply reclaims again at the next gate.
+pub(crate) fn reclaim_orphan_stage_files(db: &Database, session_id: &str) {
+    let Some(_guard) = transcripts::child_pack::try_session_write_lock(db.data_dir(), session_id)
+    else {
+        return;
+    };
+    let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut keep_all = false;
+    let intent_exists = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
+        .is_some_and(|path| path.exists());
+    if intent_exists {
+        match transcripts::scoped_intent::load_intent(db.data_dir(), session_id) {
+            Ok(Some(loaded)) => {
+                if let Some(stage_file) = loaded.plan.and_then(|plan| plan.stage_file) {
+                    referenced.insert(stage_file);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => keep_all = true,
+        }
+    }
+    if !keep_all {
+        if let Some(evidence) = db.pending_intent_evidence(session_id) {
+            if let Some(stage_file) = evidence.plan.and_then(|plan| plan.stage_file) {
+                referenced.insert(stage_file);
+            }
+        } else if db.session_has_pending_intent(session_id) || db.session_is_fenced(session_id) {
+            keep_all = true;
+        }
+    }
+    if keep_all {
+        return;
+    }
+    let mut removed_any = false;
+    for path in transcripts::scoped_intent::stage_blob_paths(db.data_dir(), session_id) {
+        let Some(digest) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| transcripts::scoped_intent::stage_blob_digest(name, session_id))
+        else {
+            continue;
+        };
+        if referenced.contains(&digest) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed_any = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), %session_id, "stage orphan reclaim failed");
+            }
+        }
+    }
+    if removed_any {
+        let dir = transcripts::base_dir(db.data_dir());
+        if transcripts::child_pack::dir_sync_checked_supported() {
+            if let Err(error) = transcripts::child_pack::fsync_dir_checked(&dir) {
+                tracing::warn!(%error, %session_id, "stage reclaim dir sync failed; will retry");
+            }
+        } else {
+            transcripts::child_pack::fsync_dir(&dir);
+        }
+    }
+}
+
 /// Retry scoped-delete recovery for exactly this session before a
 /// direct entrypoint serves or mutates it. Discovery is by tracked
 /// pending/fence knowledge, plus one exact-path existence check for
@@ -6980,6 +8337,9 @@ pub(crate) fn ensure_scoped_delete_recovered(db: &Database, session_id: &str) ->
         let on_disk = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
             .is_some_and(|path| path.exists());
         if !on_disk {
+            // No journal and nothing tracked: any stage blob for
+            // this session is a pre-journal or post-clear orphan.
+            reclaim_orphan_stage_files(db, session_id);
             return Ok(());
         }
     }
@@ -7061,6 +8421,13 @@ pub(crate) fn recover_scoped_intents_at_open(db: &Database) {
         db.mark_pending_intent(&session_id, None);
     }
     let _ = recover_tracked_scoped_intents(db);
+    // Orphan stage blobs with no journal (interrupted staging, or
+    // a post-clear removal lost across a crash) reclaim beside the
+    // intent scan; referenced and ambiguous evidence is preserved
+    // by the reclaim rules.
+    for session_id in transcripts::scoped_intent::list_stage_sessions(db.data_dir()) {
+        reclaim_orphan_stage_files(db, &session_id);
+    }
 }
 
 /// Bounded scoped rewrite: like [`rewrite_transcript_from`], plus the
@@ -7080,6 +8447,11 @@ fn rewrite_transcript_from_retiring(
     // The guard writes from the OLD transcript, which is the preimage read
     // before this rewrite replaces it — and it only runs when a family is
     // actually dropped, so a rewrite that drops nothing pays no extra projection.
+    // Plan-carrying publications (activate/truncate) bypass this
+    // function entirely — they call `publish_and_commit_publication`
+    // directly and defer archives to the plan's post-publication
+    // appends — so this guard applies only to non-plan rewrites; it
+    // is not what makes any plan path safe.
     if !dropped_revision_roots(db, session_id, messages, already_stored)?.is_empty() {
         let before = preimage.messages(db, session_id)?;
         archive_dropped_live_branches(db, session_id, &before, messages, already_stored)?;
@@ -7390,6 +8762,7 @@ pub fn delete_message_options(
     session_id: &str,
     message_id: &str,
 ) -> Result<DeleteMessageOptionsResult> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let message_id = message_id.trim();
     if message_id.is_empty() {
         return Err(anyhow!("INVALID_PARAMS: messageId required"));
@@ -10594,16 +11967,116 @@ pub fn truncate_from(
     }
     let kept = &messages[..cut];
 
-    let aborted_turn_id = abort_running_turn(db, session_id)?;
-    let revision = archive_discarded_regenerate_branch(db, session_id, discarded)?;
-    // The regenerate root's branch is already stored above; every OTHER family
-    // the cut takes away is not, and the guard in `rewrite_transcript` stores
-    // those. Skipping the one that is done keeps it from being written twice.
+    // Read-only running-turn id: the abort itself is deferred into the
+    // publication commit, never applied before the rename lands.
+    let aborted_turn_id: Option<String> = db
+        .conn()
+        .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?
+        .query_row(params![session_id], |row| row.get(0))
+        .optional()?;
+    let stable_root = discarded
+        .iter()
+        .find(|message| message.role == "user" && !message.id.trim().is_empty())
+        .map(|root_user| {
+            root_user
+                .revision_root_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(root_user.id.as_str())
+                .to_string()
+        });
+    let touched_pre = match &stable_root {
+        Some(root) => family_plan_rows(db, session_id, root)?,
+        None => Vec::new(),
+    };
+    let planned = plan_discarded_regenerate_branch(db, session_id, discarded, &touched_pre)?;
+    let (revision, touched_branch) = match planned {
+        Some((branch, meta)) => (Some(meta), Some(branch)),
+        None => (None, None),
+    };
     let already_stored: Vec<String> = revision
         .iter()
         .map(|meta| meta.root_user_id.clone())
         .collect();
-    rewrite_transcript_from(db, session_id, &preimage, kept, &already_stored)?;
+    let other_branches =
+        plan_archive_dropped_live_branches(db, session_id, &messages, kept, &already_stored)?;
+    let mut archived: Vec<transcripts::scoped_intent::ArchivedBranch> = Vec::new();
+    let mut families: Vec<PlannedFamily> = Vec::new();
+    let mut other_family_pre: Vec<transcripts::scoped_intent::FamilyRowPlan> = Vec::new();
+    let mut other_family_post: Vec<transcripts::scoped_intent::FamilyRowPlan> = Vec::new();
+    if let Some(branch) = &touched_branch {
+        let post = planned_family_rows_truncate(&touched_pre, branch);
+        families.push(PlannedFamily {
+            root: branch.root_user_id.clone(),
+            pre: touched_pre.clone(),
+            post,
+        });
+        archived.push(branch.clone());
+    }
+    for branch in &other_branches {
+        if !other_family_pre
+            .iter()
+            .any(|row| row.root_user_id == branch.root_user_id)
+        {
+            let pre = family_plan_rows(db, session_id, &branch.root_user_id)?;
+            let mut post = pre.clone();
+            apply_archived_to_family(&mut post, branch, true);
+            post.sort_by_key(|row| row.revision_index);
+            families.push(PlannedFamily {
+                root: branch.root_user_id.clone(),
+                pre: pre.clone(),
+                post: post.clone(),
+            });
+            other_family_pre.extend(pre);
+            other_family_post.extend(post);
+        }
+        archived.push(branch.clone());
+    }
+    let kept_ids: std::collections::HashSet<String> =
+        kept.iter().map(|message| message.id.clone()).collect();
+    let turn_map = publication_turn_map(
+        &db_turn_snapshot(db.conn(), session_id)?,
+        &HashMap::new(),
+        &kept_ids,
+    );
+    let turn_map_scoped: HashMap<String, String> = turn_map.iter().cloned().collect();
+    let plan = transcripts::scoped_intent::PublicationPlan {
+        kind: "truncate".to_string(),
+        pre_chain: String::new(),
+        post_chain: String::new(),
+        pre_ids_digest: String::new(),
+        post_ids_digest: String::new(),
+        pre_compactions_chain: String::new(),
+        post_compactions_chain: String::new(),
+        turn_map,
+        turn_stage: None,
+        archived,
+        stage_file: None,
+        abort_turn_id: aborted_turn_id.clone(),
+        touched_root: stable_root.unwrap_or_default(),
+        family_rows: families
+            .iter()
+            .find(|family| Some(&family.root) == touched_branch.as_ref().map(|b| &b.root_user_id))
+            .map(|family| family.post.clone())
+            .unwrap_or_default(),
+        pre_touched_family_rows: touched_pre.clone(),
+        other_family_pre,
+        other_family_post,
+        pre_family_rows: touched_pre,
+        retire_roots: Vec::new(),
+    };
+    publish_and_commit_publication(
+        db,
+        session_id,
+        &preimage,
+        &messages,
+        kept,
+        &turn_map_scoped,
+        &families,
+        plan,
+    )?;
+    finish_scoped_intent_logging(db, session_id);
     let _ = transcripts::remove_inflight(db.data_dir(), session_id);
     Ok(TruncateFromResult {
         ok: true,
@@ -10614,38 +12087,23 @@ pub fn truncate_from(
     })
 }
 
-fn abort_running_turn(db: &Database, session_id: &str) -> Result<Option<String>> {
-    let turn_id: Option<String> = db
-        .conn()
-        .prepare_cached("SELECT id FROM turns WHERE session_id = ?1 AND status = 'running'")?
-        .query_row(params![session_id], |row| row.get(0))
-        .optional()?;
-    let Some(turn_id) = turn_id else {
-        return Ok(None);
-    };
-    end_turn_settling(
-        db,
-        &turn_id,
-        "aborted",
-        Some("TURN_ABORTED"),
-        None,
-        false,
-        false,
-    )?;
-    Ok(Some(turn_id))
-}
-
-/// Archive the discarded regenerate tail the way Electron main used to, but
-/// without copying the branch across the JSON-RPC pipe.
+/// Plan the discarded regenerate tail's archive without writing anything.
 ///
-/// The tail is about to be cut out of the transcript, so this always writes the
-/// payload in full: a live reference would stop resolving the moment
-/// `truncate_from` replaces the file.
-fn archive_discarded_regenerate_branch(
+/// The tail is about to be cut out of the transcript, so this always
+/// carries the payload in full: a live reference would stop resolving
+/// the moment `truncate_from` replaces the file. The branch rides the
+/// publication plan and is appended only after the rename lands.
+fn plan_discarded_regenerate_branch(
     db: &Database,
     session_id: &str,
     discarded: &[UiMessage],
-) -> Result<Option<TruncateRevisionMeta>> {
+    pre_rows: &[transcripts::scoped_intent::FamilyRowPlan],
+) -> Result<
+    Option<(
+        transcripts::scoped_intent::ArchivedBranch,
+        TruncateRevisionMeta,
+    )>,
+> {
     let Some(root_user) = discarded
         .iter()
         .find(|message| message.role == "user" && !message.id.trim().is_empty())
@@ -10662,34 +12120,55 @@ fn archive_discarded_regenerate_branch(
         .filter(|id| !id.is_empty())
         .unwrap_or(root_user.id.as_str())
         .to_string();
-    let existing = list_message_revisions(db, session_id, &stable_root)?;
     let stamped = root_user.active_revision.unwrap_or(0);
     let target = if stamped > 0 {
-        existing
+        pre_rows
             .iter()
             .find(|revision| revision.revision_index == stamped)
     } else {
-        existing.iter().find(|revision| revision.is_active)
+        pre_rows.iter().find(|revision| revision.is_active)
     };
     let minted = target.is_none();
-    if let Some(target) = target {
-        refresh_message_revision(
-            db,
-            session_id,
-            &stable_root,
-            target.revision_index,
-            discarded,
-        )?;
-    } else {
-        save_message_revision(db, session_id, &stable_root, discarded, false)?;
-    }
+    let (records, _) = records_and_texts(discarded);
+    let turns = owning_turns_for(db, session_id, discarded)?;
+    let branch = match target {
+        Some(row) => transcripts::scoped_intent::ArchivedBranch {
+            root_user_id: stable_root.clone(),
+            revision_index: row.revision_index,
+            created_at: ms_to_ts(row.created_at_ms),
+            mode: transcripts::scoped_intent::ArchiveMode::Refresh,
+            messages: records,
+            turns: turns_btree(&turns),
+            stage: None,
+        },
+        None => {
+            let next_index = pre_rows
+                .iter()
+                .map(|revision| revision.revision_index)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            transcripts::scoped_intent::ArchivedBranch {
+                root_user_id: stable_root.clone(),
+                revision_index: next_index,
+                created_at: ms_to_ts(now_ms()),
+                mode: transcripts::scoped_intent::ArchiveMode::Mint,
+                messages: records,
+                turns: turns_btree(&turns),
+                stage: None,
+            }
+        }
+    };
     // A refresh keeps the family size; a minted variant added exactly one row.
-    let count = existing.len() as i64 + i64::from(minted);
-    Ok(Some(TruncateRevisionMeta {
-        root_user_id: stable_root,
-        revision_count: count + 1,
-        active_revision: count + 1,
-    }))
+    let count = pre_rows.len() as i64 + i64::from(minted);
+    Ok(Some((
+        branch,
+        TruncateRevisionMeta {
+            root_user_id: stable_root,
+            revision_count: count + 1,
+            active_revision: count + 1,
+        },
+    )))
 }
 
 /// Persist the rollback state on the tool message that owns a review snapshot.
@@ -10701,6 +12180,7 @@ pub fn update_tool_review_state(
     snapshot_id: &str,
     state: &str,
 ) -> Result<bool> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     // One preimage for the row edit and the rewrite that publishes it: the
     // review state lives in the record the parse already produced.
     if session_summary(db, session_id)?.is_none() {
@@ -11021,7 +12501,7 @@ fn archive_live_branch(
     if branch.is_empty() {
         return Ok(Some(start));
     }
-    let existing = list_message_revisions(db, session_id, root_user_id)?;
+    let existing = family_plan_rows(db, session_id, root_user_id)?;
     // The stamp on the live root names the variant this branch is. It beats
     // the DB active flag, which only moves on agent_end: after a regenerate
     // whose turn failed, the DB still points at the previous variant, and
@@ -11053,6 +12533,7 @@ pub fn list_message_revisions(
     session_id: &str,
     root_user_id: &str,
 ) -> Result<Vec<MessageRevisionSummary>> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let mut stmt = db.conn().prepare_cached(
         "SELECT revision_index, is_active, created_at, message_count
          FROM message_revisions
@@ -11118,7 +12599,7 @@ pub fn save_active_branch_revision(
         .clone()
         .unwrap_or_else(|| messages[root_index].id.clone());
 
-    let existing = list_message_revisions(db, session_id, &root_user_id)?;
+    let existing = family_plan_rows(db, session_id, &root_user_id)?;
     let desired_active = messages[root_index].active_revision.unwrap_or(0);
     let already_archived = existing
         .iter()
@@ -11617,7 +13098,6 @@ pub fn activate_message_revision(
     prefix: &[UiMessage],
 ) -> Result<Vec<UiMessage>> {
     ensure_scoped_delete_recovered(db, session_id)?;
-    let session_created = session_created_at(db, session_id)?;
     {
         let conn = db.conn();
         let known: i64 = conn.query_row(
@@ -11630,14 +13110,15 @@ pub fn activate_message_revision(
             return Err(anyhow!("revision not found"));
         }
     }
-    // The switch below throws the live branch away. Archive it first, from the
-    // durable transcript rather than the renderer's copy, so every message that
-    // landed since the last archive survives the round trip. One preimage also
-    // supplies the checkpoint chain the rewrite filters, instead of a second
-    // full parse for the same file.
+    // The switch below throws the live branch away. Its archive is planned
+    // from the durable transcript (never the renderer's copy) and appended
+    // only after publication, so every message that landed since the last
+    // archive survives the round trip without leaking pre-publication. One
+    // preimage also supplies the checkpoint chain the rewrite filters,
+    // instead of a second full parse for the same file.
     let preimage = TranscriptPreimage::read(db, session_id)?;
     let live = preimage.messages(db, session_id)?;
-    let live_start = archive_live_branch(db, session_id, root_user_id, &live)?;
+    let live_start = live_branch_start(&live, root_user_id);
     let prefix: &[UiMessage] = match live_start {
         Some(start) => &live[..start],
         None => prefix,
@@ -11647,7 +13128,38 @@ pub fn activate_message_revision(
         transcripts::read_revision(db.data_dir(), session_id, root_user_id, revision_index)?
             .ok_or_else(|| anyhow!("revision payload missing from revisions file"))?;
     let archived_turns = payload.turns().clone();
+    // The variant the live branch itself belongs to (stamped, else
+    // active): activating it archives the grown live branch into that
+    // variant first, so the restored payload is the live slice — the
+    // baseline archive-then-read order, without the pre-write.
+    // Mirror `plan_archive_live_branch`'s target selection: a valid
+    // stamped row, else (unstamped legacy roots) the unique DB-active
+    // row. A stamp naming no row is a not-yet-indexed variant the
+    // plan will mint, not an existing variant to serve live.
+    let live_family_rows = match live_start {
+        Some(_) => family_plan_rows(db, session_id, root_user_id)?,
+        None => Vec::new(),
+    };
+    let live_variant = live_start.and_then(|start| {
+        let stamped = live[start].active_revision.unwrap_or(0);
+        if stamped > 0 {
+            live_family_rows
+                .iter()
+                .any(|row| row.revision_index == stamped)
+                .then_some(stamped)
+        } else {
+            live_family_rows
+                .iter()
+                .find(|row| row.is_active)
+                .map(|row| row.revision_index)
+        }
+    });
     let branch: Vec<UiMessage> = match payload {
+        transcripts::RevisionPayload::Stored(_record)
+            if live_start.is_some() && live_variant == Some(revision_index) =>
+        {
+            live[live_start.expect("checked above")..].to_vec()
+        }
         transcripts::RevisionPayload::Stored(record) => {
             record.messages.into_iter().map(record_to_ui).collect()
         }
@@ -11671,13 +13183,19 @@ pub fn activate_message_revision(
         }
     };
 
-    let conn = db.conn();
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM message_revisions
-         WHERE session_id = ?1 AND root_user_id = ?2",
-        params![session_id, root_user_id],
-        |row| row.get(0),
-    )?;
+    // Target payload is resolved above; only now plan (never write) the
+    // live branch's archive, so a missing target leaves no archive leak.
+    let touched_archived: Vec<transcripts::scoped_intent::ArchivedBranch> = match live_start {
+        Some(start) => plan_archive_live_branch(db, session_id, root_user_id, &live, start)?
+            .into_iter()
+            .collect(),
+        None => Vec::new(),
+    };
+    let touched_pre = family_plan_rows(db, session_id, root_user_id)?;
+    let minted = touched_archived
+        .iter()
+        .any(|branch| branch.mode == transcripts::scoped_intent::ArchiveMode::Mint);
+    let total = touched_pre.len() as i64 + i64::from(minted);
     // rebuild live messages = prefix + branch
     let mut combined = Vec::with_capacity(prefix.len() + branch.len());
     combined.extend_from_slice(prefix);
@@ -11703,98 +13221,81 @@ pub fn activate_message_revision(
         }
     }
 
-    let (records, texts) = records_and_texts(&combined);
-    // A checkpoint whose anchors survive the switch stays valid; the rest is
-    // dropped with the branch it summarised, exactly as on truncation.
-    let compactions = restamp_for_rewrite(
-        &records,
-        &rewrite_compactions(&preimage.records, &records, &preimage.compactions)?,
-    );
-    // The switch drops everything the restored variant does not contain. Any
-    // other family whose root is in that prefix was referenced rather than
-    // copied while it was live, so it has to be stored in full before the
-    // transcript stops holding it. The target family was archived above.
-    archive_dropped_live_branches(
+    let (records, _) = records_and_texts(&combined);
+    // Other families the switch drops are archived in passing, exactly as
+    // `archive_dropped_live_branches` stored them — but planned, not
+    // written: their payloads append only after the rename lands.
+    let other_branches = plan_archive_dropped_live_branches(
         db,
         session_id,
         &live,
         &combined,
         &[root_user_id.to_string()],
     )?;
-    transcripts::write_transcript_with_compactions(
-        db.data_dir(),
+    let touched_post = planned_family_rows_activation(
+        db,
         session_id,
-        &session_created,
-        &records,
-        &compactions,
+        root_user_id,
+        revision_index,
+        &touched_archived,
     )?;
-    // Reseating the index rows must carry each surviving message's owning turn
-    // across, or the whole session loses its turn/token attribution on switch.
-    let mut owning_turns: HashMap<String, String> = HashMap::new();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, turn_id FROM messages
-             WHERE session_id = ?1 AND turn_id IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (id, turn_id) = row?;
-            owning_turns.insert(id, turn_id);
+    let mut families: Vec<PlannedFamily> = vec![PlannedFamily {
+        root: root_user_id.to_string(),
+        pre: touched_pre.clone(),
+        post: touched_post.clone(),
+    }];
+    let mut other_family_pre: Vec<transcripts::scoped_intent::FamilyRowPlan> = Vec::new();
+    let mut other_family_post: Vec<transcripts::scoped_intent::FamilyRowPlan> = Vec::new();
+    let mut archived: Vec<transcripts::scoped_intent::ArchivedBranch> = touched_archived.clone();
+    for branch in &other_branches {
+        if !other_family_pre
+            .iter()
+            .any(|row| row.root_user_id == branch.root_user_id)
+        {
+            let pre = family_plan_rows(db, session_id, &branch.root_user_id)?;
+            let mut post = pre.clone();
+            apply_archived_to_family(&mut post, branch, true);
+            post.sort_by_key(|row| row.revision_index);
+            families.push(PlannedFamily {
+                root: branch.root_user_id.clone(),
+                pre: pre.clone(),
+                post: post.clone(),
+            });
+            other_family_pre.extend(pre);
+            other_family_post.extend(post);
         }
+        archived.push(branch.clone());
     }
-    // Restored messages left the index with the branch; their turns come back
-    // from the archive. A live row's own turn is never overridden.
-    for (id, turn_id) in archived_turns {
-        owning_turns.entry(id).or_insert(turn_id);
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.prepare_cached(
-        "UPDATE message_revisions
-         SET is_active = CASE WHEN revision_index = ?3 THEN 1 ELSE 0 END
-         WHERE session_id = ?1 AND root_user_id = ?2",
-    )?
-    .execute(params![session_id, root_user_id, revision_index])?;
-    // Same narrow suffix reseat as commit_revision_transcript: verified
-    // inside this transaction against the stored rows, suffix-only
-    // DELETE/INSERT on a proven unchanged prefix, full reseat otherwise.
-    // Canonical positions below are computed from `records` either way.
-    let suffix_start =
-        revision_suffix_reseat_start(&tx, session_id, &live, &combined, &records, &texts);
-    match suffix_start {
-        Some(start) => {
-            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2")?
-                .execute(params![session_id, start as i64])?;
-            for (seq, record) in records.iter().enumerate().skip(start) {
-                insert_index_row(
-                    &tx,
-                    session_id,
-                    seq as i64,
-                    owning_turns.get(&record.id).map(String::as_str),
-                    record,
-                    texts[seq].as_deref(),
-                )?;
-            }
-        }
-        None => {
-            tx.prepare_cached("DELETE FROM messages WHERE session_id = ?1")?
-                .execute(params![session_id])?;
-            for (seq, record) in records.iter().enumerate() {
-                insert_index_row(
-                    &tx,
-                    session_id,
-                    seq as i64,
-                    owning_turns.get(&record.id).map(String::as_str),
-                    record,
-                    texts[seq].as_deref(),
-                )?;
-            }
-        }
-    }
-    tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
-        .execute(params![records.len() as i64, now_ms(), session_id])?;
-    tx.commit()?;
+    let db_turns = db_turn_snapshot(db.conn(), session_id)?;
+    let combined_ids: std::collections::HashSet<String> =
+        combined.iter().map(|message| message.id.clone()).collect();
+    let turn_map_vec = publication_turn_map(&db_turns, &archived_turns, &combined_ids);
+    let turn_map: HashMap<String, String> = turn_map_vec.iter().cloned().collect();
+    let plan = transcripts::scoped_intent::PublicationPlan {
+        kind: "activate".to_string(),
+        pre_chain: String::new(),
+        post_chain: String::new(),
+        pre_ids_digest: String::new(),
+        post_ids_digest: String::new(),
+        pre_compactions_chain: String::new(),
+        post_compactions_chain: String::new(),
+        turn_map: turn_map_vec,
+        turn_stage: None,
+        archived,
+        stage_file: None,
+        abort_turn_id: None,
+        touched_root: root_user_id.to_string(),
+        family_rows: touched_post,
+        pre_touched_family_rows: touched_pre.clone(),
+        other_family_pre,
+        other_family_post,
+        pre_family_rows: touched_pre,
+        retire_roots: Vec::new(),
+    };
+    publish_and_commit_publication(
+        db, session_id, &preimage, &live, &combined, &turn_map, &families, plan,
+    )?;
+    finish_scoped_intent_logging(db, session_id);
     // Serve canonicalCoord on the switch return exactly like main builders:
     // same first-occurrence enumeration over the records just written.
     let coords = first_position_map(&records);
@@ -11897,6 +13398,7 @@ pub fn begin_turn(
     provider_id: Option<&str>,
     model_id: Option<&str>,
 ) -> Result<String> {
+    ensure_scoped_delete_recovered(db, session_id)?;
     let id = Uuid::new_v4().to_string();
     let inserted = db
         .conn()
@@ -11973,6 +13475,23 @@ pub fn end_turn_settling(
     create_notification: bool,
     recover_inflight: bool,
 ) -> Result<EndTurnResult> {
+    // Recovery-gate the turn's own session first (the turns row is
+    // the only session authority this entrypoint receives): a
+    // pending publication for that session forward-recovers —
+    // including its deferred abort — before this settlement reads
+    // or writes turn state. A missing turn keeps the existing
+    // not-found behavior below.
+    let turn_session: Option<String> = db
+        .conn()
+        .query_row(
+            "SELECT session_id FROM turns WHERE id = ?1",
+            params![turn_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(session_id) = &turn_session {
+        ensure_scoped_delete_recovered(db, session_id)?;
+    }
     let status = match status {
         "completed" | "aborted" | "error" => status,
         _ => "completed",
@@ -12388,6 +13907,12 @@ pub fn get_token_usage_history(
     end_date: Option<i64>,
     bucket: &str,
 ) -> Result<Value> {
+    // Global aggregate (no single session to gate): recover every
+    // tracked pending publication first, so a deferred truncate
+    // abort lands before turn-derived usage is read. Untracked
+    // sessions are untouched; unresolved ones stay fenced by the
+    // recovery pass itself.
+    let _ = recover_tracked_scoped_intents(db);
     let bucket = normalize_usage_bucket(bucket);
     let (range_start, range_end) = resolve_history_range(start_date, end_date, bucket);
     let mut stmt = db.conn().prepare_cached(
@@ -12521,6 +14046,8 @@ mod delete_scope_tests;
 mod deleted_context_checkpoint_tests;
 #[cfg(test)]
 mod fork_tests;
+#[cfg(test)]
+mod publication_durability_tests;
 #[cfg(test)]
 mod retained_proof_tests;
 #[cfg(test)]

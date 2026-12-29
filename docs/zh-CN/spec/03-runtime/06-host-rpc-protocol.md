@@ -317,7 +317,14 @@ ids 和非负 `tokensBefore`；它不会插入 message/search 行
   `fromMessageId` 为 `NOT_FOUND`。在状态锁下中止残留的 running 回合、
   归档被丢弃的重新生成尾巴、重写保留前缀，并删除进行中检查点。返回
   `{ ok, keptCount, discardedCount, abortedTurnId, revision }`。请求和结果
-  都不携带转录本快照。协议 v11 增量方法（ADR 0216）
+  都不携带转录本快照。该截断是可中断恢复的发布（ADR 0366）：瞬时发布意图（绑定完整记录内容链、独立 compaction 链与截断身份，铸造行 id 计划时一次铸定）先于
+  前缀发布持久化，索引在意图删除前以作用域 `synchronous=FULL` 提交（尾巴归档计划进
+  意图、仅在经检查的发布后追加且 append-once（重复回放不再追加；超大载荷存于同步的内容寻址 stage blob 并按 digest 绑定、回放时先验证后写入；staging/加载有界块流式、未引用孤儿 blob 按精确名最终回收且保留被引用/活跃证据——ADR 0366）；残留回合中止延迟进同一 FULL 事务，
+  归档文件先同步），因此窗口内崩溃重开后呈现已发布前缀或完整旧状态——被丢弃尾巴的归档（刷新或铸造）与残留
+  回合的中止不泄漏到旧状态（中止是结算而非拒绝，不声称 running-turn 拒绝）——
+  歧义时该会话 fail-closed 栅栏且不作盲目重排回退；幸存者保留已知精确所属
+  `turn_id`（未知保持未知）。守卫不变：仅当第一个被丢弃消息带 `session_message`
+  时以 `PERMISSION_DENIED` 拒绝。协议 v11 增量方法（ADR 0216）
 - `session.deleteMessages` — 主机拥有的有界删除：从规范转录本中删除一条消息，
   参数只有 `{ sessionId, messageId }`。目标是用户行时，删除该行以及其后直到
   （不含）下一条用户行的所有行；其他角色只删除自身。它在状态锁内自行读取转录本，
@@ -347,7 +354,16 @@ ids 和非负 `tokensBefore`；它不会插入 message/search 行
   分支（刷新实时根消息 `activeRevision` 标记所指的变体，或把已标记但从未
   归档的分支存为新变体），因此上次归档之后追加的内容不会丢失。当该系列
   存在于持久转录本中时，恢复分支之前的前缀取自转录本而非调用方。幸存
-  消息保留所属的 `turn_id`
+  消息保留已知精确所属的 `turn_id`——恢复分支的已知链接是操作证据，不从载荷单独
+  推导、恢复时不静默置空；未知/部分归档归属保持未知，不自动拒绝。该切换是可中断
+  恢复的发布（ADR 0366）：绑定精确目标变体、完整记录内容链、独立 compaction 链、稳定铸造行 id 与相同 id 序列 post 元组证明的瞬时发布意图先于转录发布持久化，索引
+  在意图删除前以作用域 `synchronous=FULL` 提交（两种激活重排分支——已验证的后缀
+  重排与全量重排——均如此），因此窗口内崩溃重开后呈现已发布分支或完整旧状态
+  ——重新归档计划进意图、仅在经检查的发布后追加（append-once：重复回放不再追加；超大载荷存于同步的内容寻址 stage blob、回放时先验证后写入；铸造尚未翻转实时
+  家族），归档 DB 变更与 active 翻转延迟进同一 FULL 事务（归档文件先同步），不泄漏到
+  旧状态——歧义（相同 id/计数/元数据、目标分支缺失或损坏、意图证据缺失）时该会话
+  fail-closed 栅栏且不作盲目重排回退。该切换当前无作用域丢弃守卫：不声称受保护行
+  或 running-turn 拒绝。请求与响应形状不变；协议仍为 v11
 - `session.beginTurn`
 - `session.queuePush` / `session.queueList` / `session.queueRemove` /
   `session.queuePrioritize` / `session.queueReorder` —— Host 拥有的回合队列

@@ -1791,6 +1791,33 @@ pub(crate) fn write_transcript_with_compactions_intent(
     .unwrap_or_default())
 }
 
+/// [`write_transcript_with_compactions_intent`] for a caller that
+/// already holds the session write lock across a staging window
+/// that must stay exclusive until the journal lands (publication
+/// stage blob -> intent). The caller keeps and drops the guard;
+/// the funnel does not re-acquire the non-reentrant lock.
+pub(crate) fn write_transcript_with_compactions_intent_preheld(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    intent: scoped_intent::Payload,
+    _held_guard: &child_pack::SessionWriteGuard,
+) -> Result<String> {
+    Ok(write_transcript_with_compactions_guarded_inner(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        None,
+        Some(intent),
+        true,
+    )?
+    .unwrap_or_default())
+}
+
 /// [`write_transcript_with_compactions`] returning the post-publish
 /// source stamp captured under the session write lock — the only
 /// stamp a later certificate plant may use for this transition.
@@ -1846,6 +1873,28 @@ fn write_transcript_with_compactions_guarded(
     expected_stamp: Option<&TranscriptSourceStamp>,
     intent: Option<scoped_intent::Payload>,
 ) -> Result<Option<String>> {
+    write_transcript_with_compactions_guarded_inner(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        expected_stamp,
+        intent,
+        false,
+    )
+}
+
+fn write_transcript_with_compactions_guarded_inner(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    expected_stamp: Option<&TranscriptSourceStamp>,
+    intent: Option<scoped_intent::Payload>,
+    lock_held: bool,
+) -> Result<Option<String>> {
     // Fold every accepted Task snapshot into the rows about to become the
     // transcript, before anything is replaced. The sidecar is derived state and
     // may be pruned afterwards, so the rewritten file has to carry the settled
@@ -1857,7 +1906,11 @@ fn write_transcript_with_compactions_guarded(
     for record in records {
         child_pack::refuse_shell(record)?;
     }
-    let _guard = child_pack::session_write_lock(data_dir, session_id);
+    // A caller that already holds the session write lock across its
+    // own staging window (publication staging -> journal) passes
+    // `lock_held` so the window stays mutually exclusive with
+    // stage-blob reclaim; the guard token is theirs to drop.
+    let _guard = (!lock_held).then(|| child_pack::session_write_lock(data_dir, session_id));
     if let Some(expected) = expected_stamp {
         if !transcript_source_stamp_matches(data_dir, session_id, expected) {
             return Ok(None);
@@ -1993,6 +2046,12 @@ fn write_transcript_with_compactions_guarded(
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
+    // Test-only crash seam: the rewrite rename + checked namespace
+    // sync have landed, but no caller-side database transaction can
+    // have run yet. Fires for intent-carrying and plain publishes
+    // alike (the scoped splice has its own seam in
+    // `commit_splice_discard`); production compiles it to a no-op.
+    post_swap_crash_test_hook(session_id);
     // Post-publish stamp captured under the write lock: returned to
     // the caller (the only stamp a certificate may plant for this
     // transition) and, for intent-carrying publishes, also refined
@@ -3464,6 +3523,60 @@ pub fn append_revision(data_dir: &Path, session_id: &str, record: &RevisionRecor
         .with_context(|| format!("append revisions {}", path.display()))
 }
 
+/// Append one planned archived branch exactly once: when the latest
+/// matching revisions line already carries this exact record (the
+/// common retry shape after a crash between append and DB commit),
+/// nothing is written, so replay and repeated attempts never grow
+/// the file. `exact_line` carries the verified staged segment bytes
+/// (including its trailing newline) when the record was materialized
+/// from the publication stage file; the appended bytes are then the
+/// segment verbatim. Comparison is over the parsed record's full
+/// serialization, so HashMap iteration order cannot defeat it.
+pub fn append_revision_record_once(
+    data_dir: &Path,
+    session_id: &str,
+    record: &RevisionRecord,
+    exact_line: Option<&[u8]>,
+) -> Result<()> {
+    if let Some(RevisionPayload::Stored(existing)) = read_revision(
+        data_dir,
+        session_id,
+        &record.root_user_id,
+        record.revision_index,
+    )? {
+        // Semantic equality, not byte equality of a fresh
+        // serialization: `turns` is a HashMap, so its serialized
+        // order varies per map instance and must not defeat the
+        // skip. Messages compare per record (their fields and
+        // Value blocks serialize deterministically).
+        let same_messages = existing.messages.len() == record.messages.len()
+            && existing
+                .messages
+                .iter()
+                .zip(record.messages.iter())
+                .all(|(left, right)| {
+                    serde_json::to_vec(left).ok() == serde_json::to_vec(right).ok()
+                });
+        if existing.root_user_id == record.root_user_id
+            && existing.revision_index == record.revision_index
+            && existing.created_at == record.created_at
+            && existing.turns == record.turns
+            && same_messages
+        {
+            return Ok(());
+        }
+    }
+    let path = revisions_path(data_dir, session_id)?;
+    let text = match exact_line {
+        Some(bytes) => {
+            let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            String::from_utf8(trimmed.to_vec()).context("staged revision line is not UTF-8")?
+        }
+        None => tagged("revision", record)?,
+    };
+    append_line(&path, None, text).with_context(|| format!("append revisions {}", path.display()))
+}
+
 /// Append the reference line for a branch that is still live. Cheap by
 /// construction: this is the line every finished turn writes, so it must not
 /// scale with the branch it names.
@@ -3673,8 +3786,11 @@ pub fn read_revision(
 
 /// Remove a session's transcript, revisions, and any temp leftover
 /// (idempotent, best-effort). Called only from session deletion — transcript
-/// files are user data and have no age/orphan sweep.
-pub fn remove_session_files(data_dir: &Path, session_id: &str) {
+/// files are user data and have no age/orphan sweep. Returns whether
+/// publication evidence (journal + stage blobs) was retained because
+/// the checked intent unlink could not be made durable; callers that
+/// track pending/fence state must keep it until recovery finishes.
+pub fn remove_session_files(data_dir: &Path, session_id: &str) -> bool {
     // Whole removal under the session write lock: a concurrent
     // delegation-runs publish (session + build locks, exact source
     // recheck) serializes against deletion instead of interleaving
@@ -3684,15 +3800,33 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     // then the build stripe (in `invalidate`). No caller holds the
     // session lock across this call (the lock is non-reentrant).
     let _guard = child_pack::session_write_lock(data_dir, session_id);
+    // Checked intent unlink FIRST, under the lock, before anything
+    // the journal references is removed: stage blobs are dropped
+    // only after the unlink is directory-synced, so a lost sync
+    // can never strand a resurrected journal without its blob.
+    // On sync failure the journal and its stage blobs are retained
+    // (everything else still goes); recovery re-runs the checked
+    // clear and reclaims the retained evidence.
+    let retain_intent_evidence = match scoped_intent::clear_intent(data_dir, session_id) {
+        Ok(()) => false,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                %session_id,
+                "intent clear sync failed during session removal; stage evidence retained"
+            );
+            true
+        }
+    };
     layout::invalidate(data_dir, session_id);
     let Ok(transcript) = transcript_path(data_dir, session_id) else {
-        return;
+        return retain_intent_evidence;
     };
     let Ok(revisions) = revisions_path(data_dir, session_id) else {
-        return;
+        return retain_intent_evidence;
     };
     let Ok(inflight) = inflight_path(data_dir, session_id) else {
-        return;
+        return retain_intent_evidence;
     };
     if let Err(error) = snapshots::discard(data_dir, session_id) {
         tracing::warn!(%error, "snapshot cleanup failed");
@@ -3704,6 +3838,19 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     retained_proof::forget(data_dir, session_id);
     child_pack::remove_packs(data_dir, session_id);
     let intent_file = scoped_intent::intent_path(data_dir, session_id);
+    // Publication stage blobs: exact-pattern names for this session
+    // alone, removed only after the checked intent unlink above
+    // landed. When that unlink sync failed the blobs stay with the
+    // retained journal for recovery.
+    if !retain_intent_evidence {
+        for path in scoped_intent::stage_blob_paths(data_dir, session_id) {
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %path.display(), %error, "publication stage cleanup failed");
+                }
+            }
+        }
+    }
     for path in [
         transcript.with_extension("jsonl.tmp"),
         transcript.with_extension("scoped-delete-intent.json.tmp"),
@@ -3716,7 +3863,8 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
         inflight,
     ]
     .into_iter()
-    .chain(intent_file)
+    .into_iter()
+    .chain(intent_file.filter(|_| !retain_intent_evidence))
     .collect::<Vec<_>>()
     .iter()
     {
@@ -3726,6 +3874,7 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
             }
         }
     }
+    retain_intent_evidence
 }
 
 #[cfg(test)]
