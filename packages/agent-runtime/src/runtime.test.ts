@@ -5396,48 +5396,64 @@ describe("DesktopAgentRuntime assistant thinking events", () => {
       await handleAgentEvent({ type: "agent_end", messages: [] });
     });
 
-    await runtime.prompt("which provider?", "user-1");
+    try {
+      await runtime.prompt("which provider?", "user-1");
 
-    const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
-    expect(agent.continue).toHaveBeenCalledOnce();
-    expect(promptDuringRerun).toContain("<no_output_recovery>");
-    // One-shot: the nudge does not ride along on later prompts.
-    expect(agent.state.systemPrompt).not.toContain("<no_output_recovery>");
-    expect(events.some((event) => event.type === "error")).toBe(false);
-    // One bubble, and the user never sees the empty turn it replaced.
-    expect(events.filter((event) => event.type === "message_start")).toHaveLength(1);
-    expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
-    expect(
-      events.filter(
+      const events = onEvent.mock.calls.map(([envelope]) => (envelope as any).event);
+      expect(agent.continue).toHaveBeenCalledOnce();
+      expect(promptDuringRerun).toContain("<no_output_recovery>");
+      // One-shot: the nudge does not ride along on later prompts.
+      expect(agent.state.systemPrompt).not.toContain("<no_output_recovery>");
+      expect(events.some((event) => event.type === "error")).toBe(false);
+      // One bubble, and the user never sees the empty turn it replaced.
+      expect(events.filter((event) => event.type === "message_start")).toHaveLength(1);
+      expect(events.filter((event) => event.type === "agent_end")).toHaveLength(1);
+      const completeEnds = events.filter(
         (event) =>
           event.type === "message_end" && event.message?.status === "complete",
-      ),
-    ).toHaveLength(1);
-    expect(events.at(-1)?.type).toBe("agent_end");
-    expect(events).toContainEqual(
-      expect.objectContaining({
-        type: "message_end",
-        message: expect.objectContaining({
-          status: "complete",
-          content: "provider B, because …",
+      );
+      // Intentional finality promotion: the recovered row first settles as
+      // non_final at its message_end, then the terminal agent_end boundary
+      // promotes the same row to final (metadata-only, same id).
+      expect(completeEnds).toHaveLength(2);
+      const [settledEnd, promotedEnd] = completeEnds;
+      expect(settledEnd.message.responseFinality).toBe("non_final");
+      expect(promotedEnd.message.responseFinality).toBe("final");
+      expect(promotedEnd.message.id).toBe(settledEnd.message.id);
+      expect(events.indexOf(promotedEnd)).toBeGreaterThan(
+        events.indexOf(settledEnd),
+      );
+      expect(promotedEnd.message).toEqual({
+        ...settledEnd.message,
+        responseFinality: "final",
+      });
+      expect(events.at(-1)?.type).toBe("agent_end");
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "message_end",
+          message: expect.objectContaining({
+            status: "complete",
+            content: "provider B, because …",
+          }),
         }),
-      }),
-    );
-    // The silent attempt never commits: its re-run break returns before the
-    // terminal block. The recovered attempt samples its own full provider
-    // output over its own request span.
-    expect(
-      events.find(
-        (event) => event.type === "message_end" && event.message?.status === "complete",
-      )?.message.throughput,
-    ).toEqual({
-      tokens: 1,
-      durationMs: 120,
-      samples: 1,
-      basis: "request",
-    });
+      );
+      // The silent attempt never commits: its re-run break returns before the
+      // terminal block. The recovered attempt samples its own full provider
+      // output over its own request span.
+      expect(
+        events.find(
+          (event) => event.type === "message_end" && event.message?.status === "complete",
+        )?.message.throughput,
+      ).toEqual({
+        tokens: 1,
+        durationMs: 120,
+        samples: 1,
+        basis: "request",
+      });
 
-    nowSpy.mockRestore();
+    } finally {
+      nowSpy.mockRestore();
+    }
     await runtime.dispose();
   });
 

@@ -294,12 +294,79 @@ globalThis.thinkingRowProbe = async () => {
       },
     );
 
-    // ── 4. A tool row beside it keeps its monospace summary ──
+    // ── 4. A description summary is prose; a structured command stays mono ──
+    // The headed turn's Bash row carries both a command and the model's own
+    // description. Its summary key is the description, so the row carries no
+    // is-code class and wears the sans prose face. A Bash row with a command
+    // and no description summarizes the command itself, keeping the mono
+    // is-code face. Both faces are checked against the tokens' own computed
+    // families, measured on probe elements rather than a hard-coded stack.
+    const tokenFontFamily = (token: string) => {
+      const probeElement = document.createElement("span");
+      probeElement.style.cssText =
+        "position:absolute;left:-9999px;top:0;" + `font-family:var(${token});`;
+      document.body.append(probeElement);
+      const family = getComputedStyle(probeElement).fontFamily;
+      probeElement.remove();
+      return family;
+    };
+    const sansFamily = tokenFontFamily("--font-sans");
+    const monoFamily = tokenFontFamily("--font-mono");
     check("the tool row renders its own summary", Boolean(toolSummary));
     check(
-      "the tool summary keeps the monospace face",
-      Boolean(toolSummary) && prefersMono(getComputedStyle(toolSummary!).fontFamily),
-      toolSummary ? getComputedStyle(toolSummary).fontFamily : null,
+      "the description-summarized tool row shows the description",
+      toolSummary?.textContent === "Run the tests",
+      toolSummary?.textContent,
+    );
+    check(
+      "the description summary keeps the prose sans face",
+      Boolean(toolSummary) &&
+        !toolSummary!.classList.contains("is-code") &&
+        sansFamily !== monoFamily &&
+        getComputedStyle(toolSummary!).fontFamily === sansFamily,
+      toolSummary
+        ? {
+            fontFamily: getComputedStyle(toolSummary).fontFamily,
+            sansFamily,
+            monoFamily,
+            className: toolSummary.className,
+          }
+        : null,
+    );
+    const codeHost = mount(
+      narrow,
+      <ToolRow
+        message={message("code-command", "", {
+          role: "tool",
+          toolName: "Bash",
+          toolCallId: "code-call",
+          toolStatus: "success",
+          toolArgs: { command: "pnpm test --filter desktop" },
+          toolResult: { details: { exitCode: 0, stdout: "ok", stderr: "" } },
+        })}
+      />,
+    );
+    await settle();
+    const codeSummary = codeHost.querySelector<HTMLElement>(".tool-row-summary");
+    check("the command-only tool row renders its summary", Boolean(codeSummary));
+    check(
+      "the command-only row shows the structured command",
+      codeSummary?.textContent === "pnpm test --filter desktop",
+      codeSummary?.textContent,
+    );
+    check(
+      "the structured command keeps the monospace face",
+      Boolean(codeSummary) &&
+        codeSummary!.classList.contains("is-code") &&
+        getComputedStyle(codeSummary!).fontFamily === monoFamily &&
+        prefersMono(getComputedStyle(codeSummary!).fontFamily),
+      codeSummary
+        ? {
+            fontFamily: getComputedStyle(codeSummary).fontFamily,
+            monoFamily,
+            className: codeSummary.className,
+          }
+        : null,
     );
     check(
       "the tool summary is not the thinking preview",
