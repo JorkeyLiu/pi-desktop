@@ -226,7 +226,8 @@ fn splice_commit_updates_only_shifted_survivors_with_multiple_holes() {
         revision_root: None,
         index_columns: HashMap::new(),
     };
-    commit_splice_scoped_db(&db, &session.id, &plan).unwrap();
+    let baseline = db.cert_counters();
+    commit_splice_scoped_db(&db, &session.id, &plan, baseline).unwrap();
 
     let conn = db.conn();
     let mut stmt = conn

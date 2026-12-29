@@ -38,6 +38,7 @@ pub mod prefix_digest;
 pub mod projection;
 pub mod retained_proof;
 pub mod scope;
+pub(crate) mod scoped_intent;
 pub mod snapshots;
 #[cfg(test)]
 use layout::refresh_layout;
@@ -1760,27 +1761,71 @@ pub fn write_transcript_with_compactions(
         records,
         compactions,
         None,
+        None,
     )
     .map(|_| ())
 }
 
-/// Stamp-guarded [`write_transcript_with_compactions`] for publishes
-/// prepared off-lock.
-///
-/// Under the session write lock, the live source must still carry
-/// exactly `expected` (owner + every pack generation + snapshot
-/// sidecar). A moved source publishes nothing: the caller retries
-/// from a fresh preparation, never a stale overwrite. Snapshot
-/// planning above reads the pre-lock file, and on a moved source its
-/// result is discarded by this same check.
-pub(crate) fn write_transcript_with_compactions_if_stamp(
+/// [`write_transcript_with_compactions`] carrying a durable
+/// scoped-delete intent, written inside the funnel's session write
+/// lock before anything is published.
+pub(crate) fn write_transcript_with_compactions_intent(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+    intent: scoped_intent::Payload,
+) -> Result<String> {
+    // No expected stamp: the publish always lands, so the guarded
+    // result is the post-publish stamp captured under the write lock.
+    Ok(write_transcript_with_compactions_guarded(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        None,
+        Some(intent),
+    )?
+    .unwrap_or_default())
+}
+
+/// [`write_transcript_with_compactions`] returning the post-publish
+/// source stamp captured under the session write lock — the only
+/// stamp a later certificate plant may use for this transition.
+pub(crate) fn write_transcript_with_compactions_stamped(
+    data_dir: &Path,
+    session_id: &str,
+    session_created_at: &str,
+    records: &[MessageRecord],
+    compactions: &[CompactionRecord],
+) -> Result<String> {
+    Ok(write_transcript_with_compactions_guarded(
+        data_dir,
+        session_id,
+        session_created_at,
+        records,
+        compactions,
+        None,
+        None,
+    )?
+    .unwrap_or_default())
+}
+
+/// Stamp-guarded intent-carrying rewrite for off-lock prepared scoped
+/// publishes: under the session write lock the live source must still
+/// carry exactly `expected`; a moved source publishes nothing and the
+/// caller retries from a fresh preparation.
+pub(crate) fn write_transcript_with_compactions_if_stamp_intent(
     data_dir: &Path,
     session_id: &str,
     session_created_at: &str,
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
     expected: &TranscriptSourceStamp,
-) -> Result<bool> {
+    intent: scoped_intent::Payload,
+) -> Result<Option<String>> {
     write_transcript_with_compactions_guarded(
         data_dir,
         session_id,
@@ -1788,6 +1833,7 @@ pub(crate) fn write_transcript_with_compactions_if_stamp(
         records,
         compactions,
         Some(expected),
+        Some(intent),
     )
 }
 
@@ -1798,7 +1844,8 @@ fn write_transcript_with_compactions_guarded(
     records: &[MessageRecord],
     compactions: &[CompactionRecord],
     expected_stamp: Option<&TranscriptSourceStamp>,
-) -> Result<bool> {
+    intent: Option<scoped_intent::Payload>,
+) -> Result<Option<String>> {
     // Fold every accepted Task snapshot into the rows about to become the
     // transcript, before anything is replaced. The sidecar is derived state and
     // may be pruned afterwards, so the rewritten file has to carry the settled
@@ -1813,8 +1860,22 @@ fn write_transcript_with_compactions_guarded(
     let _guard = child_pack::session_write_lock(data_dir, session_id);
     if let Some(expected) = expected_stamp {
         if !transcript_source_stamp_matches(data_dir, session_id, expected) {
-            return Ok(false);
+            return Ok(None);
         }
+    }
+    // Durable scoped-delete intent before anything is published: a
+    // checked-sync failure refuses here, with the old file intact and
+    // no temp staged yet. The post stamp is filled in after publish
+    // (the new generation/owner identities are not predictable
+    // beforehand); recovery also guards on exact id sequences.
+    if let Some(intent) = &intent {
+        let mut payload = intent.clone();
+        if payload.pre_stamp.is_empty() {
+            if let Some(live) = transcript_source_stamp(data_dir, session_id) {
+                payload.pre_stamp = live.encode();
+            }
+        }
+        scoped_intent::write_intent(data_dir, session_id, &payload)?;
     }
     let path = transcript_path(data_dir, session_id)?;
     if let Some(parent) = path.parent() {
@@ -1900,16 +1961,54 @@ fn write_transcript_with_compactions_guarded(
         pack_writer.flush()?;
         pack_writer.get_ref().sync_data()?;
     }
+    // Intent-covered publishes need the checked directory sync after
+    // both the pack rename and the owner rename: a failure propagates
+    // here, before any database commit or intent clear, with the
+    // durable intent retained for recovery.
+    let checked_publish = intent.is_some();
     let published = if has_children {
-        child_pack::publish_rewrite(data_dir, session_id, gen, true, &pack_tmp, &tmp)
+        child_pack::publish_rewrite(
+            data_dir,
+            session_id,
+            gen,
+            true,
+            &pack_tmp,
+            &tmp,
+            checked_publish,
+        )
     } else {
         let _ = fs::remove_file(&pack_tmp);
-        child_pack::publish_rewrite(data_dir, session_id, gen, false, &pack_tmp, &tmp)
+        child_pack::publish_rewrite(
+            data_dir,
+            session_id,
+            gen,
+            false,
+            &pack_tmp,
+            &tmp,
+            checked_publish,
+        )
     };
     if let Err(error) = published {
         let _ = fs::remove_file(&pack_tmp);
         let _ = fs::remove_file(&tmp);
         return Err(error);
+    }
+    // Post-publish stamp captured under the write lock: returned to
+    // the caller (the only stamp a certificate may plant for this
+    // transition) and, for intent-carrying publishes, also refined
+    // into the durable intent.
+    let published_stamp = transcript_source_stamp(data_dir, session_id)
+        .map(|stamp| stamp.encode())
+        .unwrap_or_default();
+    if intent.is_some() && !published_stamp.is_empty() {
+        let mut payload = intent.clone().expect("checked above");
+        payload.post_stamp = published_stamp.clone();
+        if let Err(error) = scoped_intent::write_intent(data_dir, session_id, &payload) {
+            // The pre-publish durable intent (empty post stamp) still
+            // guards recovery by exact id sequences; only the stamp
+            // refinement is lost.
+            tracing::warn!(%error, "failed to refine scoped-delete intent post stamp");
+        }
     }
     layout::invalidate(data_dir, session_id);
     // Every packed frame in the published file was written from its record
@@ -1936,7 +2035,7 @@ fn write_transcript_with_compactions_guarded(
             tracing::warn!(%error, "failed to prune delegation snapshot sidecar after rewrite");
         }
     }
-    Ok(true)
+    Ok(Some(published_stamp))
 }
 
 /// Swap a fully written temp file over its target, atomically.
@@ -2000,6 +2099,42 @@ fn fail_swap_into_place_for_test(destination: &Path) -> bool {
     registered.remove(&fragment);
     true
 }
+/// Test-only one-shot crash after the splice rename has landed (and the
+/// directory has been synced) but before `commit_splice_discard` returns
+/// to its caller — i.e. after the new transcript file is authoritative
+/// and before any caller-side database transaction can run. Arming is
+/// keyed by exact session id so parallel tests never consume another
+/// test's injection; firing panics, which the test catches as the
+/// simulated process death. Production builds compile the hook to a
+/// no-op at the same seam.
+#[cfg(test)]
+static POST_SWAP_CRASH_SESSIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn arm_post_swap_crash_for_test(session_id: &str) {
+    POST_SWAP_CRASH_SESSIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string());
+}
+
+#[cfg(test)]
+pub(crate) fn post_swap_crash_test_hook(session_id: &str) {
+    let Some(registered) = POST_SWAP_CRASH_SESSIONS.get() else {
+        return;
+    };
+    let armed = registered.lock().unwrap().remove(session_id);
+    if armed {
+        panic!("injected post-swap crash for session {session_id}");
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn post_swap_crash_test_hook(_session_id: &str) {}
 
 /// Rewrite exactly one message line, copying every other line through
 /// verbatim. Returns false when the id is not in the file.
@@ -2224,6 +2359,56 @@ pub(crate) fn transcript_source_stamp_matches(
     transcript_source_stamp(data_dir, session_id).as_ref() == Some(stamp)
 }
 
+fn encode_stamp_component(
+    out: &mut String,
+    kind: &str,
+    len: u64,
+    modified: std::time::SystemTime,
+    identity: &layout::FileIdentity,
+) {
+    let (secs, nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (duration.as_secs(), duration.subsec_nanos()),
+        Err(_) => (0, 0),
+    };
+    match identity {
+        layout::FileIdentity::Available {
+            platform,
+            volume_id,
+            file_id,
+        } => {
+            out.push_str(&format!(
+                "{kind}:{len}:{secs}.{nanos}:{platform}:{:x}:{};",
+                volume_id,
+                hex::encode(file_id)
+            ));
+        }
+        layout::FileIdentity::Unavailable => {
+            out.push_str(&format!("{kind}:{len}:{secs}.{nanos}:unavailable;"));
+        }
+    }
+}
+
+impl TranscriptSourceStamp {
+    /// Canonical string encoding of the full stamp (owner, every pack
+    /// generation in capture order, snapshot sidecar), for the durable
+    /// scoped-delete intent and the connection-local certificate.
+    /// Equality of encodings is equality of stamps.
+    pub(crate) fn encode(&self) -> String {
+        let mut out = String::new();
+        encode_stamp_component(&mut out, "owner", self.owner.0, self.owner.1, &self.owner.2);
+        for (gen, len, modified, identity) in &self.packs {
+            encode_stamp_component(&mut out, &format!("pack{gen}"), *len, *modified, identity);
+        }
+        match &self.sidecar {
+            Some((len, modified, identity)) => {
+                encode_stamp_component(&mut out, "sidecar", *len, *modified, identity)
+            }
+            None => out.push_str("sidecar:none;"),
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 struct SplicePrepGate {
     entered: std::sync::mpsc::Sender<()>,
@@ -2332,6 +2517,10 @@ pub(crate) struct SpliceProof {
     /// against the proof or the strict columns before committing); tail
     /// and legacy splices never re-register.
     pub(crate) allow_reregister: bool,
+    /// Durable scoped-delete intent payload the committing caller
+    /// attaches for a scoped deletion; `None` publishes legacy-style
+    /// with no crash-gap coverage.
+    pub(crate) intent: Option<scoped_intent::Payload>,
     staged_tmp: PathBuf,
 }
 
@@ -2341,9 +2530,14 @@ impl Drop for SpliceProof {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SpliceOutcome {
-    Applied,
+    /// The rename landed under the session write lock. `post_stamp`
+    /// is the exact post-rename source stamp predicted under that
+    /// lock (staged owner + proof packs/sidecar) — the only stamp a
+    /// later certificate plant may use, never a resample taken after
+    /// the lock was released.
+    Applied { post_stamp: String },
     /// The source moved (or a component vanished) between preparation
     /// and commit; nothing was renamed and the caller retries or falls
     /// back to the full validating path.
@@ -3044,6 +3238,7 @@ pub(crate) fn prepare_splice_discard(
         retained_proof: retained_proof_hit,
         retained_metas,
         allow_reregister: allow_retained_proof,
+        intent: None,
         staged_tmp: tmp,
     }))
 }
@@ -3061,11 +3256,50 @@ pub(crate) fn commit_splice_discard(
     if !transcript_source_stamp_matches(data_dir, session_id, &proof.stamp) {
         return Ok(SpliceOutcome::Stale);
     }
+    // Durable intent first, inside the session write lock and before
+    // the rename: a checked-sync failure here refuses the publish
+    // while the old file and the database are both still intact. The
+    // post stamp is predictable for a splice (the staged owner keeps
+    // its identity across the rename; packs and sidecar are untouched).
+    // The exact post-rename stamp, predicted under the write lock:
+    // the staged owner keeps its identity across the rename and the
+    // packs/sidecar are untouched by a splice. Computed whether or
+    // not an intent rides along — callers plant certificates from
+    // this value only, never from a post-lock resample.
+    let predicted_post_stamp = stamp_one(&proof.staged_tmp)
+        .map(|owner| {
+            TranscriptSourceStamp {
+                owner,
+                packs: proof.stamp.packs.clone(),
+                sidecar: proof.stamp.sidecar.clone(),
+            }
+            .encode()
+        })
+        .unwrap_or_default();
+    if let Some(intent) = &proof.intent {
+        let mut payload = intent.clone();
+        if payload.pre_stamp.is_empty() {
+            payload.pre_stamp = proof.stamp.encode();
+        }
+        if payload.post_stamp.is_empty() {
+            payload.post_stamp = predicted_post_stamp.clone();
+        }
+        scoped_intent::write_intent(data_dir, session_id, &payload)?;
+    }
     let path = transcript_path(data_dir, session_id)?;
     swap_into_place(&proof.staged_tmp, &path)?;
     if let Some(parent) = path.parent() {
-        child_pack::fsync_dir(parent);
+        if child_pack::dir_sync_checked_supported() {
+            child_pack::fsync_dir_checked(parent)?;
+        } else {
+            child_pack::fsync_dir(parent);
+        }
     }
+    // Deterministic test seam: the rename above is durable (file synced
+    // before the swap, directory synced after it) and no caller-side
+    // database transaction has run yet. A crash here is exactly the
+    // new-file/old-database window recovery must close.
+    post_swap_crash_test_hook(session_id);
     layout::invalidate(data_dir, session_id);
     if proof.allow_reregister && !proof.retained_metas.is_empty() {
         // Only an explicit scoped turn/after splice reaches here with its
@@ -3098,7 +3332,9 @@ pub(crate) fn commit_splice_discard(
     // launches keep theirs for a resurrected revision copy, and every
     // other key is untouched — the sidecar keeps its exact bytes and
     // file identity across an ordinary scoped splice.
-    Ok(SpliceOutcome::Applied)
+    Ok(SpliceOutcome::Applied {
+        post_stamp: predicted_post_stamp,
+    })
 }
 
 /// The stamp pair stored on one transcript line, when the line is the `id`
@@ -3448,8 +3684,10 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
     delegation_runs::invalidate(data_dir, session_id);
     retained_proof::forget(data_dir, session_id);
     child_pack::remove_packs(data_dir, session_id);
+    let intent_file = scoped_intent::intent_path(data_dir, session_id);
     for path in [
         transcript.with_extension("jsonl.tmp"),
+        transcript.with_extension("scoped-delete-intent.json.tmp"),
         transcript.with_extension("jsonl.layout"),
         transcript.with_extension("jsonl.layout.tmp"),
         transcript.with_extension("layout.tmp"),
@@ -3457,8 +3695,13 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) {
         revisions,
         inflight.with_extension("json.tmp"),
         inflight,
-    ] {
-        if let Err(error) = fs::remove_file(&path) {
+    ]
+    .into_iter()
+    .chain(intent_file)
+    .collect::<Vec<_>>()
+    .iter()
+    {
+        if let Err(error) = fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(path = %path.display(), %error, "transcript cleanup failed");
             }
@@ -4635,7 +4878,7 @@ mod tests {
         assert!(staged.contains("cp-prior"));
         assert!(matches!(
             commit_splice_discard(dir.path(), "s1", &proof).unwrap(),
-            SpliceOutcome::Applied
+            SpliceOutcome::Applied { .. }
         ));
         drop(proof);
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);

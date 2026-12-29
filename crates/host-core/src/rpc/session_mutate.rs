@@ -365,12 +365,32 @@ async fn delete_scoped_full_off_lock(
         }
         if prepared.deleted_ids().is_empty() {
             let st = state.lock().await;
-            let result = sessions::reseat_prepared_scoped_full(&st.db, session_id, &prepared)
+            let result = sessions::reseat_prepared_scoped_full(&st.db, session_id, &prepared, None)
                 .map_err(session_collaboration_rpc_err)?;
             return Ok(Some(
                 serde_json::to_value(result)
                     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
             ));
+        }
+        // Publish knowledge before the off-lock publish: from here a
+        // missing/unavailable intent must not dissolve the fence —
+        // the watcher fences every publish/reseat failure, and a
+        // stale publish clears the mark below (nothing published).
+        {
+            let st = state.lock().await;
+            // Resolve any prior pending intent (and its in-memory
+            // evidence) BEFORE marking/publishing this one: the
+            // publish writes its intent at the same path, and must
+            // never overwrite unresolved proof of a previous
+            // transition. Validate already ensured once; re-ensure
+            // at the mark seam so nothing pending survives into this
+            // publication.
+            sessions::ensure_scoped_delete_recovered(&st.db, session_id)
+                .map_err(session_collaboration_rpc_err)?;
+            // No payload is known on this path (the publish builds
+            // its intent off-lock); knowledge without evidence
+            // still fences until strict replay.
+            st.db.mark_pending_intent(session_id, None);
         }
         // Publish admission, reacquired fresh (the preparation permits
         // were released with the preparation closure). Expiring here
@@ -386,7 +406,8 @@ async fn delete_scoped_full_off_lock(
             .await
             .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
         session_get::check_budget(&started)?;
-        let (publish_tx, publish_rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
+        let (publish_tx, publish_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
         let (reseat_tx, reseat_rx) =
             tokio::sync::oneshot::channel::<Result<Option<Value>, JsonRpcError>>();
         let watcher_state = state.clone();
@@ -394,23 +415,46 @@ async fn delete_scoped_full_off_lock(
         let watcher_prepared = prepared.clone();
         tokio::spawn(async move {
             let message = match publish_rx.await {
-                Ok(Ok(true)) => {
+                Ok(Ok(Some(published_stamp))) => {
                     let reseated = {
                         let st = watcher_state.lock().await;
                         sessions::reseat_prepared_scoped_full(
                             &st.db,
                             &watcher_sid,
                             &watcher_prepared,
+                            Some(published_stamp),
                         )
                     };
                     match reseated {
                         Ok(result) => Ok(Some(serde_json::to_value(result).unwrap_or(Value::Null))),
-                        Err(error) => Err(session_collaboration_rpc_err(error)),
+                        Err(error) => {
+                            // A failed reseat after publish must fence
+                            // until replay reconciles; never serve the
+                            // stale index behind the published file.
+                            let st = watcher_state.lock().await;
+                            st.db.fence_session(&watcher_sid);
+                            Err(session_collaboration_rpc_err(error))
+                        }
                     }
                 }
-                Ok(Ok(false)) => Ok(None),
-                Ok(Err(message)) => Err(rpc_err(1000, message, "INTERNAL")),
-                Err(_) => Err(rpc_err(1000, "publish task lost", "INTERNAL")),
+                Ok(Ok(None)) => {
+                    // Stale: the stamp-guarded publish checked the
+                    // source before any intent write and published
+                    // nothing, so the pending mark is discharged.
+                    let st = watcher_state.lock().await;
+                    st.db.clear_pending_intent(&watcher_sid);
+                    Ok(None)
+                }
+                Ok(Err(message)) => {
+                    let st = watcher_state.lock().await;
+                    st.db.fence_session(&watcher_sid);
+                    Err(rpc_err(1000, message, "INTERNAL"))
+                }
+                Err(_) => {
+                    let st = watcher_state.lock().await;
+                    st.db.fence_session(&watcher_sid);
+                    Err(rpc_err(1000, "publish task lost", "INTERNAL"))
+                }
             };
             let _ = reseat_tx.send(message);
         });
@@ -421,7 +465,6 @@ async fn delete_scoped_full_off_lock(
             let _permit = permit;
             let _session_permit = session_permit;
             let outcome = sessions::publish_prepared_scoped_full(&pub_dir, &pub_sid, &pub_prepared)
-                .map(|outcome| outcome == transcripts::SpliceOutcome::Applied)
                 .map_err(|e| e.to_string());
             let _ = publish_tx.send(outcome);
         })
@@ -981,7 +1024,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = sessions::reseat_prepared_scoped_full(&db, &session.id, &prepared).unwrap();
+        let result =
+            sessions::reseat_prepared_scoped_full(&db, &session.id, &prepared, None).unwrap();
         assert!(result.deleted_ids.is_empty());
         assert_eq!(
             result.kept_count, 4,

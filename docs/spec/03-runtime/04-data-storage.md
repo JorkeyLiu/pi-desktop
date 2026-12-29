@@ -139,7 +139,8 @@ to an absolute path before it reaches host-core as a child-process variable.
 │    ├── <sessionId>.revisions.jsonl # regenerate branches, append-only
 │    ├── <sessionId>.snapshots.jsonl # delegation Task snapshots (ADR 0335, schema 1; append + amortized fold)
 │    ├── .snapshots.lock             # one shared stable cross-process sidecar write lock (never renamed/replaced/unlinked)
-│    └── <sessionId>.inflight.json   # streaming reply checkpoint (D299), transient
+│    ├── <sessionId>.inflight.json   # streaming reply checkpoint (D299), transient
+│    └── <sessionId>.scoped-delete-intent.json # transient scoped-delete crash journal (§2.1), absent after a complete delete
  ├── secrets/             # encrypted secret blobs + .machine-key (unchanged)
  ├── config-sync/         # encrypted sync base/pending bundles — host-core only
  ├── attachments/         # content-addressed blobs (sha256 name), refs from messages
@@ -599,6 +600,179 @@ bounded regular-file read: a symlink final component, a
 non-regular path, an oversize or non-UTF-8 file, and growth past
 the bound during the read are plain misses, and source stamps
 likewise require regular files.
+**Scoped-delete intent and connection-local certificate (ordinary
+`turn`/`after` only).** An ordinary explicit `turn`/`after` scoped
+delete publishes the transcript file before its index transaction
+(§5); without a journal, death between the rename and the commit
+would strand stale index rows behind a file that no longer contains
+them. For these paths, the host writes one transient, bounded,
+self-checked intent file `sessions/<sessionId>.scoped-delete-intent.json`
+(schema 2) inside the session write lock, before the transcript
+publish. The intent is small and constant-sized in its sequence
+evidence: the pre/post source stamps (owner, every pack generation,
+snapshot sidecar), ordered-identity digests and counts for the
+pre/post physical sequences (never a whole survivor id list), the
+exact scoped discarded ids with their pre-delete positions, and the
+exact retired regenerate roots. It is durable before anything is
+published — temp file `sync_all`, rename, and directory sync (a
+checked directory sync on Unix for the intent, pack, and owner
+publishes alike; on Windows a synced temp file, a successful
+same-volume rename, and a best-effort namespace sync — see platform
+scope below). An over-bound payload returns an error before publish,
+never a silent fallback publish without crash coverage. It is a
+one-operation crash journal, not a new per-message history authority
+and not a permanent mirror: no ordinary read serves message facts
+from it, it carries no content, and the transcript file remains the
+authority. The intent is unlinked only after the index transaction
+has committed durably under a scoped `synchronous=FULL` commit on
+that transaction itself (the prior synchronous mode is restored
+exactly on every exit path, including rollback and failed COMMIT,
+which rolls back before the connection is reused). No global WAL
+checkpoint runs here: a plain `NORMAL` commit is not that barrier,
+and a checkpoint would wait on every reader and truncate the WAL
+for every session. If that finish fails after the
+commit landed, the session stays fenced in-process with its pending
+evidence retained (below) and the next entrypoint retries the
+idempotent replay. A normal complete delete leaves no intent
+behind; leftover intent temps are cleaned at open, and session
+deletion removes the intent and its temps with the session files.
+
+Recovery runs at the end of `Database::open`, after boot and
+collaboration maintenance and before any inflight-message recovery
+can read an index the published transcript has moved past (§3). A
+session whose replay fails at open is fenced, not guessed at. Intent
+discovery happens once at open (the one directory scan); thereafter
+this connection tracks pending intents locally, targeted entrypoints
+check their session's exact intent path, and catalog readers exact-
+path-check only the candidate sessions their own query returned —
+no operation rescans the sessions directory. No entrypoint in that
+set serves or mutates on the basis of a stale index while an intent
+is pending or a session is fenced: every direct entrypoint —
+history and indexed reads and search (including legacy search and
+search-context), appends, further deletes, revision/history writes,
+and inflight recovery — completes recovery for its scope first or
+fails closed for that session, never serving its stale index.
+Catalog-wide readers localize instead of failing wholesale: they
+recover tracked sessions and serve unrelated sessions normally.
+Search (`search.sessions`, legacy search) excludes any
+still-unresolved session from results; `session.list` keeps it
+listed — discoverable and whole-session-deletable — with its
+actual last committed `last_seq`-derived `messageCount` (never
+fabricated: its id, title, model, and timestamps are
+`sessions`-row facts, not transcript-derived, and the summary
+carries no message content). Replay recomputes the ordered-identity digests and counts
+of the live file and stored sequences (full sequence, or exact
+prefix where an identical newer-append suffix follows on both sides)
+and compares them, with the source stamps, to the intent: exact pre
+in the DB with exact post in the file applies by id only; exact post
+on both sides is already-applied; exact pre on both sides never
+published and clears only; anything else — including a stamp
+mismatch no newer-append suffix excuses — takes the strict reseat
+against the live file, carrying survivor turn ownership and
+retiring the intent's roots in the same transaction. Every by-id
+branch (apply and already-applied alike) first proves the intent
+structurally — discarded ids disjoint from the live file, discarded
+positions matching the DB pre-sequence, the pre-sequence
+reconstructed from the live post prefix digesting to the stored pre
+digest — and verifies every survivor's stored columns against the
+live file; verification and write run under one `BEGIN IMMEDIATE`
+transaction that re-reads the DB sequence, stamp, and survivors
+inside the write lock. Only retired roots absent from the live file
+retire, on the by-id and reseat branches alike (a root the file
+still contains belongs to a revived family), and the reseat branch
+re-reads its preimage fresh so work appended after classification
+is preserved. Applying by id
+never deletes by sequence range, resequences survivors to live-file
+order with seq-only updates (their `mid`, `turn_id`, `streaming`, and
+`text` untouched), deletes retired roots, and resets `last_seq`;
+newer rows appended after the crash keep their identity on either
+path. Corrupt, wrong-schema, self-check-failing, or
+session-mismatched content, and a live transcript with no session
+row, fence fail-closed; an intent-only orphan whose transcript is
+also gone clears with session removal. Within the process, pending
+evidence (including the retired roots) is retained in memory, so an
+intent missing from disk still leads to safe repair or fail-closed
+fencing rather than a guess. The one exception is a provably
+unpublished stale attempt (splice `Stale` before any intent write or
+rename): it undoes only its own pending-evidence install, restoring
+a prior payload-less tracked mark and leaving foreign evidence
+untouched, and it never undoes anything after a possible swap.
+Across a restart that memory is gone: a corrupt on-disk intent
+fences fail-closed, and an absent one leaves no journal to replay,
+so repair falls to the strict validation/reseat paths instead of
+intent replay — an explicit restart limitation, not hidden coverage.
+A stale plan is never applied to drifted state, and newer data is
+never erased to fit the plan.
+
+The companion certificate is connection-local and never persisted:
+at most 64 entries, keyed by session, where eviction only loses the
+fast path. It is planted only after independent strict validation
+and a successful committed known-local transition. The certificate
+decision binds one counter sample — `total_changes()`,
+`PRAGMA data_version`, `PRAGMA schema_version` — before the
+row/status decision, and the committing transaction revalidates
+that exact sample under `BEGIN IMMEDIATE`, so a write landing
+between validation and commit misses into strict repair instead of
+being certified. The expected post-transaction counters are
+captured inside that transaction, and the expected source stamp is
+the one returned from the known publish under the session write
+lock, compared at planting rather than rebased onto a stamp
+re-read outside that publish. The settled counters are sampled
+inseparably with the committing transaction's successful COMMIT —
+immediately after COMMIT returns, before any hook or other work —
+so the commit's own deferred FTS flush is already included and no
+guessed tolerance bound is needed; the sample is admitted only
+when `data_version`/`schema_version` are unchanged between the
+in-transaction sample and COMMIT, and planting requires exact
+equality with the settled counters (any same-connection or
+external write in the window refuses the plant). It carries that full source-stamp encoding
+(owner, every pack generation, snapshot sidecar) plus those
+constant counters only. It holds no ordered id list and no
+per-message shadow state, and it is not a body digest. It is valid
+only while the stamp and every counter still equal the planted
+values; missing, stale, unreadable, or post-restart state takes
+the strict validation unchanged. The counters are deliberately
+global and conservative: movement the delete did not make,
+including on other sessions or a direct FTS shadow write
+(`total_changes()` counts shadow writes), invalidates rather than
+trusts — a miss runs strict validation for this session only,
+never a global FTS scan or rebuild (§4.8). A healthy valid
+certificate lets the next ordinary scoped delete skip the survivor
+text scans — no reseat on that path. The certificate inherits the
+source-stamp collision and body-proof policy unchanged: stamp
+equality is the planting fence, not byte proof, and body-only
+corruption at the same length and stamp is still detected at the
+next true read, exactly as under the retained proof above — a
+valid certificate grants nothing beyond the survivor columns
+strict validation proved at plant time.
+
+Platform scope, coverage, and compatibility are explicit and
+narrow. On Unix the checked directory syncs make the intent, pack,
+and owner publishes power-loss durable before the index commit. On
+Windows the intent is still written — synced temp file, successful
+same-volume rename, best-effort namespace sync — so recovery covers
+process/app crash while the OS keeps running, the same app-crash
+contract the WAL `NORMAL` commit mode provides; Windows carries no
+power-loss namespace guarantee, and no unverified native
+directory-flush claim (and no refusal) is made for it. Coverage is
+ordinary `turn`/`after`: revision-only nonempty variant deletions
+are not fully journaled; the locked tail publishes are journaled
+on every branch — splice, packed-child funnel, and the plain
+`set_len` truncation, which writes its intent before touching the
+file (an intent-write failure refuses before truncation; a
+truncate failure fences and retains the intent for replay) — so
+no blanket exclusion
+or blanket coverage is claimed for tail/revision publishes beyond
+that scope, and no other write path is made transactional by this
+mechanism. There is no public-protocol change and no schema or
+`PRAGMA user_version` change, so nothing here is downgrade-blocking
+by schema: an older binary ignores the intent sibling file and does
+not replay it. That is a compatibility limitation, not safety — an
+interrupted intent is recovered by a current-version run before
+downgrade, or the stale index it guards survives until a recovering
+build runs again. A delete that completed normally left no intent,
+so this limitation applies only to the interrupted window.
+
 The torn-trailing-line tolerance above applies to v1 inline files and to
 an incomplete final reference line only; a corrupt mid-file reference
 always errors. Delegation runs resolve from layout facts alone: one
@@ -909,6 +1083,18 @@ PRAGMA auto_vacuum = INCREMENTAL; -- set at creation, before any table
 is serialized. An already-approved queued/running Plan/Goal interruption leaves
   `sessions.mode = 'agent'`. The transaction then proceeds to the normal
   `PRAGMA incremental_vacuum` and audit retention pruning (§9).
+- Scoped-delete intent replay (§2.1) runs last inside `Database::open`,
+  after the boot and collaboration maintenance above and before any
+  inflight-message recovery can read an index a published transcript
+  has moved past. A session whose replay fails is fenced in-process;
+  open does not guess, drop the intent, or serve the stale index
+  instead, and no direct entrypoint in that set — history/indexed
+  reads, legacy search, search-context, appends, further deletes,
+  revision/history writes, and inflight recovery — may serve or
+  mutate on that stale index before recovery completes or fails
+  closed for its scope. Catalog-wide readers recover tracked
+  sessions and exclude any still-unresolved session locally
+  (§2.1); they neither fail wholesale nor serve its stale rows.
 
 ## 4. Schema
 
@@ -1942,6 +2128,25 @@ index too; this is why `trusted_schema = ON` is part of the bootstrap. DDL
 validated end-to-end (insert/update/delete/cascade + CJK trigram match) with
 `sqlite3` 3.43+.
 
+Stored-row comparison and the scoped-delete certificate (§2.1) do
+not certify this shadow index, and ordinary scoped deletes, replay,
+and tail cuts run **no** FTS5 integrity-check, rebuild, or global
+WAL checkpoint: the index invariant is exactly the `messages`
+triggers above (the baseline fast path). A candidate design that
+gated ordinary deletes on a global rank-1 integrity-check was
+measured at a 20x cold regression (127ms to 2610ms cold on a
+128MiB index; the second delete 28ms) and was removed — no global
+FTS work may ride an ordinary delete. Direct FTS shadow writes
+(bypassing the triggers) are therefore out of contract: ordinary
+paths neither detect them globally nor repair them. They do move
+`total_changes()`, so a planted certificate misses conservatively
+and the next delete revalidates this session's survivors strictly
+(bounded local work), but the shadow hole itself carries no
+repair guarantee on any ordinary path. The uncertified fallback
+remains the strict survivor comparison (and reseat on drift) for
+the affected session only, on cold and restart paths especially;
+no latency guarantee is made for it.
+
 ### 4.9 message_revisions — regenerate history index
 
 Archives discarded regenerate branches so users can page previous variants
@@ -2240,7 +2445,7 @@ is the source of truth, the index is derived and self-healing.
 | transcript truncate / retry / edit (`session.truncateFrom`) | host-owned suffix cut: abort leftover running turn, archive discarded regenerate tail, atomic prefix rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx via `replace_messages`: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; drop inflight checkpoint |
 | unanswered smart Stop (`session.replaceMessages`) | atomic transcript rewrite (temp + rename); preserve only a checkpoint whose boundary remains | single tx: delete index rows, bulk reinsert carrying each surviving message's owning `turn_id`, reset `last_seq`; smart Stop keeps its structured composer snapshot only in renderer memory |
 | message delete by id (`session.deleteMessages` ids-only legacy, D673; `session.deleteMessagesScoped` scoped, ADR 0349) | host-owned delete: resolve the target from the canonical transcript (the RPC entry may prepare off-lock, below; direct host-core calls keep the locked path). The desktop routes omitted scope to the ids-only `session.deleteMessages` (a user target removes its turn through the row before the next independent top-level user, with hidden child/nested user rows and same-turn steering user rows staying inside the turn; any other role itself only) and explicit scope to `session.deleteMessagesScoped`, which requires a valid `scope` — `"turn"` selects the target's owning turn and drops its stored regenerate variants too, `"after"` keeps the anchor turn and selects every following row including a different-turn orphan tail, `"revision"` requires a matching `expectedRevision` and selects only that variant's branch and its suffix; scoped anchors must be independent top-level user messages; refuse the whole operation with `PERMISSION_DENIED` when any selected or dropped variant row carries a protected collaboration `session_message`, and with `CONFLICT` when a scoped discard drops a running-turn-owned row, then atomic transcript rewrite (temp + rename) that, for an explicit `"turn"` / `"after"` cut, retires every regenerate family the cut drops in the same index transaction as the kept-row update (its `message_revisions` rows are deleted there, so no dropped variant can be paged back); the legacy ids-only delete keeps its archive protocol and stores dropped families; preserve only a checkpoint whose boundary remains | Explicit `"turn"` / `"after"` cuts first try a validated in-place index update in one transaction: when stored rows are exactly the survivors plus the discarded ids in transcript order with contiguous `seq` `0..n`, unique non-overlapping ids, the discarded ids as one contiguous range, and every survivor's `role`, `tool_name`, `is_error`, `text`, `created_at`, and `streaming` matching the projection of the surviving records and each survivor's `seq` shift monotonic non-decreasing, only the obsolete range is deleted (its AFTER DELETE trigger removes its FTS rows) and suffix survivors are resequenced with seq-only updates in ascending order, never `UPDATE OF text`, so kept rows are not deleted, reinserted, or re-tokenized into FTS and their `mid` and `turn_id` stay in place; the same transaction deletes retired families' `message_revisions` rows and resets `last_seq`. Any failed check (missing, extra, duplicate, reordered, gapped, non-contiguous, or drifted rows) mutates nothing and falls back to the existing full reseat against the already-rewritten file: delete all index rows, bulk reinsert carrying each surviving message's owning `turn_id`, delete retired families, reset `last_seq`. Legacy ids-only deletes keep the full reseat. `"revision"` deletes keep the full live/branch materialization on the locked path (no revision splice), but their index commit may reseat only the suffix: inside the same transaction as the family update, when the unchanged prefix is identical in the live and combined messages (full-record equality), ids are duplicate-free on both sides, and the stored rows for that prefix match the projected columns (`role`, `tool_name`, `is_error`, `text`, `created_at`, `streaming`) at contiguous seqs, only rows at `seq >= prefix` are deleted (FTS triggers clear their rows) and the combined suffix is inserted; any mismatch — drift, snapshot/live materialization divergence, duplicates — falls back to the full reseat in that transaction; no transcript snapshot crosses JSON-RPC; no schema change; an old host rejects the unknown scoped method without touching data. Eligible `"turn"`/`\"after\"` cuts (and survivor-empty `"revision"` cuts) additionally splice the owner file: when the discarded ids are one child-free contiguous range, pack coverage over every referenced generation is exact, every retained frame passes hash plus strict shape/column decode (hash-valid malformed frames are rejected exactly as full deserialization rejects them) — or, on the ordinary explicit `"turn"`/`"after"` paths only, an aggregate retained proof covers the retained set: a proof is established either by the rewrite funnel publishing the transcript (each frame serialized from the record being published, its index columns projected from that same record) or by a strict explicit `"turn"`/`"after"` preparation — no ordinary read path seeds a proof. When no proof hits on such a cut, the preparation verifies every retained frame (hash plus strict shape/column decode) under the exact source key captured before that verification (owner identity/length/mtime plus every pack generation stamp); once the end-of-preparation source-stamp recheck passes, the verified digests are established in memory only under that original key `store_digest_with_captured_key` (off-lock preparation never publishes durably, so a commit that never lands leaves no sidecar behind); durable publication happens only on the locked splice commit after its rename succeeds, re-registering the same digests under the post-rename source key, or in the locked rewrite funnel. Each registration happens only when a re-capture still equals the key captured before the work it vouches for; the full owner-inclusive key remains the planting fence, while a hit — memory or durable — requires the exact current pack generation stamps for the same session/data directory and the ordered packed-ref digest over `(id, gen, off, len, pay)` plus call/tool/lineage/hint metadata in physical order to still match, with the stored-row columns digest revalidated by the caller before commit (inline survivors are compared row by row in the same pass); the owner stamp is deliberately not part of the reusable evidence, so owner-only appends (inline/checkpoint rows, e.g. repeated `appendCompaction` writes) carry a proof over a restart instead of defeating it — the splice's own full owner+packs+snapshot operation stamp, rechecked at preparation end and at commit together with pack coverage, checkpoint restamp identity, and ownership, still fences the operation itself. The proof stores digests only — no frame bodies, no child-history copies, bounded in entry count and in aggregate evidence — and a planted proof is also persisted as a versioned, self-checked schema-2 sidecar (`<session_id>.retained-proof.json`, atomically replaced) holding only the session id, the pack generation stamps, the packed/columns digests, and an unkeyed checksum over them — no owner stamp, no paths: disposable derived state, never a message fact, dropped with its session (sidecar and publication temps), and admitted only through the same pack-stamp plus packed-digest fence (valid self-check, stored packs exactly the current packs, current ordered refs hashing to the stored packed digest) as a memory hit, subject to the caller's stored-columns revalidation; any missing, stale, oversized, corrupt, wrong-schema (including schema 1), self-check-failing, or mismatched proof (memory or durable) takes the original strict per-frame verification unchanged. Schema-1 sidecars are never migrated or seeded into schema 2 (no conversion on load, startup, or ordinary read); the strict path runs until the next durable publication — the locked splice commit after its rename succeeds, or the locked rewrite funnel — rewrites the sidecar as schema 2 (off-lock preparation alone never publishes), and re-publishing identical schema-2 evidence does not rewrite the sidecar; a missing, proven-less legacy, or schema-1 durable state still pays the strict first validation. The self-check is an unkeyed checksum, not a MAC or signature: it catches corruption and single-field edits that do not recompute it, but a local writer who recomputes it is inside the same trusted local boundary as the transcript files; even a self-check-valid sidecar grants nothing beyond the fences above, and retained frame bodies are hash/shape-verified only at plant time, on the strict fallback, and on true reads. The accepted visibility boundary of a proof hit is narrow and explicit: a body-only in-place corruption of an unrelated retained frame that preserves its length, reference, and file stamp is not detected by the splice, which neither serves nor alters that body; the row still fails closed when it is truly read, resumed, or materialized, so for that unrelated sub-history corruption visibility moves from splice time to that later true access. This is not tamper protection and not a zero-read guarantee for any other path: reference tampering (identity or call/tool/lineage/hint metadata), pack-stamp movement, and repacking move the packs or digest and miss to strict verification, while owner-only appends deliberately do not defeat the reusable proof (the operation stamp above still fences any splice in flight); a packed `Task` row is never proven overlay-irrelevant from layout/ref agreement alone; and stored survivor columns matching that projection (frame-derived on the strict path, proof-digest-checked on a hit) is still required, a snapshot overlay over a retained `Task` row is proven safe for preservation only when it is producer-shaped (only the changed tool-call block's `result`/`text` differ, including keys the snapshot producer may gain), the rewrite plan's replacement equals the live overlay, and the retained row is inline — on this pure-discard path the splice leaves the retained inline raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay unchanged, with no fold into the owner file and no opportunistic sidecar prune, so the settled report is neither duplicated nor rewritten and effective readers keep applying the preserved overlay; discarded launches keep their sidecar entries, and a changed packed retained `Task` row, a non-producer overlay, or plan/overlay divergence makes the splice ineligible — no retained compaction anchors into the discard, and compaction restamp identity is byte-for-byte, only the discarded physical lines are removed and retained `child_ref` lines/packs are neither deserialized nor repacked; any failed predicate mutates nothing and falls back to the atomic rewrite above. RPC preparation for `"turn"`/`"after"` runs off-lock under per-session-then-shared admission with the request deadline: owned guard facts and an exact source stamp (owner identity/length/mtime, every pack generation, snapshot sidecar) are captured first, commit reruns the DB guards and rechecks the stamp under the session write lock, and a moved source retries or falls back locked — never a stale publish, never AppState reacquired under the session write lock. A nonempty Task snapshot sidecar is decided by the splice proof itself, never by blanket exclusion for `"turn"`/`"after"` (survivor-empty `"revision"` keeps its exclusion): a producer-shaped overlay over a retained inline `Task` launch is preserved in place on this pure-discard path — the raw launch bytes and the existing accepted exact-`(callId, delegationId)` overlay entry both stay unchanged, with no fold into the owner and no opportunistic prune, and effective readers apply the preserved overlay — a discarded launch's entry is retained for revision resurrection, and any other overlay shape declines the proof and instead materializes/repacks off-lock with the overlay applied through the full rewrite funnel, which still folds effective kept snapshots and prunes decided entries (as do legacy and fallback rewrites; a required single-message edit forgets its entry, and session deletion expunges the sidecar). The retained proof widens nothing else: `session.deleteTailFrom` splices and legacy ids-only deletes always take strict per-frame verification, and a survivor-empty `"revision"` splice keeps its blanket sidecar exclusion above and, with no sidecar, still verifies every retained frame strictly (no proof hit), exactly like the tail; in the declined case the overlay-applied materialization publishes through the stamp-guarded rewrite funnel and reseats in a detached watcher, falling back locked when a regenerate family is dropped. Authorization is effective, not raw: the locked light guard reads un-overlaid rows, so a discard-guard refusal resting on raw metadata (such as `sessionMessage` presence) defers to the full overlaid guard whenever a sidecar exists — the full guard re-runs identically over effective rows — while the off-lock prepared path reaches commit only for overlays proven safe to preserve in place and otherwise falls through to that same overlaid authorization. The captured source stamp covers the sidecar (owner identity/length/mtime, every pack generation, snapshot sidecar) and is rechecked at the end of preparation and again under the session write lock at commit, so a sidecar moving during preparation yields a retry or fallback, never a stale publish. The off-lock full path reads and repacks by design and makes no zero-parse/read claim; only the splice asserts zero retained deserializations — and a proof-hit splice additionally reads no retained frame body at all — (test-only `pack_bytes_read`/`pack_frames_read`/`pack_record_deserializes` counters); this is not a zero-read claim for the strict fallback, the off-lock full path, or any true read, which verify the frames they touch |
-| unanswered smart Stop physical tail cut (`session.deleteTailFrom`) | host-owned byte cut: resolve the first withdrawn row's physical offset from the transcript layout, truncate the file in place (`set_len` + `sync_all`) and invalidate the layout cache; refuse `NOT_FOUND` for an unknown anchor and `CONFLICT` when the tail carries a compaction, a source-bearing checkpoint depends on a deleted row, a snapshot overlay changes a tail row, or an inflight checkpoint exists | single tx: delete the tail's index rows by physical id (the `messages_fts` AFTER DELETE trigger clears trigram rows), recount surviving rows into `last_seq`, touch `sessions.updated_at`; cost is independent of the surviving prefix, and smart Stop falls back to the `session.replaceMessages` rewrite on refusal. When the tail is child-free it may splice instead of truncating only under the same retained-frame predicates as the scoped strict splice (whole-file layout, exact pack coverage, hash+shape verification — the tail never reuses the aggregate retained proof reserved for explicit scoped `"turn"`/`"after"`, byte-identical compaction restamp, stamp rechecked under the session write lock at commit); otherwise the byte cut above stands. RPC tail preparation also runs off-lock under the same admission/stamp/retry contract |
+| unanswered smart Stop physical tail cut (`session.deleteTailFrom`) | host-owned byte cut: resolve the first withdrawn row's physical offset from the transcript layout, journal the scoped-delete intent, truncate the file in place (`set_len` + `sync_all`), and invalidate the layout cache; refuse `NOT_FOUND` for an unknown anchor and `CONFLICT` when the tail carries a compaction, a source-bearing checkpoint depends on a deleted row, a snapshot overlay changes a tail row, or an inflight checkpoint exists | single tx: delete the tail's index rows by physical id (the `messages_fts` AFTER DELETE trigger clears trigram rows), recount surviving rows into `last_seq`, touch `sessions.updated_at`; cost is independent of the surviving prefix, and smart Stop falls back to the `session.replaceMessages` rewrite on refusal. When the tail is child-free it may splice instead of truncating only under the same retained-frame predicates as the scoped strict splice (whole-file layout, exact pack coverage, hash+shape verification — the tail never reuses the aggregate retained proof reserved for explicit scoped `"turn"`/`"after"`, byte-identical compaction restamp, stamp rechecked under the session write lock at commit); otherwise the byte cut above stands. RPC tail preparation also runs off-lock under the same admission/stamp/retry contract |
 
 | session fork (`session.fork`) | write a new transcript with remapped message/tool-call ids; copy/remap an anchor-only checkpoint only when its boundary is included, and drop a proven (source-bearing) checkpoint together with every proven record based on it — the child's remapped prefix cannot be re-proven without minting a proof for history the summary never saw | single tx: clone session configuration, insert child index rows, set `last_seq`; remove child file on failure |
 | regenerate branch save | append revision line (with `revisionIndex`: a refresh line for that existing variant) | index row with `message_count` (+ `is_active` flip); a refresh only updates `message_count` |
@@ -2250,6 +2455,33 @@ is the source of truth, the index is derived and self-healing.
 | session delete | remove both session files after row delete | `DELETE FROM sessions` (cascades); Electron main drops that session's outbox entries (D318) |
 | project delete (`projects.remove`) | remove each owned session's files after its row delete | one tx per session (`DELETE FROM sessions`, cascades) plus the project row and its `projectMemory` kv entry; the project folder on disk is never touched |
 | orphaned session restore (boot / `session.appendMessage`, D318) | leave the live JSONL in place | reinsert the missing `sessions` row and rebuild index rows from the file; if the file is also gone, append inserts a stub row under the existing id so the outbox can drain |
+
+**Scoped-delete crash window (ordinary `turn`/`after`, §2.1).** The
+message-delete row above carries a durable intent journal for
+ordinary explicit `turn`/`after` cuts: the small schema-2,
+self-checked intent (pre/post stamps and ordered-identity
+digests/counts, scoped discarded ids with positions, exact retired
+roots — never a whole survivor list) is durable before the
+transcript publish, an over-bound payload errors before publish
+rather than falling back silently, intent-carrying publish paths
+(splice and full rewrite funnel alike) checked-sync on Unix, the
+index transaction commits second under a scoped
+`synchronous=FULL` commit with the prior mode restored exactly
+afterward (no global WAL checkpoint), and the intent is unlinked
+only after that commit is durable. Replay
+is idempotent, preserves newer appends, DB-only turn/revision links
+and survivor streaming state on the by-id path, and always yields to
+the current file as authority; a stale plan is never applied to
+drifted state. No entrypoint in that set — history/indexed reads,
+legacy search, search-context, appends, further deletes,
+revision/history writes, or inflight recovery — serves or mutates
+on a stale index while an intent is pending or its session is
+fenced. Revision-only nonempty variant deletions are not fully
+journaled; the locked tail publishes are journaled on every
+branch, including the plain `set_len` truncation (intent written
+before the file is touched); no other write is made transactional
+by this mechanism, and there is no protocol or `PRAGMA user_version`
+change.
 
 Rules: user message durable (fsync'd file line) before the turn starts;
 assistant/tool lines durable at their end events; the streaming assistant

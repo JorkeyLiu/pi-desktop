@@ -89,6 +89,21 @@ pub(crate) fn upsert_project_row(conn: &Connection, raw: &str, touch: bool) -> R
     Ok(Some(id))
 }
 
+/// What one `mark_pending_intent_evidence` call changed, so a
+/// pre-publication abort can undo exactly its own install without
+/// disturbing any older or foreign pending mark (see
+/// `Database::undo_pending_intent_mark`).
+pub(crate) enum PendingMarkOwnership {
+    /// This call created the pending entry holding `Loaded`.
+    NewEntry(crate::transcripts::scoped_intent::Loaded),
+    /// This call filled a pre-existing payload-less tracked slot;
+    /// undo restores the slot instead of deleting the older mark.
+    EmptySlot(crate::transcripts::scoped_intent::Loaded),
+    /// The entry already held (foreign) evidence, or no install
+    /// happened; undo is a no-op.
+    NotOwned,
+}
+
 impl Database {
     pub fn open_in_dir(data_dir: &Path) -> Result<Self> {
         Self::open(&data_dir.join("pi.sqlite"))
@@ -287,10 +302,277 @@ impl Database {
         if migrated_version == 27 {
             migrate_v27_to_v28(&conn, path)?;
         }
-        let db = Self { conn, data_dir };
+        let db = Self {
+            conn,
+            data_dir,
+            scoped_certs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            fenced_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_intents: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
         db.boot_maintenance()?;
         crate::session_collaboration::recover(&db)?;
+        // Scoped-delete intent discovery and crash-window replay run
+        // last inside open: intent filenames are scanned once here,
+        // after boot/collaboration maintenance, before any AppState
+        // inflight sweep can read an index the published transcript
+        // has moved past. Later operations never rescan the directory;
+        // they use this connection's tracked pending/fenced sets plus
+        // an exact-path check for the one session they target.
+        crate::sessions::recover_scoped_intents_at_open(&db);
         Ok(db)
+    }
+
+    /// Current certificate counters, or `None` on any read failure
+    /// (treated as invalidation, never as trust).
+    pub(crate) fn cert_counters(&self) -> Option<super::model::CertCounters> {
+        Self::cert_counters_on(&self.conn)
+    }
+
+    /// Certificate counters sampled on an arbitrary connection or
+    /// transaction handle. Two uses: inside the committing `BEGIN
+    /// IMMEDIATE` transaction, the sample pins the external-write
+    /// fences (`data_version`/`schema_version`) and the counter
+    /// baseline a commit is revalidated against; immediately after
+    /// that transaction's successful COMMIT (inside the guard, before
+    /// any other work), the sample is the settled token — it already
+    /// includes the commit's own deferred FTS flush, so the plant can
+    /// require exact equality with no guessed bound.
+    pub(crate) fn cert_counters_on(conn: &Connection) -> Option<super::model::CertCounters> {
+        let total_changes: i64 = conn
+            .query_row("SELECT total_changes()", [], |row| row.get(0))
+            .ok()?;
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .ok()?;
+        let schema_version: i64 = conn
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .ok()?;
+        Some((total_changes, data_version, schema_version))
+    }
+
+    /// Plant a certificate for `session_id` under `source_stamp` iff
+    /// the current counters exactly equal the settled token captured
+    /// inseparably with the committing transaction's COMMIT (see
+    /// `ImmediateGuard::commit`). Exact equality over all three
+    /// counters: any same-connection write (`total_changes`, direct
+    /// FTS shadow writes included) or external commit/DDL
+    /// (`data_version`/`schema_version`) landing between COMMIT and
+    /// planting refuses the plant even when the source stamp is
+    /// unchanged, so the next delete revalidates strictly. No
+    /// tolerated flush delta: the settled sample already includes
+    /// the commit's own flush, so no bound needs guessing. Any
+    /// counter failure plants nothing.
+    pub(crate) fn plant_scoped_certificate(
+        &self,
+        session_id: &str,
+        source_stamp: String,
+        expected_counters: Option<super::model::CertCounters>,
+    ) {
+        let Some(expected) = expected_counters else {
+            return;
+        };
+        if self.cert_counters() != Some(expected) {
+            return;
+        }
+        let cert = super::model::ScopedDeleteCertificate {
+            source_stamp,
+            counters: expected,
+        };
+        let Ok(mut certs) = self.scoped_certs.lock() else {
+            return;
+        };
+        const MAX_CERTIFICATES: usize = 64;
+        if !certs.contains_key(session_id) && certs.len() >= MAX_CERTIFICATES {
+            if let Some(evict) = certs.keys().next().cloned() {
+                certs.remove(&evict);
+            }
+        }
+        certs.insert(session_id.to_string(), cert);
+    }
+
+    /// Certificate validity plus the exact counter sample the decision
+    /// was made from. Callers bind this sample as their proof token:
+    /// it is the state the decision validated, captured atomically
+    /// with the comparison (never a later resample, which could
+    /// absorb a write landing after the decision). `total_changes`
+    /// covers same-connection writes (direct FTS shadow writes
+    /// included) that no row comparison can see; `data_version`
+    /// covers external commits; `schema_version` covers DDL. Any
+    /// movement is a conservative strict-validation miss, not proof
+    /// of corruption and never a reason to scan or rebuild FTS.
+    pub(crate) fn scoped_certificate_decision(
+        &self,
+        session_id: &str,
+        current_source_stamp: &str,
+    ) -> (CertStatus, Option<super::model::CertCounters>) {
+        // The token is sampled even with no certificate planted: it
+        // bounds the splice commit transaction either way, so a
+        // write landing between validation and that transaction is
+        // revalidated there instead of certified.
+        let counters = self.cert_counters();
+        let cert = match self.scoped_certs.lock() {
+            Ok(certs) => match certs.get(session_id) {
+                Some(cert) => cert.clone(),
+                None => return (CertStatus::Absent, counters),
+            },
+            Err(_) => return (CertStatus::Invalid, counters),
+        };
+        let status = if counters == Some(cert.counters) && cert.source_stamp == current_source_stamp
+        {
+            CertStatus::Valid
+        } else {
+            CertStatus::Invalid
+        };
+        (status, counters)
+    }
+
+    /// Whether this connection has fenced the session (an unresolved
+    /// scoped-delete replay) — targeted recovery bookkeeping only.
+    pub(crate) fn session_is_fenced(&self, session_id: &str) -> bool {
+        self.fenced_sessions
+            .lock()
+            .map(|fenced| fenced.contains(session_id))
+            .unwrap_or(false)
+    }
+
+    /// Whether this connection may still owe intent replay/clear for
+    /// the session (tracked at startup discovery or by an operation
+    /// of this connection).
+    pub(crate) fn session_has_pending_intent(&self, session_id: &str) -> bool {
+        self.pending_intents
+            .lock()
+            .map(|pending| pending.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn fence_session(&self, session_id: &str) {
+        if let Ok(mut fenced) = self.fenced_sessions.lock() {
+            fenced.insert(session_id.to_string());
+        }
+    }
+
+    pub(crate) fn clear_session_fence(&self, session_id: &str) {
+        if let Ok(mut fenced) = self.fenced_sessions.lock() {
+            fenced.remove(session_id);
+        }
+    }
+
+    /// Record that this connection may owe intent replay/clear for a
+    /// session. When the operation's payload is known, its transient
+    /// loaded form rides along as pending evidence (one source of
+    /// truth with the durable intent); a payload-less mark never
+    /// downgrades existing evidence.
+    pub(crate) fn mark_pending_intent(
+        &self,
+        session_id: &str,
+        evidence: Option<&crate::transcripts::scoped_intent::Payload>,
+    ) {
+        match evidence {
+            Some(payload) => {
+                let _ = self.mark_pending_intent_evidence(session_id, payload);
+            }
+            None => {
+                if let Ok(mut pending) = self.pending_intents.lock() {
+                    pending.entry(session_id.to_string()).or_insert(None);
+                }
+            }
+        }
+    }
+
+    /// Install `evidence` as this session's pending evidence and
+    /// report exactly what this call changed, so a pre-publication
+    /// abort can undo only its own install (see
+    /// `undo_pending_intent_mark`). An older payload-less tracked
+    /// mark is reported as `EmptySlot` — never silently dropped;
+    /// evidence already present is `NotOwned` and untouched.
+    pub(crate) fn mark_pending_intent_evidence(
+        &self,
+        session_id: &str,
+        evidence: &crate::transcripts::scoped_intent::Payload,
+    ) -> PendingMarkOwnership {
+        use std::collections::hash_map::Entry;
+        let loaded = evidence.clone().into_loaded(session_id);
+        let Ok(mut pending) = self.pending_intents.lock() else {
+            return PendingMarkOwnership::NotOwned;
+        };
+        match pending.entry(session_id.to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Some(loaded.clone()));
+                PendingMarkOwnership::NewEntry(loaded)
+            }
+            Entry::Occupied(mut slot) => {
+                if slot.get().is_none() {
+                    *slot.get_mut() = Some(loaded.clone());
+                    PendingMarkOwnership::EmptySlot(loaded)
+                } else {
+                    PendingMarkOwnership::NotOwned
+                }
+            }
+        }
+    }
+
+    /// Undo one `mark_pending_intent_evidence` install, only while
+    /// the pending entry still holds exactly that install's
+    /// evidence: a `NewEntry` is removed; an `EmptySlot` is restored
+    /// to the older payload-less tracked mark (not deleted); a
+    /// `NotOwned`/foreign entry is never touched. Used only where
+    /// the attempt provably published nothing (splice `Stale`
+    /// before any intent write or rename) — never after a possible
+    /// swap, where the fence/replay path owns the mark.
+    pub(crate) fn undo_pending_intent_mark(
+        &self,
+        session_id: &str,
+        ownership: &PendingMarkOwnership,
+    ) {
+        let (loaded, was_empty_slot) = match ownership {
+            PendingMarkOwnership::NewEntry(loaded) => (loaded, false),
+            PendingMarkOwnership::EmptySlot(loaded) => (loaded, true),
+            PendingMarkOwnership::NotOwned => return,
+        };
+        let Ok(mut pending) = self.pending_intents.lock() else {
+            return;
+        };
+        if pending.get(session_id) == Some(&Some(loaded.clone())) {
+            if was_empty_slot {
+                if let Some(slot) = pending.get_mut(session_id) {
+                    *slot = None;
+                }
+            } else {
+                pending.remove(session_id);
+            }
+        }
+    }
+
+    /// The pending evidence for one session, when this connection
+    /// recorded the operation's payload and it has not resolved yet.
+    pub(crate) fn pending_intent_evidence(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::transcripts::scoped_intent::Loaded> {
+        self.pending_intents
+            .lock()
+            .ok()
+            .and_then(|pending| pending.get(session_id).cloned().flatten())
+    }
+
+    pub(crate) fn clear_pending_intent(&self, session_id: &str) {
+        if let Ok(mut pending) = self.pending_intents.lock() {
+            pending.remove(session_id);
+        }
+    }
+
+    pub(crate) fn fenced_session_ids(&self) -> Vec<String> {
+        self.fenced_sessions
+            .lock()
+            .map(|fenced| fenced.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pending_intent_ids(&self) -> Vec<String> {
+        self.pending_intents
+            .lock()
+            .map(|pending| pending.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// App data directory hosting the DB and the transcript file store.

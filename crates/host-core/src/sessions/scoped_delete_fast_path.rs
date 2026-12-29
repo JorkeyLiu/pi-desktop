@@ -13,10 +13,16 @@
 //! reports `NotEligible` and the caller falls back to the existing full
 //! reseat, which repairs the index from the transcript file.
 //!
-//! FTS shadow-table integrity is not scanned: a global integrity check is
-//! deliberately out of scope. The guarantee used here is the trigger
-//! invariant — a survivor whose `messages` columns (text included) are
-//! untouched keeps the FTS row its INSERT trigger created.
+//! FTS shadow-table integrity is not scanned: a global integrity
+//! check is deliberately out of scope. The guarantee used here is
+//! the trigger invariant — a survivor whose `messages` columns
+//! (text included) are untouched keeps the FTS row its INSERT
+//! trigger created. Direct writes to the FTS shadow tables bypass
+//! every trigger and are outside the supported mutation paths;
+//! ordinary deletes neither detect nor repair them (no integrity
+//! check, no rebuild), exactly as before the scoped-delete intent
+//! work. The transaction commits at `synchronous = FULL` (scoped
+//! durability for the caller's intent) and restores the prior mode.
 
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -27,10 +33,13 @@ use crate::transcripts::MessageRecord;
 
 use super::record_is_streaming;
 
-/// Whether the fast path applied the index mutation.
+/// Whether the fast path applied the index mutation. `Applied` carries
+/// the settled certificate counter token captured inseparably with
+/// the transaction's COMMIT — the exact token a certificate plant
+/// must match without resampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FastDeleteOutcome {
-    Applied,
+    Applied(Option<crate::db::CertCounters>),
     /// Validation could not prove the fast path safe; nothing was mutated
     /// and the caller must run the full reseat.
     NotEligible,
@@ -225,13 +234,18 @@ pub(super) fn apply(
     updated_at_ms: i64,
 ) -> Result<FastDeleteOutcome> {
     let survivors = projected(records, texts);
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE so validation and mutation are atomic against other
+    // writers: no external commit can land between the survivor
+    // compare and the delete/resequence this transaction commits.
+    // FULL sync makes this commit the durable barrier for the
+    // caller's scoped-delete intent; the prior mode is restored on
+    // every path out of the guard.
+    let tx = super::ImmediateGuard::begin_full_sync(conn)?;
     let Some(plan) = validate(&tx, session_id, &survivors, discarded_ids) else {
         // Roll back the read-only validation transaction untouched.
         tx.rollback()?;
         return Ok(FastDeleteOutcome::NotEligible);
     };
-
     if let Some((first, last)) = plan.obsolete_range {
         tx.prepare_cached(
             "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2 AND seq <= ?3",
@@ -259,6 +273,16 @@ pub(super) fn apply(
     }
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![survivors.len() as i64, updated_at_ms, session_id])?;
-    tx.commit()?;
-    Ok(FastDeleteOutcome::Applied)
+    // In-transaction fence sample after this transaction's own
+    // mutations, still holding the write lock. The plant token is
+    // the settled sample `commit` captures inseparably with COMMIT
+    // (already including this commit's own FTS flush), admitted
+    // only when the external fences did not move in between — see
+    // `settle_cert_token` in the parent module. A refused plant
+    // costs one strict revalidation next time, never correctness.
+    let in_tx = crate::db::Database::cert_counters_on(&tx);
+    let settled = tx.commit()?;
+    Ok(FastDeleteOutcome::Applied(super::settle_cert_token(
+        in_tx, settled,
+    )))
 }

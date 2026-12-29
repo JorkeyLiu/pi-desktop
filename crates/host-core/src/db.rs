@@ -33,7 +33,7 @@ pub(crate) use migrations::{
     migrate_v19_to_v20, migrate_v20_to_v21, migrate_v27_to_v28, migrate_v7_to_v8,
     migrate_v8_to_v15, migrate_v9_to_v15, migration_backup_path, validate_session_modes,
 };
-pub(crate) use model::PlanWorkRow;
+pub(crate) use model::{CertCounters, CertStatus, PlanWorkRow};
 pub use model::{Database, ProjectMemoryEntryRecord, ProjectMemoryRecord, ProjectRecord};
 pub(crate) use model_selection_source_migration::migrate_v26_to_v27;
 pub(crate) use primary_agent_migration::{
@@ -45,8 +45,8 @@ pub use project_groups::{
 };
 pub(crate) use repositories::{
     canonical_project_path, normalize_project_path, project_display_name,
-    strip_obsolete_plan_approval_permission_mode, upsert_project_row, MAX_PROJECT_MEMORY_BYTES,
-    OBSOLETE_PLAN_APPROVAL_PERMISSION_MODE,
+    strip_obsolete_plan_approval_permission_mode, upsert_project_row, PendingMarkOwnership,
+    MAX_PROJECT_MEMORY_BYTES, OBSOLETE_PLAN_APPROVAL_PERMISSION_MODE,
 };
 pub(crate) use schema::{PLAN_APPROVALS_SCHEMA, SCHEMA_LATEST, SESSION_TODO_DDL};
 pub(crate) use session_title_source_migration::migrate_v22_to_v23;

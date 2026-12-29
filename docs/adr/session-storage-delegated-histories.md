@@ -394,6 +394,149 @@ visibility boundary; the normative predicates stay in
   validation decide, falling back to the full result on divergence. The
   observable menu answer is unchanged.
 
+#### Supplement: scoped-delete intent recovery and connection-local certificate
+
+An ordinary explicit `turn`/`after` scoped delete publishes the
+transcript file before its index transaction (§5 of the storage
+spec). Death — or an in-process commit failure — between the rename
+and the commit would strand stale index rows behind a file that no
+longer contains them. This supplement records the decision to close
+that window for those paths only; the normative predicates and
+invariants stay in
+`docs/spec/03-runtime/04-data-storage.md` §2.1/§3/§4.8/§5.
+
+- **Intent, not authority.** One transient, bounded, self-checked
+  intent file per in-flight delete
+  (`<sessionId>.scoped-delete-intent.json`, schema 2) is written
+  durably inside the session write lock before the transcript
+  publish and unlinked only after the index commit is durable
+  (scoped `synchronous=FULL` commit on that transaction, prior mode
+  restored exactly; no global WAL checkpoint). A normal complete
+  delete leaves no intent behind. The intent is small: pre/post
+  source stamps, constant ordered-identity digests and counts for
+  the pre/post physical sequences (never a whole survivor id
+  list), the exact scoped discarded ids with their pre positions,
+  and the exact retired roots. An over-bound payload errors before
+  publish on every platform — never a silent fallback publish
+  without crash coverage. The intent is a one-operation crash
+  journal: never a new per-message history authority, never a
+  permanent mirror, no content, and no ordinary read serves message
+  facts from it — the transcript file remains the authority.
+- **Publish and clear order.** Intent-carrying publish paths
+  (splice and full rewrite funnel alike) checked-sync the directory
+  on Unix (intent, pack, and owner), and DB durability precedes the
+  clear everywhere. A finish failure after the commit keeps the
+  session fenced with its pending evidence retained for idempotent
+  replay; the fence never dissolves into a stale success.
+- **Recovery.** Open-time replay runs last inside `Database::open`,
+  after boot/collaboration maintenance and before inflight-message
+  recovery can read a stale index; failures fence the session
+  in-process. No entrypoint in that set — history/indexed reads,
+  legacy search, search-context, appends, further deletes,
+  revision/history writes, inflight recovery — serves or mutates on
+  a stale index while an intent is pending or a session fenced; each
+  completes recovery for its scope first or fails closed.
+  Replay recomputes ordered-identity digests/counts over the live
+  file and stored sequences (full, or exact prefix with an identical
+  newer-append suffix on both sides) and applies by discarded id
+  only for exact pre/post, treats exact post on both sides as
+  already-applied and exact pre on both sides as not-published
+  (clear only), and strictly reseats against the live file for
+  everything else. Every by-id branch proves intent structure
+  (positions/disjointness/reconstructed pre-digest) and verifies
+  all survivors against the live file, with verify+write under one
+  `BEGIN IMMEDIATE` (FULL) transaction; only roots absent from the
+  live file retire on any branch. Intent discovery is the one
+  directory scan at open; afterwards pending intents are tracked
+  connection-locally with exact-path checks per targeted/candidate
+  session, catalog search excludes still-unresolved sessions
+  locally, and the session list keeps them discoverable with
+  their actual last committed `last_seq`-derived count (never a
+  fabricated zero; id/title/model/timestamps are `sessions`-row
+  facts, not transcript-derived, and the summary carries no
+  message content) instead of failing wholesale or hiding them
+  from whole-session deletion. Safe replay preserves DB-only turn links,
+  untouched revision families, survivor `mid`/`streaming`/`text` on
+  the by-id path, and newer appends; the current file is always the
+  authority and a stale plan is never applied to drifted state.
+  Within the process, pending evidence (including retired roots) is
+  retained in memory, so an intent missing from disk still leads to
+  safe repair or fail-closed fencing. The one exception is a
+  provably unpublished stale attempt (splice `Stale` before any
+  intent write or rename): it undoes only its own pending-evidence
+  install, restoring a prior payload-less tracked mark and leaving
+  foreign evidence untouched, and it never undoes anything after a
+  possible swap. Across a restart that memory is gone: a corrupt
+  on-disk intent fences fail-closed, and an absent one leaves no
+  journal to replay, so repair falls to the strict
+  validation/reseat paths — an explicit limitation.
+- **Certificate.** The companion certificate is connection-local,
+  never persisted, bounded at 64 entries, and holds only the full
+  source stamp (owner, every pack generation, snapshot sidecar)
+  plus constant counters — `total_changes()`, `data_version`,
+  `schema_version` — no ordered id vector and no per-message shadow
+  state. The decision sample is bound before the row/status
+  decision and revalidated inside the committing `BEGIN IMMEDIATE`
+  transaction; planting follows independent strict validation plus
+  a successful committed known-local transition. The settled
+  counters are sampled inseparably with that transaction's
+  successful COMMIT — immediately after COMMIT returns, before any
+  hook or other work — so the commit's own deferred FTS flush is
+  already included and no guessed tolerance is needed; the sample
+  is admitted only when the external fences
+  (`data_version`/`schema_version`) are unchanged between the
+  in-transaction sample and COMMIT, and planting then requires
+  exact equality with the settled counters. Any same-connection or
+  external write between COMMIT and planting refuses the plant. The expected source stamp is the one
+  returned from the known publish under the session write lock,
+  compared at planting rather than rebased onto a stamp re-read
+  outside that publish. Missing, stale, or post-restart state
+  invalidates to strict validation. The inherited source-stamp
+  collision/body-proof policy is unchanged: stamp equality is a
+  fence, not byte proof, and body-only corruption is still caught
+  at the next true read. No global FTS integrity gate exists: a
+  certificate or row comparison does not certify FTS, counter
+  movement proves nothing by itself, and ordinary deletes, replay,
+  and tail cuts run no integrity-check, rebuild, or WAL checkpoint
+  (the baseline trigger invariant; a global rank-1 gate measured
+  a 20x cold regression and was removed). Direct FTS shadow
+  writes are out of contract — they move `total_changes()` into a
+  conservative strict-validation miss for the affected session,
+  with no global detection or repair guarantee. The uncertified
+  fallback stays expensive on cold/restart paths; no latency
+  guarantee is made for it (storage spec §4.8).
+- **Scope and compatibility.** Coverage is ordinary `turn`/`after`.
+  Revision-only nonempty variant deletions are not fully
+  journaled; the locked tail publishes are journaled on every
+  branch — splice, packed-child funnel, and the plain
+  `set_len` truncation, which writes its intent before touching
+  the file (an intent-write failure refuses before truncation; a
+  truncate failure fences and retains the intent for replay). No
+  blanket exclusion or blanket coverage is claimed for
+  tail/revision publishes beyond that scope, and no
+  claim is made that all writes are transactional. There is no
+  public-protocol change and no schema/`user_version` change, so
+  nothing here is downgrade-blocking by schema: older binaries
+  ignore the intent sibling and do not replay it, which is a
+  compatibility limitation — an interrupted intent is recovered by
+  a current-version run before downgrade.
+- **Windows scope.** Windows writes the intent too: synced temp
+  file, successful same-volume rename, best-effort namespace sync.
+  That covers process/app crash while the OS keeps running —
+  consistent with the app-crash durability SQLite documents for WAL
+  `NORMAL` ([`PRAGMA synchronous`](https://www.sqlite.org/pragma.html#pragma_synchronous):
+  committed data survives an application crash; only `FULL` extends
+  that to power loss) and with OS file caching, which survives
+  process exit but may lose not-yet-flushed data on system/power
+  failure ([file caching](https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching)).
+  Windows therefore carries explicitly no power-loss namespace
+  guarantee for the intent rename, and no verified portable
+  directory-flush (`CreateFile`/`FlushFileBuffers` on a directory)
+  guarantee is claimed; no deletion is refused for platform
+  reasons. Unix keeps the stronger checked-sync guarantee above;
+  the difference is a stated compatibility residual, not hidden
+  coverage.
+
 ### Database version gate 27 → 28
 
 Because a pre-gate build skips unknown `child_ref` lines and would
@@ -472,7 +615,10 @@ sidecar strict fallback, non-regular sidecar/source-stamp
 refusal, off-lock preparation staying memory-only until the
 locked commit publishes, index-column drift, packed/columns
 digest tamper in the durable sidecar, a raced source move, and
-sidecar/temp removal on session deletion), and the runtime
+sidecar/temp removal on session deletion),
+`crates/host-core/src/sessions/delete_durability_recovery_tests.rs`
+(scoped-delete intent replay, certificate invalidation, and restart
+strict fallback), and the runtime
 resume/fetch tests under
 `packages/agent-runtime/src/`).
 

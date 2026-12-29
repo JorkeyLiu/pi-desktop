@@ -192,6 +192,51 @@
   and Rust `data_relocation` tests cover rollback and path/filesystem boundaries.
 
 
+### E2E-STORAGE-scoped-delete-crash-window-fencing
+
+- **Preconditions:** Built desktop/host with an isolated temporary
+  data directory seeded through public session APIs with two sessions:
+  A (unrelated) and B (target of a scoped turn delete), each carrying
+  a unique searchable term and a known last committed message count.
+  No real profile, provider, or running desktop is used.
+- **Steps:** 1) Before host open, seed B's pending scoped-delete
+  intent state in the isolated fixture. 2) Start the host/Electron
+  app; open the session list and run catalog search, legacy search,
+  and search-context for terms unique to A and to B. 3) While B is
+  fenced, attempt to open B, append to B, and scoped-delete from B;
+  repeat the same operations on A. 4) Resolve B's pending state and
+  restart the host; repeat the list, search, open, and append checks
+  for both sessions. 5) Finally whole-session delete B and confirm
+  the list no longer contains it.
+- **Expected:** While B's intent is pending or B is fenced, B stays
+  discoverable in `session.list` with its actual last committed
+  count (never a fabricated zero) and remains whole-session
+  deletable, but catalog and legacy search exclude B instead of
+  serving stale hits and search-context fails closed for B; targeted
+  reads, appends, and further scoped deletes on B fail closed or
+  recover first, while A lists, searches, opens, appends, and deletes
+  normally throughout. After pending-state resolution and restart
+  recovery, list counts, search results, and history agree with the
+  published transcript (survivors only, newer appends preserved),
+  appends land after the recovered tail, and a completed delete
+  leaves no intent behind.
+- **Coverage boundary:** The crash window itself — death or abort
+  between transcript publish/rename and the index commit — is
+  fault-injected and tested in Rust host-core
+  (`crates/host-core/src/sessions/delete_durability_recovery_tests.rs`,
+  e.g. `post_swap_crash_then_reopen_search_and_append_are_consistent`,
+  `corrupt_intent_localizes_to_affected_session_only`,
+  `list_sessions_recovers_pending_delete_before_serving_counts`, and
+  `legacy_search_context_and_inflight_are_fenced_until_recovery`).
+  This E2E scenario covers only the observable list/search/recovery
+  semantics over a seeded pending-intent fixture and real
+  host/Electron processes; it does not claim E2E exercised fault
+  injection.
+- **Specs:** [Data Storage](../03-runtime/04-data-storage.md) §2.1/§3/§4.8/§5;
+  [ADR session-storage-delegated-histories](../../adr/session-storage-delegated-histories.md).
+- **Status:** Documented plan only; no existing E2E suite run is
+  claimed for this scenario.
+
 ### E2E-LEGACY-DICTATION-idle-model-release
 
 - **Preconditions:** Exercise the retained local Dictation service through its

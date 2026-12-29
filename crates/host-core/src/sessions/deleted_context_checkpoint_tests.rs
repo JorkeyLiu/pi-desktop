@@ -548,11 +548,10 @@ fn off_lock_scoped_preparation_retires_covering_checkpoints_on_publish() {
         validate_prepared_scoped_full(&db, &session.id, &prepared).unwrap(),
         PreparedCommit::Applied(())
     ));
-    assert!(matches!(
-        publish_prepared_scoped_full(db.data_dir(), &session.id, &prepared).unwrap(),
-        transcripts::SpliceOutcome::Applied
-    ));
-    let result = reseat_prepared_scoped_full(&db, &session.id, &prepared).unwrap();
+    let published_stamp =
+        publish_prepared_scoped_full(db.data_dir(), &session.id, &prepared).unwrap();
+    assert!(published_stamp.is_some(), "publish must land");
+    let result = reseat_prepared_scoped_full(&db, &session.id, &prepared, published_stamp).unwrap();
     assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
     assert_after_delete(&db, &session.id);
 }
@@ -739,10 +738,7 @@ fn sourced_append_proof_and_append_are_atomic_against_off_lock_publish() {
         appended.is_ok(),
         "append filed against the live line: {appended:?}"
     );
-    assert!(matches!(
-        published.unwrap(),
-        transcripts::SpliceOutcome::Stale
-    ));
+    assert!(published.unwrap().is_none(), "stale publish lands nothing");
     assert_eq!(
         served_checkpoint_ids(&db, &session.id),
         vec!["cp-prior", "cp-candidate"],
@@ -757,11 +753,11 @@ fn sourced_append_proof_and_append_are_atomic_against_off_lock_publish() {
         validate_prepared_scoped_full(&db, &session.id, &prepared2).unwrap(),
         PreparedCommit::Applied(())
     ));
-    assert!(matches!(
-        publish_prepared_scoped_full(db.data_dir(), &session.id, &prepared2).unwrap(),
-        transcripts::SpliceOutcome::Applied
-    ));
-    let result = reseat_prepared_scoped_full(&db, &session.id, &prepared2).unwrap();
+    let published_stamp2 =
+        publish_prepared_scoped_full(db.data_dir(), &session.id, &prepared2).unwrap();
+    assert!(published_stamp2.is_some(), "retry publish must land");
+    let result =
+        reseat_prepared_scoped_full(&db, &session.id, &prepared2, published_stamp2).unwrap();
     assert_eq!(result.deleted_ids, vec!["u3", "a3"]);
     assert_after_delete(&db, &session.id);
 }
