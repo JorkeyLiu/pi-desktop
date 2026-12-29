@@ -1,11 +1,16 @@
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { Worker } from "node:worker_threads";
 import { expect, it } from "vitest";
-import { bundleAgentRuntime } from "./bundle.mjs";
+import {
+  SIDECAR_ENTRY_MAX_BYTES,
+  assertBundleContracts,
+  bundleAgentRuntime,
+  undiciPackageRoots,
+} from "./bundle.mjs";
 
 function crc32(bytes) {
   let crc = 0xffffffff;
@@ -72,6 +77,58 @@ it("bundles a runnable image-resize worker and its Photon WASM asset", async () 
     } finally {
       await worker.terminate();
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function fakeMetafile(roots) {
+  const inputs = {};
+  for (const root of roots) {
+    const path = root === "undici"
+      ? "node_modules/undici/index.js"
+      : `node_modules/.pnpm/${root}/node_modules/undici/index.js`;
+    inputs[path] = { bytesInOutput: 1 };
+  }
+  return { outputs: { "sidecar.js": { inputs } } };
+}
+
+async function writeFakeEntry(root, entryBytes = 16) {
+  await writeFile(join(root, "sidecar.js"), "x".repeat(entryBytes));
+}
+
+it("bundle contracts accept one shared undici copy under the entry budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-runtime-bundle-contracts-"));
+  try {
+    await writeFakeEntry(root);
+    await expect(
+      assertBundleContracts(root, fakeMetafile(["undici@8.12.4"])),
+    ).resolves.toBeUndefined();
+    expect(undiciPackageRoots(fakeMetafile(["undici"]))).toEqual(["undici"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("bundle contracts refuse an oversized sidecar entry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-runtime-bundle-contracts-"));
+  try {
+    await writeFakeEntry(root, SIDECAR_ENTRY_MAX_BYTES);
+    await expect(
+      assertBundleContracts(root, fakeMetafile(["undici@8.12.4"])),
+    ).rejects.toThrow(/sidecar entry is/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("bundle contracts refuse two bundled undici copies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-runtime-bundle-contracts-"));
+  try {
+    await writeFakeEntry(root);
+    await expect(
+      assertBundleContracts(root, fakeMetafile(["undici@8.10.2", "undici@8.12.4"])),
+    ).rejects.toThrow(/exactly one undici copy; found 2/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
