@@ -709,23 +709,7 @@ impl Drop for SessionWriteGuard {
 }
 
 pub(crate) fn session_write_lock(data_dir: &Path, session_id: &str) -> SessionWriteGuard {
-    type Registry = Mutex<HashMap<PathBuf, std::sync::Arc<LockInner>>>;
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
-    let path = super::transcript_path(data_dir, session_id)
-        .unwrap_or_else(|_| super::base_dir(data_dir).join(session_id));
-    let inner: std::sync::Arc<LockInner> = {
-        let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard
-            .entry(path)
-            .or_insert_with(|| {
-                std::sync::Arc::new(LockInner {
-                    locked: Mutex::new(false),
-                    available: std::sync::Condvar::new(),
-                })
-            })
-            .clone()
-    };
+    let inner = session_lock_inner(data_dir, session_id);
     let mut locked = inner
         .locked
         .lock()
@@ -739,6 +723,45 @@ pub(crate) fn session_write_lock(data_dir: &Path, session_id: &str) -> SessionWr
     *locked = true;
     drop(locked);
     SessionWriteGuard { inner }
+}
+
+fn session_lock_inner(data_dir: &Path, session_id: &str) -> std::sync::Arc<LockInner> {
+    type Registry = Mutex<HashMap<PathBuf, std::sync::Arc<LockInner>>>;
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let path = super::transcript_path(data_dir, session_id)
+        .unwrap_or_else(|_| super::base_dir(data_dir).join(session_id));
+    let mut guard = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+    guard
+        .entry(path)
+        .or_insert_with(|| {
+            std::sync::Arc::new(LockInner {
+                locked: Mutex::new(false),
+                available: std::sync::Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+/// Non-blocking variant of [`session_write_lock`]: `None` while a
+/// writer holds the session (the caller stands down instead of
+/// racing it). Cleanup paths that must never queue behind — or
+/// deadlock against — an active writer use this.
+pub(crate) fn try_session_write_lock(
+    data_dir: &Path,
+    session_id: &str,
+) -> Option<SessionWriteGuard> {
+    let inner = session_lock_inner(data_dir, session_id);
+    let mut locked = inner
+        .locked
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if *locked {
+        return None;
+    }
+    *locked = true;
+    drop(locked);
+    Some(SessionWriteGuard { inner })
 }
 
 /// The header schema of a transcript file, `None` when the file is missing.

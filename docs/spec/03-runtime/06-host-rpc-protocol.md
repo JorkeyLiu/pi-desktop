@@ -1027,7 +1027,28 @@ to later refresh and inference; the vendor picker does not collect them.
   `{ ok, keptCount, discardedCount, abortedTurnId, revision }` where `revision`
   is the pager stamp for the upcoming user prompt, or null when the discarded
   tail has no user root. No transcript snapshot is in the request or the
-  result. Additive on protocol v11 (ADR 0216)
+  result. The cut is an interruption-recoverable publication (ADR 0366):
+  a transient publication intent (binding pre/post full-record
+  content chains, separate compaction chains, and the cut identity;
+  minted family row ids minted once at plan time) is durable before
+  the prefix publish and the index commits under a scoped
+  `synchronous=FULL` before the intent is unlinked, so a crash in the
+  window reopens to the published
+  prefix or the intact old state — with the discarded-tail archive
+  planned into the intent (oversize payloads in a synced
+  content-addressed stage blob bound by digest, verified before
+  any write on replay; staging/load stream in bounded chunks and
+  unreferenced orphan blobs are eventually reclaimed by exact
+  name with referenced/active evidence preserved — ADR 0366)
+  publish (append-once: repeated replay appends nothing), and the leftover-turn
+  abort deferred into the `synchronous=FULL` transaction (the abort
+  settles the turn; it is never a running-turn refusal) — never
+  leaking into the old state — and ambiguity fences the session
+  fail-closed with no blind-reseat fallback on missing evidence;
+  survivors keep their
+  known exact owning `turn_id` (unknown stays unknown). Guards are
+  unchanged: `PERMISSION_DENIED` only when the **first discarded**
+  message carries a `session_message`. Additive on protocol v11 (ADR 0216)
 - `session.deleteMessages` — the unchanged ids-only legacy delete from the
   canonical transcript: `{ sessionId, messageId }` and nothing else. A
   user target removes its turn through the row before the next
@@ -1134,7 +1155,35 @@ to later refresh and inference; the vendor picker does not collect them.
   never-archived branch as its own variant), so nothing appended since the
   last archive is lost. When the family is present in the durable transcript,
   the prefix in front of the restored branch is taken from there rather than
-  from the caller. Surviving messages keep their owning `turn_id`
+  from the caller. Surviving messages keep their known exact owning
+  `turn_id` — known links of the restored branch are operation
+  evidence, never re-derived from the payload alone or silently
+  nulled on recovery; unknown/partial archived ownership stays
+  unknown and is not auto-rejected. The switch is an
+  interruption-recoverable publication (ADR 0366): a transient
+  publication intent binding the exact target variant, pre/post
+  content chains over the full record serialization (not index
+  columns), separate compaction chains, stable minted family row
+  ids, and a post row-tuple proof for identical id sequences is
+  durable
+  before the transcript publish and the index commits under a scoped
+  `synchronous=FULL` before the intent is unlinked — on **either**
+  activation reseat branch (verified suffix-only or full) — so a
+  crash in the window reopens to the published branch or the intact
+  old state — with the switch's re-archives planned into the intent
+  and appended only after the checked publish (append-once:
+  repeated replay appends nothing; oversize payloads verified from
+  the stage blob before any write; a mint has not flipped the live
+  family yet), and the
+  archive DB changes and active flip deferred into that same
+  `synchronous=FULL` transaction with synced archive files in place
+  first — never leaking into the old state — and ambiguity (equal
+  ids/counts/metadata, a missing
+  or corrupt target branch, missing intent evidence) fences the
+  session fail-closed with no blind-reseat fallback. The switch has
+  no scoped-discard guard today: no protected-row or running-turn
+  refusal is claimed for it. Request and response shapes are
+  unchanged; protocol stays v11
 - `session.beginTurn({ sessionId, providerId?, modelId?, sessionMessageId? })` —
   starts one durable turn. When `sessionMessageId` is present, host-core
   atomically verifies that the queued collaboration delivery targets this

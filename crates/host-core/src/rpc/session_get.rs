@@ -193,6 +193,11 @@ pub(super) async fn delegated_session_get(
         // stamps); no child bodies are read under the state lock.
         let (data_dir, summary, epoch) = {
             let st = state.lock().await;
+            // Same-process pending gate before capturing summary/
+            // epoch/snapshots: a pending publication forward-recovers
+            // (or errors) instead of being captured stale off-lock.
+            sessions::ensure_scoped_delete_recovered(&st.db, &id)
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             let summary = sessions::session_summary(&st.db, &id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             match summary {
@@ -297,6 +302,13 @@ pub(super) async fn delegated_session_get(
             if check_budget(&started).is_err() {
                 AfterRead::TimedOut
             } else {
+                // Re-ensure at serve: a publication that became
+                // pending during the off-lock finish forward-recovers
+                // here; the summary/epoch comparison below then
+                // discards this attempt as moved (Retry) instead of
+                // serving the pre-recovery snapshot.
+                sessions::ensure_scoped_delete_recovered(&st.db, &id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
                 let current = sessions::session_summary(&st.db, &id)
                     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
                 let moved = match current {

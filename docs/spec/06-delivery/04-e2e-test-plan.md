@@ -11706,6 +11706,163 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `truncate_from_rpc_cuts_without_shipping_the_kept_prefix`. Desktop journey
   remains Draft.
 
+#### E2E-HISTORY-revision-publication-recovery: Interrupted revision switch and truncate reopen to one coherent side
+
+- **Preconditions**: A session with a regenerate family holding at least
+  two variants whose branches share the root user id, plus a session with
+  a completed multi-turn tail available for regenerate/retry. Host-core
+  fault injection (or process termination) can stop the host at the seam
+  after the transcript publish and before the index commit, after the
+  index commit but before the response, and a same-process failure can be
+  forced in the finish step after the publish. (ADR 0366)
+- **Steps**:
+  1. For `session.activateRevision` to a non-active variant: interrupt
+     (a) before the publish, (b) after the publish and before the index
+     commit, (c) after the commit and before the response. Reopen and run
+     the same read battery in both orders (`session.get`-first and
+     search-first: unbounded `session.get`, `search.sessions`,
+     `search.context`, `session.listRevisions`, `session.getContextState`).
+     Repeat the reopen twice to prove replay idempotence.
+  2. Repeat with the two variants carrying identical message ids, counts,
+     and equal content metadata (only the branch identity differs), and
+     with the target branch corrupted or missing.
+  3. Repeat the battery for `session.truncateFrom` at a mid-tail user
+     message, including a leftover running turn, and with a message
+     appended after the interruption point.
+  4. Force a same-process finish failure after the publish (no restart)
+     and read the same session through every entrypoint in the established
+     set (history/indexed reads, legacy search and search-context,
+     appends, revision reads/writes — explicitly including
+     `session.listRevisions` (`list_message_revisions`) and
+     `session.getContextState` (`session_context_state`)) before any
+     repair. Repeat the switch through both activation reseat branches
+     (verified suffix-only and full), each committing under the scoped
+     `synchronous=FULL` barrier.
+  5. Control: an ordinary scoped `turn` delete interrupted at the same
+     seam; a `session_message` first-discarded-row truncate refused
+     `PERMISSION_DENIED` with no effect (and a later-row-only protected
+     row not refused by truncate today); a leftover running turn
+     aborted — not refused — by truncate; the switch dropping a
+     protected or running-turn-owned row **not** refused today (no
+     scoped guard is claimed for it); a legitimately incomplete
+     archived turn mapping (some restored rows unknown) succeeding
+     with known links retained and unknowns left unknown; and an
+     unsupported sibling publication intent fencing fail-closed rather
+     than being ignored. Revision-variant deletion (`scope: "revision"`)
+     is a separate control and must stay unchanged.
+  6. Repeat the switch and the truncate with an archive branch whose
+     payload exceeds the 16 MiB journal bound (staged content-addressed
+     blob): normal completion and reopen, a post-publish crash replaying
+     from stage, a forced stage-write failure before any pending mark,
+     a corrupt or missing stage blob at replay, a DB abort of the replay
+     transaction followed by retry, and a file mutation landing between
+     replay certification and apply. Also drive the broad sibling
+     surfaces against a pending publication: `appendCompaction` (must
+     recover before any checkpoint write), scoped and runtime readers
+     including off-lock capture/serve, auto-title, handoff, and
+     compaction-source surfaces.
+- **Expected**:
+  (a) Before the publish: the intact old state on every read — old live
+  branch/prefix, old `is_active` and pager stamp, no newly minted or
+  flipped variant, the leftover running turn not settled by the
+  unpublished truncate, target `turn_id` rows unchanged.
+  (b) After the publish: exactly one coherent new side on every read in
+  both orders — published branch/prefix in file and index, search and
+  search-context matching it, `listRevisions` active selection and
+  counts matching the new file/stamp, restored rows keeping their known
+  exact owning `turn_id` (known links never silently nulled; rows whose
+  archived ownership was unknown/partial stay unknown and do not by
+  themselves fence the session), appended-after-the-crash rows
+  preserved.
+  (c) Committed but unacknowledged: identical to a completed operation.
+  Identical ids/counts/metadata, corrupt/missing targets, and missing
+  intent evidence: the intent still proves the exact target or the
+  session fences fail-closed — never a guessed branch, never a
+  blind-reseat fallback reseating the live file, never a stale index
+  served; an unsupported sibling intent fences rather than being
+  ignored. Same-process finish failure: no entrypoint — explicitly
+  including `listRevisions` and `getContextState` — serves or mutates
+  on the stale index until recovery completes or fails closed for that
+  session; unrelated sessions are served normally. Guards behave per
+  operation: truncate refuses a first-discarded protected row
+  (`PERMISSION_DENIED`, nothing changed) and aborts a leftover running
+  turn instead of refusing it; the switch claims no
+  protected/running-turn refusal. Oversize branches journal within
+  the 16 MiB bound with payloads in the stage blob: normal activate/
+  truncate/reopen and post-publish-crash replay land the archive
+  exactly once; a stage failure refuses before any pending mark with
+  the old state usable; corrupt/missing stage evidence fences replay
+  with no archive append; a DB-aborted replay retries without growing
+  the revisions file; a mutation between certification and apply
+  fences. Completed operations leave no intent — and no stage blob —
+  behind; an orphan blob from a pre-intent staging crash/sync
+  failure or an interrupted post-clear removal is reclaimed
+  eventually in the one grouped open-time pass over all sessions
+  (exact owned filename only, non-blocking session try-lock, disk +
+  pending references kept, unreadable/unknown/fenced and
+  writer-held blobs preserved for a later retry — no synchronous
+  cleanup guarantee; normal clean reads never enumerate the
+  sessions directory, and same-process exceptional returns remove
+  only the exact blob the tracked journal named), and
+  staging/load stream in bounded chunks with ranges checked
+  against the actual file length before any
+  segment read and no whole-blob copies or new size cap.
+- **Specs linked**: `03-runtime/04-data-storage.md` §2.1/§4.9/§5,
+  `03-runtime/06-host-rpc-protocol.md` §Sessions, ADR 0216, ADR 0349,
+  ADR 0366
+- **Acceptance**: C (conversation), F (persistence), Quality
+- **Milestone**: M6
+- **Status**: Documented — host-core durability evidence executed;
+  this scenario NOT RUN (2026-12-29). The implementing change's
+  focused host-core publication durability suite (36 tests:
+  post-publish/post-commit crashes and in-process abort recovery for
+  both operations, identical-ids/different-payload classification,
+  tampered-file fencing, missing-target no-leak, suffix
+  preservation, namespace-sync journal retention, protected-row
+  refusal, pre-publish no-leak, unstamped DB-active grown `Stored`
+  revision in normal and crash paths, durable turn-map scoping to
+  post ids, foreign pending-evidence refusal before publish, a
+  >16 MiB archive branch through activate/truncate/reopen and a
+  post-publish crash replaying from stage, stage failure before the
+  pending mark, `appendCompaction` recovering before writing,
+  replay-after-DB-abort no-growth, broad sibling surfaces recovering
+  first, verify/apply mutation fencing, corrupt/missing stage
+  fencing without an append, pre-intent and post-clear orphan
+  reclaim at open (repeated clean reads: zero stage-directory
+  scans), active/fenced and corrupt-intent
+  blob preservation, writer standdown under contention, checked
+  clear-intent sync failure propagation, session-deletion
+  retention when that clear fails, bounded-chunk streamed
+  staging/load, and stage ranges beyond EOF failing before read)
+  passes, with retained regression
+  suites green (`delete_durability` 61, `delete_scope` 15,
+  `history_scope` 60 with 3 ignored, `child_storage` 37,
+  `retained_proof` 36, `compaction_integration` 12, `session_mutate`
+  12, `revision` 37). Final host-core validation on base
+  `adaa915d4639d09f689c52429e5ed1194e0a38af` (macOS own target,
+  rustc/cargo 1.94.1, Node 24.12.0; see ADR 0366): `cargo fmt`
+  passed, clippy exited 0 with four warnings (not warning-free),
+  own host build passed; default full run 1812 passed / 1 failed
+  / 10 ignored (the one failure the unchanged review deadline
+  test, isolated pass), controlled `--test-threads=1` full run
+  1813 passed / 0 failed / 10 ignored in 733.36 s; NDJSON smoke
+  25/25 (2 live skipped); transcript-cache checks and
+  `git diff --check` passed. No real provider/app/Electron/
+  `verify:ui:*` result is claimed, and independent final
+  process-injection / integrated JS / E2E validation remains
+  caller-owned. That
+  durable-test evidence is cited for this scenario; the external
+  fault-injection run of the scenario itself has **not** been
+  executed and no result is claimed for it. The pre-fix failure this
+  scenario pins — mixed file/index served state after a
+  post-publish interruption, both read orders, no read-repair — was
+  observed in a synthetic crash study against a pinned pre-fix
+  build; that study is failure-mode evidence only and exercised no
+  fix. Explicit gaps with no dedicated crash tests yet: child-pack
+  activation crash, corrupt/missing target recovery beyond the
+  missing-target refusal, truncate newer-append suffix shapes,
+  compaction-chain tamper, and other-family drop replay.
+
 #### E2E-247: Windows host-core exits after stdin EOF and oversize RPCs fail immediately
 
 - **Preconditions**: Windows host-core with the Alt+Space keyboard hook

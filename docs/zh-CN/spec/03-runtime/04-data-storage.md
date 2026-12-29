@@ -952,6 +952,15 @@ CREATE INDEX idx_message_revisions_root
   被刷新的是实时根消息 `activeRevision` 标记所指的变体；已标记但还没有
   索引行的变体（其回合在归档前失败）作为新变体单独存储，绝不覆盖之前的
   变体。
+- 两种发布都可中断恢复（ADR 0366，§2.1）：切换的实时家族与被丢弃其他家族归档、截断尾巴归档先计划进意图（完整载荷，`Refresh`/`Mint`，目标家族分支在先；意图绑定完整 `MessageRecord` 序列化内容链、独立 compaction 链、稳定铸造行 id 与相同 id 序列的 post 元组证明），仅在重命名后追加并经检查同步（append-once：回放重试发现记录已是最新行即不再写入，DB 中止后重试不增长），残留 running 回合中止、归档 DB 变更与 active 翻转延迟进与重排同一作用域 `synchronous=FULL` 事务（归档文件先同步、提交后才删意图；激活的两种重排分支均在内），因此在转录发布与索引
+  提交之间被中断时，重开后恰好呈现一侧连贯状态——已发布的分支或保留前缀（已知
+  精确 `turn_id` 链接保留，未知归属保持未知）与 active 选择，或完整旧状态
+  （无泄漏的归档铸造/中止/选择副作用）——歧义（相同的 id/计数/元数据、目标分支
+  缺失或损坏、意图证据缺失）时该会话 fail-closed 栅栏，不猜测分支、不作盲目
+  重排回退；不支持的同级发布意图同样栅栏而非忽略。逐操作的守卫与 §2.1 一致：
+  截断仅守卫第一个被丢弃行且中止而非拒绝 running 回合；切换无作用域丢弃守卫。durable turn map 仅限 post id（回放时在事务内合并当前 DB 快照以保留后缀归属）；操作在发布前验证自有 pending-evidence 槽（foreign 槽发布前拒绝，后续归档/中止仅使用自有证据）；激活时 live 分支自身变体为有效 stamped 行，否则（未标记 legacy 根）为唯一 DB-active 行。超大归档载荷/turn map 不进 16 MiB 有界意图：先同步写入内容寻址 stage blob（`<session>.pubstage-<整文件 sha256>.bin`，意图仅携 digest/offset/len 的 `StageRef`、从不携路径），stage 失败在 pending mark 前拒绝且旧状态可用、意图界检查在 pending mark 前复核且拒绝时删除刚 staged 的 blob；既有意图拥有 blob 生命周期（非平行日志）；意图清除传播其检查目录同步（`NotFound` 重试仍重新同步、不跳过屏障），finish/回放仅在该屏障落地后删除所引用 blob，会话删除先清除、失败时保留意图与 blob 供恢复并保留 pending/栅栏证据；pre-intent staging 崩溃/同步失败或 post-clear 删除中断留下的孤儿 blob 在 open 时一次性分组扫描全部会话以精确自有文件名、非阻塞 session try-lock（发布方在 staging 期间持同一锁）最终回收（普通干净读绝不枚举 sessions 目录，只付一次精确路径意图探测；同进程异常返回经已跟踪回放只删除意图命名的精确 blob），引用取磁盘意图与 pending 证据并集，意图不可读/会话未知或栅栏/锁争用时全部保留待后续重试（不保证同步清理）；staging 与加载以有界块流式进行（整文件与分段哈希随字节流更新、载荷大小不物化计数、声明范围先对实际文件长度校验再读分段），不新增大小上限、不复制整 blob，已保留的精确分段字节与解析记录即被应用的数据而非额外副本；回放先验证全部 stage 证据（整文件/分段 digest、解析记录与分支头绑定、合法 turn map）再做任何逻辑写入，仅用精确验证快照在事务内复核后重排，验证与 apply 间突变即栅栏；appendCompaction 在任何验证/迁移/锁之前先恢复，scoped/runtime 读取（含离锁捕获与 serve 复核）与 auto-title/handoff/source 等同级面均先恢复。
+  修订变体删除（`scope: "revision"`）是独立范围，不由本机制日志化。检查点出处
+  不变：检查点仅当其边界仍在已发布序列中且其 source 仍通过验证时才存活。
 
 ### 4.10 artifacts — 会话生成的文件
 
@@ -1150,7 +1159,7 @@ CREATE INDEX idx_notifications_unread
 | 通过 `session.endTurn` 打开终端 | `completed`/`error`：仅当该 id 已索引时才移除进行中检查点，否则留给 outbox 或启动恢复（D327）。`recoverInflight`：最终行从未落盘时，回合已 `completed` 则追加为 `complete`，否则为 `aborted` | 更新 `turns`；对于 completed/error，在同一交易中插入一个通知并修剪至 200 个；中止插入 无；被提升的检查点在该回合下获得一个索引行 |
 | plan/goal 提交 | 主机将准确的 Markdown 字节写入新的唯一 `<workspaceRoot>/.pi/<kind>/*.md` 文件 | 在发出批准请求之前插入一个 `plan_approvals(pending)` 行，其中包含类型、结构化 title/question、工件 path/hash/size 和到期时间 |
 | plan/goal 批准 | 验证不可变工件 path/hash/size | 原子地解析 `plan_approvals`，更新 `sessions.mode` 和显式 `permission_mode`，并设置 `execution_state = 'queued'`； reject/expiry 保持合约模式 |
-| 转录本截断/重试/编辑 (`session.truncateFrom`) | 主机拥有的后缀截断：中止残留 running 回合，归档被丢弃的重新生成尾巴，原子前缀重写（临时+重命名）；只保留边界仍然存在的检查点 | 经 `replace_messages` 的 single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；删除进行中检查点 |
+| 转录本截断/重试/编辑 (`session.truncateFrom`) | 主机拥有的后缀截断：中止残留 running 回合（以中止结算而非拒绝——无 running-turn 守卫；受保护守卫仅针对第一个被丢弃行），归档被丢弃的重新生成尾巴（刷新已标记变体或铸造 inactive 变体），带日志的原子前缀重写（发布意图先于重命名持久化，索引以 `synchronous=FULL` 提交后才删除意图——ADR 0366）；只保留边界仍然存在的检查点 | 经 `replace_messages` 的 single tx：删除索引行，批量重新插入携带每个幸存消息已知精确所属的 `turn_id`（未知保持未知），重置 `last_seq`；删除进行中检查点 |
 | 无应答智能停止 (`session.replaceMessages`) | 原子记录重写（临时+重命名）；只保留边界仍然存在的检查点 | single tx：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`； smart Stop 仅将其结构化输入框快照保留在渲染器内存中 |
 | 按 id 删除消息 (`session.deleteMessages`，D673) | 主机拥有的有界删除：在 RPC 锁内读取规范转录本并定位目标；目标是用户行时，选中该行直到下一条用户行之前（其他角色只选自身）；选中范围内只要有行携带受保护的协作 `session_message`，整段以 `PERMISSION_DENIED` 拒绝；随后原子记录重写（临时+重命名），并为这次删除丢弃的重新生成家族存档；只保留边界仍然存在的检查点 | 经与 `replace_messages` 相同的 single tx 主体：删除索引行，批量重新插入携带每个幸存消息所属的 `turn_id`，重置 `last_seq`；转录本快照不经过 JSON-RPC。显式 scoped `turn`/`after` 拼接可复用聚合保留证明（另有版本化 sidecar 持久化，见 §2.1），tail 与 legacy 不放宽；严格路径为逐行比较，或合格的显式 scoped 准备在唯一严格遍中同时折叠两份摘要且不保留 packed 列映射、提交时逐行流式复核存储行（任一摘要路径中存储 packed `is_error` 不在 0/1 均按漂移拒绝） |
 | 无应答智能停止的物理切尾 (`session.deleteTailFrom`) | 主机拥有的字节截断：从转录布局解析首个待撤消息的物理偏移，就地截断文件（`set_len` + `sync_all`）并使布局缓存失效；锚点不存在返回 `NOT_FOUND`，尾巴含压缩记录、带 source 的检查点依赖被删行、快照覆盖改变尾行或存在进行中检查点时返回 `CONFLICT` | single tx：按物理 id 删除尾段索引行（`messages_fts` 的 AFTER DELETE 触发器清理 trigram 行），用幸存行数重置 `last_seq`，更新 `sessions.updated_at`；开销与幸存前缀长度无关，智能停止遇到拒绝时回退到 `session.replaceMessages` 重写 |
@@ -1158,7 +1167,7 @@ CREATE INDEX idx_notifications_unread
 | 会话分叉 (`session.fork`) | 使用重新映射的 message/tool-call id 编写新的转录本； copy/remap 仅当包含其边界时才为检查点 | single tx：克隆会话配置，插入子索引行，设置`last_seq`；失败时删除子文件 |
 | 重新生成分支保存 | 追加修订行（带 `revisionIndex` 时为该已有变体的刷新行） | 带有 `message_count` 的索引行（+ `is_active` 翻转）；刷新只更新 `message_count` |
 | 回合完成分支存档 (`session.saveActiveRevision`) | 附加修订行（活动变体已归档时为刷新行），然后仅重写寻呼机标记的根用户的转录行 | 带有 `message_count` 的索引行（+ `is_active` 翻转）；其他消息的索引行未受影响 |
-| 修订版开关 | 先为实时分支自身的变体追加刷新行，读取目标分支，原子转录重写并保留锚点仍存在的检查点 | 翻转 `is_active`，重建索引行并带上每条幸存消息所属的 `turn_id`，重置 `last_seq` |
+| 修订版开关 | 先为实时分支自身的变体追加刷新行（或铸造为 active 新变体），读取目标分支，带日志的原子转录重写（发布意图先于重命名持久化，两种重排分支均以 `synchronous=FULL` 提交后才删除意图——ADR 0366；不声称作用域丢弃守卫）并保留锚点仍存在的检查点 | 翻转 `is_active`，重建索引行并带上每条幸存消息已知精确所属的 `turn_id`（已知目标链接精确保留，不从载荷单独推导、不静默置空；未知/部分归档归属保持未知，不自动拒绝），重置 `last_seq` |
 | 导入 | 写入转录文件 | 每个会话一笔交易：会话行 + 索引行；失败时文件将被删除 |
 | 会话删除 | 行删除后删除两个会话文件 | `DELETE FROM sessions`（级联）；Electron 主进程会丢弃该会话的 outbox 条目（D318） |
 | 删除项目（`projects.remove`） | 在删除各自的行之后移除每个所属会话的文件 | 每个会话一笔交易（`DELETE FROM sessions`，级联），外加项目行及其 `projectMemory` kv 条目；磁盘上的项目文件夹从不被触碰 |
