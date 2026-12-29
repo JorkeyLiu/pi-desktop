@@ -2655,24 +2655,23 @@ temporary result, visible once per operation for
 expires; closed-run freshness state keeps a later run (including a
 resumed delegate segment) from resurrecting an earlier run's stale
 success or terminal.
-When the frame carries the optional trigger snapshot, the activity node
-adds a second, precisely labelled line under its first: the resolved
-token threshold that fired the attempt, the estimated next-request
-context at that decision, and — only when the runtime stated a real
-provider measurement behind the estimate — that latest measured figure,
-each in the compact locale token form and only for fields actually
-present. The three are raw component readouts frozen for the life of one
-operation (identical on generating, retrying, and terminal frames); the
-renderer never sums or reconciles them, never derives one from another,
-and treats any malformed snapshot value as rejecting the frame whole at
-parse time. At reduction time a terminal frame with the same operation
-identity and a lawful terminal phase still settles its operation even
-when its snapshot numbers differ from the first frame's, retaining the
-snapshot the operation first stated; only a non-terminal frame that
-disagrees is ignored. A frame that omits the snapshot (an older producer, a non-token trigger,
-or an unanchored estimate) draws no snapshot line and states no figure.
-On a narrow transcript column the snapshot line wraps within the column
-rather than overflowing it.
+No phase renders a visible numeric trigger line. The optional trigger
+figures (resolved token threshold, estimated next-request context, and —
+only when the runtime stated a real provider measurement behind the
+estimate — latest measured context) remain only as invisible
+`data-threshold-tokens` / `data-estimated-context-tokens` /
+`data-latest-measured-context-tokens` attributes on the single-line
+activity node. They are raw component readouts frozen for the life of
+one operation (identical on generating, retrying, and terminal frames);
+the renderer never sums or reconciles them, never derives one from
+another, and treats any malformed snapshot value as rejecting the frame
+whole at parse time. At reduction time a terminal frame with the same
+operation identity and a lawful terminal phase still settles its
+operation even when its snapshot numbers differ from the first frame's,
+retaining the snapshot the operation first stated; only a non-terminal
+frame that disagrees is ignored. A frame that omits the snapshot (an
+older producer, a non-token trigger, or an unanchored estimate) carries
+no such attributes and no figure.
 
 
 ### 8.4b Delegated-task handoff checkpoint

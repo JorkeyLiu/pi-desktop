@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { formatToolDuration } from "../../../lib/tool-display";
-import { formatCompactTokens } from "../../../lib/subagent-ui-metrics";
 import {
   HANDOFF_ACTIVITY_TERMINAL_VISIBLE_MS,
   handoffActivityTriggerSnapshot,
@@ -27,34 +26,11 @@ export function HandoffActivityRow({
   /** Current epoch ms for live elapsed; tests pin it through SSR props. */
   now?: number;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { status } = stored;
+  // Trigger figures remain only as invisible data attributes below (and
+  // in the runtime/persisted record); no phase renders a numeric line.
   const snapshot = handoffActivityTriggerSnapshot(status);
-  const snapshotParts = snapshot
-    ? [
-        ...(snapshot.thresholdTokens !== undefined
-          ? [
-              t("chat.handoffActivityThreshold", {
-                value: formatCompactTokens(snapshot.thresholdTokens, i18n.language),
-              }),
-            ]
-          : []),
-        ...(snapshot.estimatedContextTokens !== undefined
-          ? [
-              t("chat.handoffActivityEstimatedContext", {
-                value: formatCompactTokens(snapshot.estimatedContextTokens, i18n.language),
-              }),
-            ]
-          : []),
-        ...(snapshot.latestMeasuredContextTokens !== undefined
-          ? [
-              t("chat.handoffActivityLatestMeasured", {
-                value: formatCompactTokens(snapshot.latestMeasuredContextTokens, i18n.language),
-              }),
-            ]
-          : []),
-      ]
-    : [];
   const live = !isTerminalHandoffPhase(status.phase);
   const [tick, setTick] = useState(0);
   useEffect(() => {
@@ -123,11 +99,6 @@ export function HandoffActivityRow({
           <span className="handoff-activity-error">{status.errorCode}</span>
         ) : null}
       </span>
-      {snapshotParts.length > 0 ? (
-        <span className="handoff-activity-trigger" data-testid="handoff-activity-trigger">
-          {snapshotParts.join(" · ")}
-        </span>
-      ) : null}
     </div>
   );
 }

@@ -828,16 +828,15 @@ async function main() {
       const elapsedAdvanceG1 = await waitForHandoffElapsedAdvance(driver, { scope: "main" });
       assert.ok(elapsedAdvanceG1.advanceMs >= 250, `phase G1: held elapsed advanced measurably, saw ${JSON.stringify(elapsedAdvanceG1)}`);
       runResult.phases.g1ElapsedAdvance = elapsedAdvanceG1;
-      // Trigger snapshot: phase G armed a 1k context-tokens threshold, so
-      // the held generating frame carries the resolved threshold (1000),
-      // the decision estimate at/above it, and a labelled snapshot line.
-      // The seeded filler row anchors the latest measured context at its
-      // provider usage (24_400 total tokens), frozen at the decision —
-      // assert that exact value, not merely a digit shape.
-      assert.equal(genActivity.thresholdTokens, "1000", `phase G1: trigger snapshot states the resolved 1k threshold, saw ${genActivity.thresholdTokens}`);
-      assert.ok(/^\d+$/.test(genActivity.estimatedContextTokens ?? "") && Number(genActivity.estimatedContextTokens) >= 1000, `phase G1: estimated context at the firing decision is at/above the threshold, saw ${genActivity.estimatedContextTokens}`);
-      assert.equal(genActivity.latestMeasuredContextTokens, "24400", `phase G1: latest measured is the seeded filler row's provider usage (24400), saw ${genActivity.latestMeasuredContextTokens}`);
-      assert.ok(/trigger threshold/i.test(genActivity.triggerText ?? "") && /estimated request context/i.test(genActivity.triggerText ?? "") && /latest measured 24\.4K/i.test(genActivity.triggerText ?? ""), `phase G1: snapshot line labels threshold, estimated context, and latest measured, saw ${JSON.stringify(genActivity.triggerText)}`);
+      // Trigger figures: phase G armed a 1k context-tokens threshold. The
+      // values remain only as invisible data attributes (resolved threshold
+      // 1000, decision estimate at/above it, seeded filler usage 24400);
+      // no phase renders a visible numeric snapshot line.
+      assert.equal(genActivity.thresholdTokens, "1000", `phase G1: invisible threshold attribute states the resolved 1k threshold, saw ${genActivity.thresholdTokens}`);
+      assert.ok(/^\d+$/.test(genActivity.estimatedContextTokens ?? "") && Number(genActivity.estimatedContextTokens) >= 1000, `phase G1: invisible estimated-context attribute is at/above the threshold, saw ${genActivity.estimatedContextTokens}`);
+      assert.equal(genActivity.latestMeasuredContextTokens, "24400", `phase G1: invisible latest-measured attribute is the seeded filler row's provider usage (24400), saw ${genActivity.latestMeasuredContextTokens}`);
+      assert.equal(genActivity.triggerText, "", `phase G1: no visible trigger snapshot line renders, saw ${JSON.stringify(genActivity.triggerText)}`);
+      assert.ok(!/trigger threshold|estimated request context|latest measured/i.test(genActivity.text ?? ""), `phase G1: visible text carries no trigger figures, saw ${JSON.stringify(genActivity.text)}`);
       assert.equal((await renderedHandoffRows(driver)).length, 0, "phase G1: no success row is drawn while the summary is in flight");
       held3Gate.release();
       await driver.waitForIdle(held3Seeded.sessionId, "phase G1: turn settled after release (auto-continue)");
@@ -886,16 +885,16 @@ async function main() {
       if (retryActivity) {
         assert.equal(retryActivity.maxAttempts, String(HANDOFF_MAX_RAW_ATTEMPTS), "phase G2: the retrying activity stamps the raw attempt limit (3)");
         // The retrying frame carries this operation's frozen trigger
-        // snapshot: the 1k resolved threshold and the seeded filler row's
-        // provider usage (24400) as latest measured. Assert exact values,
-        // not digit shapes. (G1 is a different operation; its snapshot is
-        // never compared against this one's.)
-        assert.equal(retryActivity.thresholdTokens, "1000", `phase G2: retrying snapshot keeps the resolved 1k threshold, saw ${retryActivity.thresholdTokens}`);
-        assert.ok(/^\d+$/.test(retryActivity.estimatedContextTokens ?? "") && Number(retryActivity.estimatedContextTokens) >= 1000, `phase G2: retrying estimated context is at/above the threshold, saw ${retryActivity.estimatedContextTokens}`);
-        assert.equal(retryActivity.latestMeasuredContextTokens, "24400", `phase G2: retrying latest measured is the seeded filler row's provider usage (24400), saw ${retryActivity.latestMeasuredContextTokens}`);
-        assert.ok(/trigger threshold/i.test(retryActivity.triggerText ?? "") && /estimated request context/i.test(retryActivity.triggerText ?? "") && /latest measured 24\.4K/i.test(retryActivity.triggerText ?? ""), `phase G2: retrying snapshot line labels threshold, estimated context, and latest measured, saw ${JSON.stringify(retryActivity.triggerText)}`);
+        // figures only as invisible data attributes (1k resolved threshold,
+        // seeded filler usage 24400); no visible numeric line renders.
+        // (G1 is a different operation; its figures are never compared.)
+        assert.equal(retryActivity.thresholdTokens, "1000", `phase G2: retrying invisible threshold attribute keeps the resolved 1k threshold, saw ${retryActivity.thresholdTokens}`);
+        assert.ok(/^\d+$/.test(retryActivity.estimatedContextTokens ?? "") && Number(retryActivity.estimatedContextTokens) >= 1000, `phase G2: retrying invisible estimated-context attribute is at/above the threshold, saw ${retryActivity.estimatedContextTokens}`);
+        assert.equal(retryActivity.latestMeasuredContextTokens, "24400", `phase G2: retrying invisible latest-measured attribute is the seeded filler row's provider usage (24400), saw ${retryActivity.latestMeasuredContextTokens}`);
+        assert.equal(retryActivity.triggerText, "", `phase G2: no visible trigger snapshot line renders, saw ${JSON.stringify(retryActivity.triggerText)}`);
+        assert.ok(!/trigger threshold|estimated request context|latest measured/i.test(retryActivity.text ?? ""), `phase G2: retrying visible text carries no trigger figures, saw ${JSON.stringify(retryActivity.text)}`);
         // Retry consistency within this operation: when both frames were
-        // captured under the same operationId, the snapshot must be frozen.
+        // captured under the same operationId, the invisible figures freeze.
         if (genActivityG2 && genActivityG2.operationId && genActivityG2.operationId === retryActivity.operationId) {
           assert.equal(retryActivity.thresholdTokens, genActivityG2.thresholdTokens, "phase G2: retry restates the generating frame's thresholdTokens within the same operation");
           assert.equal(retryActivity.estimatedContextTokens, genActivityG2.estimatedContextTokens, "phase G2: retry restates the generating frame's estimatedContextTokens within the same operation");

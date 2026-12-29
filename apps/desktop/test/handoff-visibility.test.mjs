@@ -754,8 +754,8 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
     }));
     assert.equal(completed, "", "completed activity renders nothing immediately");
     assert.doesNotMatch(completed, /continuing automatically|installed/, "no stale success footer survives completion");
-    // Trigger snapshot: all three figures render precisely labelled, as
-    // data attributes and as the second snapshot line.
+    // Trigger snapshot figures stay available only as invisible data
+    // attributes: no phase renders a second, numeric trigger line.
     const withSnapshot = render(createElement(mods.Activity.HandoffActivityRow, {
       stored: {
         status: {
@@ -769,12 +769,12 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
     assert.match(withSnapshot, /data-threshold-tokens="180000"/);
     assert.match(withSnapshot, /data-estimated-context-tokens="200000"/);
     assert.match(withSnapshot, /data-latest-measured-context-tokens="24000"/);
-    assert.match(withSnapshot, /data-testid="handoff-activity-trigger"/);
-    assert.match(withSnapshot, /trigger threshold 180K/);
-    assert.match(withSnapshot, /estimated request context 200K/);
-    assert.match(withSnapshot, /latest measured 24K/);
+    assert.match(withSnapshot, /Regenerating handoff summary · 2\/3/, "first line keeps the retry attempt");
+    assert.doesNotMatch(withSnapshot, /handoff-activity-trigger|trigger threshold 180K|estimated request context 200K|latest measured 24K/,
+      "retrying renders no visible trigger snapshot line");
     // Partial snapshot (delegate non-token trigger / unanchored estimate):
-    // only the stated figure renders.
+    // Partial snapshot (delegate generating, unanchored estimate only):
+    // the invisible data attribute remains but nothing numeric renders.
     const partial = render(createElement(mods.Activity.HandoffActivityRow, {
       stored: {
         status: {
@@ -786,9 +786,44 @@ test("activity rows state generation/attempt/elapsed and truthful terminals", as
       },
       now: 2000,
     }));
-    assert.match(partial, /estimated request context 5K/);
-    assert.doesNotMatch(partial, /trigger threshold|latest measured/, "omitted fields state nothing");
-    // Old producer frame: no snapshot line, no snapshot attributes.
+    assert.match(partial, /data-estimated-context-tokens="5000"/);
+    assert.match(partial, /Handing off context · #1/, "generating first line keeps its generation");
+    assert.doesNotMatch(partial, /handoff-activity-trigger|estimated request context 5K|trigger threshold|latest measured/,
+      "generating renders no visible trigger snapshot line");
+    // Terminal failure/cancel with a full snapshot: first line and error
+    // code survive, the numeric second line does not.
+    const failedWithSnapshot = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op5f", owner: "main", phase: "failed", generation: 2,
+          attempt: 3, maxAttempts: 3, startedAt: 1000, continued: false,
+          disposition: "failed", endedAt: 4000, errorCode: "summary-failed",
+          thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
+        },
+      },
+      now: 5000,
+    }));
+    assert.match(failedWithSnapshot, /data-threshold-tokens="180000"/);
+    assert.match(failedWithSnapshot, /Handoff failed · #2/);
+    assert.match(failedWithSnapshot, /summary-failed/, "failure keeps its category code");
+    assert.doesNotMatch(failedWithSnapshot, /handoff-activity-trigger|trigger threshold 180K|estimated request context 200K/,
+      "failed terminal renders no visible trigger snapshot line");
+    const cancelledWithSnapshot = render(createElement(mods.Activity.HandoffActivityRow, {
+      stored: {
+        status: {
+          operationId: "op5c", owner: "delegate", phase: "cancelled", generation: 1,
+          attempt: 1, maxAttempts: 3, startedAt: 1000, continued: false,
+          disposition: "cancelled", endedAt: 4000,
+          thresholdTokens: 180000, estimatedContextTokens: 200000, latestMeasuredContextTokens: 24000,
+        },
+        parentToolCallId: "call-1",
+      },
+      now: 5000,
+    }));
+    assert.match(cancelledWithSnapshot, /data-threshold-tokens="180000"/);
+    assert.match(cancelledWithSnapshot, /Handoff cancelled · #1/);
+    assert.doesNotMatch(cancelledWithSnapshot, /handoff-activity-trigger|trigger threshold 180K|estimated request context 200K/,
+      "cancelled terminal renders no visible trigger snapshot line");
     assert.doesNotMatch(retrying, /handoff-activity-trigger|data-threshold-tokens/, "legacy frame renders no snapshot");
     // Untrusted snapshot values never render, even bypassing the parser.
     const hostile = render(createElement(mods.Activity.HandoffActivityRow, {
@@ -901,10 +936,15 @@ test("handoff i18n: zh live/activity wording and en parity", async () => {
     assert.equal(zh[key], undefined, `zh carries no expanded-metadata wording ${key}`);
   }
   for (const key of [
-    "chat.handoffActivityGenerating", "chat.handoffActivityRetrying",
-    "chat.handoffActivityFailed", "chat.handoffActivityCancelled",
     "chat.handoffActivityThreshold", "chat.handoffActivityEstimatedContext",
     "chat.handoffActivityLatestMeasured",
+  ]) {
+    assert.equal(en[key], undefined, `en carries no visible snapshot wording ${key}`);
+    assert.equal(zh[key], undefined, `zh carries no visible snapshot wording ${key}`);
+  }
+  for (const key of [
+    "chat.handoffActivityGenerating", "chat.handoffActivityRetrying",
+    "chat.handoffActivityFailed", "chat.handoffActivityCancelled",
     "chat.mainHandoffRow", "chat.subagentHandoffCheckpointCount",
   ]) {
     assert.ok(typeof en[key] === "string" && en[key], `en has ${key}`);
