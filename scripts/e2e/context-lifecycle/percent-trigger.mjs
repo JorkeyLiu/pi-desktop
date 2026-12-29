@@ -179,7 +179,33 @@ export async function runPercentTrigger({ keep, modeArg }) {
         assert.equal(triggerRequests.filter(isSummaryRequest).length, 1, "exactly one isolated summary fired at 1% of 250k");
         assertNoModelHandoffExposure(triggerRequests, "percent trigger");
         const detail = await driver.sessionDetail(trigger.sessionId);
-        assert.deepEqual(detail.compaction?.details?.mainHandoff, { version: 1, generation: 1 }, "the percent handoff installed the identity record {version:1,generation:1} durably (no text field)");
+        // Durable identity is {version:1, generation:1}; the record also
+        // carries the legitimate optional handoffActivity evidence the
+        // install persisted (startedAt/endedAt/attempts/maxAttempts plus
+        // trigger figures). Verify identity AND that evidence — including
+        // threshold 2500 and its correspondence to the held live frame's
+        // invisible data attributes — instead of strict-equality on the
+        // whole record. No summary text field rides the identity record.
+        const mainHandoff = detail.compaction?.details?.mainHandoff;
+        assert.equal(mainHandoff?.version, 1, `percent: mainHandoff identity version is 1, saw ${JSON.stringify(mainHandoff)}`);
+        assert.equal(mainHandoff?.generation, 1, `percent: mainHandoff identity generation is 1, saw ${JSON.stringify(mainHandoff)}`);
+        assert.ok(!("summary" in (mainHandoff ?? {})) && !("text" in (mainHandoff ?? {})) && !("body" in (mainHandoff ?? {})), `percent: mainHandoff identity record carries no text field, saw ${JSON.stringify(mainHandoff)}`);
+        const savedActivity = mainHandoff?.handoffActivity;
+        assert.ok(savedActivity && typeof savedActivity === "object", `percent: durable mainHandoff carries handoffActivity evidence, saw ${JSON.stringify(mainHandoff)}`);
+        assert.equal(savedActivity.thresholdTokens, 2500, `percent: saved handoffActivity threshold is the resolved 1% of 250k (2500), saw ${JSON.stringify(savedActivity)}`);
+        assert.equal(savedActivity.maxAttempts, HANDOFF_MAX_RAW_ATTEMPTS, `percent: saved handoffActivity maxAttempts is the raw attempt limit, saw ${JSON.stringify(savedActivity)}`);
+        assert.ok(Number.isInteger(savedActivity.attempts) && savedActivity.attempts >= 1 && savedActivity.attempts <= savedActivity.maxAttempts, `percent: saved handoffActivity attempts is a real bounded count, saw ${JSON.stringify(savedActivity)}`);
+        assert.ok(Number.isFinite(savedActivity.startedAt) && savedActivity.startedAt > 0 && Number.isFinite(savedActivity.endedAt) && savedActivity.endedAt >= savedActivity.startedAt, `percent: saved handoffActivity timing is a real interval, saw ${JSON.stringify(savedActivity)}`);
+        // Correspondence to the held live frame's invisible attributes:
+        // the frozen figures persisted at install equal the figures the
+        // generating frame stamped while held.
+        assert.equal(String(savedActivity.thresholdTokens), heldActivity.thresholdTokens, `percent: saved threshold matches the held live data-threshold-tokens, saw saved=${savedActivity.thresholdTokens} live=${heldActivity.thresholdTokens}`);
+        if (heldActivity.estimatedContextTokens != null) {
+          assert.equal(String(savedActivity.estimatedContextTokens), heldActivity.estimatedContextTokens, `percent: saved estimated context matches the held live data-estimated-context-tokens, saw saved=${savedActivity.estimatedContextTokens} live=${heldActivity.estimatedContextTokens}`);
+        }
+        if (heldActivity.latestMeasuredContextTokens != null) {
+          assert.equal(String(savedActivity.latestMeasuredContextTokens), heldActivity.latestMeasuredContextTokens, `percent: saved latest measured matches the held live data-latest-measured-context-tokens, saw saved=${savedActivity.latestMeasuredContextTokens} live=${heldActivity.latestMeasuredContextTokens}`);
+        }
         assert.ok(JSON.stringify(detail.compaction?.retainedTail ?? []).includes(HANDOFF), "the percent checkpoint's retained tail carries the exact handoff body");
         // Visibility: the installed percent handoff is a mainHandoff row
         // (never message-flow), anchored at the durable checkpoint; the
