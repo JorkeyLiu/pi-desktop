@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -142,6 +143,44 @@ test("only named native-window fixtures show a window", () => {
   }
   for (const file of Object.keys(VISIBLE_FIXTURE_EXCEPTIONS)) {
     assert.ok(shown.includes(file), `${file} no longer shows a window; drop its exception`);
+  }
+});
+
+test("e2e-context-lifecycle fails closed on the removed --visible opt-in", () => {
+  const entryPath = "scripts/e2e-context-lifecycle.mjs";
+  const entry = readFileSync(join(root, entryPath), "utf8");
+  const rejection = entry.indexOf('"--visible"');
+  const dispatch = entry.indexOf("runners[modeArg](");
+  assert.ok(
+    rejection !== -1 && dispatch !== -1 && rejection < dispatch,
+    `${entryPath} must reject --visible before dispatching any runner (no silent ignore, no launch)`,
+  );
+  assert.match(entry, /--visible is no longer supported/);
+  assert.doesNotMatch(entry, /visible:\s*\{/, `${entryPath} must not pass a visible opt-in to any runner`);
+
+  const resumedChain = readFileSync(
+    join(root, "scripts/e2e/context-lifecycle/delegate-resumed-chain.mjs"),
+    "utf8",
+  );
+  assert.doesNotMatch(resumedChain, /--visible|visible:\s*\{|RESUMED_CHAIN_VISIBLE/);
+
+  // CLI behavior: both the flag-alone and historical `<mode> --visible`
+  // forms exit non-zero with the removed-opt-in message and never emit a
+  // PASS result (i.e. nothing launched).
+  for (const args of [["--visible"], ["delegate-running", "--visible"]]) {
+    const result = spawnSync(process.execPath, [join(root, entryPath), ...args], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+    assert.notEqual(
+      result.status,
+      0,
+      `node ${entryPath} ${args.join(" ")} must exit non-zero, output: ${output.slice(0, 500)}`,
+    );
+    assert.match(output, /--visible is no longer supported/);
+    assert.doesNotMatch(output, /"status":"PASS"/);
   }
 });
 

@@ -24555,14 +24555,12 @@ recorded trees.
     copy), and no live generating/retrying handoff activity remains in
     panel or main scope. The same assertions repeat after panel
     close/reopen and after quit+relaunch on the same data/profile
-    (restart/reopen recovery). Default launch stays hidden; the bounded
-    `--visible` flag on this mode alone opts into a normal visible
-    isolated Electron window (temp profile via `e2eEnv`, explicit reason
-    in `scripts/e2e/context-lifecycle/delegate-resumed-chain.mjs`) and
-    saves panel screenshots as image-report evidence
+    (restart/reopen recovery). The launch stays hidden (no visible
+    opt-in on this mode); rendered panel assertions and screenshots run
+    through CDP in the hidden window, and panel screenshots are saved
+    as image-report evidence
     (`PI_RESUMED_CHAIN_ARTIFACT_DIR`, else `$PI_SCRATCH_DIR/handoff-ui-resumed-chain`).
-    Command (hidden): `node scripts/e2e-context-lifecycle.mjs delegate-resumed-chain`;
-    visible: `node scripts/e2e-context-lifecycle.mjs delegate-resumed-chain --visible`.
+    Command: `node scripts/e2e-context-lifecycle.mjs delegate-resumed-chain`.
     Scoped reads and `throughRowId` identity validation are asserted by
     durable identity, never weakened; the durable checkpoint sources
     (`sessionDetail` Task-row paths) are recorded in the run evidence.

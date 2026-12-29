@@ -265,10 +265,11 @@ const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
 app.setPath("userData", path.join(__dirname, "profile"));
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: true, x: 0, y: 0, width: 760, height: 640,
+  const win = new BrowserWindow({ show: false, x: 0, y: 0, width: 760, height: 640,
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   try {
     await win.loadFile(path.join(__dirname, "index.html"));
+    if (win.isVisible()) throw new Error("dock fixture window must stay hidden");
     const result = await win.webContents.executeJavaScript("window.dockTreeProbe()");
     console.log("DOCK_TREE_PROBE " + JSON.stringify(result));
     // Screenshot evidence of the expanded tree. The first capture can land

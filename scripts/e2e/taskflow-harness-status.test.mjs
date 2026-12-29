@@ -110,13 +110,7 @@ test("driver agentStatusOrNull: malformed envelope propagates the contract asser
   await assert.rejects(driver.agentStatusOrNull("s1"), /isRunning must be a boolean/);
 });
 
-// --- Bounded explicit visible opt-in (default hidden preserved) ---
-test("visible opt-in requires a non-empty reason; blank/missing reasons fail closed", async () => {
-  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: { reason: " " } }), /visible opt-in.*reason/i);
-  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: {} }), /visible opt-in.*reason/i);
-  await assert.rejects(createDesktopDriver({ tree: {}, paths: {}, visible: "yes" }), /visible opt-in.*reason/i);
-});
-
+// --- Hidden by construction (no visible passthrough) ---
 test("e2eEnv: inherited PI_E2E_SHOW is stripped by default and set only by explicit visible", () => {
   const inherited = { PATH: "/bin", PI_E2E_SHOW: "1" };
   assert.equal(e2eEnv(inherited).PI_E2E_SHOW, undefined, "default stays hidden even when the shell exports PI_E2E_SHOW");
@@ -124,8 +118,10 @@ test("e2eEnv: inherited PI_E2E_SHOW is stripped by default and set only by expli
   assert.throws(() => e2eEnv(inherited, { visible: { reason: "" } }), /must state/);
 });
 
-test("default driver carries no visible reason (hidden preserved)", async () => {
+test("driver exposes no visible opt-in (every launch stays hidden)", async () => {
   const driver = await driverReturning([RUNNING]);
-  assert.equal(driver.visibleReason, null);
-  assert.equal(typeof driver.assertVisibleWindow, "function");
+  assert.equal(driver.visibleReason, undefined);
+  assert.equal(driver.assertVisibleWindow, undefined);
+  assert.equal(driver.windowEvidence, undefined);
+  assert.equal(typeof driver.assertHiddenWindow, "function");
 });

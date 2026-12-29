@@ -33,7 +33,7 @@ import {
   withServer,
 } from "./fixture.mjs";
 
-// Resumed-chain visible user path (mandatory concrete scenario):
+// Resumed-chain user path (mandatory concrete scenario):
 //   T1 delegate checkpoints (gen-1 isolated summary installs) -> completes
 //   T2 Task(resume=<T1 delegation id>) -> completes (final report)
 //   Open the REAL resumed-chain subagent panel and assert, in rendered UI:
@@ -43,15 +43,13 @@ import {
 //     * no live generating/retrying handoff activity remains.
 //   Then close/reopen the panel and quit+relaunch (restart/reopen
 //   recovery) and repeat the same rendered assertions. A screenshot of
-//   the visible panel is saved as image-report evidence.
+//   the panel is saved as image-report evidence.
 //
 // This is a production user path (real Task -> delegate -> TaskWait ->
 // Task(resume) -> TaskWait over loopback MOCK model, real Electron,
-// preload IPC, host SQLite), not a static/fake fixture. Default launch
-// stays hidden; `--visible` on the context-lifecycle entry opts this
-// scenario alone into a real window for the stated reason below.
-export const RESUMED_CHAIN_VISIBLE_REASON =
-  "delegate-resumed-chain: assert in a normal visible window that no old handoff success row renders after the final resumed report and the T1 historical anchor is a single expandable/copyable summary (with screenshot evidence)";
+// preload IPC, host SQLite), not a static/fake fixture. The launch
+// stays hidden; rendered panel assertions and screenshots run through
+// CDP in the hidden window.
 
 const TITLE = "Read notes via resumed chain";
 const T1_BRIEF = "RCH-T1-BRIEF: read notes.txt and report it.";
@@ -82,9 +80,9 @@ function artifactDir(paths) {
   return join(paths.tempRoot, "artifacts");
 }
 
-export async function runDelegateResumedChain({ keep, modeArg, visible = null }) {
+export async function runDelegateResumedChain({ keep, modeArg }) {
   const paths = createTaskflowWorkspace("pi-ctx-delegate-resumed-chain", keep);
-  const runResult = { scenario: SCENARIO, mode: modeArg, visible: Boolean(visible), phases: {} };
+  const runResult = { scenario: SCENARIO, mode: modeArg, phases: {} };
   const seedRows = [
     row("rch-user-1", "user", "RCH-SEED: a short history for the resumed-chain phase.", { createdAt: new Date(1_760_000_001_000).toISOString() }),
     row("rch-assistant-1", "assistant", "RCH-SEED-REPLY: ready to delegate, then resume.", { createdAt: new Date(1_760_000_002_000).toISOString() }),
@@ -186,7 +184,7 @@ export async function runDelegateResumedChain({ keep, modeArg, visible = null })
       runResult.seeded = seeded;
 
       async function launchDriver() {
-        const drv = await createDesktopDriver({ tree, paths, windowKey: "CTXRCH", ...(visible ? { visible } : {}) });
+        const drv = await createDesktopDriver({ tree, paths, windowKey: "CTXRCH" });
         await drv.launch();
         return drv;
       }
@@ -234,7 +232,7 @@ export async function runDelegateResumedChain({ keep, modeArg, visible = null })
         assert.equal(saved?.subagentSelfHandoff?.value, 1, "saved subagentSelfHandoff value reads back over IPC");
         assert.equal(saved?.mainSelfHandoff?.kind, "off", "saved mainSelfHandoff is off over IPC");
         runResult.phases.settings = { subagentSelfHandoff: saved.subagentSelfHandoff, mainSelfHandoff: saved.mainSelfHandoff };
-        runResult.phases.window = { startup: driver.windowEvidence.startup };
+        runResult.phases.window = { startup: driver.hiddenEvidence.startup };
 
         await openSession(driver, sessionId, "delegate-resumed-chain session");
         const before = model.state.requests.length;
@@ -282,7 +280,7 @@ export async function runDelegateResumedChain({ keep, modeArg, visible = null })
         assert.ok(Number.isInteger(timing.maxAttempts) && timing.maxAttempts >= timing.attempts, `T1 timing maxAttempts bounds attempts, saw ${JSON.stringify(timing)}`);
         runResult.phases.t1Timing = { startedAt: timing.startedAt, endedAt: timing.endedAt, attempts: timing.attempts, maxAttempts: timing.maxAttempts, thresholdTokens: timing.thresholdTokens ?? null, estimatedContextTokens: timing.estimatedContextTokens ?? null, latestMeasuredContextTokens: timing.latestMeasuredContextTokens ?? null };
 
-        // 1) Initial open of the resumed chain (visible window when opted in).
+        // 1) Initial open of the resumed chain (hidden window).
         runResult.phases.panelInitial = await assertResumedPanel(driver, "resumed-chain initial", { expandAndCopy: true });
         runResult.phases.screenshots = { initial: await saveShot(driver, "resumed-chain-initial.png") };
 
@@ -299,7 +297,7 @@ export async function runDelegateResumedChain({ keep, modeArg, visible = null })
       // 3) Restart/reopen recovery: quit + relaunch on same data/profile.
       driver = await launchDriver();
       try {
-        runResult.phases.windowAfterRestart = { startup: driver.windowEvidence.startup };
+        runResult.phases.windowAfterRestart = { startup: driver.hiddenEvidence.startup };
         await openSession(driver, sessionId, "delegate-resumed-chain session after restart");
         runResult.phases.panelAfterRestart = await assertResumedPanel(driver, "resumed-chain after restart/reopen", { expandAndCopy: true });
         runResult.phases.screenshots.afterRestart = await saveShot(driver, "resumed-chain-after-restart.png");
