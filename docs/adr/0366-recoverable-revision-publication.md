@@ -215,15 +215,21 @@ no new per-message history authority are introduced.
    the journal and stage blobs are retained for recovery (the
    caller keeps its pending/fence evidence) and no blob is removed.
    Orphan blobs left by a pre-intent staging crash/sync failure or
-   an interrupted post-clear removal are reclaimed later — at
-   open, recovery ensure, and finish gates — by exact owned
+   an interrupted post-clear removal are reclaimed later — in
+   the one grouped open-time pass over all sessions (never by
+   enumerating the sessions directory on a normal read, which
+   pays one exact-path journal probe only) — by exact owned
    filename only (`<session>.pubstage-<64-hex>.bin`), under a
    non-blocking session try-lock the publisher itself holds across
    staging, keeping the union of the disk journal's and this
    connection's pending-evidence stage references. An unreadable
    intent, an unknown/fenced session, or lock contention preserves
    every blob for a later retry: reclaim is eventual, never a
-   synchronous cleanup guarantee. Staging and loading stream in
+   synchronous cleanup guarantee. Same-process exceptional
+   returns (a failed checked clear, a refused publish) retry
+   through the tracked journal replay, which removes only the
+   exact stage blob that journal named — direct owner cleanup,
+   never enumeration. Staging and loading stream in
    bounded chunks (whole-file and per-segment hashes updated as
    bytes flow; payload sizes counted without materializing them;
    claimed ranges checked against the actual file length before
@@ -434,8 +440,9 @@ The representation is settled in the host-core candidate; Decisions
   a DB abort not growing the revisions file, broad sibling surfaces
   recovering first, a mutation between replay verify and apply
   fencing, and corrupt/missing stage fencing without an append,
-  plus pre-intent and post-clear orphan reclaim by recovery
-  ensure, preservation of active-intent/fenced and corrupt-intent
+  plus pre-intent and post-clear orphan reclaim at open (with
+  repeated clean reads performing zero stage-directory scans),
+  preservation of active-intent/fenced and corrupt-intent
   blobs, writer-standdown under contention, checked clear-intent
   sync failure propagation, session-deletion retention when that
   clear fails, bounded-chunk streamed staging/load, and stage

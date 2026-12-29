@@ -869,8 +869,13 @@ finish/replay remove the referenced blob only after that barrier;
 session deletion clears first and, on failure, retains the journal
 and blobs for recovery with pending/fence evidence kept. Orphan
 blobs from a pre-intent staging crash/sync failure or an
-interrupted post-clear removal are reclaimed at open, recovery
-ensure, and finish gates by exact owned filename only, under a
+interrupted post-clear removal are reclaimed in the one grouped
+open-time pass over all sessions by exact owned filename only
+(normal reads never enumerate the sessions directory — a clean
+no-intent read pays one exact-path journal probe and nothing
+more, however many unrelated sessions' blobs sit beside it;
+same-process exceptional returns retry through tracked replay
+and remove only the exact blob the journal named), under a
 non-blocking session try-lock (the publisher holds the same lock
 across staging), keeping the union of disk-journal and
 pending-evidence references; unreadable/unknown/fenced sessions

@@ -1639,16 +1639,59 @@ pub(crate) fn stage_blob_digest(file_name: &str, session_id: &str) -> Option<Str
     stage_file_well_formed(digest).then(|| digest.to_string())
 }
 
-/// Session ids with at least one exact-pattern stage blob on disk,
-/// discovered by filename (open-time reclaim discovery, beside the
-/// intent scan). Ids are returned unvalidated as filename prefixes;
-/// callers re-derive every path through the validated session id.
-pub(crate) fn list_stage_sessions(data_dir: &Path) -> Vec<String> {
+/// Test-only count of sessions-base-dir enumerations performed by
+/// the stage-discovery helpers, keyed by data dir so parallel
+/// tests on other temp dirs never pollute each other's counts.
+#[cfg(test)]
+static STAGE_DIR_SCANS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, usize>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn record_stage_dir_scan(data_dir: &Path) {
+    let scans = STAGE_DIR_SCANS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = scans
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard.entry(data_dir.display().to_string()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn reset_stage_dir_scans_for_test(data_dir: &Path) {
+    let scans = STAGE_DIR_SCANS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = scans
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(data_dir.display().to_string(), 0);
+}
+
+#[cfg(test)]
+pub(crate) fn stage_dir_scans_for_test(data_dir: &Path) -> usize {
+    let scans = STAGE_DIR_SCANS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let guard = scans
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .get(&data_dir.display().to_string())
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Exact-pattern stage blobs grouped by owning session id,
+/// discovered in ONE enumeration of the sessions base dir
+/// (open-time reclaim discovery, beside the intent scan). Ids are
+/// returned unvalidated as filename prefixes; callers must
+/// re-derive session paths through the validated session id and
+/// re-match every path against that id before touching it.
+pub(crate) fn stage_blob_groups(data_dir: &Path) -> Vec<(String, Vec<PathBuf>)> {
+    #[cfg(test)]
+    record_stage_dir_scan(data_dir);
     let dir = super::base_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((sid, rest)) = name.split_once(".pubstage-") else {
@@ -1663,18 +1706,23 @@ pub(crate) fn list_stage_sessions(data_dir: &Path) -> Vec<String> {
         if !stage_file_well_formed(digest) {
             continue;
         }
-        if !out.iter().any(|known: &String| known == sid) {
-            out.push(sid.to_string());
-        }
+        groups
+            .entry(sid.to_string())
+            .or_default()
+            .push(entry.path());
     }
-    out.sort();
-    out
+    for paths in groups.values_mut() {
+        paths.sort();
+    }
+    groups.into_iter().collect()
 }
 
 /// Exact-pattern stage blob paths for one session, for reclaim.
 /// Only `<session>.pubstage-<64-hex>.bin` names in the sessions
 /// base dir match; the session prefix is this session's alone.
 pub(crate) fn stage_blob_paths(data_dir: &Path, session_id: &str) -> Vec<PathBuf> {
+    #[cfg(test)]
+    record_stage_dir_scan(data_dir);
     let dir = super::base_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();

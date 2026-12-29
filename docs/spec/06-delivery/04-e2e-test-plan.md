@@ -11797,12 +11797,15 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   fences. Completed operations leave no intent — and no stage blob —
   behind; an orphan blob from a pre-intent staging crash/sync
   failure or an interrupted post-clear removal is reclaimed
-  eventually at open, recovery ensure, and finish gates (exact
-  owned filename only, non-blocking session try-lock, disk +
+  eventually in the one grouped open-time pass over all sessions
+  (exact owned filename only, non-blocking session try-lock, disk +
   pending references kept, unreadable/unknown/fenced and
   writer-held blobs preserved for a later retry — no synchronous
-  cleanup guarantee), and staging/load stream in bounded chunks
-  with ranges checked against the actual file length before any
+  cleanup guarantee; normal clean reads never enumerate the
+  sessions directory, and same-process exceptional returns remove
+  only the exact blob the tracked journal named), and
+  staging/load stream in bounded chunks with ranges checked
+  against the actual file length before any
   segment read and no whole-blob copies or new size cap.
 - **Specs linked**: `03-runtime/04-data-storage.md` §2.1/§4.9/§5,
   `03-runtime/06-host-rpc-protocol.md` §Sessions, ADR 0216, ADR 0349,
@@ -11825,7 +11828,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   replay-after-DB-abort no-growth, broad sibling surfaces recovering
   first, verify/apply mutation fencing, corrupt/missing stage
   fencing without an append, pre-intent and post-clear orphan
-  reclaim by recovery ensure, active/fenced and corrupt-intent
+  reclaim at open (repeated clean reads: zero stage-directory
+  scans), active/fenced and corrupt-intent
   blob preservation, writer standdown under contention, checked
   clear-intent sync failure propagation, session-deletion
   retention when that clear fails, bounded-chunk streamed

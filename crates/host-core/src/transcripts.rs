@@ -3863,7 +3863,6 @@ pub fn remove_session_files(data_dir: &Path, session_id: &str) -> bool {
         inflight,
     ]
     .into_iter()
-    .into_iter()
     .chain(intent_file.filter(|_| !retain_intent_evidence))
     .collect::<Vec<_>>()
     .iter()

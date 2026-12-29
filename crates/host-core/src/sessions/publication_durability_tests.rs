@@ -573,7 +573,7 @@ fn seed_plain_with_family(db: &Database) -> (String, String, String) {
             Some(&turn),
         )
         .unwrap();
-        end_turn(&db, &turn, "completed", None, None, false).unwrap();
+        end_turn(db, &turn, "completed", None, None, false).unwrap();
         turns.push(turn);
     }
     // Rev1 for u2 = [u2, a2] only; the truncate archive must extend it
@@ -1582,11 +1582,12 @@ fn write_fake_stage(data_dir: &std::path::Path, sid: &str) -> std::path::PathBuf
 
 /// B1: a blob staged by an interrupted publication that never wrote
 /// its journal (staging-before-intent interruption) is an orphan:
-/// the next recovery gate for the session reclaims exactly it,
-/// leaving foreign names and other sessions' blobs untouched.
+/// true restart/open reclaims it in the one grouped pass (alongside
+/// every other session's orphans), leaving foreign names untouched.
+/// Normal reads never enumerate for it.
 #[test]
-fn preintent_orphan_stage_blob_reclaimed_by_ensure() {
-    let db = test_db();
+fn preintent_orphan_stage_blob_reclaimed_at_open() {
+    let mut db = test_db();
     let (sid, _, _) = seed_plain_with_family(&db);
     let orphan = write_fake_stage(db.data_dir(), &sid);
     let foreign_bad_hex =
@@ -1598,31 +1599,43 @@ fn preintent_orphan_stage_blob_reclaimed_by_ensure() {
     let other_session = write_fake_stage(db.data_dir(), "some-other-session");
 
     ensure_scoped_delete_recovered(&db, &sid).unwrap();
+    assert!(orphan.exists(), "clean reads defer orphan reclaim to open");
 
-    assert!(!orphan.exists(), "pre-intent orphan must be reclaimed");
+    let reopened = db.reopen();
+
+    assert!(!orphan.exists(), "pre-intent orphan reclaimed at open");
     assert!(foreign_bad_hex.exists(), "non-digest names are foreign");
-    assert!(foreign_tmp.exists(), "temp names are not stage blobs");
     assert!(
-        other_session.exists(),
-        "another session's blob is untouched"
+        !foreign_tmp.exists(),
+        "open stale-temp sweep removes .pubstage temps (reclaim never matches them)"
     );
-    assert!(!detail_ids(&db, &sid).is_empty(), "session stays served");
+    assert!(
+        !other_session.exists(),
+        "the same grouped pass reclaims other sessions' orphans"
+    );
+    assert!(
+        !detail_ids(reopened, &sid).is_empty(),
+        "session stays served"
+    );
 }
 
 /// B1: a blob left behind after its journal was cleared (blob
-/// removal lost) is reclaimed by the same gate, after the fact.
+/// removal lost to a crash) is reclaimed at the next open, after
+/// the fact — both crash windows share the one grouped pass.
 #[test]
-fn postclear_orphan_stage_blob_reclaimed_by_ensure() {
-    let db = test_db();
+fn postclear_orphan_stage_blob_reclaimed_at_open() {
+    let mut db = test_db();
     let (sid, _, _, _) = seed_huge_branch(&db);
     activate_message_revision(&db, &sid, "uB", 2, &[]).unwrap();
     assert!(stage_files_for(db.data_dir(), &sid).is_empty());
     let orphan = write_fake_stage(db.data_dir(), &sid);
 
     ensure_scoped_delete_recovered(&db, &sid).unwrap();
+    assert!(orphan.exists(), "clean reads defer reclaim to open");
 
-    assert!(!orphan.exists(), "post-clear orphan must be reclaimed");
-    assert_eq!(detail_ids(&db, &sid), vec!["uA", "aA", "uB", "aB2"]);
+    let reopened = db.reopen();
+    assert!(!orphan.exists(), "post-clear orphan reclaimed at open");
+    assert_eq!(detail_ids(reopened, &sid), vec!["uA", "aA", "uB", "aB2"]);
 }
 
 /// B1: reclaim must never take a blob a live journal still
@@ -1681,14 +1694,14 @@ fn stage_reclaim_skips_while_session_writer_active() {
     let orphan = write_fake_stage(db.data_dir(), &sid);
 
     let guard = transcripts::child_pack::session_write_lock(db.data_dir(), &sid);
-    ensure_scoped_delete_recovered(&db, &sid).unwrap();
+    reclaim_orphan_stage_files(&db, &sid);
     assert!(
         orphan.exists(),
         "reclaim must not run against an active writer"
     );
     drop(guard);
 
-    ensure_scoped_delete_recovered(&db, &sid).unwrap();
+    reclaim_orphan_stage_files(&db, &sid);
     assert!(!orphan.exists(), "reclaim runs once the writer is done");
 }
 
@@ -1723,7 +1736,7 @@ fn clear_intent_propagates_checked_dir_sync_failure() {
 /// destructive clear once syncs work again.
 #[test]
 fn delete_session_retains_stage_when_intent_clear_sync_fails() {
-    let db = test_db();
+    let mut db = test_db();
     let (sid, _, _) = seed_plain_with_family(&db);
     let stage = write_fake_stage(db.data_dir(), &sid);
     let intent = transcripts::scoped_intent::intent_path(db.data_dir(), &sid).unwrap();
@@ -1743,9 +1756,48 @@ fn delete_session_retains_stage_when_intent_clear_sync_fails() {
     // is exactly the lost-unlink hazard.
     assert!(stage.exists(), "stage retained while unlink is not durable");
 
+    // Same-process reads no longer enumerate to reclaim: the
+    // retained stage waits for true restart/open, whose grouped
+    // pass reclaims it once syncs work again.
     ensure_scoped_delete_recovered(&db, &sid).unwrap();
-    assert!(!stage.exists(), "recovery reclaims the retained stage");
-    assert!(!intent.exists(), "recovery clears the retained journal");
+    assert!(stage.exists(), "retained stage is not reclaimed per read");
+
+    let _reopened = db.reopen();
+    assert!(!intent.exists(), "open clears the retained journal");
+    assert!(!stage.exists(), "open reclaims the retained stage");
+}
+
+/// Perf gate: repeated clean reads (no journal, nothing tracked)
+/// must not enumerate the sessions dir at all, however many other
+/// sessions' stage blobs sit beside them. Crash orphans are left
+/// for the one grouped pass at open, which then reclaims them.
+#[test]
+fn clean_reads_do_no_stage_directory_work() {
+    let mut db = test_db();
+    let (sid, _, _) = seed_plain_with_family(&db);
+    for n in 0..8 {
+        write_fake_stage(db.data_dir(), &format!("unrelated-session-{n}"));
+    }
+    let own_orphan = write_fake_stage(db.data_dir(), &sid);
+
+    transcripts::scoped_intent::reset_stage_dir_scans_for_test(db.data_dir());
+    for _ in 0..5 {
+        ensure_scoped_delete_recovered(&db, &sid).unwrap();
+        assert!(!detail_ids(&db, &sid).is_empty(), "session stays served");
+    }
+    assert_eq!(
+        transcripts::scoped_intent::stage_dir_scans_for_test(db.data_dir()),
+        0,
+        "clean reads must not enumerate the sessions dir"
+    );
+    assert!(
+        own_orphan.exists(),
+        "orphan reclaim is deferred to open, not paid per read"
+    );
+
+    let reopened = db.reopen();
+    assert!(!own_orphan.exists(), "open-time pass reclaims the orphan");
+    assert!(!detail_ids(reopened, &sid).is_empty());
 }
 
 // --- B2: streaming stage write/load (bounded auxiliary memory) ---

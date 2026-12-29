@@ -6911,10 +6911,10 @@ fn finish_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
     if let Some(stage_file) = &stage_file {
         transcripts::scoped_intent::remove_stage_file(db.data_dir(), session_id, stage_file);
     }
-    // The checked unlink landed above, so any remaining blob for
-    // this session (a failed removal just now included) is a
-    // post-clear orphan: reclaim it under the session lock.
-    reclaim_orphan_stage_files(db, session_id);
+    // No directory scan here: the exact referenced blob was just
+    // removed above. Any other blob for this session (a failed
+    // removal just now included) is a post-clear orphan for the
+    // grouped open-time pass, never per-operation enumeration.
     Ok(())
 }
 
@@ -7320,6 +7320,17 @@ fn stored_survivors_match_live_file(
     true
 }
 
+/// Stored index columns for one message row, as read back during
+/// publication replay certification.
+type StoredIndexColumns = (
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+    i64,
+    Option<i64>,
+);
+
 /// Replay one revision-activation/truncation publication plan.
 ///
 /// Classification binds the *full* publication identity: chained
@@ -7612,17 +7623,7 @@ fn replay_publication_plan(
                     row.get::<_, Option<i64>>(6)?,
                 ))
             })?;
-            let mut stored: HashMap<
-                String,
-                (
-                    String,
-                    Option<String>,
-                    i64,
-                    Option<String>,
-                    i64,
-                    Option<i64>,
-                ),
-            > = HashMap::new();
+            let mut stored: HashMap<String, StoredIndexColumns> = HashMap::new();
             for row in rows {
                 let (id, role, tool_name, is_error, text, created_at, streaming) = row?;
                 stored.insert(id, (role, tool_name, is_error, text, created_at, streaming));
@@ -8148,11 +8149,11 @@ fn replay_loaded_intent(
 /// missing) by exact pre/post digest classification. Corrupt/missing
 /// payloads fence fail-closed; nothing stale is ever served.
 fn recover_one_scoped_intent(db: &Database, session_id: &str) -> Result<()> {
-    let result = recover_one_scoped_intent_inner(db, session_id);
-    if result.is_ok() {
-        reclaim_orphan_stage_files(db, session_id);
-    }
-    result
+    // Exceptional path only (a tracked or on-disk journal existed):
+    // replay/finish remove the exact stage blob the journal named.
+    // Unreferenced sibling blobs stay for the grouped open-time
+    // pass — never a per-session directory scan here either.
+    recover_one_scoped_intent_inner(db, session_id)
 }
 
 fn recover_one_scoped_intent_inner(db: &Database, session_id: &str) -> Result<()> {
@@ -8249,7 +8250,7 @@ fn tracked_recovery_candidates(db: &Database) -> Vec<String> {
 /// Exclusive by construction: runs only under the session write
 /// lock, acquired non-blocking — while a writer holds the session
 /// (staging through journal write runs under it) reclaim stands
-/// down and a later gate retries. Inside the lock, a blob survives
+/// down and a later pass retries. Inside the lock, a blob survives
 /// iff a live journal or this connection's pending evidence names
 /// it. Preservation is total under ambiguity: an unreadable
 /// journal, a payload-less pending slot, or a standing fence with
@@ -8258,8 +8259,35 @@ fn tracked_recovery_candidates(db: &Database) -> Vec<String> {
 /// for this session are ever touched (see
 /// `scoped_intent::stage_blob_digest`), so other sessions and
 /// foreign files are never at risk. Best-effort throughout: a
-/// lost unlink simply reclaims again at the next gate.
+/// lost unlink simply reclaims again at the next open-time pass.
+/// Normal reads never enumerate for this: crash orphans from both
+/// windows (pre-journal staging, post-clear removal) are reclaimed
+/// by the grouped open-time pass, while same-process exceptional
+/// returns remove only the exact stage blob they named.
+#[cfg(test)]
 pub(crate) fn reclaim_orphan_stage_files(db: &Database, session_id: &str) {
+    let paths = transcripts::scoped_intent::stage_blob_paths(db.data_dir(), session_id);
+    reclaim_orphan_stage_files_with_paths(db, session_id, paths);
+}
+
+/// Open-time orphan reclaim: ONE directory enumeration, grouped by
+/// session, instead of a fresh scan per candidate session. Sessions
+/// whose filename prefix does not derive a valid session path are
+/// skipped untouched (foreign names stay foreign).
+fn reclaim_orphan_stage_files_at_open(db: &Database) {
+    for (session_id, paths) in transcripts::scoped_intent::stage_blob_groups(db.data_dir()) {
+        if transcripts::transcript_path(db.data_dir(), &session_id).is_err() {
+            continue;
+        }
+        reclaim_orphan_stage_files_with_paths(db, &session_id, paths);
+    }
+}
+
+fn reclaim_orphan_stage_files_with_paths(
+    db: &Database,
+    session_id: &str,
+    paths: Vec<std::path::PathBuf>,
+) {
     let Some(_guard) = transcripts::child_pack::try_session_write_lock(db.data_dir(), session_id)
     else {
         return;
@@ -8292,7 +8320,7 @@ pub(crate) fn reclaim_orphan_stage_files(db: &Database, session_id: &str) {
         return;
     }
     let mut removed_any = false;
-    for path in transcripts::scoped_intent::stage_blob_paths(db.data_dir(), session_id) {
+    for path in paths {
         let Some(digest) = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -8337,9 +8365,11 @@ pub(crate) fn ensure_scoped_delete_recovered(db: &Database, session_id: &str) ->
         let on_disk = transcripts::scoped_intent::intent_path(db.data_dir(), session_id)
             .is_some_and(|path| path.exists());
         if !on_disk {
-            // No journal and nothing tracked: any stage blob for
-            // this session is a pre-journal or post-clear orphan.
-            reclaim_orphan_stage_files(db, session_id);
+            // Normal no-intent read: one exact-path probe above is
+            // the whole cost. Any stage blob present is a pre-journal
+            // or post-clear crash orphan, reclaimed by the grouped
+            // open-time pass — never by enumerating here, so repeated
+            // reads pay no directory work for unrelated sessions.
             return Ok(());
         }
     }
@@ -8423,11 +8453,9 @@ pub(crate) fn recover_scoped_intents_at_open(db: &Database) {
     let _ = recover_tracked_scoped_intents(db);
     // Orphan stage blobs with no journal (interrupted staging, or
     // a post-clear removal lost across a crash) reclaim beside the
-    // intent scan; referenced and ambiguous evidence is preserved
-    // by the reclaim rules.
-    for session_id in transcripts::scoped_intent::list_stage_sessions(db.data_dir()) {
-        reclaim_orphan_stage_files(db, &session_id);
-    }
+    // intent scan in ONE grouped enumeration; referenced and
+    // ambiguous evidence is preserved by the reclaim rules.
+    reclaim_orphan_stage_files_at_open(db);
 }
 
 /// Bounded scoped rewrite: like [`rewrite_transcript_from`], plus the
