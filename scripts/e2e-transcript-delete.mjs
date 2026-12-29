@@ -191,6 +191,7 @@ import {
   toolRow,
 } from "./e2e/taskflow-harness.mjs";
 import { measureSessionPersistedBytes } from "./e2e/heavy-session-persisted-bytes.mjs";
+import { collectFineTiming, installFineTiming } from "./e2e/transcript-delete-fine-timing.mjs";
 
 const SCENARIO = "E2E-CHAT-delete-turn-rendered-user-path";
 const ROOT = repositoryRoot();
@@ -983,7 +984,12 @@ async function clickConfirmation(driver, kind, label) {
  */
 function createStageTimings() {
   const stages = new Map();
+  let fineTiming = null;
   return {
+    // Additive in-page fine timing (see transcript-delete-fine-timing.mjs);
+    // recorded verbatim, never part of a stage or a gate.
+    recordFineTiming(summary) { fineTiming = summary; },
+    snapshotFineTiming() { return fineTiming; },
     begin(name) {
       if (!stages.has(name)) stages.set(name, { startedAt: Date.now(), endedAt: null });
     },
@@ -1014,10 +1020,31 @@ function createStageTimings() {
  * never reach this helper — see `performSingleScopeDelete`.
  * `stageTimings` is an optional recorder (see `createStageTimings`); only
  * the session G caller passes one, purely to time each stage on failure.
+ * Passing it (with no cancel attempt and the row expected gone — the
+ * session G shape) also gates a minimal in-page probe recording exactly two
+ * renderer-clock durations the 250 ms geometry poll cannot see: trigger
+ * click -> menu logical open (the `.is-open` class AnchoredMenu adds after
+ * positioning, not the hidden first mount, not paint, and never a geometry
+ * pass) and confirm click -> target-row DOM disappearance. The poll above
+ * stays the geometry gate and its stage timing. On a successful delete the
+ * enabled probe must yield both durations; on failure the original error
+ * propagates unmasked.
  */
 async function performRenderedDelete(driver, messageId, { label, menuItem, confirmation = "optional", cancelProbe = false, expectRowGone = true, expectedMenuCount = null, expectedSide = "bottom", stageTimings = null }) {
   assert.ok(menuItem, `${label}: performRenderedDelete requires a menu scope`);
   const evidence = { messageId, menuItem, confirmationExpected: confirmation, cancelProbe };
+  const fineEnabled = Boolean(stageTimings && !cancelProbe && expectRowGone);
+  if (fineEnabled) {
+    try {
+      // Bounded like the other diagnostic probes: a wedged renderer must
+      // not stall the delete path on additive timing evidence. A timed-out
+      // install may still land in the page late; the finally below always
+      // queues the collect/remove evaluate when enabled, so it cannot
+      // leave the probe behind.
+      await diagnosticProbe(installFineTiming(driver, messageId), 5_000);
+    } catch {}
+  }
+  try {
   stageTimings?.begin("deleteTriggerClick");
   evidence.deleteButton = (await clickRenderedDelete(driver, messageId, label)).label;
   stageTimings?.end("deleteTriggerClick");
@@ -1069,6 +1096,35 @@ async function performRenderedDelete(driver, messageId, { label, menuItem, confi
     stageTimings?.begin("rowGoneWait");
     await waitFor(async () => !(await rowRendered(driver, messageId)), 30_000, `${label}: deleted row leaves the rendered transcript`);
     stageTimings?.end("rowGoneWait");
+  }
+  } finally {
+    // Additive evidence only: collect never throws (failures yield the
+    // null pair), so this finally cannot mask the original error or loosen
+    // any timeout/assertion above. On success the summary lands
+    // on `evidence.fineTiming` before the return value is handed out; on
+    // failure it is still recorded on the stage recorder for diagnostics.
+    if (fineEnabled) {
+      // Unconditional when enabled (install success or timeout alike):
+      // collect snapshots the stamps and removes the probe in the page.
+      // Bounded like the other diagnostic probes; collect itself never
+      // throws, so a failure here only ever yields the null pair.
+      let summary = { triggerClickToMenuOpenMs: null, confirmClickToRowDomGoneMs: null };
+      try {
+        summary = await diagnosticProbe(collectFineTiming(driver), 5_000);
+      } catch {}
+      evidence.fineTiming = summary;
+      stageTimings.recordFineTiming?.(summary);
+    }
+  }
+  // Success-only requirement (unreachable when the body above threw, so
+  // the original error is never masked): a completed large-sample delete
+  // must carry both precise durations.
+  if (fineEnabled) {
+    assert.ok(
+      Number.isFinite(evidence.fineTiming?.triggerClickToMenuOpenMs)
+        && Number.isFinite(evidence.fineTiming?.confirmClickToRowDomGoneMs),
+      `${label}: heavy fine timing requires both trigger->menu-open and confirm->row-gone durations`,
+    );
   }
   return evidence;
 }
@@ -1685,6 +1741,7 @@ async function captureHeavyChildDeleteTimeoutDiagnostic({ driver, stageTimings, 
   // the in-progress stage reports its elapsed-so-far and completed: false).
   const stages = stageTimings.snapshot();
   diagnostic.stages = stages;
+  diagnostic.fineTiming = stageTimings.snapshotFineTiming?.() ?? null;
   diagnostic.timedOutStage = Object.keys(stages).find((name) => !stages[name].completed) ?? null;
   diagnostic.totalElapsedMs = Date.now() - startedAt;
 
@@ -2606,6 +2663,7 @@ async function main() {
           syntheticChildRows: HEAVY_CHILD_ROWS,
           wallMs: Date.now() - heavyStart,
           stages: stageTimings.snapshot(),
+          fineTiming: stageTimings.snapshotFineTiming(),
           evidence: heavyEvidence,
         };
       } catch (error) {

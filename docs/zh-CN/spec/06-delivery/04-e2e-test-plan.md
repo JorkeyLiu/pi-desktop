@@ -3074,6 +3074,8 @@ MainChat 弥补了缺口。 Maximized/fullscreen 调用保留最新的
 - **E2E 套件 / 结果**：`session.deleteMessages` 宿主边界运行 PASS（同一代码的桌面 `node --test` 套件 15/15 PASS）。
 - **环境**：node v24.12.0、darwin-arm64、由本工作树构建的 debug `pi-desktop-host-core`（`sha256 926cbf689a71f2f012091bf12324cb2aff7b70a9356de16c0150c498365f3674`），隔离的临时数据目录，无 Desktop 窗口、无提供商、无网络调用。
 
+- **重型子行删除精细计时（会话 G，选入式）**：`PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES > 0` 时种入会话 G，无关的重型子行负载位于目标回合之前；渲染路径为单击触发、单击确认（不做取消尝试）。既有 250 ms `waitForMenuGeometry` 轮询仍是菜单几何门与其阶段计时。附加的页内核查（`scripts/e2e/transcript-delete-fine-timing.mjs`：一个捕获点击监听器 + 一个 `MutationObserver`，渲染器时钟；单元测试见 `scripts/e2e/transcript-delete-fine-timing.test.mjs`）仅记录两段时长（`phases.heavyChildDelete.fineTiming`，失败诊断中同样记录）：`triggerClickToMenuOpenMs`——触发点击到菜单逻辑打开，仅当 `.message-delete-menu-popover` 获得 `.is-open` 时盖戳（AnchoredMenu 在 rAF 定位后添加；隐藏的首挂载、首次绘制与任何几何通过均不盖戳）；`confirmClickToRowDomGoneMs`——确认点击到目标行 `[data-message-id]` DOM 消失。删除成功时两段时长必须有效：未盖戳或乱序的戳对汇总为 `null`（不做钳制），运行器在报告重型阶段前要求两者均为有限数；收集从不抛错或掩盖原始错误，探针始终被移除。墙钟/阶段计时仅作描述，从不是预算。
+
 #### E2E-CHAT-copy-formula-as-tex：复制渲染后的公式得到源码
 
 复制之后公式的边界仍然可解析：相邻的行内围栏之间补一个分隔符；正文里的每个美元

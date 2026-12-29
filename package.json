@@ -49,6 +49,7 @@
     "test:e2e:heavy-session:failure-paths": "node scripts/run-node-tests.mjs --test scripts/heavy-session-failure-paths.test.mjs",
     "test:e2e:heavy-session:recorder-model": "node scripts/run-node-tests.mjs --test scripts/heavy-session-recorder-model.test.mjs",
     "test:e2e:heavy-session:test": "node scripts/run-node-tests.mjs --test scripts/heavy-session-producer-model.test.mjs scripts/heavy-session-recorder-model.test.mjs scripts/heavy-session-terminal-ui.test.mjs",
+    "test:e2e:transcript-delete:test": "node scripts/run-node-tests.mjs --test scripts/e2e/transcript-delete-fine-timing.test.mjs",
     "test:e2e:heavy-session-product": "node scripts/e2e-heavy-session-product.mjs",
     "test:e2e:heavy-session-product:check": "node scripts/e2e-heavy-session-product.mjs --check",
     "test:e2e:heavy-session-product:test": "node scripts/run-node-tests.mjs --test scripts/e2e/heavy-session-product.test.mjs scripts/e2e/heavy-session-product-operations.test.mjs scripts/e2e/heavy-session-product-model-cap.test.mjs scripts/e2e/heavy-session-product-sustained.test.mjs scripts/e2e/taskflow-harness-seed-plan.test.mjs",

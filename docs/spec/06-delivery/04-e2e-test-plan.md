@@ -8130,6 +8130,28 @@ window; opening a normal panel afterward must still work.
   temporary data/profile/project trees, no `verify:ui:*`, no user
   instance, profile, or real history.
 
+- **Heavy-child delete fine timing (session G, opt-in)**:
+  `PI_TRANSCRIPT_DELETE_HEAVY_CHILD_BYTES > 0` seeds session G, whose
+  unrelated heavy child payload precedes the target turn; the rendered
+  path is a single trigger click and a single confirm click (no cancel
+  attempt). The existing 250 ms `waitForMenuGeometry` poll stays the
+  menu-geometry gate and its stage timing. Additive in-page evidence
+  (`scripts/e2e/transcript-delete-fine-timing.mjs`, one capture click
+  listener + one `MutationObserver`, renderer clock; unit-tested by
+  `scripts/e2e/transcript-delete-fine-timing.test.mjs`) records exactly
+  two durations in `phases.heavyChildDelete.fineTiming` (and in the
+  failure diagnostic): `triggerClickToMenuOpenMs` — trigger click to
+  menu logical open, stamped only when `.message-delete-menu-popover`
+  gains `.is-open` (AnchoredMenu adds it after rAF positioning; the
+  hidden first mount, first paint, and any geometry pass never stamp
+  it) — and `confirmClickToRowDomGoneMs` — confirm click to the target
+  row's `[data-message-id]` DOM disappearance. Both durations must be
+  valid on a successful delete: unstamped or out-of-order stamp pairs
+  summarize to `null` (never clamped), and the runner requires both to
+  be finite before the heavy phase is reported; collection never throws
+  or masks the original error, and the probe is always removed.
+  Wall/stage timings remain descriptive, never a budget.
+
 - **Full-history regression**: Open a 140-message session without scrolling
   back and choose Copy conversation. The clipboard must contain messages
   1–140, not only the loaded tail. Repeat from a search context window and
