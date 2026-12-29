@@ -966,7 +966,7 @@ ownership:
   launch captures the new threshold (no live setter).
 - The 子代理 / Subagent view opens with an **Execution management** section
   (zh-CN 运行管理), whose heading is the section's only heading: it holds three
-  program-owned rows — check subagent progress (zh-CN 主动检查子代理),
+  program-owned rows — check subagent progress (zh-CN 主动检查子智能体),
   self-handoff (zh-CN 子代理自交接), and explicit termination
   (zh-CN 显式终止) — each a
   full-width shaded row with its feature name as the row's left label and the

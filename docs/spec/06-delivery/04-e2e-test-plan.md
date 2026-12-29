@@ -11961,7 +11961,7 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   1. Open Settings → Subagents. Confirm an **Execution management** section
      (zh-CN 运行管理) sits above **Available subagents**, that its heading is the
      only heading over the three program-owned rows, and that the
-     check-progress row (left label Check subagent progress / zh-CN 主动检查子代理)
+     check-progress row (left label Check subagent progress / zh-CN 主动检查子智能体)
      comes first, the self-handoff row (left label Subagent self-handoff /
      zh-CN 子代理自交接) second, and the explicit-termination toggle row
      (zh-CN 显式终止) last. Confirm no
