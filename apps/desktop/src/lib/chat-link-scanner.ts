@@ -113,7 +113,24 @@ function codePointWidth(text: string, index: number): number {
 }
 
 function pathWordAt(text: string, index: number): boolean {
-  return PATH_WORD_RE.test(String.fromCodePoint(text.codePointAt(index) ?? 0));
+  const code = text.charCodeAt(index);
+  // ASCII fast path for the overwhelmingly common case; it must agree with
+  // PATH_WORD_RE character for character. Non-ASCII falls through to the
+  // exact pre-fast-path classification, so it is unchanged by construction
+  // for BMP letters, astral letters (either surrogate half), and lone
+  // surrogates alike.
+  if (code < 0x80) {
+    return (
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      code === 0x5f || code === 0x40 || code === 0x2b ||
+      code === 0x2e || code === 0x2f || code === 0x5c || code === 0x2d
+    );
+  }
+  return PATH_WORD_RE.test(
+    String.fromCodePoint(text.codePointAt(index) ?? 0),
+  );
 }
 
 function isWhitespace(code: number): boolean {

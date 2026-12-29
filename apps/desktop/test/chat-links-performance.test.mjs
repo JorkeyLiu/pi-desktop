@@ -52,7 +52,9 @@ test("production scanner stays bounded on oversized plain text in an isolated wo
       `pre-budget scan work grew beyond the linear ceiling at ${sample.size}`,
     );
   }
+  // Print before the timing asserts so a failed run still records the
+  // actual p95 values instead of discarding them behind the assertion.
+  console.info("SCANNER_BENCHMARK", JSON.stringify({ workerWarmStartMs, totalMs, samples }));
   assert.ok(samples.find((sample) => sample.size === 30_000).p95Ms <= 10);
   assert.ok(samples.find((sample) => sample.size === 100_000).p95Ms <= 25);
-  console.info("SCANNER_BENCHMARK", JSON.stringify({ workerWarmStartMs, totalMs, samples }));
 });
