@@ -131,7 +131,7 @@
     "worktree:status": "node scripts/dev-worktree.mjs status",
     "worktree:clean": "node scripts/dev-worktree.mjs clean",
     "worktree:finish": "node scripts/dev-worktree.mjs finish",
-    "test:resource-lifecycle": "node scripts/run-node-tests.mjs --test scripts/dev-worktree.test.mjs scripts/e2e/harness-lifecycle.test.mjs scripts/tests/run-node-tests.test.mjs"
+    "test:resource-lifecycle": "node scripts/run-node-tests.mjs --test scripts/dev-worktree.test.mjs scripts/e2e/harness-lifecycle.test.mjs scripts/e2e/taskflow-harness-lifecycle.test.mjs scripts/tests/run-node-tests.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.13",

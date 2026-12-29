@@ -24,7 +24,115 @@ import { assertDesktopBuild, repositoryRoot, resolveElectronBinary } from "./boo
 import { e2eEnv } from "./visibility.mjs";
 import { seedSessionRows, verifySeededSession } from "./session-seed.mjs";
 import { Host, resolveHostBinary } from "./host.mjs";
+import { stopChildProcess } from "./harness-lifecycle.mjs";
 import { waitFor } from "./wait.mjs";
+/** Production bounds, preserved exactly; injectable only for focused tests. */
+export const DESKTOP_CDP_TIMEOUT_MS = 120_000;
+export const DESKTOP_SHELL_TIMEOUT_MS = 120_000;
+export const DESKTOP_STOP_TIMEOUTS = Object.freeze({ termTimeoutMs: 8_000, killTimeoutMs: 3_000 });
+
+/**
+ * Track one spawned Desktop child: its exit (code/signal) or spawn error,
+ * and a promise settling on either. Listeners are removed on settle so a
+ * dead child never leaks them. The failure diagnostic carries only the
+ * exit code/signal or spawn error code — never spawn messages, arguments,
+ * or captured output, which may contain paths or other arbitrary text.
+ */
+export function trackDesktopChild(childProc) {
+  const tracker = {
+    child: childProc,
+    pid: childProc?.pid ?? null,
+    exited: false,
+    code: null,
+    signal: null,
+    spawnError: null,
+    promise: null,
+  };
+  let settle;
+  tracker.promise = new Promise((resolveSettle) => {
+    settle = resolveSettle;
+  });
+  const cleanup = () => {
+    childProc.removeListener?.("exit", onExit);
+    childProc.removeListener?.("error", onError);
+    childProc.removeListener?.("close", onClose);
+  };
+  const finish = (code, signal) => {
+    if (tracker.exited) return;
+    tracker.exited = true;
+    tracker.code = code ?? childProc.exitCode ?? null;
+    tracker.signal = signal ?? childProc.signalCode ?? null;
+    cleanup();
+    settle(tracker);
+  };
+  const onExit = (code, signal) => finish(code, signal);
+  const onClose = (code, signal) => finish(code, signal);
+  const onError = (error) => {
+    if (!tracker.spawnError) tracker.spawnError = error;
+    // A failed spawn may never emit `exit`; settle now (a following
+    // `close` is ignored by the `exited` guard).
+    finish(childProc.exitCode, childProc.signalCode);
+  };
+  childProc.once("exit", onExit);
+  childProc.once("error", onError);
+  childProc.once("close", onClose);
+  return tracker;
+}
+
+/** Diagnostic Error for a dead Desktop child, or null while it is alive. */
+export function desktopChildFailure(tracker) {
+  if (!tracker) return null;
+  if (tracker.spawnError) {
+    return new Error(`desktop process spawn failed code=${tracker.spawnError.code ?? "unknown"}`);
+  }
+  if (tracker.exited) {
+    return new Error(
+      `desktop process exited code=${tracker.code ?? "null"} signal=${tracker.signal ?? "none"}`,
+    );
+  }
+  return null;
+}
+
+/** True once the tracked child is confirmed exited or failed to spawn. */
+export function desktopChildIsDead(tracker) {
+  return Boolean(tracker && (tracker.exited || tracker.spawnError));
+}
+
+/**
+ * Same-profile relaunch guard: a prior Desktop child that has not been
+ * confirmed exited must never share `--user-data-dir` with a new launch.
+ */
+export function assertDesktopChildExited(tracker) {
+  if (tracker && !desktopChildIsDead(tracker)) {
+    throw new Error(
+      `refusing to relaunch desktop on the same profile: prior desktop process pid=${tracker.pid ?? "unknown"} has not exited`,
+    );
+  }
+}
+
+const SEED_STAGES = new Set([
+  "host-start",
+  "providers.create",
+  "settings.set",
+  "workspace.set",
+  "seed-rows",
+  "verify-seed",
+]);
+
+/**
+ * Tag a seeding failure with its allowlisted stage name. Only the stage
+ * and the original error message are carried — never call parameters,
+ * rows, arguments, or captured logs, which may hold secrets.
+ */
+export function withSeedStage(error, stage) {
+  if (!SEED_STAGES.has(stage)) throw new Error(`unknown seed stage ${JSON.stringify(stage)}`);
+  if (error && typeof error === "object" && error.seedStage) return error;
+  const wrapped = new Error(`seed stage "${stage}" failed: ${error?.message ?? String(error)}`, { cause: error });
+  wrapped.seedStage = stage;
+  if (error?.code) wrapped.code = error.code;
+  return wrapped;
+}
+
 
 /**
  * The one manual-rebuild projection: there is no mode chooser any more, so
@@ -209,12 +317,23 @@ export function toolRow(id, toolName, toolCallId, toolArgs, toolResult) {
  * so the runtime reads the same durable transcript a user session would.
  */
 export async function seedSession({ hostBinary, ...paths }) {
-  const { dataDir, projectDir, modelBaseUrl, title, rows, contextWindow } = paths;
-  const host = new Host(hostBinary, dataDir, { quiet: true });
+  const { dataDir, projectDir, modelBaseUrl, title, rows, contextWindow, hostOptions } = paths;
+  const host = new Host(hostBinary, dataDir, {
+    quiet: true,
+    // Test seam only (short handshake bound); production callers omit it
+    // and keep the 45s HOST_HANDSHAKE_TIMEOUT_MS default.
+    ...(hostOptions?.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: hostOptions.handshakeTimeoutMs } : {}),
+    ...(hostOptions?.args !== undefined ? { args: hostOptions.args } : {}),
+  });
   // `start()` is inside the try: a handshake failure after spawn must
   // still reach `host.stop()` in the finally, never leak the child.
+  // `stage` names the current seeding step (allowlist in withSeedStage)
+  // so a quiet handshake timeout identifies where seeding stopped,
+  // without ever printing call parameters or captured logs.
+  let stage = "host-start";
   try {
     await host.start();
+    stage = "providers.create";
     const { provider } = await host.call("providers.create", {
       name: `${title} fixture`,
       vendorKey: "custom",
@@ -249,6 +368,7 @@ export async function seedSession({ hostBinary, ...paths }) {
           }
         : {}),
     });
+    stage = "settings.set";
     await host.call("settings.set", {
       language: "en",
       theme: "dark",
@@ -258,6 +378,7 @@ export async function seedSession({ hostBinary, ...paths }) {
       defaultPermissionMode: "auto",
       autoGenerateTitle: false,
     });
+    stage = "workspace.set";
     await host.call("workspace.set", { path: projectDir });
     // `session.import` creates the row itself; a prior `session.create` would
     // make the import a no-op and the fixture transcript would never land.
@@ -282,12 +403,14 @@ export async function seedSession({ hostBinary, ...paths }) {
     // array). Only an over-budget payload splits by whole rows into a
     // bounded import prefix + sequential appends. Verification below is
     // bounded too: `messageLimit: 1` summary count, never a full read.
+    stage = "seed-rows";
     const seed = await seedSessionRows({
       call: (method, params) => host.call(method, params),
       sessionId,
       session,
       rows,
     });
+    stage = "verify-seed";
     const verified = await verifySeededSession({
       call: (method, params) => host.call(method, params),
       dataDir,
@@ -300,6 +423,8 @@ export async function seedSession({ hostBinary, ...paths }) {
     // that the runtime would not resolve cannot pass silently.
     const modelBinding = provider.models?.find((m) => m.id === "taskflow-fixture") ?? null;
     return { sessionId, providerId: provider.id, seed, verified, modelBinding, providerContextWindow: provider.contextWindow ?? null };
+  } catch (error) {
+    throw withSeedStage(error, stage);
   } finally {
     await host.stop();
   }
@@ -319,39 +444,128 @@ async function freePort() {
  * driver also owns Desktop lifecycle so a runner can quit and relaunch on the
  * same data and profile.
  */
-function createCdp(port) {
+function createCdp(port, { fetchImpl = null } = {}) {
   let cdp = null;
+  let failPending = null;
+  let detachSocket = null;
+  const doFetch = fetchImpl ?? ((...args) => fetch(...args));
+  // Confirmed process death/spawn failure aborts the wait immediately
+  // (the 120s bound still applies to a process that stays alive). The
+  // diagnostic carries only exit code/signal or spawn code — from
+  // desktopChildFailure — never output or arguments. Every wait takes
+  // the launch's captured tracker explicitly: a relaunch that replaces
+  // the driver's shared tracker must not redirect an in-flight connect
+  // onto the new process.
+  const failureFor = (tracker) => (tracker ? desktopChildFailure(tracker) : null);
+  const throwIfDead = (context, tracker) => {
+    const failure = failureFor(tracker);
+    if (failure) {
+      throw new Error(`${context}: ${failure.message}`, { cause: failure });
+    }
+  };
+  async function waitForOpen(ws, tracker) {
+    const deathPromise = tracker?.promise ?? null;
+    let onOpen;
+    let onError;
+    let onClose;
+    // Built-in WebSocket API only (the harness runs on the global
+    // WebSocket); no EventEmitter-style fallback branches.
+    const opened = new Promise((resolveOpen, rejectOpen) => {
+      onOpen = () => resolveOpen();
+      onError = (event) => rejectOpen(new Error(`desktop CDP websocket error before open${event?.message ? `: ${event.message}` : ""}`));
+      onClose = () => rejectOpen(new Error("desktop CDP websocket closed before open"));
+      ws.addEventListener("open", onOpen, { once: true });
+      ws.addEventListener("error", onError, { once: true });
+      ws.addEventListener("close", onClose, { once: true });
+    });
+    const cleanup = () => {
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onClose);
+    };
+    try {
+      if (deathPromise) {
+        // The death branch resolves with a sentinel instead of
+        // rejecting: if the socket opens first, a later process death
+        // must not surface as a pending unhandled rejection.
+        const DEAD = Symbol("desktop-died-before-open");
+        const winner = await Promise.race([
+          opened,
+          deathPromise.then(() => DEAD),
+        ]);
+        if (winner === DEAD) {
+          const failure = failureFor(tracker);
+          throw new Error(
+            failure
+              ? `desktop CDP websocket: ${failure.message}`
+              : "desktop CDP websocket: desktop process died before open",
+            failure ? { cause: failure } : undefined,
+          );
+        }
+      } else {
+        await opened;
+      }
+    } finally {
+      cleanup();
+      if (failureFor(tracker)) {
+        try {
+          ws.close();
+        } catch {
+          // The process teardown is the authoritative cleanup.
+        }
+      }
+    }
+  }
   return {
     get current() {
       return cdp;
     },
-    async connect() {
+    async connect(tracker = null) {
       const listTargets = async () =>
-        (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json());
+        (await (await doFetch(`http://127.0.0.1:${port}/json/list`)).json());
       const findPage = (list) =>
         list.find(
           (entry) => entry.type === "page" && entry.url.includes("index.html") && !entry.url.includes("plugin"),
         );
       await waitFor(
         async () => {
+          throwIfDead("desktop CDP target wait", tracker);
           try {
             return Boolean(findPage(await listTargets()));
-          } catch {
+          } catch (error) {
+            throwIfDead("desktop CDP target wait", tracker);
+            if (error?.cause && failureFor(tracker)) throw error;
             return false;
           }
         },
-        120_000,
+        DESKTOP_CDP_TIMEOUT_MS,
         `desktop CDP target on port ${port}`,
       );
+      throwIfDead("desktop CDP target wait", tracker);
       const target = findPage(await listTargets());
       if (!target?.webSocketDebuggerUrl) {
         throw new Error(`desktop CDP target on port ${port} has no debugger url`);
       }
       const ws = new WebSocket(target.webSocketDebuggerUrl);
-      await once(ws, "open");
+      await waitForOpen(ws, tracker);
       let sequence = 0;
       const pending = new Map();
       const exceptions = [];
+      const failAllPending = (reason) => {
+        for (const entry of pending.values()) {
+          clearTimeout(entry.timer);
+          entry.reject(new Error(reason));
+        }
+        pending.clear();
+      };
+      failPending = failAllPending;
+      const onSocketClose = () => failAllPending("CDP connection closed");
+      ws.addEventListener("close", onSocketClose);
+      ws.addEventListener("error", onSocketClose);
+      detachSocket = () => {
+        ws.removeEventListener("close", onSocketClose);
+        ws.removeEventListener("error", onSocketClose);
+      };
       ws.onmessage = (event) => {
         const message = JSON.parse(event.data);
         if (message.id) {
@@ -375,10 +589,28 @@ function createCdp(port) {
             rejectCall(new Error(`CDP timeout ${method}`));
           }, 90_000);
           pending.set(id, { resolve: resolveCall, reject: rejectCall, timer });
-          ws.send(JSON.stringify({ id, method, params }));
+          try {
+            ws.send(JSON.stringify({ id, method, params }));
+          } catch (error) {
+            clearTimeout(timer);
+            pending.delete(id);
+            rejectCall(error);
+          }
         });
-      await send("Runtime.enable");
-      await send("Page.enable");
+      try {
+        await send("Runtime.enable");
+        await send("Page.enable");
+      } catch (error) {
+        failAllPending("CDP connection closed during enable");
+        detachSocket?.();
+        try {
+          ws.close();
+        } catch {
+          // The process teardown is the authoritative cleanup.
+        }
+        throwIfDead("desktop CDP enable", tracker);
+        throw error;
+      }
       const evaluate = async (expression) => {
         const result = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
         if (result.exceptionDetails) {
@@ -390,6 +622,20 @@ function createCdp(port) {
       return cdp;
     },
     disconnect() {
+      // Reject pending CDP calls and clear their timers (never leave a
+      // 90s timer/promise dangling), detach listeners, then close.
+      try {
+        failPending?.("CDP disconnected by harness");
+      } catch {
+        // The process teardown below is the authoritative cleanup.
+      }
+      failPending = null;
+      try {
+        detachSocket?.();
+      } catch {
+        // The process teardown below is the authoritative cleanup.
+      }
+      detachSocket = null;
       try {
         cdp?.ws.close();
       } catch {
@@ -399,7 +645,6 @@ function createCdp(port) {
     },
   };
 }
-
 
 /**
  * Unwrap and validate the real `agent.getStatus` response.
@@ -423,7 +668,7 @@ export function unwrapAgentStatus(envelope) {
  * evaluate in the renderer, invoke through the real preload envelope, drive the
  * composer, and record compaction lifecycle events per session.
  */
-export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW", evaluateImpl = null, visible = null }) {
+export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW", evaluateImpl = null, visible = null, spawnImpl = null, fetchImpl = null, stopTimeouts = null }) {
   // Bounded explicit visible opt-in: only a caller that states the native
   // assertion needing a real window may show it (`visible: { reason }`).
   // Default remains hidden; `e2eEnv()` re-validates the reason at launch
@@ -433,9 +678,24 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
       throw new Error("createDesktopDriver visible opt-in must state a non-empty reason (bounded explicit visible run)");
     }
   }
+  // Test seams at the true outer boundaries (process spawn, CDP fetch,
+  // stop bounds): production passes none of them and keeps the real
+  // spawn/fetch and DESKTOP_STOP_TIMEOUTS (8s SIGTERM + 3s SIGKILL).
+  const resolvedStopTimeouts = {
+    termTimeoutMs: stopTimeouts?.termTimeoutMs ?? DESKTOP_STOP_TIMEOUTS.termTimeoutMs,
+    killTimeoutMs: stopTimeouts?.killTimeoutMs ?? DESKTOP_STOP_TIMEOUTS.killTimeoutMs,
+  };
+  for (const [name, value] of Object.entries(resolvedStopTimeouts)) {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(`createDesktopDriver stopTimeouts.${name} must be a positive finite number`);
+    }
+  }
   const visibleReason = visible ? visible.reason.trim() : null;
   const port = await freePort();
-  const cdp = createCdp(port);
+  let childTracker = null;
+  const cdp = createCdp(port, {
+    fetchImpl,
+  });
   let child = null;
   let output = "";
   /** The exact child environment this driver spawned, for the hidden policy. */
@@ -447,6 +707,16 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
   const windowEvidence = {};
 
   async function launch() {
+    // Same-profile relaunch guard: never spawn a second Desktop while a
+    // prior child on this profile has not been confirmed exited. A
+    // confirmed-dead prior child (exit or spawn failure) is pruned.
+    if (child) {
+      assertDesktopChildExited(childTracker);
+      child = null;
+      // `childTracker` is intentionally retained (see stop()): an
+      // in-flight launch from the prior child still polls it through
+      // the CDP wait. It is replaced when the new child spawns below.
+    }
     const env = e2eEnv({
       ...process.env,
       HOME: paths.homeDir,
@@ -464,7 +734,7 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     delete env.ELECTRON_RUN_AS_NODE;
     output = "";
     childEnv = env;
-    child = spawn(
+    child = (spawnImpl ?? spawn)(
       tree.electronBinary,
       [
         `--remote-debugging-port=${port}`,
@@ -475,11 +745,20 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
       ],
       { cwd: tree.appDir, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
     );
-    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => (output += chunk));
-    await cdp.connect();
+    childTracker = trackDesktopChild(child);
+    // Capture this launch's tracker: stop() may clear only `child` once
+    // exit is verified, but an in-flight launch racing that stop must
+    // still observe the death through its own captured tracker.
+    const tracker = childTracker;
+    for (const stream of [child.stdout, child.stderr]) stream?.on("data", (chunk) => (output += chunk));
+    await cdp.connect(tracker);
     await waitFor(
-      () => evaluate('Boolean(window.__PI_DESKTOP__ && window.piDesktop && !document.querySelector(".app-shell.is-booting"))'),
-      120_000,
+      async () => {
+        const failure = desktopChildFailure(tracker);
+        if (failure) throw new Error(`desktop shell wait: ${failure.message}`, { cause: failure });
+        return evaluate('Boolean(window.__PI_DESKTOP__ && window.piDesktop && !document.querySelector(".app-shell.is-booting"))');
+      },
+      DESKTOP_SHELL_TIMEOUT_MS,
       `desktop shell ready (output: ${output.slice(-600)})`,
     );
     // Every scenario in this harness drives a window the OS never showed and
@@ -499,14 +778,30 @@ export async function createDesktopDriver({ tree, paths, windowKey = "TASKFLOW",
     cdp.disconnect();
     if (!child) return;
     const dying = child;
-    child = null;
-    const exited = new Promise((done) => dying.once("exit", done));
-    dying.kill("SIGTERM");
-    await Promise.race([exited, delay(8_000)]);
-    if (dying.exitCode === null) {
-      dying.kill("SIGKILL");
-      await Promise.race([exited, delay(3_000)]);
+    const tracker = childTracker;
+    // Already confirmed dead (exit or spawn failure): verified no-op.
+    // Clear only `child` — `childTracker` stays retained so the CDP
+    // wait of an in-flight launch racing this stop still observes the
+    // confirmed death (clearing it would make that wait poll a null
+    // tracker for the full 120s). The next launch replaces it.
+    if (desktopChildIsDead(tracker) || dying.exitCode !== null || dying.signalCode !== null) {
+      if (child === dying) child = null;
+      return;
     }
+    try {
+      await stopChildProcess(dying, resolvedStopTimeouts);
+    } catch (error) {
+      // Retain `child`/`childTracker`: the handle is the only proof a
+      // later relaunch (or stop retry) can verify exit against. Losing
+      // it here is what let a second process share the profile.
+      throw new Error(
+        `desktop process pid=${dying.pid ?? tracker?.pid ?? "unknown"} did not exit during stop: ${error.message}`,
+        { cause: error },
+      );
+    }
+    // Exit verified by stopChildProcess. Clear only `child` (tracker
+    // retained per above) so a racing in-flight launch fails promptly.
+    if (child === dying) child = null;
   }
 
   async function evaluate(expression) {

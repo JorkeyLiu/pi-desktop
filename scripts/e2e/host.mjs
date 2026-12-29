@@ -60,18 +60,30 @@ function failPending(pending, error) {
   pending.clear();
 }
 
+/** Production handshake bound; injectable only so tests can use a short one. */
+export const HOST_HANDSHAKE_TIMEOUT_MS = 45_000;
+
 export class Host {
-  constructor(binary, dataDir, { env = {}, quiet = false } = {}) {
+  constructor(binary, dataDir, { env = {}, quiet = false, handshakeTimeoutMs = HOST_HANDSHAKE_TIMEOUT_MS, args = [] } = {}) {
+    if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
+      throw new Error("host args must be an array of strings");
+    }
+    if (!Number.isFinite(handshakeTimeoutMs) || handshakeTimeoutMs <= 0) {
+      throw new Error("host handshakeTimeoutMs must be a positive finite number");
+    }
     this.binary = binary;
     this.dataDir = dataDir;
     this.env = { ...env };
     this.quiet = quiet;
+    this.args = [...args];
+    this.handshakeTimeoutMs = handshakeTimeoutMs;
     this.child = null;
     this.stdoutReader = null;
     this.pending = new Map();
     this.notifications = [];
     this.stderr = "";
     this.exited = false;
+    this.spawnError = null;
     this.exitPromise = Promise.resolve();
   }
 
@@ -81,14 +93,18 @@ export class Host {
     this.notifications = [];
     this.stderr = "";
     this.exited = false;
-    const child = spawn(this.binary, [], {
+    this.spawnError = null;
+    const child = spawn(this.binary, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: { ...process.env, ...this.env, PI_DESKTOP_DATA_DIR: this.dataDir },
     });
     this.child = child;
     this.exitPromise = new Promise((resolveExit) => {
-      child.once("exit", (code, signal) => {
+      let settled = false;
+      const settle = (code, signal) => {
+        if (settled) return;
+        settled = true;
         this.exited = true;
         const suffix = !this.quiet && this.stderr.trim()
           ? " stderr=" + this.stderr.trim().slice(-500)
@@ -100,9 +116,20 @@ export class Host {
           ),
         );
         resolveExit({ code, signal });
-      });
+      };
+      child.once("exit", settle);
+      // A failed spawn emits "error" then "close" but never "exit":
+      // close is the terminal signal that lets stop() settle promptly
+      // instead of burning both grace periods and masking the spawn
+      // failure behind "host did not exit during cleanup". A child
+      // that stays alive still never reaches either event, so true
+      // stop failures are preserved.
+      child.once("close", settle);
     });
     child.on("error", (error) => {
+      // Record (first) spawn failure so start() can name it by code only;
+      // the raw spawn message carries paths/arguments and is never surfaced.
+      if (!this.spawnError) this.spawnError = error;
       failPending(this.pending, error);
     });
     child.stderr.on("data", (chunk) => {
@@ -132,11 +159,37 @@ export class Host {
       }
     });
 
-    const handshake = await this.call(
-      "app.handshake",
-      { protocolVersion },
-      45_000,
-    );
+    let handshake;
+    try {
+      handshake = await this.call("app.handshake", { protocolVersion }, this.handshakeTimeoutMs);
+    } catch (error) {
+      // Stage identification for a quiet handshake failure: allowlisted
+      // stage + bound only — never stderr, params, or spawn message text.
+      if (this.spawnError) {
+        const failure = new Error(
+          `host spawn failed code=${this.spawnError.code ?? "unknown"} stage=spawn`,
+          { cause: error },
+        );
+        failure.code = "HOST_SPAWN_FAILED";
+        failure.stage = "spawn";
+        throw failure;
+      }
+      if (error?.code === "HOST_CALL_TIMEOUT") {
+        const failure = new Error(
+          `host handshake timed out after ${this.handshakeTimeoutMs}ms stage=handshake quiet=${this.quiet}`,
+          { cause: error },
+        );
+        failure.code = "HOST_HANDSHAKE_TIMEOUT";
+        failure.stage = "handshake";
+        throw failure;
+      }
+      if (this.exited) {
+        const failure = new Error(`host handshake failed stage=handshake: ${error.message}`, { cause: error });
+        failure.stage = "handshake";
+        throw failure;
+      }
+      throw error;
+    }
     assert(
       handshake?.protocolVersion === protocolVersion,
       "handshake protocol mismatch: " + shortJson(handshake),
@@ -152,7 +205,11 @@ export class Host {
     return new Promise((resolveResult, rejectResult) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
-        rejectResult(new Error("timeout " + method + " after " + timeoutMs + "ms"));
+        const failure = new Error("timeout " + method + " after " + timeoutMs + "ms");
+        failure.code = "HOST_CALL_TIMEOUT";
+        failure.method = method;
+        failure.timeoutMs = timeoutMs;
+        rejectResult(failure);
       }, timeoutMs);
       this.pending.set(id, {
         method,
