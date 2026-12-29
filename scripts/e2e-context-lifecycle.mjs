@@ -72,7 +72,7 @@ import { repositoryRoot } from "./e2e/boot.mjs";
 import { captureProvenance, requireRunnableTree } from "./e2e/taskflow-harness.mjs";
 import { runDelegateRunning } from "./e2e/context-lifecycle/delegate-running.mjs";
 import { runDelegateSelfHandoff } from "./e2e/context-lifecycle/delegate-self-handoff.mjs";
-import { RESUMED_CHAIN_VISIBLE_REASON, runDelegateResumedChain } from "./e2e/context-lifecycle/delegate-resumed-chain.mjs";
+import { runDelegateResumedChain } from "./e2e/context-lifecycle/delegate-resumed-chain.mjs";
 import { runRestartImmediate } from "./e2e/context-lifecycle/restart-immediate.mjs";
 import { runPercentTrigger } from "./e2e/context-lifecycle/percent-trigger.mjs";
 import { runSummaryFailures } from "./e2e/context-lifecycle/summary-failures.mjs";
@@ -85,13 +85,13 @@ const SCENARIO = "E2E-CONTEXT-LIFECYCLE";
 const root = repositoryRoot();
 const keep = process.env.PI_CONTEXT_LIFECYCLE_KEEP === "1";
 const modeArg = process.argv[2] ?? "delegate-running";
-// Bounded explicit visible opt-in: only the resumed-chain scenario may
-// show a real window, and only when the --visible flag is passed explicitly
-// (default stays hidden; inherited PI_E2E_SHOW is stripped by e2eEnv).
-const visibleFlag = process.argv.includes("--visible");
-const visible = visibleFlag ? { reason: RESUMED_CHAIN_VISIBLE_REASON } : null;
-if (visibleFlag && modeArg !== "delegate-resumed-chain") {
-  throw new Error("--visible is bounded to delegate-resumed-chain only (got mode " + JSON.stringify(modeArg) + ")");
+// The former `--visible` opt-in was removed: every mode runs hidden.
+// Fail closed here, before any runner launches, instead of silently
+// ignoring the flag and running hidden anyway.
+if (process.argv.includes("--visible")) {
+  throw new Error(
+    "--visible is no longer supported for e2e-context-lifecycle: every mode runs in a hidden window; rerun without --visible",
+  );
 }
 
 const runners = {
@@ -110,7 +110,7 @@ if (!(modeArg in runners)) {
   throw new Error(`unknown context-lifecycle mode ${JSON.stringify(modeArg)}; expected one of ${Object.keys(runners).join(", ")}`);
 }
 
-runners[modeArg]({ keep, modeArg, visible })
+runners[modeArg]({ keep, modeArg })
   .then((evidence) => {
     const tree = requireRunnableTree();
     console.log(`RESULT ${JSON.stringify({ ...captureProvenance({ scenario: SCENARIO, root, tree, paths: { dataDir: "", profileDir: "", projectDir: "" } }), mode: modeArg, status: "PASS", evidence })}`);

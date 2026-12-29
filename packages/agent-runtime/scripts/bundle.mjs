@@ -1,12 +1,59 @@
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const outputDir = join(packageRoot, "dist-bundle");
+
+export const SIDECAR_ENTRY_MAX_BYTES = 500 * 1024;
+
+// Distinct physical undici package roots in an esbuild metafile. pnpm
+// lays packages out as node_modules/.pnpm/<name>@<version>/node_modules/
+// <name>/, so the versioned segment identifies the physical copy; a flat
+// node_modules layout contributes the unversioned root instead.
+export function undiciPackageRoots(metafile) {
+  const roots = new Set();
+  for (const output of Object.values(metafile?.outputs ?? {})) {
+    for (const input of Object.keys(output?.inputs ?? {})) {
+      const path = input.replaceAll("\\", "/");
+      const versioned = /(?:^|\/)node_modules\/\.pnpm\/(undici@[^/]+)\/node_modules\/undici(?:\/|$)/.exec(path);
+      if (versioned) {
+        roots.add(versioned[1]);
+      } else if (/(?:^|\/)node_modules\/undici(?:\/|$)/.test(path)) {
+        roots.add("undici");
+      }
+    }
+  }
+  return [...roots].sort();
+}
+
+// Exactly one physical undici copy must serve both the sidecar's proxy
+// dispatcher and the Pi packages; a second copy (a direct pin drifted
+// from the copy the Pi packages resolve) would own a second dispatcher
+// pool, and zero copies means undici was externalized out of the bundle.
+export function assertSingleUndiciCopy(metafile) {
+  const roots = undiciPackageRoots(metafile);
+  if (roots.length !== 1) {
+    throw new Error(
+      `bundle must contain exactly one undici copy; found ${roots.length} (${roots.join(", ") || "none"}); ` +
+        "align the direct undici pin with the copy the Pi packages resolve so esbuild shares one",
+    );
+  }
+}
+
+export async function assertBundleContracts(directory, metafile) {
+  const entry = await readFile(join(directory, "sidecar.js"));
+  if (entry.byteLength >= SIDECAR_ENTRY_MAX_BYTES) {
+    throw new Error(
+      `sidecar entry is ${entry.byteLength} bytes, at or over the ${SIDECAR_ENTRY_MAX_BYTES}-byte budget; ` +
+        "keep heavy optional code behind dynamic imports so it lands in chunks",
+    );
+  }
+  assertSingleUndiciCopy(metafile);
+}
 
 const resizeWorkerBanner = [
   "import { createRequire as __piCreateRequire } from 'node:module';",
@@ -54,7 +101,7 @@ export async function bundleAgentRuntime(outputDir = join(packageRoot, "dist-bun
   let previousOutputMoved = false;
 
   try {
-    await build({
+    const result = await build({
       entryPoints: [join(packageRoot, "src/sidecar.ts")],
       bundle: true,
       platform: "node",
@@ -66,9 +113,11 @@ export async function bundleAgentRuntime(outputDir = join(packageRoot, "dist-bun
       chunkNames: "chunks/[name]-[hash]",
       define: { PI_BUNDLED_NODE: "true" },
       banner: { js: banner },
+      metafile: true,
     });
 
     await bundleImageResizeAssets(stagingDir);
+    await assertBundleContracts(stagingDir, result.metafile);
     await writeBundlePackageManifest(stagingDir);
 
     try {

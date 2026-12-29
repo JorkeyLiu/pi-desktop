@@ -881,7 +881,15 @@ test("the pi-ai OAuth catalog supplies wire identities, not model limits", async
   const { GITHUB_COPILOT_MODELS } = await import(
     "@earendil-works/pi-ai/providers/github-copilot.models"
   );
-  assert.equal(GITHUB_COPILOT_MODELS["claude-opus-5"]?.api, "anthropic-messages");
+  // Pinned pi-ai 1.8.0: Copilot carries Opus 4.8/5.5 (no plain Opus 5);
+  // its Anthropic wire identity for those ids is anthropic-messages.
+  for (const modelId of ["claude-opus-4.8", "claude-opus-5.5"]) {
+    const model = GITHUB_COPILOT_MODELS[modelId];
+    assert.ok(model, `github-copilot catalog must include ${modelId}`);
+    assert.equal(model.api, "anthropic-messages");
+    assert.equal(model.provider, "github-copilot");
+  }
+  assert.equal(GITHUB_COPILOT_MODELS["claude-opus-5"], undefined, "pinned Copilot catalog has no plain claude-opus-5");
   for (const modelId of ["gpt-5.6-sol", "gpt-5.6-luna", "grok-4.6"]) {
     const model = GITHUB_COPILOT_MODELS[modelId];
     assert.ok(model, `github-copilot catalog must include ${modelId}`);
@@ -892,7 +900,10 @@ test("the pi-ai OAuth catalog supplies wire identities, not model limits", async
   const { ANTHROPIC_MODELS } = await import(
     "@earendil-works/pi-ai/providers/anthropic.models"
   );
-  assert.equal(ANTHROPIC_MODELS["claude-opus-5"]?.api, "anthropic-messages");
+  const anthropicOpus5 = ANTHROPIC_MODELS["claude-opus-5"];
+  assert.ok(anthropicOpus5, "anthropic catalog must include claude-opus-5");
+  assert.equal(anthropicOpus5.api, "anthropic-messages");
+  assert.equal(anthropicOpus5.provider, "anthropic");
 
   const { XAI_MODELS } = await import("@earendil-works/pi-ai/providers/xai.models");
   assert.equal(XAI_MODELS["grok-4.6"]?.api, "openai-responses");

@@ -8,7 +8,8 @@
       "createdAt": "2026-11-21T00:00:00.000Z",
       "status": "streaming",
       "modelId": "local-model",
-      "providerId": "local"
+      "providerId": "local",
+      "responseFinality": "non_final"
     }
   },
   {
@@ -75,6 +76,7 @@
       "status": "complete",
       "modelId": "local-model",
       "providerId": "local",
+      "responseFinality": "non_final",
       "thinking": "plan",
       "thinkingStatus": "complete",
       "usage": {

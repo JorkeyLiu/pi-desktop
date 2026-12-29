@@ -87,7 +87,11 @@ certificate verification on.
   challenge are not answered by the raw socket relay; those requests fail
   closed. Users can use Custom mode when they have explicit proxy credentials.
 - Adding `undici` to the sidecar bundle keeps the dispatcher and `fetch`
-  implementation on one package.
+- Adding `undici` to the sidecar bundle keeps the dispatcher and `fetch`
+  implementation on one package. The direct pin must match the copy the
+  Pi packages resolve, so the bundle carries a single undici whose global
+  dispatcher every provider call shares; the bundle build rejects a
+  second bundled copy.
 
 ## Alternatives
 

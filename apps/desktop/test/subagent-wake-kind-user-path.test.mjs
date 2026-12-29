@@ -145,7 +145,7 @@ window.wakeProbe = async () => {
   // carries it.
   const wakeTitles = {
     en: "Check subagent progress",
-    "zh-CN": "主动检查子代理",
+    "zh-CN": "主动检查子智能体",
   };
   for (const [locale, title] of Object.entries(wakeTitles)) {
     check(flattenCatalog(catalogs[locale])["settings.subagentWakeTitle"] === title, locale + " wake title: " + flattenCatalog(catalogs[locale])["settings.subagentWakeTitle"]);

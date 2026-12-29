@@ -69,3 +69,29 @@ test("CRLF and Unicode source survive bounded linkification unchanged", () => {
   assert.deepEqual(targets(linked).map((segment) => segment.text), ["报告.pdf", "docs/规范/架构.md"]);
   assert.equal(linked.map((segment) => segment.text).join(""), source);
 });
+
+test("candidate boundary classification preserves ASCII, Unicode, and surrogate edges", () => {
+  // `_`, `+`, and non-ASCII letters are path-word characters and join
+  // the candidate; punctuation and emoji are boundaries, so the path starts
+  // after them. A lone surrogate is not a path-word character.
+  const cases = [
+    ["_docs/a.ts", ["_docs/a.ts"]],
+    ["+docs/a.ts", ["+docs/a.ts"]],
+    ["\u00e9/docs/a.ts", ["\u00e9/docs/a.ts"]],
+    ["\uD83D\uDE00docs/a.ts", ["docs/a.ts"]],
+    ["!docs/a.ts", ["docs/a.ts"]],
+    ["lone\uD800surrogate/file.ts", ["surrogate/file.ts"]],
+    ["lone\uDC00surrogate/file.ts", ["surrogate/file.ts"]],
+    ["\u{10000}docs/a.ts", ["\u{10000}docs/a.ts"]],
+    ["\u{20000}docs/a.ts", ["\u{20000}docs/a.ts"]],
+  ];
+  for (const [source, expected] of cases) {
+    const linked = splitChatText(source, ROOT);
+    assert.deepEqual(
+      targets(linked).map((segment) => segment.text),
+      expected,
+      source,
+    );
+    assert.equal(linked.map((segment) => segment.text).join(""), source);
+  }
+});

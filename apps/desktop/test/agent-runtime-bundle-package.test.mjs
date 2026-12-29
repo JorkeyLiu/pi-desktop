@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  SIDECAR_ENTRY_MAX_BYTES,
   bundleAgentRuntime,
   writeBundlePackageManifest,
 } from "../../../packages/agent-runtime/scripts/bundle.mjs";
@@ -96,8 +97,8 @@ test(
       );
       const sidecarSource = await readFile(join(bundleDir, "sidecar.js"), "utf8");
       assert.ok(
-        Buffer.byteLength(sidecarSource) < 500 * 1024,
-        `sidecar entry must stay below esbuild's 500 KiB size-warning threshold; got ${Buffer.byteLength(sidecarSource)} bytes`,
+        Buffer.byteLength(sidecarSource) < SIDECAR_ENTRY_MAX_BYTES,
+        `sidecar entry must stay below the ${SIDECAR_ENTRY_MAX_BYTES}-byte budget; got ${Buffer.byteLength(sidecarSource)} bytes`,
       );
       assert.match(sidecarSource, /import\(["']\.\/chunks\/native-pi-session-/);
       assert.match(sidecarSource, /import\(["']\.\/chunks\/runner-/);

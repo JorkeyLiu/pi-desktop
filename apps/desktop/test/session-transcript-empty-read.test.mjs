@@ -51,15 +51,40 @@ test("only a session whose own count agrees may be read as empty", () => {
 
 test("the empty read is retried once and then recovered instead of committed", () => {
   assert.match(composerStyle, /export function sessionReadLooksEmpty\(/);
-  assert.match(
-    sessionSlice,
-    /sessionReadLooksEmpty\(detail\.session\)[\s\S]{0,600}?await runtime\.loadSessionDetail\(id, \{/,
-    "an empty durable window must be read once more",
+  // Ordered control-flow anchors, not a character window: the reread gained
+  // known-idle/projected opt-ins between the empty guard and the load, so
+  // the distance between the guard and the reread is no longer a stable
+  // contract. The order and the protections are.
+  const emptyGuard = sessionSlice.indexOf("if (detail.session && sessionReadLooksEmpty(detail.session))");
+  const rereadGuard = sessionSlice.indexOf("const knownIdleForReread = get().runningSessions[id] === false;");
+  const reread = sessionSlice.indexOf("const reread = await runtime.loadSessionDetail(id, {");
+  const rereadEmptyGuard = sessionSlice.indexOf("if (reread.session && sessionReadLooksEmpty(reread.session))");
+  const retainedGuard = sessionSlice.indexOf("if (retained && retained.length > 0 && !projectedPreviewBlocked(retained))");
+  const recoveredCommit = sessionSlice.indexOf('commitSelection(retained, true, undefined, "recovered")');
+  for (const [label, at] of [
+    ["empty-read guard", emptyGuard],
+    ["known-idle reread guard", rereadGuard],
+    ["reread load", reread],
+    ["still-empty reread guard", rereadEmptyGuard],
+    ["retained/projected guard", retainedGuard],
+    ["recovered commit", recoveredCommit],
+  ]) {
+    assert.ok(at >= 0, `${label} must be present in the selection flow`);
+  }
+  assert.ok(
+    emptyGuard < rereadGuard && rereadGuard < reread && reread < rereadEmptyGuard &&
+      rereadEmptyGuard < retainedGuard && retainedGuard < recoveredCommit,
+    "the empty read is reread once, and a still-empty read recovers the retained rows in that order",
   );
   assert.match(
-    sessionSlice,
-    /sessionReadLooksEmpty\(reread\.session\)[\s\S]{0,500}?retained && retained\.length > 0[\s\S]{0,300}?commitSelection\(retained, true, undefined, "recovered"\)/,
-    "a still-empty read keeps what the user already has",
+    sessionSlice.slice(reread, rereadEmptyGuard),
+    /knownIdleForReread && coldReadProjectChildPayloads\(get\(\), id\) \? \{ projectChildPayloads: true as const \}/,
+    "the reread keeps the known-idle projected-payload opt-in",
+  );
+  assert.match(
+    sessionSlice.slice(reread, rereadEmptyGuard),
+    /\.\.\.\(knownIdleForReread \? coldReadProjectedOptIns\(get\(\), id\) : \{\}\)/,
+    "the reread keeps the known-idle projected opt-ins",
   );
   assert.match(
     sessionSlice,

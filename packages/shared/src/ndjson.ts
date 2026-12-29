@@ -237,6 +237,7 @@ class SpanScanner {
   onlyWhitespace = true;
   private captures: Capture[] = [];
   private frames: Frame[] = [];
+  private readonly patterns: readonly (readonly string[])[];
   private readonly rootCapture: Capture;
   private inString = false;
   private escaped = false;
@@ -244,7 +245,8 @@ class SpanScanner {
   private rootDone = false;
   private leadingPoisonKept = false;
 
-  constructor(private readonly patterns: readonly (readonly string[])[]) {
+  constructor(patterns: readonly (readonly string[])[]) {
+    this.patterns = patterns;
     this.rootCapture = {
       frags: [],
       occurrences: [],

@@ -42,6 +42,10 @@ const baseState = (messages) => ({
   sessions: [],
   sessionCompactions: {},
   sessionTodos: {},
+  // Production initial state (initial-state.ts) always initializes these
+  // records; events-slice reads `handoffActivities[sessionId]` unguarded.
+  handoffActivities: {},
+  handoffClosedRuns: {},
   agentStatuses: {},
   latestTurnResults: {},
   sessionOutcomes: {},

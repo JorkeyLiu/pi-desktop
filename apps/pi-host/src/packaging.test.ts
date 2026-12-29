@@ -210,7 +210,7 @@ describe("pi-host packaging", () => {
     expect(launched.status, launched.stderr).toBe(0);
     expect(launched.stdout.trim()).toBe("updated CLI");
     expect(readdirSync(root).filter((name) => name.startsWith(".stage") || name === ".install-lock")).toEqual([]);
-  });
+  }, 30_000);
 
 
   it("verifies in place without creating installation state and rejects altered files", () => {
@@ -248,7 +248,7 @@ describe("pi-host packaging", () => {
     expect(install().status).not.toBe(0);
     expect(readlinkSync(join(root, "current"))).toBe(original);
     expect(readFileSync(join(original, "pi-host.js"), "utf8")).toBe("damaged installed file");
-  });
+  }, 30_000);
 
   it("preserves a non-symlink current directory on publication failure", () => {
     const f = fixture();

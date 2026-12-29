@@ -31,6 +31,7 @@
 | S14 (F13-PARALLEL-COORDINATORS) | 同一协调者定义的两个实例在根下并行、各分发自己的 leaf，外加根直连的独立 Auditor 分支；门禁强制 B 先于 A 完成；实例 A 经显式 `TaskWait` 消费 leaf A1、结束本轮后隐式消费 leaf A2 | 乱序完成顺序由门禁强制并记录（B1→SYNTH-B→A1→A2→SYNTH-A）；根恰好收获每个协调者合成与 auditor 报告各一次（按投递记录，不是原始文本计数）；A2 脚本化的工具失败（写入缺失目录）由其自身协调者消费并在其合成中转述；兄弟哨兵永不串扰（根处无 leaf 哨兵、协调者处无跨分支/auditor 泄漏）（C、E） |
 | S15 (F15-STOP-REPORT-RESUME-GUARDS) | Nexus 对其被挂起的 leaf 调用 `TaskStop`；随后在全新目录快照与重建历史中禁用/再启用 leaf 定义（S10 重启接缝）；随后同一 `messageId` 被续跑两次 | (a) 恰好一条收获的 `TaskStop` 工具结果条目到达协调者、零条到达根（没有 `TaskStop` 条目、没有带 leaf id 的 `Task`/`TaskWait` 条目），父级空闲时无重复唤醒；隐式子报告文本标准由单元测试覆盖，不由本计数覆盖；(b) 定义被禁用时：`continueSubagent` 以 disabled 拒绝且零 worker 模型请求，重新启用后接受并恰好运行 leaf 一次；(c) 同 `messageId` 重试×2 恰好再运行 leaf 一次（强计数；S9 的遗留弱界不变）（C、D） |
 | S16 (F17-ROOT-MAXTOKENS-WIRE) | 根定义经 fixture 目录在 Responses 适配器上声明 `maxTokens=1234`；对照根不声明 | 回环记录器下的线级证据：每个根请求都带 `max_output_tokens=1234`；未声明的对照保持通用目录默认值 `8192`（与 `root-definition-max-tokens.test.ts` 互补）（B） |
+| S17（草案——场景已记录，未运行；不主张任何结果） | 父链恢复到更新的运行之后的用户续跑；以及父运行在预留时仍运行中的用户续跑（仅新数据） | Nexus 运行 1 分发 leaf L 的第 1 段并结算；Nexus 恢复为运行 2 并结算且未触碰 L；用户续跑 L：新段的记录与合成 `Task` 行命名 Nexus 运行 1（L 最新有效段上记录的父级），永不命名运行 2、也永不只命名稳定链 id，卡片位于同一父级之下，且不唤醒运行 2。对照：第二个 leaf 在其 Nexus 运行于预留时仍在运行期间被续跑时，按现有预留语义命名那个正在运行的运行。没有直接父级出处的历史行不予重新归属（C、D） |
 
 Fullstack（Level 2）场景——相同脚本化模型，真实 Host/sidecar：
 
@@ -52,6 +53,7 @@ Fullstack（Level 2）场景——相同脚本化模型，真实 Host/sidecar：
 | F14 (F18-CATALOG-DEGRADE) | Root 在 Host 目录模式下启动，harness 记录 sidecar 链路上恰好注入一次 `agents.catalog` 失败（计数拦截，抛向 `fetchAgentCatalog`） | 启动经生产回退降级到 `degradedAgentCatalog()`：内置 `default`+`general` 配空组织（不臆造 `general->default` 边；唯一诊断为 `agent catalog unavailable; using the builtin agents`）；根会话仍启动并只以父级请求完成一轮普通回合；诊断与注入失败文本都不出现在持久化 transcript 或任何模型请求中，且回复被持久化（B、F、安全） |
 | F15 (A-ROADMAP) | 根下并行的两个协调者实例、各带一个被门禁的 leaf（真实 Host→Sidecar→Runtime 链上门禁强制顺序）；两 leaf 在途时中途 `session.configure` 把会话 `auto`→`ask` 收紧；随后分支 A 新分发一个写入 leaf；完整 runtime+sidecar+Host 重启加根 `TaskList` 回合 | 在途 leaf 保持其捕获的 `auto` 范围（两写入都无提示落盘且内容精确，在收紧后于 Host 观察为 `permissionScope=auto`）；新分发在 `ask` 下运行，在真实 Host 被提示并拒绝（零文件、拒绝报告由分支 A 消费、每个合成恰好一次交付根、分支 B 不受影响）；重启后根 `TaskList` 点名两条协调者分支（`recovered from history`），持久化历史保留被拒报告，`executingDelegationIds` 为空，且无幽灵模型请求（C、E、F、安全） |
 | F16 (B-MULTIDOMAIN-GIT) | 隔离会话；root→三个领域协调者→delegate worktree 中的 writers 写不相交文件，逐步结算 writer→协调者→会话根。阶段 1：协调者 A 被挂起时领域 B/C 在 `auto` 下并行落盘，随后会话收紧为 `ask` 且 A 的新鲜 writer 被拒。阶段 2：A 被挂起的 writer 经协调者 `TaskStop` 取消，替换 leaf 完成同一任务。阶段 3：A/B writers 写同一文件并顺序结算 | (1) 被拒 writer：恰好一次 Host 提示被拒，会话根与主检出零文件，协调者 A 消费拒绝，B/C 精确内容未动。(2) 替换 leaf 在协调者消费 `TaskStop` 报告后合并精确内容。(3) 同文件冲突按 `delegate.rs`/`DelegateSettlement::Conflict` fail-closed：后结算返回点名该文件的 `conflict`，会话根逐字节保留首个合并版本，父级看到显式 NOT-merged 说明，失败方分支/worktree 仍可发现且含失败方内容——永不静默覆盖或删除。最终会话根树按精确内容逐文件核验；主检出不含任何领域文件（D、E、F、安全） |
+| F18 (F18-CROSS-RUN-SAME-IDS) | 根并行分发两个 `nexus` 实例且根 Task id 不同（cf. F15 门禁）；每个 nexus 发出其嵌套 inspector 的 `Task` 且模型可见 id 相同，每个 inspector 发出普通 Host `Write` 且模型可见 id 相同（路径/内容不同）；完整 runtime+sidecar+Host 重启，然后是根恢复回合（cf. F17）与对已结算分支 A inspector 的直接恢复 | 按分支证明（永不只看行计数）：根/嵌套任务参数、嵌套直接父级＝其自身根的执行 id、互不相同的执行/委派 id，以及该分支自身成功的 Write（代理的 `tools.execute` 结果为 `ok` 且无错误码，实时事件与持久化行都挂到嵌套执行 id 且路径/内容精确）——在实时、持久化与重启后完全一致（执行/委派 id 不被重启改变）。根 `Task` 行保持原始执行 id（`f18-ptask-a`/`f18-ptask-b`）且永不携带 `providerToolCallId`；只有 subagent 行（嵌套 `Task`、`Write`）铸造新的执行 id，并把提供商签发的 id 原样携带在顶层（`providerToolCallId`：`f18-ntask`、`f18-write`），与该执行 id 不同；全部六个执行 id（2 个根 + 2 个嵌套 + 2 个 Write）互不相同。这些初始根/subagent 字段已经在被检查的已结算/完成快照上断言（实时、持久化、重启后），故结算必须保留它们；提供商字段不改变执行身份与父链。后续请求在原始 id 下单独核验：`Task` 结果是携带该分支 delegationId 的 started 收据，只有 `TaskWait` 结果携带该分支的 inspector 报告，inspector 的 Write 结果是实际成功载荷（tag/path、无错误）——永不只是非空。恢复的 inspector 的首个请求按原始 `f18-write` 重放其自身分支 A 的 Write 调用+结果且参数为分支 A 的参数，没有分支 B 的调用/结果/参数，线上也不以执行 id 替代。任何嵌套 Task 提供商或执行 id/调用/结果或 inspector 文本都不出现在任何根模型请求中，且两份 nexus 合成在重启后存活。只跨运行复用 id——永不在同一 agent 内复用（C、D、F） |
 
 ## 代表性用户路径（复用，不增殖）
 
@@ -60,6 +62,30 @@ Fullstack（Level 2）场景——相同脚本化模型，真实 Host/sidecar：
 3. **重启后次日独立续跑**——S10（无幽灵的恢复）接着 S9 中空闲祖先之下的已完成 leaf 恢复。
 
 恢复后的 Composer 与 direct-input IPC 的 Electron/renderer 跨进程证据留在 renderer 的隔离测试环境（`scripts/e2e/subagent-direct-input*`，归 renderer 专家所有）；本套件不重复它。
+
+## 会话存储场景——证据记录
+
+状态：**在下述限制下 PASS**（SS3/SS4/SS7 为部分通过）。被测源码：基线 `366e3eb70` 上的未提交树（host sha `c4956c6b…`，rust 源码 `c2ed574d…`，JS 聚合 `af9d412f…`）；darwin-arm64、node v24.12.0；仅隔离 Electron 与临时 profile，永不使用真实 profile。证据重跑：8 个套件通过（rebuild、undo、transcript-delete、nested-delegation 37/37、nested-fullstack 65/65、storage、transcript-cache、subagents 82/82；重跑前后源码哈希未变），另有专用存储演练 13/13 项断言通过。下文的演练标签与 SS 编号不同；映射按场景，不按标签。
+
+- **SS1 PASS（单层形式）。** 遗留混合会话首次读取时迁移；完整读取等于迁移前基线，遗留检查点链原样保留。演练链是单层的：没有嵌套委托、没有 `Task(resume)` 等价性，也没有跨恢复别名证明稳定根。
+- **SS2 PASS（截断包形式，部分）。** 包被截断时，`getCompactionSource` 仅凭父行成功。包是被截断、不是被移除，且主作用域显示没有与该读取分开断言。
+- **SS3 PARTIAL。** 截断包与未知引用版本（v99）在完整读取时 fail-closed。哈希翻转、悬空引用与头部 `schema` 3 只依托树内单测；它们不在演练中。
+- **SS4 PARTIAL。** 重启持久化已被证明：重新打开后，完整消息与混合 legacy+v1 检查点链存活。惰性水合与逐行 resume-from-shells 等价性依托树内运行时恢复/读取测试加上面重跑的嵌套套件，不依托演练断言；没有嵌套链，也没有实际的 `Task(resume)` 模型请求等价性检查。
+- **SS5 PASS（减去篡改用例）。** 遗留 `sha256:` 证明经完整混合读取慢路径验证，其后串联的 `sha256-main-v1:` 证明在其后验证，两者跨迁移与重启均成立。被篡改遗留基底的用例不在演练中。
+- **SS6 PASS（打开时拒绝）。** 守卫前主机拒绝 schema-28 的 profile，owner、pack 与数据库不变。单独的守卫前扫描主张未被演练。
+- **SS7 PARTIAL（单元层面）。** 经打包子级分叉且 id 重映射，由已落地的回归测试 `fork_through_a_packed_child_preserves_content_with_remapped_ids`（位于 `crates/host-core/src/sessions/child_storage_tests.rs`）覆盖；重写回收与删除由树内 pack 测试覆盖。未运行任何产品路径的 SS7 演练。
+- **SS8 PASS（自动化等价物）。** 恢复的升级前副本可被守卫前主机读取并等于基线。这是恢复演练的自动化等价物，不是升级指南的字面手工走查。
+
+| # | 场景 | 证明（验收） |
+|---|----------|---------------------|
+| SS1 | 含混合父/子行的遗留行内会话、嵌套委托与 `Task(resume)` 续跑；首次有用读取迁移到转录 schema v2；其后完整读取 | 与迁移前读取的精确逻辑相等（id、物理顺序、块、元数据）；所有运行中一个稳定 owner 会话 id 与一个稳定根委派 id；嵌套祖先仅凭布局事实解析 |
+| SS2 | 同一已迁移会话：移除 `.children.gen<N>.pack` 文件后做主作用域显示读取与检查点捕获，再恢复文件 | 主投影与仅主证明零 pack I/O 成功；pack 缺失时完整读取 fail-closed（错误、无部分 transcript） |
+| SS3 | 已迁移会话的损坏电池：翻转 pack 字节（哈希不匹配）、截断 pack、悬空引用、未知引用版本、头部 `schema` 3 | 每项都是硬错误；无一服务截断的或静默丢弃子级的 transcript；损坏前文件不动 |
+| SS4 | 完整运行、真实 Host 重启（cf. F3），然后 `Task(resume)` 一个已结算、其冷种子携带 shells 的 leaf | 惰性水合只在恢复时读取完整链；恢复后的模型请求与完整历史种子的逐行一致，包括读取工具目标与行数以及最终助理报告；不唤醒祖先；不预取任何其他链 |
+| SS5 | 同一会话跨迁移与重写的一个遗留 `sha256:` 源头检查点与一个拆分后 `sha256-main-v1:` 检查点 | 遗留证明在迁移前后都经完整混合读取慢路径同样验证；v1 证明仅凭主切片验证；被篡改的遗留基底恰如往常使后继失效；没有检查点因拆分被静默失效 |
+| SS6 | Schema 门禁：schema 28 的 profile 被守卫前构建打开；以及扫描证明门禁通过之前不存在任何 schema-v2 transcript 文件 | 守卫前构建在打开时拒绝（“database schema version 28 is newer than supported”），不做任何读取/写入/删除；没有 profile 能在未过门禁时到达 v2 文件 |
+| SS7 | 丢弃子行的重写；`session.delete`；已迁移会话的 fork/复制 | 丢弃帧的字节被回收且完整读取精确；删除连同 owner 文件一并移除 pack；fork/复制携带 pack 且复制出的委派历史读取一致 |
+| SS8 | 面向用户的回滚演练（手工、隔离 profile 副本）：完整升级前备份、升级、然后把备份集作为一整体恢复 | 恢复把守卫前 profile 逐字节带回（数据库与 transcripts 一起）；被移开的 schema-28 profile 不动；没有任何步骤手工编辑 `user_version`、transcript 头或 pack 文件 |
 
 ## 低层覆盖映射（A–H）
 
