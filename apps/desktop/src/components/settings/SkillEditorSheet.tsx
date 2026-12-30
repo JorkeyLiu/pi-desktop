@@ -7,7 +7,7 @@ import {
   type AgentCapabilityLevel,
   type UserSkillRecord,
 } from "@pi-desktop/shared";
-import { Button, HelpIcon, Input, SettingsToggle, Textarea, TooltipButton, portalOverlay } from "../ui";
+import { Button, HelpIcon, Input, SegmentedControl, SettingsToggle, Textarea, TooltipButton, portalOverlay } from "../ui";
 import { CapabilitySheetField } from "./AgentCapabilityLayout";
 import { IconFolderOpen, IconX } from "../icons";
 import { useEscapeOwner, useSecondaryWindowActive } from "../../lib/secondary-window-context";
@@ -107,47 +107,83 @@ export function skillDraftError(draft: SkillDraft): string | null {
 }
 
 /**
- * Where the document will be written. Settings owns the level, so this states
- * it instead of offering a second, conflicting scope control; the only decision
- * left here is whether the skill is active.
+ * Where the document will be written, and whether it starts active.
+ *
+ * Creating offers the same Global / Project selector the Agent sheet has:
+ * Global is the default, and Project is only offered while the page's
+ * visible project picker names a project, so the choice can never fall back
+ * to a hidden workspace project. Editing keeps the document's own level as
+ * static text — a skill is never silently retargeted while it is open.
+ * Enabled is a separate, plainly labeled control: it only ever flipped
+ * `enabled`, never the destination.
  */
 function ManagementScope({
   draft,
   setDraft,
   level,
   projectName,
+  projectAvailable,
+  showSelector,
+  onLevelChange,
 }: {
   draft: SkillDraft;
   setDraft: (next: SkillDraft) => void;
   level: AgentCapabilityLevel;
   projectName?: string;
+  projectAvailable: boolean;
+  /** True only while creating: editing keeps the document's own level. */
+  showSelector: boolean;
+  onLevelChange: (level: AgentCapabilityLevel) => void;
 }) {
   const { t } = useTranslation();
-  const label =
-    level === "global"
+  const projectLabel = projectName || t("settings.currentProject");
+  // Creating names the destination the new skill will land in; editing
+  // keeps the document's own level as static text.
+  const targetNote = showSelector
+    ? level === "global"
+      ? t("settings.skillCreateGlobalTarget")
+      : t("settings.skillCreateProjectTarget", { project: projectLabel })
+    : level === "global"
       ? t("settings.globalScope")
-      : t("settings.projectScope", { project: projectName || t("settings.currentProject") });
+      : t("settings.projectScope", { project: projectLabel });
+  const targetHint = showSelector
+    ? level === "global"
+      ? t("settings.skillCreateGlobalHint")
+      : t("settings.skillCreateProjectHint", { project: projectLabel })
+    : level === "global"
+      ? t("settings.globalScopeDescription")
+      : t("settings.projectScopeDescription");
   return (
     <div className="agent-mcp-scope">
       <div className="agent-mcp-scope-copy">
         <span className="agent-mcp-scope-label">
-          {label}
-          {/* Which level the document lands in is the label's own question, so
-              the answer rides on it instead of taking a second line. */}
-          <HelpIcon
-            label={
-              level === "global"
-                ? t("settings.globalScopeDescription")
-                : t("settings.projectScopeDescription")
-            }
-          />
+          {targetNote}
+          <HelpIcon label={targetHint} />
         </span>
+        {showSelector ? (
+          <SegmentedControl
+            value={level}
+            onChange={(value) => onLevelChange(value as AgentCapabilityLevel)}
+            options={[
+              { value: "global", label: t("primaryAgent.scopeGlobal") },
+              { value: "project", label: t("primaryAgent.scopeProject"), disabled: !projectAvailable },
+            ]}
+            label={t("settings.scope")}
+            role="radiogroup"
+          />
+        ) : null}
+        {showSelector && !projectAvailable ? (
+          <p className="ext-sheet-note">{t("settings.skillProjectUnavailable")}</p>
+        ) : null}
       </div>
-      <SettingsToggle
-        checked={draft.enabled}
-        label={t("settings.enableCapability", { name: draft.name || draft.id })}
-        onChange={() => setDraft({ ...draft, enabled: !draft.enabled })}
-      />
+      <div className="agent-mcp-scope-copy">
+        <span className="agent-mcp-scope-label">{t("settings.skillEnabled")}</span>
+        <SettingsToggle
+          checked={draft.enabled}
+          label={t("settings.enableCapability", { name: draft.name || draft.id })}
+          onChange={() => setDraft({ ...draft, enabled: !draft.enabled })}
+        />
+      </div>
     </div>
   );
 }
@@ -166,6 +202,8 @@ export function SkillEditorSheet({
   saving,
   level,
   projectName,
+  projectAvailable,
+  onLevelChange,
   onClose,
   onSave,
   onReveal,
@@ -176,6 +214,9 @@ export function SkillEditorSheet({
   saving: boolean;
   level: AgentCapabilityLevel;
   projectName?: string;
+  /** The snapshot taken when the sheet opened: a project is named at all. */
+  projectAvailable: boolean;
+  onLevelChange: (level: AgentCapabilityLevel) => void;
   onClose: () => void;
   onSave: () => void;
   onReveal?: () => void;
@@ -335,6 +376,9 @@ export function SkillEditorSheet({
               setDraft={setDraft}
               level={level}
               projectName={projectName}
+              projectAvailable={projectAvailable}
+              showSelector={!editing}
+              onLevelChange={onLevelChange}
             />
           </div>
         </div>
@@ -355,7 +399,11 @@ export function SkillEditorSheet({
             <Button
               variant="primary"
               onClick={save}
-              disabled={saving || (pristine && !!errorKey)}
+              disabled={
+                saving ||
+                (pristine && !!errorKey) ||
+                (!editing && level === "project" && !projectAvailable)
+              }
               title={errorKey ? t(errorKey) : undefined}
             >
               {saving ? t("common.saving") : t("common.save")}

@@ -138,9 +138,10 @@ test("skills keep file imports in group headers and expose the external scan in-
     /selectedProjectPath \? importButton\("project", true\) : undefined/,
   );
   assert.match(skills, /<AgentSkillImportPanel/);
-  assert.match(skills, /level=\{destination\.level\}/);
-  assert.match(skills, /\{destination\.ok \? \(/);
-  assert.match(skills, /disabled=\{!destination\.ok\}/);
+  // The toolbar scan panel has no destination state: it always lands in
+  // Global; only the group headers name their own level.
+  assert.match(skills, /level="global"/);
+  assert.doesNotMatch(skills, /destination\.ok/);
   assert.match(mcp, /<AgentMcpImportPanel/);
   assert.match(mcp, /settings\.importMcpFromTools/);
   assert.match(layout, /action\?: ReactNode/);
@@ -281,7 +282,7 @@ test("a busy row does not lock the page and a refresh does not flash skeletons",
   assert.match(subagents, /useHostCollection\(/);
   assert.match(skills, /useAgentSkillsManagement\(deleteArm\)/);
   const management = read("../src/components/settings/useAgentSkillsManagement.ts");
-  // Switching mode or project refetches instead of showing stale rows: the
+  // Switching project refetches instead of showing stale rows: the
   // fetch closes over the scope, so its identity changes with it and the
   // collection retires the in-flight request for the dead scope.
   assert.match(management, /globalSkillsQuery\(/);
@@ -391,6 +392,14 @@ test("revealing a skill carries the level so project skills resolve", () => {
   const management = read("../src/components/settings/useAgentSkillsManagement.ts");
   assert.match(management, /api\.revealUserSkill\(skill\.id, toggleQueryForRow\(scope, level\)\)/);
   assert.match(management, /api\.readUserSkill\(skill\.id, query\)/);
+  // Editor reads are owner-correct (a global edit must not inherit a
+  // project's override into its Enabled control), and the sheet's Reveal
+  // binds the snapshot project instead of the live picker.
+  assert.match(management, /const query = skillOwnerQuery\(\{ projectPath: captured\.scope\.projectPath \}, level\)/);
+  assert.match(management, /api\.revealUserSkill\(skill\.id, skillOwnerQuery\(\{ projectPath \}, level\)\)/);
+  // A save settles only its own editor session, so a resolution landing
+  // after a scope switch reports without clobbering a newer sheet.
+  assert.match(management, /current\.session === session/);
   assert.match(management, /api\.removeUserSkill\(skill\.id, toggleQueryForRow\(scope, level\)\)/);
 });
 
@@ -572,16 +581,18 @@ test("the move action offers a level only when there is a destination", () => {
   assert.match(skills, /setMoveProjectChoice\(""\);\s*\n\s*setMoveDestinationFor\(skill\)/);
 });
 
-test("project-mode global rows toggle an override and restore only that project's inheritance", () => {
+test("a selected project makes global rows toggle an override and restore only that project's inheritance", () => {
   const management = read("../src/components/settings/useAgentSkillsManagement.ts");
   const model = read("../src/components/settings/skills-management-model.ts");
   // Provenance is the host's stored override state, never inferred from equal
   // booleans: the field alone decides.
   assert.match(model, /return skill\.enabledSource === "override"/);
   assert.match(model, /enabledSource\?: "inherited" \| "override"/);
-  // Global management queries without a project path; Project management pairs
-  // the global level with the selected project so rows carry provenance.
-  assert.match(model, /if \(mode === "project" && projectPath\) return \{ level: "global", projectPath \}/);
+  // The global query pairs the global level with the selected project so
+  // rows carry provenance; with no selection it is context-free.
+  assert.match(model, /if \(projectPath\) return \{ level: "global", projectPath \}/);
+  assert.doesNotMatch(model, /SkillsManagementMode/);
+  assert.doesNotMatch(management, /setModeState|skillWriteDestination/);
   assert.match(management, /toggleQueryForRow\(/);
   // Reset clears exactly one project's stored override and the reload is the
   // truth; it is only offered on overridden rows.

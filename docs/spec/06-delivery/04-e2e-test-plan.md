@@ -4802,7 +4802,7 @@ perf profile's `agent.getStatus` elapsed records the restore roundtrip.
   write and clear a name by hand; create definitions driving both suggestion
   directions, including a manually cleared peer. 8) Retry a same-scope
   duplicate and create the same id in another scope. 9) Reveal a row, toggle a
-  global definition in a project, restore inheritance, fail a toggle, and move
+  global definition in a project, toggle it back, fail a toggle, and move
   a global definition into a project. 10) Search the settings page and inspect
   the group headings and row actions. 11) Open a global Skill, inspect its
   editor fields, submit an empty name, save a valid edit, reveal it, and use
@@ -13336,48 +13336,55 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   1. Open Settings > Agent and verify Skills, MCP, and Subagents are three
      independent navigation destinations. Open Extensions and verify that only
      Installed and Marketplace tabs are present.
-   2. Open Skills. Confirm one toolbar sits above one panel, the toolbar carries
-      a Global / Project management-mode switch with live counts and no All
-      filter, and the project picker appears only in Project mode. In Global
-      management confirm the panel shows the Built-in group plus a global group
-      rooted at `~/.agents/skills`; switch to Project management, pick project
-      A, and confirm the panel shows project A's `.agents/skills` group, the
-      global skills visible in A as context rows, and the read-only Built-in
-      group. Both modes flow in one column at natural page height. Confirm
-      the Skills toolbar has the same single primary action shape as MCP, with
-   3. Exercise the mode switch (MCP: the level filter) and the search field.
-      Confirm the segments carry counts that agree with the rendered rows, that
-      switching modes swaps the groups without hiding the toolbar or its
-      actions, that search narrows every group and its counts, that clearing
-      the search restores every row, and that a search with no matches reports
-      it and suggests widening the scope.
-   4. In Project management with project A selected, toggle a global context
-      skill off. Confirm the switch flips immediately without the list
-      reverting to skeletons, the row is dimmed and badged Overridden for this
-      project, a toast names the skill, every other row stays interactive while
-      the request is in flight, and the global document remains unchanged.
-      Choose Restore inheritance and confirm the row returns to the Inherited
-      from Global badge and the global value. Toggle it off again, switch to
-      project B, and confirm the global skill remains enabled there. Choose
-      Open in Global from a context row and confirm the page switches to Global
-      management. Force a host rejection and confirm the switch returns to its
-      previous position.
-   5. Create a skill from the page. In Global management confirm the primary
-      action names the global destination and the new document lands in
-      `~/.agents/skills`; in Project management with project A selected confirm
-      it names the project and lands in project A. In Project management with
-      no project chosen, confirm the attempt reports it instead of failing
-      silently. Edit the new skill, save, and confirm the body round-trips.
-   6. From a project skill's overflow menu choose Reveal and confirm the project
-      file is revealed, not a global file of the same id. Choose Remove and
-      confirm the first press only arms and relabels the item, the second press
-      deletes, and dismissing the menu disarms it.
-   7. Put a same-name project skill in A and disable it. Confirm the effective
-      runtime catalog does not fall back to the global skill; the project record
-      shadows first and filtering happens second.
-   8. Use the Import action to choose exactly one Markdown file. Confirm it is
-      physically copied to the management-mode destination, appears immediately,
-      and a second file cannot be selected in the same picker invocation.
+  2. Open Skills. Confirm one toolbar sits above one panel, the toolbar
+     carries the project picker (always shown, no level filter and no
+     management mode), and the panel is one flattened list: the Built-in
+     group, a global group rooted at `~/.agents/skills`, and project A's
+     `.agents/skills` group, flowing in one column at natural page height.
+     Confirm the Skills toolbar has the same single primary action shape as MCP, with
+  3. Exercise the level filter (MCP) and the search field. Confirm the
+     segments carry counts that agree with the rendered rows, that
+     switching levels swaps the groups without hiding the toolbar or its
+     actions, that search narrows every group and its counts, that clearing
+     the search restores every row, and that a search with no matches reports
+     it and suggests widening the scope.
+  4. With project A selected, toggle a global skill off. Confirm the switch
+     flips immediately without the list reverting to skeletons, the row is
+     dimmed, a toast names the skill, every other row stays interactive
+     while the request is in flight, and the global document remains
+     unchanged (only project A's override is written). Toggle a project
+     skill and confirm only its own record changes. Force a host rejection
+     and confirm the switch returns to its previous position.
+  5. Create a skill from the page. Confirm the editor opens at Global with
+     a Global / Project selector and a separately labeled Enabled control,
+     and that saving disabled writes a disabled global document in
+     `~/.agents/skills`. Switch the selector to Project and confirm the
+     sheet names project A and the document lands enabled in project A.
+     With no project chosen, confirm the Project option is disabled with
+     the reason noted and only an intentional Global save writes. Switch
+     the picker to project B while a create sheet (or a project-level edit
+     sheet) for project A is open and confirm the save still writes
+     project A; let a save resolve only after the switch and confirm it
+     still reports success, closes only its own sheet (no duplicate
+     create), and refreshes the now-current list. Edit a global skill
+     whose project override differs from its global default and confirm
+     Enabled starts at the global default and a body-only save leaves both
+     the global default and the override intact. Edit the created skill,
+     save, and confirm the body round-trips.
+  6. From a project skill's overflow menu choose Reveal and confirm the project
+     file is revealed, not a global file of the same id. From its edit sheet,
+     switch the picker to another project first and confirm Reveal still
+     opens the snapshot project's file. Choose Remove and
+     confirm the first press only arms and relabels the item, the second press
+     deletes, and dismissing the menu disarms it.
+  7. Put a same-name project skill in A and disable it. Confirm the effective
+     runtime catalog does not fall back to the global skill; the project record
+     shadows first and filtering happens second.
+  8. Use a level group's Import action to choose exactly one Markdown file.
+     Confirm it is physically copied to that group's destination (global
+     group to `~/.agents/skills`, project group to the selected project),
+     appears immediately, and a second file cannot be selected in the same
+     picker invocation.
   9. Open MCP. Add a project server and a global server, edit the project server,
      and test an existing connection from the row's overflow menu. Confirm the
      modal locks the id while editing, rejects a same-level duplicate id or
@@ -13419,8 +13426,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     themes, and begin with quiet page-specific descriptions plus
      project-over-global scope copy where relevant. Each page is one toolbar
      above one panel: the toolbar carries the level filter with live counts
-     (Skills: the Global / Project management-mode switch, with the project
-     picker only in Project mode), one search field with a clear affordance,
+     (Skills: no level filter — one flattened list with the project picker
+     always shown), one search field with a clear affordance,
      and the primary actions; the panel divides levels with group headers naming
      the level, its resolved `.agents` path, and a localized count. Rows use quiet
     icons, a level badge plus localized source/transport badges, descriptions,
@@ -13435,7 +13442,9 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
     action, and no capability-specific color system is introduced.
    - Create, edit, and delete are available for all three capabilities without
      leaving Settings. New capabilities land at the level the filter points at
-     (Skills: the management-mode destination, never a hidden project),
+    (Skills: the create sheet's Global / Project selector, defaulting to
+    Global, writing only to the project snapshotted when the sheet opened —
+    never a hidden project, and never retargeted by a later picker switch),
     destructive actions require two presses of the same relabelled menu item,
     and revealing a project-level skill opens that project's file rather than a
     global file sharing its id. The Subagents editor Model field is a grouped
@@ -13466,14 +13475,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Status**: Source/unit covered by
   `apps/desktop/test/agent-capability-settings.test.mjs`,
   `apps/desktop/test/extensions-page.test.mjs`,
-  `apps/desktop/test/skills-management-model.test.mjs` (mode/project queries,
-  override provenance, destination gating, scope-guard staleness),
+  `apps/desktop/test/skills-management-model.test.mjs` (query scope/project
+  queries, override provenance, destination gating, scope-guard staleness),
   `apps/desktop/test/subagent-models.test.mjs`,
   `apps/desktop/test/subagent-output-limit.test.mjs` (the output cap's path from
   the editor draft through host-core to the built delegate model), and host-core
-  capability tests. The rendered Skills journey — mode switch, project-scoped
-  list, override toggle, restore inheritance, create/import destination,
-  go-global navigation, explicit move destination — is covered by the isolated
+  capability tests. The rendered Skills journey — flattened list,
+  override toggle, create selector with open-time
+  snapshot, group import destinations, explicit move destination — is covered by the isolated
   Electron `apps/desktop/test/skills-management-user-path.test.mjs` (runs where
   the Electron binary is installed);
   full native-picker, runtime journey, and multi-project switching remain
@@ -13488,10 +13497,10 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `~/.agents/skills/review.md` (frontmatter name `Review`), and nothing else
   that uses the names used below. Project A owns no `echo` server and no
   `review` skill, and owns `<project A>/.agents/skills/with-resources/` holding
-   `SKILL.md` plus `scripts/run.sh` and `templates/report.md`. The MCP page shows
-   the project picker described in the Settings IA spec; the Skills page shows
-   it only in Project management — Global management moves a global skill
-   through an explicit destination dialog instead.
+  `SKILL.md` plus `scripts/run.sh` and `templates/report.md`. The MCP page shows
+  the project picker described in the Settings IA spec; the Skills page
+  always shows its project picker, and moving a global skill goes through
+  an explicit destination dialog instead of naming the picker's project.
 - **Steps**:
   1. Open Settings > Agent > MCP with project A selected. Disable the global
      `echo` row, then choose Move into A. Confirm the row leaves the global
@@ -13503,16 +13512,14 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      carries the disabled value.
   3. Create a new global `echo` server again (id `echo`, label `Echo`). With
      project A selected choose Move into A and confirm the arriving row is
-   4. Open Skills in Project management with project A selected. Create a project
-      `review.md` whose frontmatter carries `name: Review`, a description, and an
-      extra custom field, plus a body; disable it, then choose Move to Global.
-      Confirm it appears globally as `review-2`, arrives disabled, and leaves
-      the global `review.md` unchanged. Switch to Global management, choose Move
-      on the global `review` row, and confirm a destination dialog asks for an
-      explicit project — it never names a hidden workspace project. Pick project
-      B and confirm the row moves there.
-     appears globally as `review-2`, arrives disabled, and leaves the global
-     `review.md` unchanged.
+  4. Open Skills with project A selected and create a project-level
+     `review.md` (selector on Project) whose frontmatter carries `name: Review`,
+     a description, and an extra custom field, plus a body; disable it, then
+     choose Move to Global. Confirm it appears globally as `review-2`, arrives
+     disabled, and leaves the global `review.md` unchanged. Choose Move on
+     the global `review` row instead, and confirm a destination dialog asks
+     for an explicit project — it never names a hidden workspace project or
+     the picker's project. Pick project B and confirm the row moves there.
   5. Diff the moved document against the project original: only the frontmatter
      `name` line differs (`name: Review (2)`); the description, the custom
      field, blank lines, line endings, and every body byte are identical.
@@ -13523,8 +13530,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
    8. Clear the project selection in the toolbar. Confirm Move into <project> is
       no longer offered on the remaining MCP global rows and the project group asks
       for a project selection instead; re-select project B and confirm the
-      action returns. On the Skills page confirm Global management never shows
-      a project picker, and its global Move always opens the explicit
+      action returns. On the Skills page confirm the project picker is
+      always shown, and its global Move always opens the explicit
       destination dialog.
      project B with the value it had after the move.
   8. Clear the project selection in the toolbar. Confirm Move into <project> is

@@ -701,6 +701,7 @@ export function SegmentedControl<T extends string>({
     readonly label: ReactNode;
     readonly id?: string;
     readonly controls?: string;
+    readonly disabled?: boolean;
   }[];
   label: string;
   role?: "group" | "radiogroup" | "tablist";
@@ -729,7 +730,7 @@ export function SegmentedControl<T extends string>({
             value === option.value && "active",
             itemClassName,
           )}
-          disabled={disabled}
+          disabled={disabled || option.disabled}
           onClick={() => onChange(option.value)}
         >
           {option.label}

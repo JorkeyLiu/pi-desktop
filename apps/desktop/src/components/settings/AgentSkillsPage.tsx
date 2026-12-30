@@ -43,17 +43,17 @@ import {
 import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
 
 /**
- * Skills settings page: explicit Global management vs Project management.
- * Global management is workspace-independent — it queries global skills
- * without a projectPath and owns builtins plus global documents. Project
- * management resolves one project: its own skills plus that project's view
- * of the global skills, where the switch writes a per-project override and
- * content edits go through Global management.
+ * Skills settings page: one flattened list (builtins, global documents,
+ * and the selected project's own skills). The project picker supplies the
+ * context the global rows' switches write overrides against. Creating a
+ * skill opens at Global and lets the sheet's Global / Project selector
+ * pick the destination; imports stay with their group buttons, and market
+ * installs always land in Global.
   */
  export function AgentSkillsPage() {
    const { t } = useTranslation();
    // The page owns the delete arm through the shared hook: one expiring
-   // implementation, and mode switches disarm through the workflow below.
+   // implementation.
    const deleteArm = useArmedDelete();
    const management = useAgentSkillsManagement(deleteArm);
   const {
@@ -79,14 +79,15 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     setView,
     moveDestinationFor,
     setMoveDestinationFor,
-    destination,
     toggle,
     toggleBuiltin,
     openCreate,
+    setCreateLevel,
     openEdit,
     saveEditor,
     closeEditor,
     reveal,
+    revealEditorSkill,
     remove,
     importSkill,
     moveToGlobal,
@@ -126,11 +127,9 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
     [options, selectedProjectPath],
   );
 
-  const newSkillTitle = !destination.ok
-     ? t("settings.selectProjectFirst")
-     : destination.level === "project"
-       ? t("settings.capabilityCreateInProject")
-       : t("settings.capabilityCreateInGlobal");
+  // New skills open at Global (the former actual default); the create
+  // sheet's Global / Project selector names the final destination.
+  const newSkillTitle = t("settings.capabilityCreateInGlobal");
 
   const importButton = (level: "global" | "project", enabled: boolean) =>
     enabled ? (
@@ -429,7 +428,6 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
                 open={importOpen}
                 controls="agent-skills-import-panel"
                 label={t("settings.importSkillFromTools")}
-                disabled={!destination.ok}
                 onClick={() => setImportOpen((current) => !current)}
               />
               <CapabilityButton variant="primary" title={newSkillTitle} onClick={openCreate}>
@@ -453,16 +451,7 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
           </h3>
         </div>
         <div className="import-inline-workbench">
-          {destination.ok ? (
-            <AgentSkillImportPanel
-              key={`${destination.level}:${destination.level === "project" ? destination.projectPath : ""}`}
-              level={destination.level}
-              projectPath={
-                destination.level === "project" ? destination.projectPath : undefined
-              }
-              onImported={load}
-            />
-          ) : null}
+          <AgentSkillImportPanel level="global" onImported={load} />
         </div>
       </section>
 
@@ -571,12 +560,14 @@ import { useAgentSkillsManagement } from "./useAgentSkillsManagement";
           editing={editor.editing}
           saving={saving}
           level={editor.level}
-          projectName={projectName}
+          projectName={editor.projectName ?? projectName}
+          projectAvailable={editor.projectPath !== null}
+          onLevelChange={setCreateLevel}
           onClose={closeEditor}
           onSave={() => void saveEditor()}
           onReveal={
             editor.editing
-              ? () => void reveal(editor.editing!, editor.level)
+              ? () => void revealEditorSkill(editor.editing!, editor.level, editor.projectPath)
               : undefined
           }
         />
