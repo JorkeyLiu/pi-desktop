@@ -687,6 +687,17 @@ export function DisclosureCollapseRail({
   );
 }
 
+/**
+ * Whether a thinking row draws anything: in detailed mode it always draws
+ * its header; in compact mode only a live thinking phase draws. This is
+ * the one fact both the row itself and any row-generation/key layer above
+ * it read, so a compact finished thinking row can never acquire a measured
+ * wrapper (or a slice slot) for content that does not render.
+ */
+export function isThinkingRowVisible(message: UiMessage, streaming: boolean, compact: boolean): boolean {
+  return !compact || isThinkingActive(message, streaming);
+}
+
 export const ThinkingRow = memo(function ThinkingRow({
   message,
   streaming,
@@ -718,7 +729,7 @@ export const ThinkingRow = memo(function ThinkingRow({
     (state) => resolveThinkingDisplayMode(state.settings?.thinkingDisplayMode) === "compact",
   );
   if (compact) {
-    return isThinkingActive(message, streaming) ? (
+    return isThinkingRowVisible(message, streaming, compact) ? (
       <div className="tool-row thinking thinking-compact" role="status" data-message-id={anchorId}>
         <span className="tool-row-icon" aria-hidden>
           <IconBrain size={15} />

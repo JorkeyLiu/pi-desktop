@@ -38,6 +38,7 @@ import {
   resolveThinkingDisplayMode,
   shouldGroupTurnProcess,
 } from "../../../lib/turn-process";
+import { cachedVisibleProcessSteps } from "../../../lib/transcript-activity-summary";
 import { sessionAllows } from "../../../lib/remote-session-safety";
 import { sessionSummaryById } from "../../../lib/session-index";
 import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
@@ -60,6 +61,7 @@ import { isMainHandoffMark, mainHandoffOf } from "../../../lib/handoff-visibilit
 import {
   getAssistantTurnSummary,
   getAssistantTurnContent,
+  messageContentFacts,
   reuseReferences,
 } from "../../../lib/transcript-summary";
 import { AssistantTurnParts } from "./AssistantTurnParts";
@@ -450,14 +452,31 @@ export const AssistantTurn = memo(function AssistantTurn({
   );
   statusesRef.current = turnDelegationStatuses;
   timingsRef.current = turnDelegationTimings;
-  const groupProcess = useAppStore((state) =>
-    shouldGroupTurnProcess(
-      resolveThinkingDisplayMode(state.settings?.thinkingDisplayMode),
+  const thinkingMode = useAppStore((state) =>
+    resolveThinkingDisplayMode(state.settings?.thinkingDisplayMode),
+  );
+  const groupProcess = shouldGroupTurnProcess(thinkingMode);
+  const hasUndismissedError = useAppStore((state) =>
+    entry.parts.some(
+      (part) => part.kind === "message" && Boolean(part.message.error)
+        && !state.dismissedAssistantErrorMessages[part.message.id],
     ),
   );
   const { process, responses } = summary;
   const activePart = isActive ? entry.parts.at(-1) : undefined;
   const partContext = { isActive, activePart, runtimeActivity, turnDelegationStatuses, turnDelegationTimings };
+  // A finished turn exists only when something in it actually renders,
+  // judged by the very conditions that render it: `TurnProcess` draws iff
+  // `cachedVisibleProcessSteps(process, compact, isActive) > 0`, a
+  // response fragment draws iff it has content (or an undismissed error,
+  // above), and metadata, actions, and the row chrome never hold a turn
+  // up on their own. The projection, anchors, and usage sources above are
+  // untouched.
+  if (!isActive && !hasUndismissedError
+    && cachedVisibleProcessSteps(process, thinkingMode === "compact", isActive) === 0
+    && !responses.some((part) => messageContentFacts(part.message).hasContent)) {
+    return null;
+  }
 
   return (
     <div

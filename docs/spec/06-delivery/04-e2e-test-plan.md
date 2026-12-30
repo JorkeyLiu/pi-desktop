@@ -15577,7 +15577,11 @@ This test plan spec is accepted when:
 - Activate the localized **Dismiss** action. Expect the error card to disappear
   from the current transcript view while its underlying error message and raw
   diagnostic data remain unchanged; navigating away and back in the same app
-  runtime keeps the dismissal.
+  runtime keeps the dismissal. When the closed error's fragment has no other
+  visible content (empty text carrying only a model id, usage, and that error),
+  its row disappears with the card — no isolated model label, action toolbar,
+  or blank spacing remains — in the main transcript and in a subagent's
+  transcript alike; stored history and usage sources are unchanged.
 
 
 ### US-UI-61 Assistant context summary + retry (D103, D184, D244, D347)
@@ -22181,6 +22185,63 @@ plugin-form fixtures in an isolated temporary directory at runtime.
   whole-process default.
 - **Specs:** 04-ux/06-settings-ia, 04-ux/08-component-spec,
   04-ux/09-interaction-patterns; ADR turn-process-and-thinking-display.
+
+### E2E-CHAT-turn-visibility: completed empty fragments draw no row
+
+- **Preconditions:** Built desktop on an isolated profile/data directory
+  driven by a real Electron renderer and a loopback mock model (no live
+  provider, no `verify:ui:*` lane); fixtures cover (a) a completed
+  assistant fragment with empty text plus model id, usage, and an error,
+  (b) a mixed turn where such an empty fragment sits beside a contentful
+  fragment and tool activity, (c) a compaction/rebuild/handoff separator
+  with visible content on both sides, and (d) running states (streaming,
+  waiting, activity, tool, error, visible process, collapsed summary,
+  generated image). The same empty-fragment case is exercised in a
+  subagent's transcript.
+- **Steps:** Let each fixture settle, then read the rendered transcript:
+  dismiss the structured error in (a); inspect grouping, copy content,
+  anchors, and collapse choices in (b); inspect both sides of the
+  separator in (c); confirm the running fixtures in (d) still render
+  while active.
+- **Expected:** Display follows real visible content only (renderer-only,
+  component spec §7.4): (a) after dismissal no isolated model label, meta
+  row, action toolbar, or blank row remains, while the stored message,
+  history, and usage sources are unchanged; (b) the empty fragment is
+  hidden in place and the turn's grouping, ordered parts,
+  `lastTurnMessageId` anchor, Copy/Fork/Regenerate/Rebuild targets, tools,
+  and collapse behavior are unchanged; (c) the separator node stays, and
+  each side may show its own label — nothing is deduplicated across the
+  separator; (d) streaming/waiting/activity/tool/error/visible-process
+  rows, collapsed summaries, and generated images still render. The
+  subagent transcript behaves identically to the main transcript.
+- **Automation:** `scripts/e2e-turn-visibility.mjs` (real isolated
+  Electron against a local mock model; no `verify:ui:*` lane, no user
+  instance, no real provider).
+- **Specs:** 04-ux/08-component-spec §7.4, §8.3, §8.4;
+  04-ux/09-interaction-patterns §2.5.
+- **Status:** Final. Production source is frozen at source/script
+  fingerprint `327cbb24…d2d7b` over base
+  `944b232df44e13361c10cb1a571b0808ccc9cfb4`; the rerun evidence below
+  was recorded on that final source.
+- **Evidence (final):** Isolated darwin/arm64, Node v24.12.0 / Electron
+  43.6.0, local mock only; no `verify:ui:*` lane, user instance, or real
+  provider. Final reruns: `turn-visibility` PASS (cases A/B/C/C2/D at the
+  previously recorded values — A emptied row gone with the following row
+  up 158.44px, B a badge on each contentful side with the separator
+  retained, D the 175-row subagent window scrolling away and back with
+  `scrollHeight` 7392 → 7401 → 7392, gap 0, mode diff 0),
+  `transcript-disclosure` PASS, and `pnpm lint` PASS; build, typecheck,
+  and desktop lint are green. The component suite ran 176 items (175 pass,
+  1 skip); that skip, `subagent-handoff-checkpoint`, was rerun under a
+  real isolated Electron (`PI_ELECTRON_BINARY`) at 7/7 with 0 skips
+  (centred title, click + Space, copy), so it is covered. The
+  `turn-visibility` component tests pass 10/10, including the
+  tail-hidden/full-hidden unit keeping its independent handoff
+  (red before the fix, green after). Known-baseline failures are
+  unchanged and identical to the archived base probe — not recorded
+  green: `transcript` context-overflow-recovery (phase invalid),
+  `subagent-steer` (8), `tool-path-name` (50/120). Logs retained outside
+  the repo in session scratch `final-f3/`.
 
 ### E2E-RPC-unicode-separators
 

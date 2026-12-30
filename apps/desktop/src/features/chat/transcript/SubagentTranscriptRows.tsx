@@ -1,7 +1,7 @@
 import { memo, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { isViewableImageAttachment, type MessageAttachment } from "@pi-desktop/shared";
-import { isThinkingActive } from "../../../lib/turn-process";
+import { isThinkingActive, resolveThinkingDisplayMode } from "../../../lib/turn-process";
 import {
   createSubagentRowElementCache,
   type SubagentPromptUnit,
@@ -9,7 +9,9 @@ import {
   type SubagentTranscriptUnit,
 } from "../../../lib/subagent-hydration";
 import { useOpenChatFileRef } from "../../../hooks/use-preview-target";
-import { AssistantErrorMessage, MessageAttachmentImage, ThinkingRow } from "./shared";
+import { useAppStore } from "../../../stores/app-store";
+import { messageContentFacts } from "../../../lib/transcript-summary";
+import { AssistantErrorMessage, MessageAttachmentImage, ThinkingRow, isThinkingRowVisible } from "./shared";
 import { ImageViewer } from "../../../components/ImageViewer";
 import { useMessageImageViewer } from "./useMessageImageViewer";
 import { openRoutedAttachment } from "./attachment-open-routing";
@@ -136,6 +138,49 @@ function delegationLifecycleKey(
   if (typeof id !== "string" || !id) return undefined;
   const timing = timings?.get(id);
   return `${id}|${statuses?.get(id) ?? ""}|${timing?.startedAt ?? ""}|${timing?.completedAt ?? ""}`;
+}
+
+/**
+ * Whether a delegate row actually renders anything, from the same facts
+ * its own row branch renders by: an answer is its text or an undismissed
+ * error; a steering row is its text, an image attachment, or an
+ * undismissed error; a thinking row is whatever `ThinkingRow` itself
+ * draws (`isThinkingRowVisible` over the very `streaming` prop
+ * `SubagentUnitRow` passes it). Tool and prompt rows always render their
+ * own chrome. A unit that renders nothing gets no `MeasuredRow` and no
+ * window-slice slot, but a runtime handoff anchored on its `messageId`
+ * is still emitted independently below.
+ *
+ * Exported for the tab's key layer: the window keys are exactly the
+ * visible units, decided by this one predicate.
+ */
+export function isSubagentUnitVisible(
+  unit: SubagentTranscriptUnit,
+  dismissed: Readonly<Record<string, true>>,
+  facts: { readonly compact: boolean; readonly running: boolean },
+): boolean {
+  if (unit.kind === "answer") {
+    const message = unit.message;
+    return messageContentFacts(message).hasContent
+      || (Boolean(message.error) && !dismissed[message.id]);
+  }
+  if (unit.kind === "steering-user") {
+    const message = unit.message;
+    return Boolean((message.content || "").trim())
+      || (message.attachments ?? []).some(
+        (attachment) => attachment.kind === "image"
+          || isViewableImageAttachment(attachment.mimeType, attachment.name),
+      )
+      || (Boolean(message.error) && !dismissed[message.id]);
+  }
+  if (unit.kind === "thinking") {
+    return isThinkingRowVisible(
+      unit.message,
+      isThinkingActive(unit.message, facts.running),
+      facts.compact,
+    );
+  }
+  return true;
 }
 
 /** One row the delegate produced: a tool call, reasoning, or its own output. */
@@ -273,8 +318,14 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
   const elementCacheRef = useRef<ReturnType<typeof createSubagentRowElementCache> | null>(null);
   elementCacheRef.current ??= createSubagentRowElementCache();
   const elementCache = elementCacheRef.current;
+  const dismissedErrors = useAppStore(
+    (state) => state.dismissedAssistantErrorMessages,
+  );
+  const thinkingCompact = useAppStore(
+    (state) => resolveThinkingDisplayMode(state.settings?.thinkingDisplayMode) === "compact",
+  );
   const elements = units.flatMap((unit) => {
-    const row = elementCache.resolve(
+    const row = isSubagentUnitVisible(unit, dismissedErrors, { compact: thinkingCompact, running }) ? elementCache.resolve(
       unit.key,
       unit,
       unit.kind === "prompt" ? undefined : handoffOrdinals.get(unit.messageId),
@@ -299,7 +350,7 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
         </MeasuredRow>
       ),
       delegationLifecycleKey(unit, delegationStatuses, delegationTimings),
-    );
+    ) : undefined;
     const anchored = runtimeHandoffs?.get(unit.messageId) ?? [];
     const runtimeRows = anchored.map((view) =>
       elementCache.resolve(
@@ -321,7 +372,7 @@ export const SubagentTranscriptRows = memo(function SubagentTranscriptRows({
         ),
       ),
     );
-    return [row, ...runtimeRows];
+    return [...(row ? [row] : []), ...runtimeRows];
   });
   elementCache.commit();
   return <>{elements}</>;

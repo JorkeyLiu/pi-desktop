@@ -61,7 +61,8 @@ import {
   type RuntimeHandoffCheckpointView,
 } from "../../lib/handoff-visibility";
 import { WorkingIndicator } from "../../features/chat/transcript/ActivityGroup";
-import { SubagentTranscriptRows } from "../../features/chat/transcript/SubagentTranscriptRows";
+import { SubagentTranscriptRows, isSubagentUnitVisible } from "../../features/chat/transcript/SubagentTranscriptRows";
+import { resolveThinkingDisplayMode } from "../../lib/turn-process";
 import {
   useSubagentPaneVisible,
   useSubagentRowWindow,
@@ -338,16 +339,34 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     unitCacheRef.current = stable;
     return stable;
   }, [transcriptResult]);
+  // The window's keys are the units that actually render, decided by the
+  // same predicate the row layer gates on: a unit that renders nothing
+  // (dismissed empty error, compact finished thinking) can hold no slice
+  // slot and no spacer height. Hidden units still ride along inside the
+  // mounted range below, so a runtime handoff anchored on their
+  // `messageId` keeps its independent row.
+  const dismissedAssistantErrors = useAppStore(
+    (state) => state.dismissedAssistantErrorMessages,
+  );
+  const thinkingCompact = useAppStore(
+    (state) => resolveThinkingDisplayMode(state.settings?.thinkingDisplayMode) === "compact",
+  );
+  const displayUnits = useMemo(
+    () => transcriptUnits.filter(
+      (unit) => isSubagentUnitVisible(unit, dismissedAssistantErrors, { compact: thinkingCompact, running }),
+    ),
+    [transcriptUnits, dismissedAssistantErrors, thinkingCompact, running],
+  );
   const transcriptKeys = useMemo(
-    () => transcriptUnits.map((unit) => unit.key),
-    [transcriptUnits],
+    () => displayUnits.map((unit) => unit.key),
+    [displayUnits],
   );
   const promptKeys = useMemo(
     () =>
       new Set(
-        transcriptUnits.filter((unit) => unit.kind === "prompt").map((unit) => unit.key),
+        displayUnits.filter((unit) => unit.kind === "prompt").map((unit) => unit.key),
       ),
-    [transcriptUnits],
+    [displayUnits],
   );
   /** The fixed older-loading band above the slice; its height sits outside window coordinates. */
   const reserveRef = useRef<HTMLDivElement | null>(null);
@@ -600,9 +619,9 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   const searchFocusIndex = useMemo(() => {
     const focus = history.focus;
     if (!focus) return null;
-    const index = transcriptUnits.findIndex((unit) => unit.messageId === focus.messageId);
+    const index = displayUnits.findIndex((unit) => unit.messageId === focus.messageId);
     return index >= 0 ? index : null;
-  }, [history.focus, transcriptUnits]);
+  }, [history.focus, displayUnits]);
   const {
     windowState,
     registerRow,
@@ -635,24 +654,55 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   windowLoadedLengthRef.current = windowState.loadedLength;
   /** Latest published values for the newer lifecycle's settle attempts. */
   const refreshingRef = useRef(history.refreshing);
-  const transcriptUnitsLengthRef = useRef(transcriptUnits.length);
+  const displayUnitsLengthRef = useRef(displayUnits.length);
   useLayoutEffect(() => {
     windowPendingRef.current = windowPending;
     atLoadedStartRef.current = windowState.atLoadedStart;
     atLoadedEndRef.current = windowState.atLoadedEnd;
     refreshingRef.current = history.refreshing;
-    transcriptUnitsLengthRef.current = transcriptUnits.length;
+    displayUnitsLengthRef.current = displayUnits.length;
   });
   // The windowState of the latest commit, for gesture callbacks that fire
   // after the travel they armed has already settled in a newer commit.
   const windowStateRef = useRef(windowState);
   windowStateRef.current = windowState;
-  const visibleUnits = useMemo(
-    () => transcriptUnits.slice(windowState.start, windowState.end),
-    [transcriptUnits, windowState.start, windowState.end],
-  );
+  // The mounted range in the full unit list: window indices name display
+  // units, and hidden units between the slice's first and last display
+  // unit ride along so their anchored handoffs still emit (the row layer
+  // gates their own measured rows). Hidden units outside the range stay
+  // spacer-only — exactly like any other unmounted row.
+  const visibleUnits = useMemo(() => {
+    const slice = displayUnits.slice(windowState.start, windowState.end);
+    if (!slice.length) {
+      // No display row in the slice: an independent runtime handoff whose
+      // anchor unit is hidden must not vanish with the display list. Hand
+      // the row layer only the anchored hidden units; it gates their own
+      // rows and emits just the checkpoint nodes.
+      if (displayUnits.length > 0) return slice;
+      return transcriptUnits.filter((unit) => runtimeHandoffs.byAnchor.has(unit.messageId));
+    }
+    let first = transcriptUnits.indexOf(slice[0] as SubagentTranscriptUnit);
+    let last = transcriptUnits.indexOf(slice[slice.length - 1] as SubagentTranscriptUnit);
+    if (first < 0 || last < first) return slice;
+    // A slice reaching a display end reaches the original end too, so a
+    // hidden unit carrying a handoff at the head/tail still rides along
+    // (gated to no measured row of its own; only the checkpoint emits).
+    if (windowState.start === 0) first = 0;
+    if (windowState.end === displayUnits.length) last = transcriptUnits.length - 1;
+    // Mid-list edges: extend over the contiguous hidden run just outside
+    // the slice far enough to carry any anchored checkpoint there, never
+    // past the neighbouring display unit the window left unmounted.
+    const displaySet = new Set(displayUnits);
+    for (let i = first - 1; i >= 0 && !displaySet.has(transcriptUnits[i] as SubagentTranscriptUnit); i--) {
+      if (runtimeHandoffs.byAnchor.has((transcriptUnits[i] as SubagentTranscriptUnit).messageId)) first = i;
+    }
+    for (let i = last + 1; i < transcriptUnits.length && !displaySet.has(transcriptUnits[i] as SubagentTranscriptUnit); i++) {
+      if (runtimeHandoffs.byAnchor.has((transcriptUnits[i] as SubagentTranscriptUnit).messageId)) last = i;
+    }
+    return transcriptUnits.slice(first, last + 1);
+  }, [displayUnits, runtimeHandoffs.byAnchor, transcriptUnits, windowState.start, windowState.end]);
   const promptUnit =
-    windowState.promptIndex === null ? null : (transcriptUnits[windowState.promptIndex] ?? null);
+    windowState.promptIndex === null ? null : (displayUnits[windowState.promptIndex] ?? null);
   // The pinned live-activity strip below the rows: what the chain is doing
   // now, projected beside the history window. The strip reuses the
   // transcript's own units (same conversion, same stable keys) and drops
@@ -717,7 +767,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     newerBoundaryRef.current = settleNewerBoundaryRead(newerBoundaryRef.current, newerIdentityRef.current, {
       refreshing: refreshingRef.current,
       windowPending: windowPendingRef.current,
-      sliceNamesLoaded: windowLoadedLengthRef.current >= transcriptUnitsLengthRef.current,
+      sliceNamesLoaded: windowLoadedLengthRef.current >= displayUnitsLengthRef.current,
     }, readerIntentAt());
   };
   const settleNewerBoundaryRef = useRef(settleNewerBoundary);
@@ -810,7 +860,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
   // (an early exit that never toggles `refreshing`).
   useLayoutEffect(() => {
     settleNewerBoundaryRef.current();
-  }, [history.refreshing, windowPending, windowState.loadedLength, transcriptUnits.length]);
+  }, [history.refreshing, windowPending, windowState.loadedLength, displayUnits.length]);
   // The read's own completion settles its hold, once: a commit names a new
   // loaded array and no read is in flight any more. A page that grew the list
   // settles the same way as one that moved nothing, so neither a timer nor a
@@ -827,8 +877,8 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     // settling now would spend the hold on a layout that cannot measure it.
     // Returning without clearing `olderInFlight` keeps the label and the
     // latch until the commit that publishes the grown slice re-runs this.
-    if (windowState.loadedLength < transcriptUnits.length) return;
-    if (windowLoadedLengthRef.current < transcriptUnits.length) return;
+    if (windowState.loadedLength < displayUnits.length) return;
+    if (windowLoadedLengthRef.current < displayUnits.length) return;
     olderInFlight.current = false;
     // The gesture that armed this read is spent by it: the settle's own
     // writes move the offset through the top band while the gesture is
@@ -837,7 +887,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
     olderWheelIntentSpent.current = readerIntentAt();
     setOlderLoading(false);
     settleReadingPosition();
-  }, [history.messages, history.refreshing, transcriptUnits.length, windowState.loadedLength, settleReadingPosition]);
+  }, [history.messages, history.refreshing, displayUnits.length, windowState.loadedLength, settleReadingPosition]);
   /**
    * The one explicit return to the tail: it reads the scope's newest page and
    * scrolls to the rows that read selected, so a pressed control never lands on
@@ -1189,7 +1239,7 @@ function SubagentTranscriptSurface({ delegationId }: { delegationId: string }) {
               className="subagent-transcript-list"
               data-hydration-state={windowPending ? "pending" : "ready"}
               data-hydration-loaded={transcriptUnits.length}
-              data-hydration-mounted={visibleUnits.length + (promptUnit ? 1 : 0)}
+              data-hydration-mounted={displayUnits.slice(windowState.start, windowState.end).length + (promptUnit ? 1 : 0)}
               data-window-start={windowState.start}
               data-window-end={windowState.end}
             >
