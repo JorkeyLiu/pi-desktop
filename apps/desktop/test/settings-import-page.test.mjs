@@ -37,8 +37,10 @@ test("model, skills, and MCP imports are available from their own settings pages
 
   assert.match(skillsPage, /ImportToggleButton/);
   assert.match(skillsPage, /<AgentSkillImportPanel/);
-  assert.match(skillsPage, /\{destination\.ok \? \(/);
-  assert.match(skillsPage, /level=\{destination\.level\}/);
+  // The toolbar scan panel has no destination state: it always lands in
+  // Global; only the group headers name their own level.
+  assert.match(skillsPage, /<AgentSkillImportPanel level="global"/);
+  assert.doesNotMatch(skillsPage, /destination\.(ok|level)/);
   assert.match(skillImport, /api\.scanExternalSkills\(/);
   assert.match(skillImport, /level,\s*\.\.\./);
   assert.match(skillImport, /description=\{t\("settings\.importAgentSkillsDesc"\)\}/);
@@ -69,14 +71,15 @@ test("capability imports follow the selected project and reset when scope change
     assert.match(source, /projectPath=\{targetLevel === "project" \? selectedProjectPath/);
     assert.match(source, /disabled=\{targetLevel === "project" && !selectedProjectPath\}/);
   }
-  // Skills imports follow the management-mode destination instead of a
-  // filter: project mode without a project reports instead of importing.
-  assert.match(skillsPage, /key=\{`\$\{destination\.level\}:/);
-  assert.match(
-    skillsPage,
-    /projectPath=\{\s*destination\.level === "project" \? destination\.projectPath : undefined\s*\}/,
-  );
-  assert.match(skillsPage, /disabled=\{!destination\.ok\}/);
+  // Skills toolbar imports are scope-free: the panel always lands in
+  // Global with no projectPath, so its scan/selection state can never go
+  // stale across a project switch and no remount key is needed (the old
+  // key was keyed on a destination that never changed). Project imports
+  // still follow the picker, through the group header's explicit level.
+  assert.match(skillsPage, /<AgentSkillImportPanel level="global" onImported=\{load\} \/>/);
+  assert.doesNotMatch(skillsPage, /destination\.(ok|level)/);
+  assert.doesNotMatch(skillsPage, /disabled=\{!destination\.ok\}/);
+  assert.match(skillsPage, /selectedProjectPath \? importButton\("project", true\) : undefined/);
   assert.match(skillImport, /level === "project" && projectPath/);
   assert.match(mcpImport, /level === "project" && projectPath/);
 });

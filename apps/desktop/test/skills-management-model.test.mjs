@@ -1,6 +1,6 @@
 /**
- * Skills management scope model: interaction coverage for the Global vs
- * Project management contract. These tests execute the real model module
+ * Skills management scope model: interaction coverage for the flattened
+ * Skills scope contract. These tests execute the real model module
  * (esbuild-transformed, type-only shared imports erased) against realistic
  * records and scope transitions — they assert behavior, not source text.
  *
@@ -36,23 +36,19 @@ function record(overrides = {}) {
   };
 }
 
-test("global management queries global skills without a projectPath", () => {
-  // Even with a workspace project around, Global management stays
-  // workspace-independent: the query carries no project context at all.
-  const query = model.globalSkillsQuery("global", PROJECT);
-  assert.deepEqual(query, { level: "global" });
-  assert.ok(!("projectPath" in query), "global query must not name a project");
-
-  // Project management pairs the global column with the selected project so
-  // rows arrive with override provenance.
-  assert.deepEqual(model.globalSkillsQuery("project", PROJECT), {
+test("the global query carries a selected project, or none", () => {
+  // With a project selected the global column pairs with it so rows arrive
+  // with override provenance.
+  assert.deepEqual(model.globalSkillsQuery(PROJECT), {
     level: "global",
     projectPath: PROJECT,
   });
 
-  // Project mode without a selection falls back to the context-free global
-  // list; the project column simply has nothing to show.
-  assert.deepEqual(model.globalSkillsQuery("project", null), { level: "global" });
+  // Without a selection it is the context-free global list, and the
+  // project column simply has nothing to show.
+  const query = model.globalSkillsQuery(null);
+  assert.deepEqual(query, { level: "global" });
+  assert.ok(!("projectPath" in query), "context-free global query must not name a project");
   assert.equal(model.projectSkillsQuery(null), null);
   assert.deepEqual(model.projectSkillsQuery(PROJECT), {
     level: "project",
@@ -60,25 +56,44 @@ test("global management queries global skills without a projectPath", () => {
   });
 });
 
-test("a project-mode global row toggles the override, every other row its own record", () => {
-  // The switch on a global row in Project mode writes the per-project
-  // override of that global skill — never the global record itself.
+test("a global row with a project selected toggles the override, every other row its own record", () => {
+  // The switch on a global row with a project selected writes the
+  // per-project override of that global skill — never the global record.
   assert.deepEqual(
-    model.toggleQueryForRow({ mode: "project", projectPath: PROJECT }, "global"),
+    model.toggleQueryForRow({ projectPath: PROJECT }, "global"),
     { level: "global", projectPath: PROJECT },
   );
 
-  // The same row in Global management toggles the global record directly:
-  // no project context may leak into the call.
-  const globalToggle = model.toggleQueryForRow({ mode: "global", projectPath: null }, "global");
+  // Without a selected project the same row toggles the global record
+  // directly: no project context may leak into the call.
+  const globalToggle = model.toggleQueryForRow({ projectPath: null }, "global");
   assert.deepEqual(globalToggle, { level: "global" });
   assert.ok(!("projectPath" in globalToggle), "global toggle must not name a project");
 
   // Project rows always toggle their own level record.
   assert.deepEqual(
-    model.toggleQueryForRow({ mode: "project", projectPath: PROJECT }, "project"),
+    model.toggleQueryForRow({ projectPath: PROJECT }, "project"),
     { level: "project", projectPath: PROJECT },
   );
+});
+
+test("editor reads and editor Reveal address the owning record, never the toggle context", () => {
+  // A global skill edited while a project is selected must read its GLOBAL
+  // record: a project-context read folds that project's override into
+  // `enabled`, and a body-only save would then overwrite the global
+  // default with the override value. The list toggle above keeps the
+  // project context — editor reads deliberately do not.
+  const globalRead = model.skillOwnerQuery({ projectPath: PROJECT }, "global");
+  assert.deepEqual(globalRead, { level: "global" });
+  assert.ok(!("projectPath" in globalRead), "global editor read must not name a project");
+
+  // A project skill resolves only against the supplied project — the
+  // editor snapshot for sheet actions, never a later picker selection.
+  assert.deepEqual(model.skillOwnerQuery({ projectPath: PROJECT }, "project"), {
+    level: "project",
+    projectPath: PROJECT,
+  });
+  assert.deepEqual(model.skillOwnerQuery({ projectPath: null }, "global"), { level: "global" });
 });
 
 test("override state comes only from the host field, never boolean equality", () => {
@@ -107,24 +122,28 @@ test("override state comes only from the host field, never boolean equality", ()
   );
 });
 
-test("new and imported skills land where the mode says, never a hidden fallback", () => {
-  assert.deepEqual(model.skillWriteDestination("global", PROJECT), {
+test("the create selector resolves global by default and project only against its snapshot", () => {
+  // Global is the default destination and never names a project, even when
+  // the snapshot holds one.
+  assert.deepEqual(model.skillCreateDestination("global", PROJECT), {
     ok: true,
     level: "global",
   });
-  assert.deepEqual(model.skillWriteDestination("global", null), {
+  assert.deepEqual(model.skillCreateDestination("global", null), {
     ok: true,
     level: "global",
   });
-  assert.deepEqual(model.skillWriteDestination("project", PROJECT), {
+
+  // Project lands in exactly the snapshot project the sheet opened with.
+  assert.deepEqual(model.skillCreateDestination("project", PROJECT), {
     ok: true,
     level: "project",
     projectPath: PROJECT,
   });
 
-  // Project management without a selected project cannot name a destination:
-  // the caller must say so instead of silently using a hidden workspace.
-  const missing = model.skillWriteDestination("project", null);
+  // Project with no snapshot project is reported, never a silent global
+  // fallback and never a hidden workspace project.
+  const missing = model.skillCreateDestination("project", null);
   assert.equal(missing.ok, false);
   assert.equal(missing.error, "select-project-first");
 });
@@ -161,40 +180,40 @@ test("the toggle prediction matches the host prune rule for the toggle call", ()
 
 test("a slow load for a dead scope can never overwrite the live one", () => {
   const guard = model.createSkillsScopeGuard();
-  guard.update({ mode: "global", projectPath: null });
+  guard.update({ projectPath: null });
   const stale = guard.capture();
 
-  // The user switches to Project mode while the global fetch is in flight.
-  guard.update({ mode: "project", projectPath: PROJECT });
+  // The user selects a project while the global fetch is in flight.
+  guard.update({ projectPath: PROJECT });
   assert.equal(guard.isCurrent(stale), false);
-  assert.deepEqual(guard.current(), { mode: "project", projectPath: PROJECT });
+  assert.deepEqual(guard.current(), { projectPath: PROJECT });
 
   const live = guard.capture();
   assert.equal(guard.isCurrent(live), true);
   // Captures are snapshots: a later switch does not rewrite them.
-  guard.update({ mode: "global", projectPath: null });
-  assert.deepEqual(live.scope, { mode: "project", projectPath: PROJECT });
+  guard.update({ projectPath: null });
+  assert.deepEqual(live.scope, { projectPath: PROJECT });
   assert.equal(guard.isCurrent(live), false);
 });
 
 test("a mutation that lands after a scope switch reloads instead of patching", () => {
   const guard = model.createSkillsScopeGuard();
-  guard.update({ mode: "project", projectPath: PROJECT });
+  guard.update({ projectPath: PROJECT });
   const captured = guard.capture();
 
-  // The toggle response arrives after the user left for Global management:
-  // the captured scope no longer matches, so the workflow must reload the
+  // The toggle response arrives after the project selection changed: the
+  // captured scope no longer matches, so the workflow must reload the
   // now-current scope rather than patch rows it no longer owns.
-  guard.update({ mode: "global", projectPath: null });
+  guard.update({ projectPath: null });
   assert.equal(model.sameSkillsScope(captured.scope, guard.current()), false);
 
   // While the scope is unchanged, the same check passes and the local patch
   // is safe to keep.
-  guard.update({ mode: "project", projectPath: PROJECT });
+  guard.update({ projectPath: PROJECT });
   const steady = guard.capture();
   assert.equal(model.sameSkillsScope(steady.scope, guard.current()), true);
-  assert.equal(model.sameSkillsScope(steady.scope, { mode: "project", projectPath: PROJECT }), true);
-  assert.equal(model.sameSkillsScope(steady.scope, { mode: "global", projectPath: null }), false);
+  assert.equal(model.sameSkillsScope(steady.scope, { projectPath: PROJECT }), true);
+  assert.equal(model.sameSkillsScope(steady.scope, { projectPath: null }), false);
 });
 
 test("skill paths name the level the row belongs to", () => {

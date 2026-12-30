@@ -5,11 +5,11 @@ import type {
 } from "@pi-desktop/shared";
 
 /**
- * Explicit Skills management scope (D257 follow-up). It replaces the old
- * All/Global/Project source filter: Global management is workspace-independent
- * and Project management resolves everything against one selected project.
+ * The flattened Skills page has no management mode: the selected project
+ * (when the picker names one) is the only scope. Global rows resolve
+ * against it so their switches write per-project overrides; with no
+ * project selected they resolve context-free.
  */
-export type SkillsManagementMode = "global" | "project";
 
 /**
  * A user skill row as the settings page consumes it. The backend populates
@@ -38,15 +38,14 @@ export function isSkillOverrideForProject(skill: ManagedUserSkill): boolean {
 }
 
 /**
- * The query for the global column. Global management is workspace-independent
- * and never sends a projectPath; Project management always pairs the global
- * level with the selected project so rows carry override provenance.
+ * The query for the global column. With a selected project it pairs the
+ * global level with that project so rows carry override provenance;
+ * without one it is the context-free global list.
  */
 export function globalSkillsQuery(
-  mode: SkillsManagementMode,
   projectPath: string | null,
 ): AgentCapabilityQuery {
-  if (mode === "project" && projectPath) return { level: "global", projectPath };
+  if (projectPath) return { level: "global", projectPath };
   return { level: "global" };
 }
 
@@ -56,45 +55,68 @@ export function projectSkillsQuery(projectPath: string | null): AgentCapabilityQ
 }
 
 export type SkillsScope = {
-  mode: SkillsManagementMode;
   projectPath: string | null;
 };
 
 export function sameSkillsScope(a: SkillsScope, b: SkillsScope): boolean {
-  return a.mode === b.mode && (a.projectPath ?? null) === (b.projectPath ?? null);
+  return (a.projectPath ?? null) === (b.projectPath ?? null);
 }
 
- /**
-  * Where a new or imported skill lands. Project management without a selected
-  * project cannot name a destination, so callers must report it instead of
-  * failing silently or falling back to a hidden workspace project.
-  */
- export type SkillWriteDestination =
-   | { ok: true; level: "global"; projectPath?: undefined }
-   | { ok: true; level: "project"; projectPath: string }
-   | { ok: false; error: "select-project-first" };
+export type SkillWriteDestination =
+  | { ok: true; level: "global"; projectPath?: undefined }
+  | { ok: true; level: "project"; projectPath: string }
+  | { ok: false; error: "select-project-first" };
 
- export function skillWriteDestination(
-   mode: SkillsManagementMode,
-   projectPath: string | null,
- ): SkillWriteDestination {
-   if (mode === "global") return { ok: true, level: "global" };
-   if (projectPath) return { ok: true, level: "project", projectPath };
-   return { ok: false, error: "select-project-first" };
- }
+/**
+ * Where a newly created skill lands, resolved from the level the user
+ * picked in the create sheet's Global / Project selector and the project
+ * snapshot taken when the sheet opened. Global stays the default (the
+ * former always-global behavior); Project without a snapshot project is
+ * an error the caller must surface — never a silent global fallback and
+ * never a hidden workspace project.
+ */
+export function skillCreateDestination(
+  requestedLevel: AgentCapabilityLevel,
+  snapshotProjectPath: string | null,
+): SkillWriteDestination {
+  if (requestedLevel === "global") return { ok: true, level: "global" };
+  if (snapshotProjectPath) {
+    return { ok: true, level: "project", projectPath: snapshotProjectPath };
+  }
+  return { ok: false, error: "select-project-first" };
+}
 
- /**
-  * Toggle context for one row. A project-management global row toggles only
-  * the project's override of that global skill; every other row toggles its
-  * own level record without a project context.
-  */
- export function toggleQueryForRow(
-   scope: SkillsScope,
-   rowLevel: AgentCapabilityLevel,
- ): AgentCapabilityQuery {
-   if (scope.mode === "project" && rowLevel === "global" && scope.projectPath) {
-     return { level: "global", projectPath: scope.projectPath };
-   }
+/**
+ * Toggle context for one row. A global row with a selected project toggles
+ * only that project's override of the skill; every other row toggles its
+ * own level record without a project context.
+ */
+/**
+ * Owner-correct addressing for editor reads and editor Reveal. A global
+ * skill is addressed context-free so its record carries the global
+ * default — never a selected project's override folded into `enabled`
+ * (list toggles keep using toggleQueryForRow's project context, which
+ * exists precisely to write that override). A project skill resolves
+ * only against the one project path supplied here: the editor snapshot
+ * for sheet actions, the captured scope when the sheet opens.
+ */
+export function skillOwnerQuery(
+  scope: SkillsScope,
+  rowLevel: AgentCapabilityLevel,
+): AgentCapabilityQuery {
+  if (rowLevel === "project" && scope.projectPath) {
+    return { level: "project", projectPath: scope.projectPath };
+  }
+  return { level: rowLevel };
+}
+
+export function toggleQueryForRow(
+  scope: SkillsScope,
+  rowLevel: AgentCapabilityLevel,
+): AgentCapabilityQuery {
+  if (rowLevel === "global" && scope.projectPath) {
+    return { level: "global", projectPath: scope.projectPath };
+  }
    if (rowLevel === "project" && scope.projectPath) {
      return { level: "project", projectPath: scope.projectPath };
    }
@@ -124,10 +146,10 @@ export function provenanceAfterToggle(
  */
 export function createSkillsScopeGuard() {
   let token = 0;
-  let current: SkillsScope = { mode: "global", projectPath: null };
+  let current: SkillsScope = { projectPath: null };
   return {
     update(scope: SkillsScope): number {
-      current = { mode: scope.mode, projectPath: scope.projectPath ?? null };
+      current = { projectPath: scope.projectPath ?? null };
       token += 1;
       return token;
     },

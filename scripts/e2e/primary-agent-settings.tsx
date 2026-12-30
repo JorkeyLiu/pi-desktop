@@ -6,15 +6,16 @@
  *   and an explicit default that clears remembered picks without rewriting
  *   existing sessions;
  * - Name / ID / Description / Body order with stable `label[for]` ids,
- *   accessible scope, and both invalid fields announced outside their labels;
+ *   accessible scope, and each invalid field announced outside its label;
  * - an external ID-only document that stays unnamed on load, body-only and
  *   reversible ID saves, explicit name writes/clears, and user-input-only
  *   bidirectional suggestions with a dirty peer lock;
  * - inline same-scope and host-side duplicate failures that keep the sheet
  *   open, while a cross-scope id succeeds;
  * - capability state: disabled rows stay visible in Settings but leave the
- *   mounted active picker, a failed toggle rolls back, project overrides can
- *   be reset, and global/project move menus use the shared vocabulary;
+ *   mounted active picker, a failed toggle rolls back, toggling a project
+ *   override back to the global value clears it, and global/project move
+ *   menus use the shared vocabulary;
  * - stale reads, null update answers, and refused deletes remain failures.
  */
 import { createRoot } from "react-dom/client";
@@ -252,15 +253,44 @@ async function openSkillRowMenu(name: string) {
   return [...document.querySelectorAll<HTMLButtonElement>(".agent-capability-menu [role='menuitem']")];
 }
 
-async function clickManagementMode(label: string) {
-  const segment = await reveal(await until(() => {
-    const found = [
-      ...document.querySelectorAll<HTMLButtonElement>("#skills .settings-segment button"),
-    ].find((node) => node.textContent?.trim().startsWith(label));
-    return found ?? null;
-  }, `skills mode ${label}`));
-  segment.click();
-  await tick();
+/** The flattened Skills list picks its project context in the toolbar picker. */
+async function selectSkillsProject(label: string) {
+  await closeMenus();
+  const trigger = await reveal(
+    await until(
+      () =>
+        document.querySelector<HTMLButtonElement>(
+          "#skills button[aria-label='Select project']",
+        ) ?? null,
+      "skills project picker",
+    ),
+  );
+  const deadline = performance.now() + 6000;
+  while (performance.now() < deadline) {
+    if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+    const options = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        ".settings-menu-select-menu [role='option']",
+      ),
+    ];
+    if (options.length > 0) {
+      const option = options.find(
+        (node) =>
+          node.querySelector(".settings-menu-select-option-label")?.textContent?.trim() ===
+          label,
+      );
+      if (!option) {
+        throw new Error(
+          `missing skills project ${label}: ${options.map((node) => node.textContent?.trim()).join(", ")}`,
+        );
+      }
+      option.click();
+      await tick();
+      return;
+    }
+    await new Promise(requestAnimationFrame);
+  }
+  throw new Error("Timed out: skills project options");
 }
 
 async function openRowEditor(name: string, waitForSheet = true) {
@@ -704,7 +734,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
   checks.globalRecordSurvivedRemove = Boolean(globalRecord(state, "code-reviewer"));
   checks.projectRecordRemoved = !projectRecord(state, PROJECT_A, "code-reviewer");
 
-  // --- create sheet: rendered field order and both invalid fields ----------
+  // --- create sheet: rendered field order and the invalid fields -----------
   await globalThis.fixtureSwitchProject(PROJECT_B);
   await until(() => !row("Project reviewer"), "project B selected");
   await click("New agent");
@@ -727,20 +757,26 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await clickSheet("Save");
   const nameInput = document.querySelector<HTMLInputElement>("#agent-name");
   const idInput = document.querySelector<HTMLInputElement>("#agent-id");
-  const promptInput = document.querySelector<HTMLTextAreaElement>("#agent-prompt");
   const idError = document.querySelector("#agent-id-error");
-  const bodyError = document.querySelector("#agent-prompt-error");
   checks.nameIsOptionalOnEmptySubmit = nameInput?.getAttribute("aria-invalid") !== "true";
   checks.idAriaInvalid = idInput?.getAttribute("aria-invalid") === "true";
-  checks.promptAriaInvalid = promptInput?.getAttribute("aria-invalid") === "true";
   checks.idDescribedBy =
     idInput?.getAttribute("aria-describedby") === "agent-id-error" && Boolean(idError);
+  checks.idErrorOutsideLabel = Boolean(idError) && !idError!.closest("label");
+  // The agent sheet surfaces one draft error at a time: fixing the ID and
+  // resubmitting surfaces the empty-prompt error on the same terms.
+  setInput("#agent-id", "prompt-error-probe");
+  await clickSheet("Save");
+  await until(() => document.querySelector("#agent-prompt-error"), "prompt error");
+  const promptInput = document.querySelector<HTMLTextAreaElement>("#agent-prompt");
+  const bodyError = document.querySelector("#agent-prompt-error");
+  checks.promptAriaInvalid = promptInput?.getAttribute("aria-invalid") === "true";
   checks.promptDescribedBy =
     promptInput?.getAttribute("aria-describedby") === "agent-prompt-error" &&
     Boolean(bodyError);
-  checks.errorsOutsideLabels = [idError, bodyError].every(
-    (error) => Boolean(error) && !error!.closest("label"),
-  );
+  checks.promptErrorOutsideLabel = Boolean(bodyError) && !bodyError!.closest("label");
+  checks.errorsOutsideLabels =
+    checks.idErrorOutsideLabel && checks.promptErrorOutsideLabel;
   await clickSheet("Cancel");
   await sheetClosed();
 
@@ -914,36 +950,38 @@ globalThis.primaryAgentSettingsProbe = async () => {
     crossCreate?.scope === "project" &&
     crossCreate?.projectPath === PROJECT_B;
 
-  // --- inherited/override provenance, reset, and toggle rollback -----------
+  // --- project override provenance, toggle-back, and toggle rollback -------
   await globalThis.fixtureSwitchProject(PROJECT_A);
   const plannerRow = await rowNamed("Global planner");
-  checks.overrideBadgeVisible = [...plannerRow.querySelectorAll(".agent-capability-badge")].some(
-    (badge) => badge.textContent?.includes("Overridden for this project"),
+  checks.projectOverrideDimsGlobalRow = plannerRow.classList.contains("is-off");
+  // No restore button in the flattened list: toggling the global row back
+  // to its global value clears only this project's override.
+  const togglesBeforeToggleBack = (await fixtureState()).requests.setEnabled.length;
+  const toggleBackSwitch = plannerRow.querySelector<HTMLButtonElement>('button[role="switch"]');
+  if (!toggleBackSwitch) throw new Error("planner toggle missing");
+  toggleBackSwitch.click();
+  await untilAsync(
+    () =>
+      fixtureState().then(
+        (value) => value.requests.setEnabled.length > togglesBeforeToggleBack,
+      ),
+    "toggle-back request",
   );
-  checks.restoreInheritanceButtonVisible = Boolean(
-    [...plannerRow.querySelectorAll("button")].find(
-      (node) => node.textContent?.trim() === "Restore inheritance",
-    ),
-  );
-  const restoreButton = [...plannerRow.querySelectorAll("button")].find(
-    (node) => node.textContent?.trim() === "Restore inheritance",
-  );
-  if (!restoreButton) throw new Error("Restore inheritance button missing");
-  restoreButton.click();
-  await untilAsync(() => fixtureState().then((value) => value.requests.resetEnabled.length > 0), "reset request");
   state = await fixtureState();
-  const resetRequest = state.requests.resetEnabled.at(-1) as Record<string, unknown>;
-  checks.resetSentGlobalWithProject =
-    resetRequest?.id === "planner" &&
-    resetRequest?.level === "global" &&
-    resetRequest?.projectPath === PROJECT_A;
-  await until(() => !row("Global planner")?.classList.contains("is-off"), "inheritance restored");
-  checks.overrideBadgeCleared = ![
-    ...(row("Global planner")?.querySelectorAll(".agent-capability-badge") ?? []),
-  ].some((badge) => badge.textContent?.includes("Overridden for this project"));
+  const toggleBackRequest = state.requests.setEnabled.at(-1) as Record<string, unknown>;
+  checks.toggleBackSentGlobalWithProject =
+    toggleBackRequest?.id === "planner" &&
+    toggleBackRequest?.enabled === true &&
+    toggleBackRequest?.level === "global" &&
+    toggleBackRequest?.projectPath === PROJECT_A;
+  checks.toggleBackClearedOnlyProjectOverride =
+    !hasKey(state.overrides[PROJECT_A] ?? {}, "planner") &&
+    globalRecord(state, "planner")?.enabled !== false &&
+    !hasKey(state.overrides[PROJECT_B] ?? {}, "planner");
+  await until(() => !row("Global planner")?.classList.contains("is-off"), "override toggled back");
 
   pickerOptions = await openPickerMenu();
-  checks.pickerOfferedRestoredAgent = pickerLabels(pickerOptions).includes("Global planner");
+  checks.pickerOfferedToggledBackAgent = pickerLabels(pickerOptions).includes("Global planner");
   await closeMenus();
 
   const toggle = (await rowNamed("Global planner")).querySelector<HTMLButtonElement>(
@@ -1032,7 +1070,7 @@ globalThis.primaryAgentSettingsProbe = async () => {
     });
   checks.transferMovedRecord = Boolean(projectRecord(state, PROJECT_A, "planner")) && !globalRecord(state, "planner");
 
-  // --- Skills settings: shared field model, menus, save/reveal/scope --------
+  // --- Skills settings: flattened list, field model, menus, save/reveal/scope -
   await skillRowNamed("Review Checklist");
   await skillRowNamed("Disabled Skill");
   checks.skillDisabledRowVisibleDimmed =
@@ -1070,6 +1108,8 @@ globalThis.primaryAgentSettingsProbe = async () => {
   checks.skillHasNoIdField =
     document.querySelector("#skill-id") === null &&
     !skillFields.some((field) => field.text === "ID");
+  checks.skillEditHasNoScopeSelector =
+    document.querySelector(".ext-sheet-body .settings-segment") === null;
   const skillDescription = descriptionMetrics("#skill-description");
   notes.skillDescription = skillDescription;
   checks.skillDescriptionMatchesAgent =
@@ -1126,9 +1166,14 @@ globalThis.primaryAgentSettingsProbe = async () => {
   await clickSheet("Cancel");
   await skillSheetClosed();
 
-  await clickManagementMode("Project");
+  // Flattened list: no management mode. Project A comes from the
+  // always-shown project picker; its rows sit beside the global rows.
+  await selectSkillsProject("project-a");
   await skillRowNamed("Project Note");
   await skillRowNamed("Review Checklist");
+  checks.skillFlattenedListShowsGlobalAndProject = Boolean(
+    skillRow("Review Checklist") && skillRow("Project Note"),
+  );
   const skillProjectMenu = await openSkillRowMenu("Project Note");
   notes.skillProjectMenuLabels = menuLabels(skillProjectMenu);
   checks.skillProjectMenuSharedLabels =
@@ -1160,15 +1205,27 @@ globalThis.primaryAgentSettingsProbe = async () => {
     skillToggleRequest?.level === "global" &&
     skillToggleRequest?.projectPath === PROJECT_A;
 
+  const skillScopeSegment = (label: string) =>
+    [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        ".ext-sheet-body .settings-segment button",
+      ),
+    ].find((node) => node.textContent?.trim() === label) ?? null;
   const skillNew = await until(
     () =>
       document.querySelector<HTMLButtonElement>(
-        "#skills button[aria-label='Create in project']",
+        "#skills button[aria-label='Create in global']",
       ),
-    "create project skill",
+    "create skill",
   );
   skillNew.click();
   await until(() => skillSheetOpen(), "new skill sheet");
+  // The create sheet opens at Global; its selector names the destination.
+  checks.skillCreateOpensAtGlobal =
+    skillScopeSegment("Global")?.getAttribute("aria-checked") === "true";
+  await clickScopeSegment("Project");
+  checks.skillCreateProjectSegmentSelected =
+    skillScopeSegment("Project")?.getAttribute("aria-checked") === "true";
   const createsBeforeCap = (await fixtureState()).skillRequests.create.length;
   setInput("#skill-name", "Fixture Skill");
   setPrompt("#skill-description", "When to use the fixture skill");

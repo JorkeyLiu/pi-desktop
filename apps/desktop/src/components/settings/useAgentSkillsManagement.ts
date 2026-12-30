@@ -8,7 +8,7 @@ import {
 import { api } from "../../lib/api";
 import { useAppStore } from "../../stores/app-store";
 import { useHostCollection } from "../../hooks/use-host-collection";
- import { useAgentProjects } from "./AgentCapabilityLayout";
+import { projectDisplayName, useAgentProjects } from "./AgentCapabilityLayout";
  
  /**
   * Delete-arm state this workflow mutates. Owned by the page through the
@@ -31,19 +31,34 @@ import {
   projectSkillsQuery,
   provenanceAfterToggle,
   sameSkillsScope,
-  skillWriteDestination,
+  skillCreateDestination,
+  skillOwnerQuery,
   toggleQueryForRow,
   type ManagedUserSkill,
-  type SkillsManagementMode,
   type SkillsScope,
 } from "./skills-management-model";
 
-export type { ManagedUserSkill, SkillsManagementMode };
+export type { ManagedUserSkill };
 
 export type SkillEditorState = {
+  /**
+   * Monotonic identity of this sheet opening. A save captures it and may
+   * close (or otherwise settle) only the editor still carrying it, so a
+   * resolution that lands after a scope switch can never clobber a newer
+   * editor the user has since opened.
+   */
+  session: number;
   draft: SkillDraft;
   editing: ManagedUserSkill | null;
   level: AgentCapabilityLevel;
+  /**
+   * Project snapshot taken when the sheet opened (path + display name).
+   * Selecting a project skill also snapshots it, so a workspace or picker
+   * change while the sheet is open can never silently retarget the write —
+   * the Agents editor captures the same open-time project.
+   */
+  projectPath: string | null;
+  projectName?: string;
 };
 
 type SkillCollection = {
@@ -59,7 +74,7 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
 
 /**
  * Data and workflow for the Skills page, extracted so the page stays a
- * renderer. One scope — management mode plus selected project — owns every
+ * renderer. One scope — the selected project — owns every
  * request: loads retire stale scopes via `useHostCollection`'s request stamp,
  * and mutations capture their scope and reload instead of patching rows they
  * no longer own when the scope moved under them.
@@ -68,27 +83,23 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   const { t } = useTranslation();
   const showToast = useAppStore((state) => state.showToast);
   const { selectedProjectPath, setSelectedProjectPath, options } = useAgentProjects();
-  const [mode, setModeState] = useState<SkillsManagementMode>("global");
   const guard = useRef(createSkillsScopeGuard());
   const scope: SkillsScope = useMemo(
-    () => ({ mode, projectPath: selectedProjectPath }),
-    [mode, selectedProjectPath],
+    () => ({ projectPath: selectedProjectPath }),
+    [selectedProjectPath],
   );
   useEffect(() => {
     guard.current.update(scope);
   }, [scope]);
 
    // The fetch closes over the current scope, so its identity changes with
-   // every mode or project switch and `useHostCollection` reloads (retiring
+   // every project switch and `useHostCollection` reloads (retiring
    // the in-flight request for the dead scope) instead of showing stale rows.
    const fetchSkills = useCallback(async (): Promise<SkillCollection> => {
      const [builtins, global, project] = await Promise.all([
        api.listBuiltinSkills(),
        api.listUserSkills(
-         globalSkillsQuery(
-           scope.projectPath ? "project" : "global",
-           scope.projectPath,
-         ),
+         globalSkillsQuery(scope.projectPath),
        ),
        (() => {
          const query = projectSkillsQuery(scope.projectPath);
@@ -119,17 +130,15 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   const [editor, setEditor] = useState<SkillEditorState | null>(null);
   const [view, setView] = useState<"skills" | "market">("skills");
   const [saving, setSaving] = useState(false);
+  const editorSession = useRef(0);
   const [moveDestinationFor, setMoveDestinationFor] = useState<ManagedUserSkill | null>(null);
    const { armed, setArmed } = arm;
 
-  const setMode = useCallback((next: SkillsManagementMode) => {
-    setModeState(next);
+  /** Market's install-to-Global affordance: back to the global destination. */
+  const goGlobal = useCallback(() => {
     setArmed(null);
     setMoveDestinationFor(null);
   }, [setArmed]);
-
-  /** Switch management scope and open the market there. */
-  const goGlobal = useCallback(() => setMode("global"), [setMode]);
 
   const patchBuiltin = (id: string, patch: Partial<BuiltinSkillRecord>) => {
     setSkills((current) => ({
@@ -149,8 +158,6 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     }));
   };
 
-  const destination = skillWriteDestination(mode, selectedProjectPath);
-
   /**
    * The switch flips locally first and only reverts if the host refuses, so one
    * row's request never blanks the list or freezes the others. A response that
@@ -161,7 +168,7 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     if (busyId === key) return;
     const captured = guard.current.capture();
     const query = toggleQueryForRow(
-      { mode: captured.scope.projectPath ? "project" : "global", projectPath: captured.scope.projectPath },
+      { projectPath: captured.scope.projectPath },
       level,
     );
     const next = !skill.enabled;
@@ -239,40 +246,81 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     }
   };
 
-   const openCreate = () => {
-     if (!destination.ok) {
-       showToast(t("settings.selectProjectFirst"), { variant: "error" });
-       return;
-     }
-     const target = destination;
-     setEditor({
-       draft: {
-         ...emptySkillDraft(),
-         scope:
-           target.level === "global"
-             ? GLOBAL_SCOPE
-             : { mode: "projects", projects: [target.projectPath] },
-       },
-       editing: null,
-       level: target.level,
-     });
-   };
+  /**
+   * Open a blank create sheet at Global — the former actual default — with
+   * the page's visible project snapshotted alongside, the same open-time
+   * capture the Agents editor uses. The sheet's Global / Project selector
+   * may move the new skill into that snapshot project; nothing here reads
+   * the live workspace again, so a later workspace change cannot retarget
+   * the write.
+   */
+  const openCreate = () => {
+    const snapshotPath = selectedProjectPath;
+    setEditor({
+      session: (editorSession.current += 1),
+      draft: { ...emptySkillDraft(), scope: GLOBAL_SCOPE },
+      editing: null,
+      level: "global",
+      projectPath: snapshotPath,
+      projectName: snapshotPath
+        ? (options.find((project) => project.path === snapshotPath)?.name ??
+          projectDisplayName(snapshotPath))
+        : undefined,
+    });
+  };
+
+  /** The create sheet's Global / Project selector, resolved against the snapshot. */
+  const setCreateLevel = (level: AgentCapabilityLevel) => {
+    setEditor((current) => {
+      if (!current || current.editing) return current;
+      const target = skillCreateDestination(level, current.projectPath);
+      if (!target.ok) {
+        showToast(t("settings.selectProjectFirst"), { variant: "error" });
+        return current;
+      }
+      return {
+        ...current,
+        level: target.level,
+        draft: {
+          ...current.draft,
+          scope:
+            target.level === "global"
+              ? GLOBAL_SCOPE
+              : { mode: "projects" as const, projects: [target.projectPath] },
+        },
+      };
+    });
+  };
 
   const openEdit = async (skill: ManagedUserSkill, level: AgentCapabilityLevel) => {
     const key = rowKey(level, skill.id);
     const captured = guard.current.capture();
     setBusyId(key);
     try {
-      const query = toggleQueryForRow(
-      { mode: captured.scope.projectPath ? "project" : "global", projectPath: captured.scope.projectPath },
-      level,
-    );
+      // Owner-correct read: a global skill must arrive with its global
+      // default, not the selected project's override folded into
+      // `enabled` — the toggle query would seed the Enabled control with
+      // the override, and a body-only save would then overwrite the
+      // global default with it. List toggles keep the toggle query.
+      const query = skillOwnerQuery({ projectPath: captured.scope.projectPath }, level);
       const result = await api.readUserSkill(skill.id, query);
       if (!guard.current.isCurrent(captured)) return;
+      // Snapshot the project at open time, as the Agents editor does: a
+      // workspace or picker change while this sheet is open reloads the
+      // list behind it, but the write below still targets the project the
+      // user actually opened — never the newly selected one.
+      const snapshotPath =
+        level === "project" ? (captured.scope.projectPath ?? null) : null;
       setEditor({
+        session: (editorSession.current += 1),
         draft: draftFromSkill((result.skill ?? skill) as ManagedUserSkill, result.body ?? ""),
         editing: ((result.skill ?? skill) as ManagedUserSkill),
         level,
+        projectPath: snapshotPath,
+        projectName: snapshotPath
+          ? (options.find((project) => project.path === snapshotPath)?.name ??
+            projectDisplayName(snapshotPath))
+          : undefined,
       });
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
@@ -282,11 +330,13 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   };
 
   const saveEditor = async () => {
-    if (!editor) return;
-    const { draft, editing, level } = editor;
-    const captured = guard.current.capture();
-    const projectPath =
-      level === "project" ? captured.scope.projectPath ?? undefined : undefined;
+    const opened = editor;
+    if (!opened) return;
+    const { draft, editing, level, session } = opened;
+    // The write targets the project snapshotted when the sheet opened, not
+    // the page's live selection: switching workspace or picker behind an
+    // open sheet reloads the list, it never retargets this save.
+    const projectPath = level === "project" ? opened.projectPath ?? undefined : undefined;
     if (level === "project" && !projectPath) {
       showToast(t("settings.selectProjectFirst"), { variant: "error" });
       return;
@@ -304,14 +354,23 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     try {
       if (editing) await api.updateUserSkill(editing.id, payload);
       else await api.createUserSkill(payload);
+      // Refresh the list the picker names NOW, whatever it became while
+      // the write was in flight.
       await load();
-      if (!guard.current.isCurrent(captured)) return;
+      // The result belongs to the editor that started the save, even when
+      // the scope moved under it: report it, and close only that same
+      // session — a newer editor is never clobbered, and a create sheet
+      // is never silently left open over a skill that now exists (the
+      // duplicate-create trap the old scope check created).
+      setEditor((current) => (current && current.session === session ? null : current));
       showToast(
         t(editing ? "settings.skillSaved" : "settings.skillCreated", { name: payload.name }),
         { variant: "success" },
       );
-      setEditor(null);
     } catch (error) {
+      // Nothing is closed on failure: the same editor stays open for a
+      // retry, and a newer editor (if any) keeps its own draft untouched.
+      // The toast reports the failed write either way.
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
     } finally {
       setSaving(false);
@@ -321,6 +380,23 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   const reveal = async (skill: ManagedUserSkill, level: AgentCapabilityLevel) => {
     try {
       await api.revealUserSkill(skill.id, toggleQueryForRow(scope, level));
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+    }
+  };
+
+  /**
+   * Reveal from inside the editor sheet, bound to the target captured when
+   * the sheet opened — the same snapshot its save writes to. Row-menu
+   * Reveal keeps the live picker above; the sheet must never follow it.
+   */
+  const revealEditorSkill = async (
+    skill: ManagedUserSkill,
+    level: AgentCapabilityLevel,
+    projectPath: string | null,
+  ) => {
+    try {
+      await api.revealUserSkill(skill.id, skillOwnerQuery({ projectPath }, level));
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
     }
@@ -344,7 +420,7 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   };
 
    const importSkill = async (
-     level: AgentCapabilityLevel = destination.ok ? destination.level : "global",
+     level: AgentCapabilityLevel = "global",
      sourceKind: "file" | "dir" = "file",
    ) => {
     const projectPath = level === "project" ? selectedProjectPath : null;
@@ -428,9 +504,9 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   };
 
   /**
-   * Move a global skill into an explicitly chosen project. Global management
-   * shows no project picker, so the destination is picked in the move dialog
-   * itself — never a hidden workspace project.
+   * Move a global skill into an explicitly chosen project. The destination
+   * is picked in the move dialog itself — never the picker's project or a
+   * hidden workspace project.
    */
   const confirmMoveToProject = async (destinationProjectPath: string) => {
     const skill = moveDestinationFor;
@@ -467,8 +543,6 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
   };
 
   return {
-    mode,
-    setMode,
     goGlobal,
     scope,
     selectedProjectPath,
@@ -492,17 +566,18 @@ const builtinRowKey = (id: string) => `builtin:${id}`;
     setView,
     moveDestinationFor,
     setMoveDestinationFor,
-    destination,
     toggle,
     toggleBuiltin,
     resetInheritance,
     openCreate,
+    setCreateLevel,
     openEdit,
     saveEditor,
     closeEditor: () => {
       if (!saving) setEditor(null);
     },
     reveal,
+    revealEditorSkill,
     remove,
     importSkill,
     moveToGlobal,

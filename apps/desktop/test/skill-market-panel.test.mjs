@@ -22,20 +22,22 @@ const [panel, page, en, zh] = await Promise.all([
    assert.doesNotMatch(panel, /skillImport|writeFile|host\.call\(/);
  });
 
- test("market install follows the management-mode destination with a go-global escape", () => {
-   assert.match(panel, /level: "global" \| "project";/);
-   assert.match(panel, /installDestinationReady = level === "global" \|\| Boolean\(projectPath\)/);
-   assert.match(panel, /if \(!installDestinationReady\) \{[\s\S]*?settings\.selectProjectFirst/);
-   assert.match(panel, /settings\.sklm\.installDestination/);
-   assert.match(panel, /settings\.sklm\.installDestinationProject/);
-   assert.match(panel, /settings\.sklm\.installNeedsProject/);
-   assert.match(panel, /settings\.sklm\.installToGlobalInstead/);
-   assert.match(panel, /settings\.sklm\.installDestinationGlobal/);
-   assert.match(panel, /onGoGlobal\?\.?\(\)|onGoGlobal\(\);/);
-   assert.match(page, /level=\{isProjectMode && selectedProjectPath \? "project" : "global"\}/);
-   assert.match(page, /projectPath=\{isProjectMode \? \(selectedProjectPath \?\? undefined\) : undefined\}/);
-   assert.match(page, /onGoGlobal=\{goGlobal\}/);
- });
+test("market installs always land in Global from the skills page", () => {
+  // The panel keeps its level prop and destination guards, but the page
+  // pins market installs to Global regardless of the project picker: the
+  // picker only names the override context for list toggles, and moving a
+  // market install into a project would silently follow it.
+  assert.match(panel, /level: "global" \| "project";/);
+  assert.match(panel, /installDestinationReady = level === "global" \|\| Boolean\(projectPath\)/);
+  assert.match(panel, /if \(!installDestinationReady\) \{[\s\S]*?settings\.selectProjectFirst/);
+  assert.match(panel, /settings\.sklm\.installDestination/);
+  assert.match(panel, /settings\.sklm\.installDestinationGlobal/);
+  assert.match(panel, /onGoGlobal\?\.?\(\)|onGoGlobal\(\);/);
+  assert.match(page, /<SkillMarketPanel/);
+  assert.match(page, /level="global"/);
+  assert.match(page, /projectPath=\{undefined\}/);
+  assert.match(page, /onGoGlobal=\{goGlobal\}/);
+});
 
 test("install sheet previews the assembled document and blocks oversized bodies", () => {
   assert.match(panel, /settings\.sklm\.willInstall/);
