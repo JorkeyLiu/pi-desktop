@@ -947,6 +947,17 @@ it cannot be dragged or resized, and it never reaches the platform titlebar.
   original UiMessage, host transcript, and database record remain untouched.
   The dismissal survives rerenders and session switches for the current app
   lifetime, and does not add a restore or destructive transcript action.
+- Closing such an error card is renderer-only (component spec §7.4
+  completed-turn visibility): if its fragment has no other visible
+  content — empty text with only a model id, usage, or the closed
+  error — the fragment's row goes with the card, leaving no isolated
+  model label, action toolbar, or blank spacing, in the main
+  transcript and in subagent transcripts alike. The stored message,
+  history, usage sources, anchors, and collapse choices are unchanged,
+  and a fragment with visible text, tools, process, or images stays
+  displayed. A separator node (compaction, rebuild, handoff) is never
+  removed by this, and labels on its two sides are never deduplicated
+  across it.
 - Failure copy states that the existing work remains available. The applicable
   failure surface has exactly one **Continue** action and no **Regenerate**
   action. Continue appends the current locale's continuation prompt (`Continue

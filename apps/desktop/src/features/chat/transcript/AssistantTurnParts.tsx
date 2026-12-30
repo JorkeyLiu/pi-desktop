@@ -5,6 +5,7 @@ import type { SubagentOutcome, SubagentTiming } from "../../../lib/subagent-topo
 import { useAppStore } from "../../../stores/app-store";
 import { Markdown } from "../../../components/Markdown";
 import { useSmoothText } from "../../../hooks/useSmoothText";
+import { messageContentFacts } from "../../../lib/transcript-summary";
 import { ActivityGroup } from "./ActivityGroup";
 import { AssistantErrorMessage } from "./shared";
 import { useRenderBlocks, type RenderBlock } from "./render-blocks";
@@ -20,6 +21,15 @@ const SmoothMessageBubble = memo(function SmoothMessageBubble({ message, streami
   const enabled = smoothStreaming && !prefersReducedMotion;
   const displayContent = useSmoothText(message.content || "", streaming, enabled);
   const showCursor = streaming && enabled && Boolean(displayContent);
+  // The bubble's own render condition: visible text, or an undismissed
+  // error. An empty finished fragment with neither draws no bubble at
+  // all — the projection part itself is untouched.
+  const errorDismissed = useAppStore(
+    (state) => state.dismissedAssistantErrorMessages[message.id] === true,
+  );
+  if (!messageContentFacts(message).hasContent && (!message.error || errorDismissed)) {
+    return null;
+  }
   return (
     <div
       className={`message-bubble assistant-turn-fragment${streaming ? " streaming" : ""}${showCursor ? " smooth-cursor" : ""}`}

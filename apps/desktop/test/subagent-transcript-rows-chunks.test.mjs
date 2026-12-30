@@ -129,8 +129,8 @@ test("the rows container renders flat keyed elements through the cache", () => {
   assert.match(source, /units\.flatMap\(/, "rows stay a flat keyed list in transcript order");
   assert.match(
     source,
-    /const anchored = runtimeHandoffs\?\.get\(unit\.messageId\) \?\? \[\];[\s\S]*?return \[row, \.\.\.runtimeRows\];[\s\S]*?elementCache\.commit\(\);/,
-    "a runtime handoff renders as an anchored sibling immediately after its unit, inside the same flat list",
+    /const anchored = runtimeHandoffs\?\.get\(unit\.messageId\) \?\? \[\];[\s\S]*?return \[\.\.\.\(row \? \[row\] : \[\]\), \.\.\.runtimeRows\];[\s\S]*?elementCache\.commit\(\);/,
+    "a runtime handoff renders as an anchored sibling immediately after its unit (when the unit itself renders), inside the same flat list",
   );
   assert.match(source, /key=\{unit\.key\}/, "each row keeps its stable key");
   assert.match(source, /key=\{`runtime-handoff:\$\{view\.key\}`\}/, "each anchored handoff keeps its stable key");

@@ -1973,6 +1973,27 @@ storage but compose into one assistant turn until the next user message.
   default scale). User messages retain their real hover-action row and normal
   spacing, including before the first assistant output. Opacity hides those
   buttons without removing their space, so hover does not shift content.
+ - Completed-turn visibility (renderer-only): whether a completed
+   assistant fragment is displayed is decided by its real visible
+   content — non-empty text, visible process/tool activity, a
+   not-yet-dismissed error, or generated images — never by metadata
+   alone. A fragment whose text is empty and which carries only a
+   model id, usage, or a (now dismissed) error draws no row: once its
+   error card is closed it leaves no isolated model label, meta row,
+   action toolbar, or blank spacing behind, in the main transcript
+   and in a subagent's transcript alike (§5.7 reuses these
+   components). Hiding such a fragment changes display only: the
+   turn's grouping, ordered parts, durable anchors
+   (`lastTurnMessageId` for Fork/Regenerate/Rebuild), stored history,
+   usage sources for the context inspector, tool rows, and collapse
+   choices are unchanged, and a mixed turn keeps its remaining
+   fragments in place. Streaming, waiting, activity, tool, error,
+   visible-process, collapsed-summary, and generated-image states
+   still render as before; this rule applies only to completed
+   fragments with nothing visible left. Independent separator nodes
+   (compaction, rebuild, and handoff rows, §8.4a/§8.4b) are never
+   hidden by this rule, and labels are never deduplicated across a
+   separator: content on each side may show its own label.
 - Toggle Thinking disclosure: expand/collapse reasoning independently from the
   final answer. The latest reasoning row opens while it streams and closes when
   the turn settles only if the user has not interacted with it. The expanded
@@ -2398,7 +2419,9 @@ Single message render — either user (plaintext) or assistant (markdown streami
   copies all contentful fragments in order; Fork and Regenerate target the last
   contentful fragment so existing durable transcript semantics remain intact
   (D157).
-- Assistant meta: optional model badge under the answer. The compact
+- Assistant meta: optional model badge under the answer — shown only
+  when the fragment itself is displayed (§7.4 completed-turn
+  visibility); metadata alone never draws it. The compact
   Codex-style context inspector lives in the composer right toolbar,
 - Assistant meta: optional model badge under the answer. The compact
   Codex-style context inspector lives in the composer right toolbar,
